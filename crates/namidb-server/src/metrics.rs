@@ -1180,6 +1180,7 @@ impl Metrics {
             "namidb_query_memory_stops_total{{reason=\"process\"}} {}",
             memory.query_memory_process_stops()
         );
+        render_w9_memory_guard(&mut out, memory);
 
         // Reading metrics must not be the operation that initializes an NVMe
         // cache or locks its directory. The storage snapshot is deliberately
@@ -2902,6 +2903,15 @@ impl QueryRegistry {
     /// every namespace (the single-tenant admin surface); `Some(ns)` scopes
     /// the view to one tenant so a namespace-scoped token can never read
     /// another tenant's statements.
+    /// 3.8 W9: how many statements are registered now (the memory guard
+    /// purges idle threads only when this is zero).
+    pub fn running_count(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     pub fn list(&self, namespace: Option<&str>) -> Vec<QueryInfo> {
         let entries = self.entries.lock().expect("query registry lock");
         let mut out: Vec<QueryInfo> = entries
@@ -3251,6 +3261,123 @@ fn render_cache_tiers(out: &mut String, tiers: &[namidb_storage::CacheTierStats]
             "namidb_cache_tier_part_resident_bytes{{tier=\"projected_reads\",part=\"{part}\"}} {bytes}"
         );
     }
+}
+
+/// 3.8 W9: the memory guard's measures, refusals by basis and the
+/// process-wide allocator purges.
+fn render_w9_memory_guard(out: &mut String, memory: &crate::memory::MemoryGovernor) {
+    use std::fmt::Write as _;
+    let rss = memory.resident_bytes();
+    let in_use = memory.guard_bytes();
+    let basis = memory.basis();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_guard_basis What the memory guard compares with \
+         NAMIDB_MEMORY_MAX_BYTES (1 on the basis in use): in_use (live heap plus shared and \
+         startup resident memory, resident set as backstop) or rss."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_guard_basis gauge");
+    for b in [
+        crate::memory::GuardBasis::InUse,
+        crate::memory::GuardBasis::Rss,
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_memory_guard_basis{{basis=\"{}\"}} {}",
+            b.as_str(),
+            u8::from(b == basis)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_in_use_bytes Memory in use at the last sample (the resident set \
+         on the rss basis)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_in_use_bytes gauge");
+    let _ = writeln!(out, "namidb_memory_in_use_bytes {in_use}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_allocator_retained_bytes Resident minus in-use bytes at the last \
+         sample: free memory the allocator keeps, plus memory outside the counted heap that \
+         appeared after startup (zero on the rss basis)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_allocator_retained_bytes gauge");
+    let retained = match basis {
+        crate::memory::GuardBasis::InUse => rss.saturating_sub(in_use),
+        crate::memory::GuardBasis::Rss => 0,
+    };
+    let _ = writeln!(out, "namidb_memory_allocator_retained_bytes {retained}");
+    if let Some(live) = crate::alloc_count::live_heap_bytes() {
+        let _ = writeln!(
+            out,
+            "# HELP namidb_memory_live_heap_bytes Bytes allocated and not freed, counted by the \
+             server's allocator (up to 16 KiB per thread not yet flushed)."
+        );
+        let _ = writeln!(out, "# TYPE namidb_memory_live_heap_bytes gauge");
+        let _ = writeln!(out, "namidb_memory_live_heap_bytes {live}");
+        let _ = writeln!(
+            out,
+            "# HELP namidb_memory_in_use_baseline_bytes Resident memory outside the counted heap \
+             at startup, part of namidb_memory_in_use_bytes."
+        );
+        let _ = writeln!(out, "# TYPE namidb_memory_in_use_baseline_bytes gauge");
+        let _ = writeln!(
+            out,
+            "namidb_memory_in_use_baseline_bytes {}",
+            crate::memory::in_use_baseline_bytes()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_guard_refusals_total Statements the memory guard refused at \
+         admission (stage=admission) or stopped while running (stage=running), by the limit \
+         reached: in_use (memory in use at the ceiling), rss (resident set at the ceiling, rss \
+         basis), rss_backstop (resident set at 105% of the ceiling, in_use basis)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_guard_refusals_total counter");
+    for (stage, counts) in [
+        ("admission", memory.refusals_by_basis()),
+        ("running", memory.stops_by_basis()),
+    ] {
+        for (b, n) in counts {
+            let _ = writeln!(
+                out,
+                "namidb_memory_guard_refusals_total{{stage=\"{stage}\",basis=\"{}\"}} {n}",
+                b.as_str()
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_purges_total Process-wide allocator purges (every runtime thread \
+         hands its free pages back), by trigger."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_purges_total counter");
+    for (trigger, n) in crate::memory::purges_by_trigger() {
+        let _ = writeln!(
+            out,
+            "namidb_memory_purges_total{{trigger=\"{}\"}} {n}",
+            trigger.as_str()
+        );
+    }
+    let (collects, sweeps) = crate::memory::purge_thread_work();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_purge_thread_collects_total Runtime threads that collected their \
+         free pages because of a purge."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_memory_purge_thread_collects_total counter"
+    );
+    let _ = writeln!(out, "namidb_memory_purge_thread_collects_total {collects}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_purge_sweep_tasks_total Tasks started to reach idle blocking \
+         threads during idle purges."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_purge_sweep_tasks_total counter");
+    let _ = writeln!(out, "namidb_memory_purge_sweep_tasks_total {sweeps}");
 }
 
 /// 3.7: the sampled resident memory split into what the cache tiers charge
@@ -4034,8 +4161,22 @@ mod tests {
         assert!(with_memory.contains("namidb_memory_resident_bytes "));
         assert!(with_memory.contains("namidb_memory_reclaims_total 0"));
         assert!(with_memory.contains("namidb_memory_rejected_queries_total 0"));
-        // auto: half of the ceiling per query, three quarters shared.
-        assert!(with_memory.contains("namidb_query_memory_limit_bytes 61728"));
+        // auto: half of the ceiling per query (3.8 W9: a quarter on a small
+        // plan, which 123,456 bytes is), three quarters shared.
+        let per_query = if crate::memory::small_plan(123_456) {
+            30_864
+        } else {
+            61_728
+        };
+        assert!(with_memory.contains(&format!("namidb_query_memory_limit_bytes {per_query}")));
+        // 3.8 W9: the guard's measures and counters.
+        assert!(with_memory.contains("namidb_memory_guard_basis{basis=\"rss\"} 1"));
+        assert!(with_memory.contains("namidb_memory_in_use_bytes "));
+        assert!(with_memory.contains("namidb_memory_allocator_retained_bytes 0"));
+        assert!(with_memory.contains(
+            "namidb_memory_guard_refusals_total{stage=\"admission\",basis=\"rss_backstop\"} 0"
+        ));
+        assert!(with_memory.contains("namidb_memory_purges_total{trigger=\"idle\"} "));
         assert!(with_memory.contains("namidb_query_memory_pool_bytes{kind=\"capacity\"} 92592"));
         assert!(with_memory.contains("namidb_query_memory_stops_total{reason=\"pool\"} 0"));
         assert!(with_memory.contains("namidb_query_memory_stops_total{reason=\"process\"} 0"));

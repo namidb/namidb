@@ -50,6 +50,193 @@ const RECLAIM_PERCENT: usize = 90;
 const RESUME_PERCENT: usize = 80;
 const HARD_RECLAIM_COOLDOWN: Duration = Duration::from_secs(1);
 
+// ───────────────────── 3.8 W9: the memory guard's basis ─────────────────────
+
+/// `NAMIDB_MEMORY_GUARD_BASIS`: what the ceiling is compared with.
+/// `in_use` (default): memory the process uses, the live heap counted by
+/// the server's allocator wrapper ([`crate::alloc_count`]) plus shared
+/// resident pages plus what was resident outside the heap at startup
+/// (thread stacks, static data). Resident memory stays a backstop: over the
+/// ceiling it makes every thread hand its free pages back, and at
+/// [`BACKSTOP_PERCENT`] of the ceiling it refuses and stops work even when
+/// the memory in use is under it. `rss`: compare the resident set, as
+/// before 3.8 (the allocator wrapper then stops counting).
+pub const GUARD_BASIS_ENV: &str = "NAMIDB_MEMORY_GUARD_BASIS";
+/// Resident memory, as a share of the ceiling, at which the `in_use` guard
+/// refuses and stops work whatever the memory in use (memory outside the
+/// counted heap: C libraries, buffers the kernel maps, fragmentation).
+pub const BACKSTOP_PERCENT: usize = 105;
+/// `NAMIDB_MEMORY_SMALL_PLAN=0`: no small-plan defaults (3.7 values) below
+/// [`SMALL_PLAN_MAX_BYTES`].
+pub const SMALL_PLAN_ENV: &str = "NAMIDB_MEMORY_SMALL_PLAN";
+/// Ceilings under this get the small-plan defaults: allocator purge delay
+/// 1 s, runtime threads kept 10 s when idle, a per-query `auto` budget of
+/// 25% of the ceiling, a query-pool admission floor of at most 64 MiB, and
+/// cache reclaim at 85%.
+pub const SMALL_PLAN_MAX_BYTES: usize = 8 << 30;
+const SMALL_PLAN_RECLAIM_PERCENT: usize = 85;
+const SMALL_PLAN_QUERY_MEMORY_PERCENT: usize = 25;
+const SMALL_PLAN_POOL_FLOOR_MAX_BYTES: usize = 64 << 20;
+const SMALL_PLAN_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(10);
+const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
+const SMALL_PLAN_PURGE_DELAY_MS: i64 = 1_000;
+/// `NAMIDB_MEMORY_PURGE_IDLE_MS` (default 2000; `0` = off): once no
+/// statement has run for this long, every runtime thread hands its free
+/// pages back if the allocator holds at least [`IDLE_PURGE_MIN_BYTES`] (or
+/// 1% of the ceiling) more than is in use. Needs a ceiling and the `in_use`
+/// basis.
+pub const PURGE_IDLE_ENV: &str = "NAMIDB_MEMORY_PURGE_IDLE_MS";
+const DEFAULT_PURGE_IDLE: Duration = Duration::from_secs(2);
+const IDLE_PURGE_MIN_BYTES: usize = 32 << 20;
+/// `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` (default 10; `0` = off): while
+/// statements run, a purge also runs (at most every
+/// [`PURGE_MIN_INTERVAL`]) when resident memory exceeds the memory in use by
+/// this share of the ceiling.
+pub const PURGE_RETAINED_ENV: &str = "NAMIDB_MEMORY_PURGE_RETAINED_PERCENT";
+const DEFAULT_PURGE_RETAINED_PERCENT: usize = 10;
+/// Shortest gap between two process-wide purges, at the ceiling and below.
+const PURGE_MIN_INTERVAL_AT_CEILING: Duration = Duration::from_secs(1);
+const PURGE_MIN_INTERVAL: Duration = Duration::from_secs(5);
+/// How long the idle-thread sweep holds each runtime thread it reached, so
+/// one thread does not take two of its tasks.
+const SWEEP_WAIT: Duration = Duration::from_millis(50);
+const SWEEP_MAX_THREADS: usize = 1024;
+/// Over the ceiling, a running statement is stopped only when it holds the
+/// most working memory; past this grace any statement that probes stops.
+const VICTIM_GRACE: Duration = Duration::from_secs(1);
+
+/// What the guard compares with the ceiling (see [`GUARD_BASIS_ENV`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardBasis {
+    InUse,
+    Rss,
+}
+
+impl GuardBasis {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GuardBasis::InUse => "in_use",
+            GuardBasis::Rss => "rss",
+        }
+    }
+}
+
+/// Parse a [`GUARD_BASIS_ENV`] value (`None`/empty: the default).
+pub fn parse_guard_basis(raw: Option<&str>) -> Result<GuardBasis, String> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("in_use") | Some("in-use") | Some("inuse") => Ok(GuardBasis::InUse),
+        Some("rss") | Some("resident") => Ok(GuardBasis::Rss),
+        Some(other) => Err(format!(
+            "{GUARD_BASIS_ENV} must be in_use or rss, not {other:?}"
+        )),
+    }
+}
+
+/// The configured basis; a malformed value (which the server refuses at
+/// startup) reads as the default here.
+pub fn guard_basis() -> GuardBasis {
+    static BASIS: std::sync::OnceLock<GuardBasis> = std::sync::OnceLock::new();
+    *BASIS.get_or_init(|| {
+        parse_guard_basis(std::env::var(GUARD_BASIS_ENV).ok().as_deref())
+            .unwrap_or(GuardBasis::InUse)
+    })
+}
+
+fn small_plan_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var(SMALL_PLAN_ENV)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Whether a process ceiling of `max_bytes` gets the small-plan defaults.
+pub fn small_plan(max_bytes: usize) -> bool {
+    small_plan_with(max_bytes, small_plan_enabled())
+}
+
+fn small_plan_with(max_bytes: usize, enabled: bool) -> bool {
+    enabled && max_bytes > 0 && max_bytes < SMALL_PLAN_MAX_BYTES
+}
+
+/// Share of the ceiling at which reconstructible caches are reclaimed.
+fn reclaim_percent_for(max_bytes: usize) -> usize {
+    if small_plan(max_bytes) {
+        SMALL_PLAN_RECLAIM_PERCENT
+    } else {
+        RECLAIM_PERCENT
+    }
+}
+
+/// Share of the ceiling one query's `auto` budget gets.
+pub fn auto_query_memory_percent(max_bytes: usize) -> usize {
+    if small_plan(max_bytes) {
+        SMALL_PLAN_QUERY_MEMORY_PERCENT
+    } else {
+        AUTO_QUERY_MEMORY_PERCENT
+    }
+}
+
+/// How long an idle runtime thread is kept: an exiting thread gives its
+/// heap back, so small plans let idle threads go sooner.
+pub fn runtime_thread_keep_alive(max_bytes: usize) -> Duration {
+    if small_plan(max_bytes) {
+        SMALL_PLAN_THREAD_KEEP_ALIVE
+    } else {
+        THREAD_KEEP_ALIVE
+    }
+}
+
+/// The allocator purge delay a ceiling of `max_bytes` asks for instead of
+/// the server's default (`None`: the default).
+pub fn allocator_purge_delay_ms(max_bytes: usize) -> Option<i64> {
+    small_plan(max_bytes).then_some(SMALL_PLAN_PURGE_DELAY_MS)
+}
+
+fn duration_ms_env(name: &str, default: Duration) -> Duration {
+    match std::env::var(name) {
+        Ok(v) => v
+            .trim()
+            .parse::<u64>()
+            .map(Duration::from_millis)
+            .unwrap_or(default),
+        Err(_) => default,
+    }
+}
+
+fn purge_idle() -> Duration {
+    static IDLE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *IDLE.get_or_init(|| duration_ms_env(PURGE_IDLE_ENV, DEFAULT_PURGE_IDLE))
+}
+
+fn purge_retained_percent() -> usize {
+    static PCT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var(PURGE_RETAINED_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_PURGE_RETAINED_PERCENT)
+    })
+}
+
+/// The process ceiling the server runs with (zero: none), for code that
+/// sizes things from it without a governor at hand.
+static PROCESS_CEILING: AtomicUsize = AtomicUsize::new(0);
+
+/// Record the process ceiling (`run_with_memory_limits`).
+pub fn set_process_ceiling(max_bytes: usize) {
+    PROCESS_CEILING.store(max_bytes, Ordering::Relaxed);
+}
+
+/// The process ceiling recorded by [`set_process_ceiling`].
+pub fn process_ceiling() -> usize {
+    PROCESS_CEILING.load(Ordering::Relaxed)
+}
+
 // 3.6 c-cold: trim the allocator before clearing the read caches.
 /// `NAMIDB_CONCURRENT_WRITES_FORK_PRESSURE_GATE=0`: a concurrent-write fork
 /// starts whatever the process's resident memory (3.6). By default a
@@ -166,7 +353,11 @@ pub fn resolve_query_memory_max_bytes_with(
             return Ok(system_memory_bytes
                 .map_or(0, |bytes| percent(bytes, AUTO_QUERY_MEMORY_SYSTEM_PERCENT)));
         }
-        return Ok(percent(memory_max_bytes, AUTO_QUERY_MEMORY_PERCENT));
+        // 3.8 W9: a quarter of a small plan's ceiling.
+        return Ok(percent(
+            memory_max_bytes,
+            auto_query_memory_percent(memory_max_bytes),
+        ));
     }
     raw.parse::<usize>().map_err(|error| {
         format!("NAMIDB_QUERY_MEMORY_MAX_BYTES must be an exact byte count, 0, or auto: {error}")
@@ -274,9 +465,53 @@ struct ReclaimState {
 /// conservative working-set headroom requested before allocating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryPressure {
+    /// What the guard compared with the ceiling: the memory in use
+    /// ([`PressureBasis::InUse`]) or the resident set (the other two).
     pub resident_bytes: usize,
     pub requested_headroom_bytes: usize,
     pub max_bytes: usize,
+    /// 3.8 W9: the resident set at the same sample.
+    pub rss_bytes: usize,
+    /// 3.8 W9: which limit refused.
+    pub basis: PressureBasis,
+}
+
+/// 3.8 W9: which measure reached its limit (`details.basis` of a
+/// `memory_pressure` refusal, `basis` label of the guard metrics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressureBasis {
+    /// The memory in use reached the ceiling.
+    InUse,
+    /// The resident set reached the ceiling (`NAMIDB_MEMORY_GUARD_BASIS=rss`,
+    /// or no counting allocator in this process).
+    Rss,
+    /// The memory in use was under the ceiling but the resident set reached
+    /// [`BACKSTOP_PERCENT`] of it after the allocator gave its free pages back.
+    RssBackstop,
+}
+
+impl PressureBasis {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PressureBasis::InUse => "in_use",
+            PressureBasis::Rss => "rss",
+            PressureBasis::RssBackstop => "rss_backstop",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            PressureBasis::InUse => 0,
+            PressureBasis::Rss => 1,
+            PressureBasis::RssBackstop => 2,
+        }
+    }
+
+    const ALL: [PressureBasis; 3] = [
+        PressureBasis::InUse,
+        PressureBasis::Rss,
+        PressureBasis::RssBackstop,
+    ];
 }
 
 /// Process-wide memory governor shared by HTTP, Bolt, and every namespace.
@@ -361,6 +596,24 @@ pub struct MemoryGovernor {
     /// When an admission last sampled, in nanoseconds since `created_at`
     /// plus one (zero: never).
     last_admission_sample_nanos: AtomicU64,
+    /// 3.8 W9: how the memory in use is sampled; `None` guards on the
+    /// resident set (`NAMIDB_MEMORY_GUARD_BASIS=rss`, no counting
+    /// allocator, or a test's resident sampler).
+    in_use_sampler: Option<fn() -> Option<usize>>,
+    /// 3.8 W9: the last value compared with the ceiling (the memory in use,
+    /// or the resident set without an in-use sampler).
+    guard_bytes: AtomicUsize,
+    /// 3.8 W9: running statements' budgets, to stop only the largest one at
+    /// the ceiling. Dead entries are pruned as it grows.
+    holders: Mutex<Vec<std::sync::Weak<namidb_query::QueryMemoryBudget>>>,
+    holders_prune_at: AtomicUsize,
+    /// 3.8 W9: when a running statement's probe first saw the process over
+    /// its limit in the current episode (milliseconds since `created_at`
+    /// plus one; zero: not over).
+    over_since_millis: AtomicU64,
+    /// 3.8 W9: admission refusals and running stops by [`PressureBasis`].
+    refusals_by_basis: [AtomicU64; 3],
+    stops_by_basis: [AtomicU64; 3],
 }
 
 /// Default for [`MemoryGovernor`]'s admission sample reuse window, and the
@@ -407,7 +660,7 @@ impl MemoryGovernor {
         let (reclaim_completed, _) = tokio::sync::watch::channel(0);
         Self {
             max_bytes,
-            reclaim_bytes: percent(max_bytes, RECLAIM_PERCENT),
+            reclaim_bytes: percent(max_bytes, reclaim_percent_for(max_bytes)),
             resume_bytes: percent(max_bytes, RESUME_PERCENT),
             resident_bytes: AtomicUsize::new(0),
             pressure_active: AtomicBool::new(false),
@@ -433,8 +686,205 @@ impl MemoryGovernor {
             resident_sampler: sample_resident_bytes,
             sample_reuse: sample_reuse_from_env(),
             last_admission_sample_nanos: AtomicU64::new(0),
+            in_use_sampler: default_in_use_sampler(),
+            guard_bytes: AtomicUsize::new(0),
+            holders: Mutex::new(Vec::new()),
+            holders_prune_at: AtomicUsize::new(HOLDERS_PRUNE_MIN),
+            over_since_millis: AtomicU64::new(0),
+            refusals_by_basis: Default::default(),
+            stops_by_basis: Default::default(),
         }
-        .with_query_memory_max_bytes(percent(max_bytes, AUTO_QUERY_MEMORY_PERCENT))
+        .with_query_memory_max_bytes(percent(max_bytes, auto_query_memory_percent(max_bytes)))
+    }
+
+    /// 3.8 W9: guard on `basis` (builder style). `InUse` needs the counting
+    /// allocator; without it the governor keeps guarding on the resident
+    /// set.
+    pub fn with_guard_basis(mut self, basis: GuardBasis) -> Self {
+        self.in_use_sampler = match basis {
+            GuardBasis::InUse => {
+                in_use_available().then_some(sample_in_use_bytes as fn() -> Option<usize>)
+            }
+            GuardBasis::Rss => None,
+        };
+        self
+    }
+
+    /// 3.8 W9: sample the resident set with `rss` and the memory in use with
+    /// `in_use` (tests: the `in_use` basis with fixed values).
+    #[doc(hidden)]
+    pub fn with_samplers(
+        mut self,
+        rss: fn() -> Option<usize>,
+        in_use: fn() -> Option<usize>,
+    ) -> Self {
+        self.resident_sampler = rss;
+        self.in_use_sampler = Some(in_use);
+        self.sample_reuse = Duration::ZERO;
+        self
+    }
+
+    /// 3.8 W9: what this governor compares with its ceiling.
+    pub fn basis(&self) -> GuardBasis {
+        if self.in_use_sampler.is_some() {
+            GuardBasis::InUse
+        } else {
+            GuardBasis::Rss
+        }
+    }
+
+    /// 3.8 W9: the resident set at which the `in_use` guard refuses whatever
+    /// the memory in use (the ceiling itself on the `rss` basis).
+    fn backstop_bytes(&self) -> usize {
+        if self.in_use_sampler.is_some() {
+            percent(self.max_bytes, BACKSTOP_PERCENT)
+        } else {
+            self.max_bytes
+        }
+    }
+
+    /// 3.8 W9: sample the resident set and, on the `in_use` basis, the
+    /// memory in use (capped at the resident set: memory allocated but never
+    /// touched is not resident). Stores both and returns the value the guard
+    /// compares with the ceiling.
+    fn sample_guard(&self) -> Option<usize> {
+        let rss = (self.resident_sampler)()?;
+        self.resident_bytes.store(rss, Ordering::Relaxed);
+        let guard = match self.in_use_sampler {
+            Some(in_use) => in_use().map_or(rss, |bytes| bytes.min(rss)),
+            None => rss,
+        };
+        self.guard_bytes.store(guard, Ordering::Relaxed);
+        Some(guard)
+    }
+
+    /// 3.8 W9: whether `guard` (with `headroom` more requested) is over a
+    /// limit: the ceiling for the guard value, or the backstop for the
+    /// resident set of the same sample.
+    fn guard_pressure(&self, guard: usize, headroom: usize) -> Option<MemoryPressure> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let rss = self.resident_bytes.load(Ordering::Relaxed);
+        if guard.saturating_add(headroom) >= self.max_bytes {
+            return Some(MemoryPressure {
+                resident_bytes: guard,
+                requested_headroom_bytes: headroom,
+                max_bytes: self.max_bytes,
+                rss_bytes: rss.max(guard),
+                basis: self.ceiling_basis(),
+            });
+        }
+        if self.in_use_sampler.is_some() && rss.saturating_add(headroom) >= self.backstop_bytes() {
+            return Some(MemoryPressure {
+                resident_bytes: rss,
+                requested_headroom_bytes: headroom,
+                max_bytes: self.max_bytes,
+                rss_bytes: rss,
+                basis: PressureBasis::RssBackstop,
+            });
+        }
+        None
+    }
+
+    /// 3.8 W9: the basis a refusal at the ceiling itself reports.
+    fn ceiling_basis(&self) -> PressureBasis {
+        if self.in_use_sampler.is_some() {
+            PressureBasis::InUse
+        } else {
+            PressureBasis::Rss
+        }
+    }
+
+    /// 3.8 W9: whether no statement is running (the idle-thread sweep only
+    /// runs then). Unknown without the query registry.
+    fn idle_now(&self) -> bool {
+        self.query_registry
+            .get()
+            .is_some_and(|registry| registry.running_count() == 0)
+    }
+
+    /// 3.8 W9: the memory in use at the last sample (the resident set on
+    /// the `rss` basis).
+    pub fn guard_bytes(&self) -> usize {
+        self.guard_bytes.load(Ordering::Relaxed)
+    }
+
+    /// 3.8 W9: admission refusals of this governor by basis.
+    pub fn refusals_by_basis(&self) -> [(PressureBasis, u64); 3] {
+        PressureBasis::ALL.map(|basis| {
+            (
+                basis,
+                self.refusals_by_basis[basis.index()].load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    /// 3.8 W9: running statements stopped by this governor, by basis.
+    pub fn stops_by_basis(&self) -> [(PressureBasis, u64); 3] {
+        PressureBasis::ALL.map(|basis| {
+            (
+                basis,
+                self.stops_by_basis[basis.index()].load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    /// The cache-reclaim threshold in bytes.
+    pub fn reclaim_bytes(&self) -> usize {
+        self.reclaim_bytes
+    }
+
+    fn millis_since_created(&self) -> u64 {
+        u64::try_from(self.created_at.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+    }
+
+    /// 3.8 W9: remember a running statement's budget (see `holders`).
+    fn register_holder(&self, budget: &Arc<namidb_query::QueryMemoryBudget>) {
+        let mut holders = self
+            .holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if holders.len() >= self.holders_prune_at.load(Ordering::Relaxed) {
+            holders.retain(|holder| holder.strong_count() > 0);
+            self.holders_prune_at.store(
+                holders.len().saturating_mul(2).max(HOLDERS_PRUNE_MIN),
+                Ordering::Relaxed,
+            );
+        }
+        holders.push(Arc::downgrade(budget));
+    }
+
+    /// 3.8 W9: whether the statement owning `me` should be the one stopped:
+    /// no other running statement holds more working memory, or the process
+    /// has been over its limit for [`VICTIM_GRACE`] (the largest one may not
+    /// be probing).
+    fn is_victim(
+        &self,
+        me: &std::sync::OnceLock<std::sync::Weak<namidb_query::QueryMemoryBudget>>,
+    ) -> bool {
+        let over_since = self.over_since_millis.load(Ordering::Relaxed);
+        if over_since != 0
+            && self.millis_since_created().saturating_sub(over_since)
+                >= VICTIM_GRACE.as_millis() as u64
+        {
+            return true;
+        }
+        let Some(me) = me.get().and_then(std::sync::Weak::upgrade) else {
+            return true;
+        };
+        let mine = me.used_bytes();
+        let holders = self
+            .holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !holders.iter().any(|holder| {
+            holder
+                .upgrade()
+                .is_some_and(|other| !Arc::ptr_eq(&other, &me) && other.used_bytes() > mine)
+        })
     }
 
     /// Set the per-query working-memory budget (issue #203). Zero disables
@@ -468,6 +918,8 @@ impl MemoryGovernor {
     #[doc(hidden)]
     pub fn with_resident_sampler(mut self, sampler: fn() -> Option<usize>) -> Self {
         self.resident_sampler = sampler;
+        // 3.8 W9: one fixed value is the resident set: guard on it.
+        self.in_use_sampler = None;
         // A test's sampler answers what the test needs at each step.
         self.sample_reuse = Duration::ZERO;
         self
@@ -488,14 +940,19 @@ impl MemoryGovernor {
 
     /// Whether the shared query working-memory pool can take another
     /// statement: at least an eighth of one query's budget (and never more
-    /// than an eighth of the pool) must be unreserved. Admitting into a full
+    /// than an eighth of the pool; on a 3.8 W9 small plan never more than a
+    /// sixteenth of it nor 64 MiB) must be unreserved. Admitting into a full
     /// pool only moves the refusal from the queue, where it can wait, into
     /// the running statement, where it is an error.
     pub fn query_pool_has_room(&self) -> bool {
         let Some(pool) = &self.query_memory_pool else {
             return true;
         };
-        let floor = (self.query_memory_max_bytes / 8).min(pool.capacity_bytes() / 8);
+        let floor = pool_admission_floor(
+            self.query_memory_max_bytes,
+            pool.capacity_bytes(),
+            small_plan(self.max_bytes),
+        );
         pool.reserved_bytes().saturating_add(floor) <= pool.capacity_bytes()
     }
 
@@ -522,7 +979,7 @@ impl MemoryGovernor {
                 Some(initial) => self.reclaim_off_worker(initial).await,
                 None => 0,
             };
-            let pressure = Self::projected_pressure(resident, 0, self.max_bytes);
+            let pressure = self.guard_pressure(resident, 0);
             if pressure.is_none() && (!wait_for_pool || self.query_pool_has_room()) {
                 return Ok(());
             }
@@ -532,6 +989,8 @@ impl MemoryGovernor {
                     resident_bytes: resident,
                     requested_headroom_bytes: 0,
                     max_bytes: self.max_bytes,
+                    rss_bytes: self.resident_bytes.load(Ordering::Relaxed),
+                    basis: self.ceiling_basis(),
                 });
                 self.note_rejection(&pressure);
                 return Err(pressure);
@@ -573,16 +1032,26 @@ impl MemoryGovernor {
         if let Some(pool) = &self.query_memory_pool {
             budget = budget.with_pool(Arc::clone(pool));
         }
+        // 3.8 W9: the probe knows its own budget, so that at the ceiling
+        // only the statement holding the most working memory is stopped.
+        let me: Arc<std::sync::OnceLock<std::sync::Weak<namidb_query::QueryMemoryBudget>>> =
+            Arc::default();
         if self.max_bytes > 0 {
             let governor = Arc::clone(self);
-            budget = budget.with_probe(Arc::new(move || governor.probe_running_query()));
+            let probe_me = Arc::clone(&me);
+            budget = budget.with_probe(Arc::new(move || governor.probe_running_query(&probe_me)));
             if fork_pressure_gate() {
                 let governor = Arc::clone(self);
                 budget = budget
                     .with_fork_room(Arc::new(move |uncharged| governor.fork_has_room(uncharged)));
             }
         }
-        Some(Arc::new(budget))
+        let budget = Arc::new(budget);
+        if self.max_bytes > 0 {
+            let _ = me.set(Arc::downgrade(&budget));
+            self.register_holder(&budget);
+        }
+        Some(budget)
     }
 
     /// Whether a concurrent-write fork may start: the process stays below
@@ -592,33 +1061,66 @@ impl MemoryGovernor {
     /// ledger's reservations). Otherwise the statement runs on the writer,
     /// queued behind it, where the writer's own index answers it.
     fn fork_has_room(&self, uncharged: usize) -> bool {
-        let Some(resident) = (self.resident_sampler)() else {
+        // 3.8 W9: the guard value (memory in use on the default basis).
+        let Some(resident) = self.sample_guard() else {
             return true;
         };
-        self.resident_bytes.store(resident, Ordering::Relaxed);
         resident.saturating_add(uncharged) < self.reclaim_bytes
     }
 
-    /// Resident-memory probe for a running query: `Some((resident, max))`
-    /// when the process is at or above its ceiling.
-    fn probe_running_query(&self) -> Option<(usize, usize)> {
-        let resident = (self.resident_sampler)()?;
-        self.resident_bytes.store(resident, Ordering::Relaxed);
-        if resident < self.max_bytes {
+    /// Memory probe for a running query: `Some((bytes, max))` when this
+    /// query is to stop because the process is at its limit.
+    ///
+    /// 3.8 W9: the limit is the memory in use reaching the ceiling, or the
+    /// resident set reaching the backstop. A resident set over the ceiling
+    /// with the memory in use under it first makes every thread give its
+    /// free pages back ([`global_purge`], at most once a second process
+    /// wide) and is sampled again. Of the statements running at that point
+    /// only the one holding the most working memory stops (`me` is the
+    /// probing statement's budget); after [`VICTIM_GRACE`] over the limit
+    /// any probing statement stops.
+    fn probe_running_query(
+        &self,
+        me: &std::sync::OnceLock<std::sync::Weak<namidb_query::QueryMemoryBudget>>,
+    ) -> Option<(usize, usize)> {
+        let mut guard = self.sample_guard()?;
+        let rss = self.resident_bytes.load(Ordering::Relaxed);
+        if self.in_use_sampler.is_some()
+            && guard < self.max_bytes
+            && rss >= self.max_bytes
+            && purge_due(true)
+        {
+            global_purge(PurgeTrigger::Probe, false);
+            guard = self.sample_guard()?;
+        }
+        let Some(pressure) = self.guard_pressure(guard, 0) else {
+            self.over_since_millis.store(0, Ordering::Relaxed);
+            return None;
+        };
+        let _ = self.over_since_millis.compare_exchange(
+            0,
+            self.millis_since_created(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        if !self.is_victim(me) {
             return None;
         }
         self.query_memory_process_stops
             .fetch_add(1, Ordering::Relaxed);
+        self.stops_by_basis[pressure.basis.index()].fetch_add(1, Ordering::Relaxed);
         if self.should_log_rejection() {
             tracing::warn!(
-                resident_bytes = resident,
+                guard_bytes = pressure.resident_bytes,
+                resident_bytes = pressure.rss_bytes,
+                basis = pressure.basis.as_str(),
                 max_bytes = self.max_bytes,
                 in_flight = %self.pressure_holders(),
-                "memory pressure: stopping a running query that is still growing at the \
-                 process memory ceiling"
+                "memory pressure: stopping the running query holding the most working \
+                 memory at the process memory ceiling"
             );
         }
-        Some((resident, self.max_bytes))
+        Some((pressure.resident_bytes, self.max_bytes))
     }
 
     /// Sample current RSS/working-set and admit a new query only while it is
@@ -664,7 +1166,7 @@ impl MemoryGovernor {
                 return Ok(());
             };
             let resident = self.reclaim_off_worker(initial).await;
-            let Some(pressure) = Self::projected_pressure(resident, 0, self.max_bytes) else {
+            let Some(pressure) = self.guard_pressure(resident, 0) else {
                 return Ok(());
             };
             let now = tokio::time::Instant::now();
@@ -705,6 +1207,7 @@ impl MemoryGovernor {
     /// looking like a process that died for no reason.
     fn note_rejection(&self, pressure: &MemoryPressure) {
         self.rejected_queries.fetch_add(1, Ordering::Relaxed);
+        self.refusals_by_basis[pressure.basis.index()].fetch_add(1, Ordering::Relaxed);
         let streak_secs = self.note_rejection_streak();
         if !self.should_log_rejection() {
             return;
@@ -713,7 +1216,9 @@ impl MemoryGovernor {
         let rejected_queries = self.rejected_queries.load(Ordering::Relaxed);
         if streak_secs >= SUSTAINED_PRESSURE_SECS {
             tracing::error!(
-                resident_bytes = pressure.resident_bytes,
+                guard_bytes = pressure.resident_bytes,
+                resident_bytes = pressure.rss_bytes,
+                basis = pressure.basis.as_str(),
                 requested_headroom_bytes = pressure.requested_headroom_bytes,
                 max_bytes = pressure.max_bytes,
                 rejected_queries,
@@ -725,7 +1230,9 @@ impl MemoryGovernor {
             );
         } else {
             tracing::warn!(
-                resident_bytes = pressure.resident_bytes,
+                guard_bytes = pressure.resident_bytes,
+                resident_bytes = pressure.rss_bytes,
+                basis = pressure.basis.as_str(),
                 requested_headroom_bytes = pressure.requested_headroom_bytes,
                 max_bytes = pressure.max_bytes,
                 rejected_queries,
@@ -898,9 +1405,7 @@ impl MemoryGovernor {
         loop {
             let reserved = self.reserved_headroom_bytes.load(Ordering::Acquire);
             let projected_headroom = reserved.saturating_add(additional_bytes);
-            if let Some(pressure) =
-                Self::projected_pressure(resident_bytes, projected_headroom, self.max_bytes)
-            {
+            if let Some(pressure) = self.guard_pressure(resident_bytes, projected_headroom) {
                 note(&pressure);
                 return Err(pressure);
             }
@@ -909,6 +1414,8 @@ impl MemoryGovernor {
                     resident_bytes,
                     requested_headroom_bytes: usize::MAX,
                     max_bytes: self.max_bytes,
+                    rss_bytes: self.resident_bytes.load(Ordering::Relaxed),
+                    basis: self.ceiling_basis(),
                 };
                 note(&pressure);
                 pressure
@@ -930,6 +1437,9 @@ impl MemoryGovernor {
         }
     }
 
+    /// The `rss`-basis check of a resident sample (no backstop): kept for
+    /// the projection tests; governors use [`Self::guard_pressure`].
+    #[cfg(test)]
     fn projected_pressure(
         resident_bytes: usize,
         requested_headroom_bytes: usize,
@@ -940,6 +1450,8 @@ impl MemoryGovernor {
                 resident_bytes,
                 requested_headroom_bytes,
                 max_bytes,
+                rss_bytes: resident_bytes,
+                basis: PressureBasis::Rss,
             })
     }
 
@@ -962,8 +1474,12 @@ impl MemoryGovernor {
         if now.saturating_sub(last) > self.sample_reuse.as_nanos() as u64 {
             return None;
         }
+        // 3.8 W9: the guard value, reused only while the resident set is
+        // also under the reclaim threshold (a resident set over it may need
+        // a purge).
         let resident = self.resident_bytes.load(Ordering::Relaxed);
-        (self.max_bytes == 0 || resident < self.reclaim_bytes).then_some(resident)
+        let guard = self.guard_bytes.load(Ordering::Relaxed);
+        (self.max_bytes == 0 || resident.max(guard) < self.reclaim_bytes).then_some(guard)
     }
 
     fn observe_admission_resident(&self) -> Option<usize> {
@@ -979,9 +1495,9 @@ impl MemoryGovernor {
         Some(resident)
     }
 
+    /// Sample (see [`Self::sample_guard`]) and return the guard value.
     fn observe_resident(&self) -> Option<usize> {
-        let resident = (self.resident_sampler)()?;
-        self.resident_bytes.store(resident, Ordering::Relaxed);
+        let resident = self.sample_guard()?;
         // Every sample, not only the ones that start a reclaim: maintenance
         // held at the ceiling must see the process come back under it.
         self.publish_pressure(resident);
@@ -999,7 +1515,13 @@ impl MemoryGovernor {
     /// cooldown.
     fn reclaim_job_due(&self, resident: usize) -> bool {
         if resident < self.reclaim_bytes {
-            return false;
+            // 3.8 W9: the memory in use is under the threshold but the
+            // resident set is over it: what the allocator keeps can go back
+            // (a purge-only pass), rate limited.
+            let rss = self.resident_bytes.load(Ordering::Relaxed);
+            return self.in_use_sampler.is_some()
+                && rss >= self.reclaim_bytes
+                && purge_due_peek(rss >= self.max_bytes);
         }
         if !self.pressure_active.load(Ordering::Acquire) {
             return true;
@@ -1043,7 +1565,9 @@ impl MemoryGovernor {
             // At the hard ceiling, do not reject from a sample taken while
             // the one useful reclaim is still in flight. Subscribe before the
             // second gate check so completion cannot be lost between them.
-            if initial >= self.max_bytes && self.reclaim_job_scheduled.load(Ordering::Acquire) {
+            if self.guard_pressure(initial, 0).is_some()
+                && self.reclaim_job_scheduled.load(Ordering::Acquire)
+            {
                 let mut completed = self.reclaim_completed.subscribe();
                 if self.reclaim_job_scheduled.load(Ordering::Acquire) {
                     let _ = completed.changed().await;
@@ -1087,13 +1611,29 @@ impl MemoryGovernor {
         if self.max_bytes == 0 {
             return None;
         }
-        let Some(mut resident) = sample_resident_bytes() else {
+        let Some(mut resident) = self.sample_guard() else {
             // Unsupported/temporarily unavailable sampling must not turn an
             // otherwise healthy server into a permanent fail-closed outage.
             return None;
         };
-        self.resident_bytes.store(resident, Ordering::Relaxed);
         self.publish_pressure(resident);
+
+        // 3.8 W9: the memory in use is under the reclaim threshold but the
+        // resident set is over it. That gap is free memory the allocator
+        // keeps (in idle threads' heaps, or committed for its purge delay):
+        // make every thread hand it back instead of clearing warm caches.
+        let rss = self.resident_bytes.load(Ordering::Relaxed);
+        if self.in_use_sampler.is_some()
+            && resident < self.reclaim_bytes
+            && rss >= self.reclaim_bytes
+            && purge_due(rss >= self.max_bytes)
+        {
+            global_purge(PurgeTrigger::Reclaim, self.idle_now());
+            if let Some(after) = self.sample_guard() {
+                resident = after;
+                self.publish_pressure(after);
+            }
+        }
 
         let new_pressure_episode = resident >= self.reclaim_bytes
             && self
@@ -1109,13 +1649,13 @@ impl MemoryGovernor {
             // otherwise cost every following statement its cold round trips
             // again) stay. Bounded to one trim-only pass per
             // `TRIM_ONLY_MIN_INTERVAL`, so a process that keeps refilling
-            // its heap still clears caches.
+            // its heap still clears caches. 3.8 W9: the trim reaches every
+            // runtime thread ([`global_purge`]), not only this one.
             let trimmed_enough = reclaim_trim_first() && self.trim_only_due() && {
-                trim_allocator();
-                match sample_resident_bytes() {
+                global_purge(PurgeTrigger::Reclaim, self.idle_now());
+                match self.sample_guard() {
                     Some(after) => {
                         resident = after;
-                        self.resident_bytes.store(after, Ordering::Relaxed);
                         self.publish_pressure(after);
                         after < self.reclaim_bytes
                     }
@@ -1126,11 +1666,10 @@ impl MemoryGovernor {
                 RECLAIM_TRIM_ONLY.fetch_add(1, Ordering::Relaxed);
             } else {
                 namidb_storage::clear_shared_caches();
-                trim_allocator();
+                global_purge(PurgeTrigger::Reclaim, self.idle_now());
                 RECLAIM_CLEARED.fetch_add(1, Ordering::Relaxed);
-                if let Some(after) = sample_resident_bytes() {
+                if let Some(after) = self.sample_guard() {
                     resident = after;
-                    self.resident_bytes.store(after, Ordering::Relaxed);
                     self.publish_pressure(after);
                 }
             }
@@ -1157,13 +1696,21 @@ impl MemoryGovernor {
     /// Tell storage's maintenance memory gate what the last sample showed.
     fn publish_pressure(&self, resident: usize) {
         use namidb_storage::background::{set_memory_pressure, MemoryPressure};
-        note_allocator_pressure(self.max_bytes, resident);
+        // 3.8 W9: `resident` is the guard value. The allocator's
+        // prompt-return mode follows the resident set (what it returns is
+        // resident, not in use), and the backstop counts as the ceiling.
+        let rss = if self.in_use_sampler.is_some() {
+            self.resident_bytes.load(Ordering::Relaxed)
+        } else {
+            resident
+        };
+        note_allocator_pressure(self.max_bytes, rss);
         if !self.publishes_pressure.load(Ordering::Relaxed) {
             return;
         }
         set_memory_pressure(if self.max_bytes == 0 {
             MemoryPressure::Normal
-        } else if resident >= self.max_bytes {
+        } else if resident >= self.max_bytes || rss >= self.backstop_bytes() {
             MemoryPressure::Ceiling
         } else if resident >= self.reclaim_bytes {
             MemoryPressure::Reclaim
@@ -1186,6 +1733,7 @@ impl MemoryGovernor {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(WATCHDOG_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut idle = IdlePurge::default();
             loop {
                 {
                     // `watch::Receiver::wait_for` returns a borrowed `Ref`.
@@ -1209,6 +1757,15 @@ impl MemoryGovernor {
                         if let Some(initial) = self.observe_resident() {
                             let _ = self.reclaim_off_worker(initial).await;
                         }
+                        // 3.8 W9: give retained allocator memory back once
+                        // the process is idle, or when it grows large.
+                        if let Some(trigger) = self.background_purge_due(&mut idle, Instant::now()) {
+                            let idle_now = trigger == PurgeTrigger::Idle;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                global_purge(trigger, idle_now);
+                            })
+                            .await;
+                        }
                     }
                 }
             }
@@ -1218,6 +1775,29 @@ impl MemoryGovernor {
                 namidb_storage::background::MemoryPressure::Normal,
             );
         })
+    }
+
+    /// 3.8 W9: whether the watchdog should purge now (see
+    /// [`PURGE_IDLE_ENV`] and [`PURGE_RETAINED_ENV`]), from the last sample.
+    /// Only on the `in_use` basis, where the retained part is known.
+    fn background_purge_due(&self, idle: &mut IdlePurge, now: Instant) -> Option<PurgeTrigger> {
+        if self.in_use_sampler.is_none() || self.max_bytes == 0 {
+            return None;
+        }
+        let rss = self.resident_bytes.load(Ordering::Relaxed);
+        let retained = rss.saturating_sub(self.guard_bytes.load(Ordering::Relaxed));
+        let running = match self.query_registry.get() {
+            Some(registry) => registry.running_count(),
+            None => namidb_storage::load::admitted_reads(),
+        };
+        idle.next(
+            now,
+            running,
+            retained,
+            self.max_bytes,
+            purge_idle(),
+            purge_retained_percent(),
+        )
     }
 
     /// Serialize operator-requested compaction drains process-wide, on a gate
@@ -1297,9 +1877,9 @@ impl MemoryGovernor {
 
     /// Refresh the resident-byte gauge without applying admission/reclaim.
     pub fn sample(&self) -> Option<usize> {
-        let resident = (self.resident_sampler)()?;
-        self.resident_bytes.store(resident, Ordering::Relaxed);
-        Some(resident)
+        // 3.8 W9: refreshes the in-use gauge too; answers the resident set.
+        self.sample_guard()?;
+        Some(self.resident_bytes.load(Ordering::Relaxed))
     }
 
     pub fn max_bytes(&self) -> usize {
@@ -1349,6 +1929,8 @@ impl MemoryGovernor {
                 resident_bytes: resident,
                 requested_headroom_bytes: 0,
                 max_bytes: self.max_bytes,
+                rss_bytes: resident,
+                basis: PressureBasis::Rss,
             });
         }
         Ok(reclaim)
@@ -1369,6 +1951,19 @@ impl Drop for ReclaimJobPermit {
 
 fn percent(value: usize, percentage: usize) -> usize {
     ((value as u128 * percentage as u128) / 100).min(usize::MAX as u128) as usize
+}
+
+/// Unreserved pool bytes a statement needs to be admitted: an eighth of
+/// one query's budget, at most an eighth of the pool; 3.8 W9 small plans:
+/// at most a sixteenth of the pool and at most 64 MiB.
+fn pool_admission_floor(per_query_bytes: usize, pool_bytes: usize, small: bool) -> usize {
+    if small {
+        (per_query_bytes / 8)
+            .min(pool_bytes / 16)
+            .min(SMALL_PLAN_POOL_FLOOR_MAX_BYTES)
+    } else {
+        (per_query_bytes / 8).min(pool_bytes / 8)
+    }
 }
 
 /// Process-wide wake-up for every namespace's flush loop, raised when a
@@ -1433,9 +2028,104 @@ pub(crate) async fn pressure_flush_requested() {
 fn sample_resident_bytes() -> Option<usize> {
     // Anonymous + shared resident memory on Linux: clean file-backed pages
     // (compaction's mapped spool inputs) are reclaimable and must not hold
-    // the process "at its ceiling" (see `process_resident_bytes`).
+    // the process "at its ceiling" (see `process_resident_bytes`). 3.8 W9:
+    // read here so the shared part is kept for the in-use measure.
+    if let Some((anon, shmem)) = status_rss_parts() {
+        SHMEM_BYTES.store(shmem, Ordering::Relaxed);
+        return Some(anon.saturating_add(shmem));
+    }
     namidb_query::process_resident_bytes()
         .or_else(|| memory_stats::memory_stats().map(|stats| stats.physical_mem))
+}
+
+// ───────────────────── 3.8 W9: memory in use ─────────────────────
+
+/// `RssShmem` at the last resident sample (shared memory is not in the
+/// counted heap but cannot be reclaimed by the allocator either).
+static SHMEM_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Resident anonymous memory outside the counted heap at the first in-use
+/// sample (thread stacks, static data, allocator metadata).
+static IN_USE_BASELINE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// Holder lists shorter than this are not pruned.
+const HOLDERS_PRUNE_MIN: usize = 64;
+
+/// `(RssAnon, RssShmem)` of this process in bytes, Linux only.
+fn status_rss_parts() -> Option<(usize, usize)> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        parse_rss_parts(&status)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// `(RssAnon, RssShmem)` of a `/proc/<pid>/status` body in bytes; `None`
+/// without `RssAnon` (kernels before 4.5).
+fn parse_rss_parts(status: &str) -> Option<(usize, usize)> {
+    let field = |name: &str| -> Option<usize> {
+        status.lines().find_map(|line| {
+            let rest = line.strip_prefix(name)?.strip_prefix(':')?;
+            let kib: usize = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
+            Some(kib.saturating_mul(1024))
+        })
+    };
+    Some((field("RssAnon")?, field("RssShmem").unwrap_or(0)))
+}
+
+/// Whether this process counts its live heap (the server binary installs
+/// [`crate::alloc_count::CountingAlloc`]; library users and tests do not).
+pub fn in_use_available() -> bool {
+    crate::alloc_count::live_heap_bytes().is_some()
+}
+
+fn default_in_use_sampler() -> Option<fn() -> Option<usize>> {
+    (guard_basis() == GuardBasis::InUse && in_use_available())
+        .then_some(sample_in_use_bytes as fn() -> Option<usize>)
+}
+
+/// Memory the process uses, in bytes: the live heap, plus shared resident
+/// pages, plus what was resident outside the heap at the first sample.
+/// `None` without the counting allocator.
+pub fn sample_in_use_bytes() -> Option<usize> {
+    let live = crate::alloc_count::live_heap_bytes()?;
+    Some(
+        live.saturating_add(SHMEM_BYTES.load(Ordering::Relaxed))
+            .saturating_add(in_use_baseline_bytes()),
+    )
+}
+
+/// The startup part of [`sample_in_use_bytes`], measured once: resident
+/// anonymous memory minus the live heap at that moment. It goes stale
+/// (stacks of threads started later, memory C libraries allocate); the
+/// resident backstop covers what it misses.
+pub fn in_use_baseline_bytes() -> usize {
+    *IN_USE_BASELINE.get_or_init(|| {
+        let live = crate::alloc_count::live_heap_bytes().unwrap_or(0);
+        status_rss_parts().map_or(0, |(anon, _)| anon.saturating_sub(live))
+    })
+}
+
+/// Measure the startup baseline now (the server calls it once its runtime
+/// threads exist, before it opens any data).
+pub fn init_in_use_baseline() -> usize {
+    let _ = sample_resident_bytes();
+    in_use_baseline_bytes()
+}
+
+/// What the configured guard measures right now: the memory in use (capped
+/// at the resident set) on the `in_use` basis with the counting allocator,
+/// else the resident set (3.8 W7's live-memory bound reads it).
+pub(crate) fn sample_guard_bytes() -> Option<usize> {
+    let rss = sample_resident_bytes()?;
+    if guard_basis() == GuardBasis::InUse {
+        if let Some(in_use) = sample_in_use_bytes() {
+            return Some(in_use.min(rss));
+        }
+    }
+    Some(rss)
 }
 
 /// Allocator-specific "give free memory back to the OS" hook.
@@ -1551,16 +2241,304 @@ pub fn allocator_thread_returns() -> u64 {
     THREAD_RETURNS.load(Ordering::Relaxed)
 }
 
-/// Called on a blocking thread when the statement it ran ends: in
-/// prompt-return mode, give this thread's free pages back now (the
-/// allocator cannot reach another thread's heap, and an idle pool thread
-/// keeps them until it runs again).
+/// Called on a blocking thread when the statement it ran ends: give this
+/// thread's free pages back now if a process-wide purge ran since it last
+/// did (3.8 W9, [`global_purge`]), or in prompt-return mode (the allocator
+/// cannot reach another thread's heap, and an idle pool thread keeps them
+/// until it runs again).
 pub(crate) fn after_blocking_statement() {
+    if collect_if_purged() {
+        return;
+    }
     if allocator_pressure_mode() {
         if let Some(reclaim) = ALLOCATOR_RECLAIM.get() {
             reclaim();
             THREAD_RETURNS.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+// ─────────────── 3.8 W9: process-wide allocator purge ───────────────
+//
+// mimalloc returns a thread's free pages only when that thread collects
+// (`mi_collect` reaches the calling thread's heap and the shared arenas).
+// The runtime's idle blocking threads, which hold the pages the reads they
+// ran freed, never run anything, so before 3.8 their memory stayed resident
+// until the thread exited (60 s keep-alive). A purge now bumps an epoch;
+// every runtime thread collects once per epoch: blocking threads when a
+// statement they ran ends, async workers when they park, any runtime
+// thread when it stops, and, when no statement is running, idle blocking
+// threads reached by a short sweep of tasks.
+
+/// What started a process-wide purge (`trigger` label of
+/// `namidb_memory_purges_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeTrigger {
+    /// A reclaim pass: the resident set over the reclaim threshold.
+    Reclaim,
+    /// A running statement's probe saw the resident set over the ceiling.
+    Probe,
+    /// No statement ran for [`PURGE_IDLE_ENV`].
+    Idle,
+    /// The retained part passed [`PURGE_RETAINED_ENV`] while busy.
+    Retained,
+}
+
+impl PurgeTrigger {
+    pub const ALL: [PurgeTrigger; 4] = [
+        PurgeTrigger::Reclaim,
+        PurgeTrigger::Probe,
+        PurgeTrigger::Idle,
+        PurgeTrigger::Retained,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PurgeTrigger::Reclaim => "reclaim",
+            PurgeTrigger::Probe => "probe",
+            PurgeTrigger::Idle => "idle",
+            PurgeTrigger::Retained => "retained",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            PurgeTrigger::Reclaim => 0,
+            PurgeTrigger::Probe => 1,
+            PurgeTrigger::Idle => 2,
+            PurgeTrigger::Retained => 3,
+        }
+    }
+}
+
+static PURGE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PURGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static EPOCH_COLLECTS: AtomicU64 = AtomicU64::new(0);
+static SWEEP_TASKS: AtomicU64 = AtomicU64::new(0);
+/// When the last purge ran, in milliseconds of [`purge_clock_millis`]
+/// (zero: never).
+static LAST_PURGE_MILLIS: AtomicU64 = AtomicU64::new(0);
+/// Runtime threads alive (started minus stopped) and how many of them are
+/// async workers, from the runtime's thread hooks (`main.rs`).
+static RUNTIME_THREADS: AtomicUsize = AtomicUsize::new(0);
+static RUNTIME_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The purge epoch this thread last collected for.
+    static PURGE_SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn purge_clock_millis() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    u64::try_from(epoch.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1)
+}
+
+fn purge_interval(at_ceiling: bool) -> u64 {
+    if at_ceiling {
+        PURGE_MIN_INTERVAL_AT_CEILING.as_millis() as u64
+    } else {
+        PURGE_MIN_INTERVAL.as_millis() as u64
+    }
+}
+
+/// Whether a purge may run now (at most one per [`PURGE_MIN_INTERVAL`], or
+/// per [`PURGE_MIN_INTERVAL_AT_CEILING`] at the ceiling), without claiming.
+fn purge_due_peek(at_ceiling: bool) -> bool {
+    let last = LAST_PURGE_MILLIS.load(Ordering::Relaxed);
+    last == 0 || purge_clock_millis().saturating_sub(last) >= purge_interval(at_ceiling)
+}
+
+/// [`purge_due_peek`] that claims the slot, so concurrent callers do not
+/// all purge.
+fn purge_due(at_ceiling: bool) -> bool {
+    let last = LAST_PURGE_MILLIS.load(Ordering::Relaxed);
+    let now = purge_clock_millis();
+    (last == 0 || now.saturating_sub(last) >= purge_interval(at_ceiling))
+        && LAST_PURGE_MILLIS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Make every runtime thread hand its free pages back: bump the epoch,
+/// collect on this thread (and trim glibc's heap), and with
+/// `sweep_idle_threads` reach the idle blocking threads too.
+pub(crate) fn global_purge(trigger: PurgeTrigger, sweep_idle_threads: bool) {
+    let epoch = PURGE_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    LAST_PURGE_MILLIS.store(purge_clock_millis(), Ordering::Relaxed);
+    PURGES[trigger.index()].fetch_add(1, Ordering::Relaxed);
+    let _ = PURGE_SEEN.try_with(|seen| seen.set(epoch));
+    trim_allocator();
+    if sweep_idle_threads {
+        sweep_idle_runtime_threads();
+    }
+}
+
+/// Collect this thread's free pages if a purge ran since it last did.
+fn collect_if_purged() -> bool {
+    let epoch = PURGE_EPOCH.load(Ordering::Acquire);
+    let stale = PURGE_SEEN
+        .try_with(|seen| {
+            let stale = seen.get() != epoch;
+            if stale {
+                seen.set(epoch);
+            }
+            stale
+        })
+        .unwrap_or(false);
+    if !stale {
+        return false;
+    }
+    if let Some(reclaim) = ALLOCATOR_RECLAIM.get() {
+        reclaim();
+        EPOCH_COLLECTS.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Reach the idle blocking threads: one short task per blocking thread
+/// alive, each collecting and then waiting (up to [`SWEEP_WAIT`]) for the
+/// others to start, so one thread does not take two. Called only when no
+/// statement is running, so nearly every blocking thread is idle; a task
+/// that finds none idle makes the runtime start a thread, which has
+/// nothing to collect and leaves after its keep-alive.
+fn sweep_idle_runtime_threads() {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let threads = blocking_threads_alive()
+        .saturating_sub(1)
+        .min(SWEEP_MAX_THREADS);
+    if threads == 0 {
+        return;
+    }
+    let gate = Arc::new((Mutex::new(threads), std::sync::Condvar::new()));
+    let deadline = Instant::now() + SWEEP_WAIT;
+    for _ in 0..threads {
+        let gate = Arc::clone(&gate);
+        SWEEP_TASKS.fetch_add(1, Ordering::Relaxed);
+        drop(handle.spawn_blocking(move || {
+            collect_if_purged();
+            let (left, all_started) = &*gate;
+            let mut left = left
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                all_started.notify_all();
+                return;
+            }
+            loop {
+                let now = Instant::now();
+                if *left == 0 || now >= deadline {
+                    break;
+                }
+                left = all_started
+                    .wait_timeout(left, deadline - now)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+        }));
+    }
+}
+
+fn blocking_threads_alive() -> usize {
+    RUNTIME_THREADS
+        .load(Ordering::Relaxed)
+        .saturating_sub(RUNTIME_WORKERS.load(Ordering::Relaxed))
+}
+
+/// The runtime's async worker count (`main.rs`).
+pub fn set_runtime_workers(workers: usize) {
+    RUNTIME_WORKERS.store(workers, Ordering::Relaxed);
+}
+
+/// Runtime hook: a runtime thread (worker or blocking) started.
+pub fn on_runtime_thread_start() {
+    RUNTIME_THREADS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Runtime hook: a runtime thread is about to stop; give its free pages
+/// back now rather than leaving them for the next purge.
+pub fn on_runtime_thread_stop() {
+    let mut alive = RUNTIME_THREADS.load(Ordering::Relaxed);
+    while alive > 0 {
+        match RUNTIME_THREADS.compare_exchange_weak(
+            alive,
+            alive - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => alive = actual,
+        }
+    }
+    if let Some(reclaim) = ALLOCATOR_RECLAIM.get() {
+        reclaim();
+    }
+}
+
+/// Runtime hook: an async worker parks; collect once per purge epoch.
+pub fn on_runtime_thread_park() {
+    let _ = collect_if_purged();
+}
+
+/// Process-wide purges by trigger (metrics).
+pub fn purges_by_trigger() -> [(PurgeTrigger, u64); 4] {
+    PurgeTrigger::ALL.map(|trigger| (trigger, PURGES[trigger.index()].load(Ordering::Relaxed)))
+}
+
+/// Per-thread collections a purge caused, and sweep tasks started
+/// (metrics).
+pub fn purge_thread_work() -> (u64, u64) {
+    (
+        EPOCH_COLLECTS.load(Ordering::Relaxed),
+        SWEEP_TASKS.load(Ordering::Relaxed),
+    )
+}
+
+/// The watchdog's idle-purge state (see [`MemoryGovernor::background_purge_due`]).
+#[derive(Debug, Default)]
+struct IdlePurge {
+    idle_since: Option<Instant>,
+    purged_this_idle: bool,
+}
+
+impl IdlePurge {
+    /// One watchdog tick: `running` statements, `retained` bytes (resident
+    /// minus in use) under a ceiling of `max_bytes`. Idle: once per idle
+    /// period, after `idle_after` with nothing running, when at least
+    /// [`IDLE_PURGE_MIN_BYTES`] (or 1% of the ceiling) is retained. Busy:
+    /// when `retained_percent` of the ceiling is retained, rate limited.
+    fn next(
+        &mut self,
+        now: Instant,
+        running: usize,
+        retained: usize,
+        max_bytes: usize,
+        idle_after: Duration,
+        retained_percent: usize,
+    ) -> Option<PurgeTrigger> {
+        if running == 0 {
+            let since = *self.idle_since.get_or_insert(now);
+            if !idle_after.is_zero()
+                && !self.purged_this_idle
+                && now.duration_since(since) >= idle_after
+                && retained >= IDLE_PURGE_MIN_BYTES.max(max_bytes / 100)
+            {
+                self.purged_this_idle = true;
+                return Some(PurgeTrigger::Idle);
+            }
+        } else {
+            self.idle_since = None;
+            self.purged_this_idle = false;
+        }
+        (retained_percent > 0
+            && retained >= percent(max_bytes, retained_percent).max(1)
+            && purge_due(false))
+        .then_some(PurgeTrigger::Retained)
     }
 }
 
@@ -1717,20 +2695,30 @@ mod tests {
 
     #[test]
     fn reclaim_has_hysteresis_and_limit_rejects() {
-        let governor = MemoryGovernor::new(1_000);
-        assert_eq!(governor.observe_for_test(899), Ok(false));
-        assert_eq!(governor.observe_for_test(900), Ok(true));
-        assert_eq!(governor.observe_for_test(950), Ok(false));
+        // A ceiling above the 3.8 W9 small-plan range (reclaim at 90%).
+        let k = 1usize << 30;
+        let governor = MemoryGovernor::new(1_000 * k);
+        assert_eq!(governor.observe_for_test(899 * k), Ok(false));
+        assert_eq!(governor.observe_for_test(900 * k), Ok(true));
+        assert_eq!(governor.observe_for_test(950 * k), Ok(false));
         assert_eq!(
-            governor.observe_for_test(1_000),
+            governor.observe_for_test(1_000 * k),
             Err(MemoryPressure {
-                resident_bytes: 1_000,
+                resident_bytes: 1_000 * k,
                 requested_headroom_bytes: 0,
-                max_bytes: 1_000,
+                max_bytes: 1_000 * k,
+                rss_bytes: 1_000 * k,
+                basis: PressureBasis::Rss,
             })
         );
-        assert_eq!(governor.observe_for_test(800), Ok(false));
-        assert_eq!(governor.observe_for_test(900), Ok(true));
+        assert_eq!(governor.observe_for_test(800 * k), Ok(false));
+        assert_eq!(governor.observe_for_test(900 * k), Ok(true));
+        // 3.8 W9: a small plan reclaims at 85%.
+        if small_plan_enabled() {
+            let small = MemoryGovernor::new(1_000);
+            assert_eq!(small.observe_for_test(849), Ok(false));
+            assert_eq!(small.observe_for_test(850), Ok(true));
+        }
     }
 
     #[test]
@@ -1741,6 +2729,8 @@ mod tests {
                 resident_bytes: 800,
                 requested_headroom_bytes: 200,
                 max_bytes: 1_000,
+                rss_bytes: 800,
+                basis: PressureBasis::Rss,
             }),
             "reaching the ceiling with the projected decode working set must reject"
         );
@@ -1754,6 +2744,8 @@ mod tests {
                 resident_bytes: 1,
                 requested_headroom_bytes: usize::MAX,
                 max_bytes: usize::MAX,
+                rss_bytes: 1,
+                basis: PressureBasis::Rss,
             }),
             "overflow must conservatively saturate instead of wrapping"
         );
@@ -1812,13 +2804,15 @@ mod tests {
 
     #[test]
     fn reclaim_is_single_flight_and_hard_retries_are_cooled_down() {
-        let governor = MemoryGovernor::new(1_000);
+        // Above the 3.8 W9 small-plan range: reclaim at 90%.
+        let k = 1usize << 30;
+        let governor = MemoryGovernor::new(1_000 * k);
         assert!(governor.try_begin_reclaim(true, false));
         assert!(
             !governor.try_begin_reclaim(false, true),
             "a second caller must not overlap an active clear"
         );
-        governor.finish_reclaim(950);
+        governor.finish_reclaim(950 * k);
         assert!(
             !governor.try_begin_reclaim(false, true),
             "hard-limit retries are rate limited"
@@ -1830,7 +2824,7 @@ mod tests {
         }
         assert!(governor.try_begin_reclaim(false, true));
         governor.pressure_active.store(true, Ordering::Release);
-        governor.finish_reclaim(850);
+        governor.finish_reclaim(850 * k);
         assert!(
             !governor.pressure_active.load(Ordering::Acquire),
             "an effective clear below 90% must re-arm pressure detection"
@@ -2347,5 +3341,285 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         governor.await_query_headroom(deadline).await.unwrap();
         assert!(!governor.reclaim_job_scheduled.load(Ordering::Acquire));
+    }
+
+    // ───────────────────────── 3.8 W9 ─────────────────────────
+
+    static W9_RSS: AtomicUsize = AtomicUsize::new(0);
+    static W9_IN_USE: AtomicUsize = AtomicUsize::new(0);
+    fn w9_rss() -> Option<usize> {
+        Some(W9_RSS.load(Ordering::SeqCst))
+    }
+    fn w9_in_use() -> Option<usize> {
+        Some(W9_IN_USE.load(Ordering::SeqCst))
+    }
+
+    fn purges(trigger: PurgeTrigger) -> u64 {
+        purges_by_trigger()
+            .into_iter()
+            .find(|(t, _)| *t == trigger)
+            .map_or(0, |(_, n)| n)
+    }
+
+    /// The design's test: with the resident set over the ceiling and the
+    /// memory in use under it, an admission is not refused and one purge
+    /// runs; at the backstop it is refused (basis rss_backstop); the same
+    /// samples on the rss basis are refused (basis rss).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_in_use_guard_purges_instead_of_refusing_for_retained_memory() {
+        // Exact purge counts and the process-wide purge clock: own process.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "the_in_use_guard_purges_instead_of_refusing_for_retained_memory",
+        ) {
+            return;
+        }
+        let max = 1usize << 30;
+        let governor = Arc::new(MemoryGovernor::new(max).with_samplers(w9_rss, w9_in_use));
+        assert_eq!(governor.basis(), GuardBasis::InUse);
+        W9_IN_USE.store(max / 2, Ordering::SeqCst);
+        W9_RSS.store(max + max / 50, Ordering::SeqCst); // 102% of the ceiling
+        let before = purges(PurgeTrigger::Reclaim);
+        governor
+            .admit_query()
+            .await
+            .expect("retained memory over the ceiling must not refuse");
+        assert_eq!(purges(PurgeTrigger::Reclaim) - before, 1, "one purge ran");
+        assert_eq!(governor.rejected_queries(), 0);
+        assert_eq!(governor.guard_bytes(), max / 2);
+
+        // A second admission within the purge interval does not purge again.
+        governor.admit_query().await.unwrap();
+        assert_eq!(purges(PurgeTrigger::Reclaim) - before, 1);
+
+        // At the backstop the resident set refuses whatever is in use.
+        W9_RSS.store(max + max / 10, Ordering::SeqCst); // 110%
+        let refused = governor.admit_query().await.expect_err("backstop");
+        assert_eq!(refused.basis, PressureBasis::RssBackstop);
+        assert_eq!(refused.rss_bytes, max + max / 10);
+
+        // In use at the ceiling refuses on the in_use basis.
+        W9_RSS.store(max + max / 50, Ordering::SeqCst);
+        W9_IN_USE.store(max, Ordering::SeqCst);
+        let refused = governor
+            .admit_query()
+            .await
+            .expect_err("in use at the ceiling");
+        assert_eq!(refused.basis, PressureBasis::InUse);
+        assert_eq!(refused.resident_bytes, max);
+        let by_basis = governor.refusals_by_basis();
+        assert_eq!(by_basis[PressureBasis::InUse.index()].1, 1);
+        assert_eq!(by_basis[PressureBasis::RssBackstop.index()].1, 1);
+
+        // The rss basis refuses the first sample above (102%).
+        W9_IN_USE.store(max / 2, Ordering::SeqCst);
+        let rss = Arc::new(MemoryGovernor::new(max).with_resident_sampler(w9_rss));
+        assert_eq!(rss.basis(), GuardBasis::Rss);
+        let refused = rss.admit_query().await.expect_err("rss basis");
+        assert_eq!(refused.basis, PressureBasis::Rss);
+    }
+
+    static W9V_RSS: AtomicUsize = AtomicUsize::new(0);
+    static W9V_IN_USE: AtomicUsize = AtomicUsize::new(0);
+    fn w9v_rss() -> Option<usize> {
+        Some(W9V_RSS.load(Ordering::SeqCst))
+    }
+    fn w9v_in_use() -> Option<usize> {
+        Some(W9V_IN_USE.load(Ordering::SeqCst))
+    }
+
+    /// Over the ceiling only the statement holding the most working memory
+    /// stops; after the grace any probing statement does.
+    #[test]
+    fn only_the_largest_holder_stops_at_the_ceiling() {
+        let max = 1usize << 30;
+        W9V_RSS.store(max / 10, Ordering::SeqCst);
+        W9V_IN_USE.store(max / 10, Ordering::SeqCst);
+        let mut governor = MemoryGovernor::new(max).with_samplers(w9v_rss, w9v_in_use);
+        // As if up for a while, so the grace below can be back-dated.
+        if let Some(earlier) = Instant::now().checked_sub(Duration::from_secs(60)) {
+            governor.created_at = earlier;
+        }
+        let governor = Arc::new(governor);
+        let large = governor.query_budget().expect("budget");
+        let small = governor.query_budget().expect("budget");
+        large.charge(100 << 20).expect("under the ceiling");
+        small.charge(1 << 20).expect("under the ceiling");
+        let cell = |budget: &Arc<namidb_query::QueryMemoryBudget>| {
+            let cell = std::sync::OnceLock::new();
+            let _ = cell.set(Arc::downgrade(budget));
+            cell
+        };
+        let (large_me, small_me) = (cell(&large), cell(&small));
+        assert!(governor.probe_running_query(&small_me).is_none());
+
+        // In use over the ceiling (resident above it too).
+        W9V_IN_USE.store(max + 1, Ordering::SeqCst);
+        W9V_RSS.store(max + (max / 20), Ordering::SeqCst);
+        assert!(
+            governor.probe_running_query(&small_me).is_none(),
+            "a smaller holder keeps running"
+        );
+        let stopped = governor
+            .probe_running_query(&large_me)
+            .expect("the largest stops");
+        assert_eq!(stopped, (max + 1, max));
+        assert_eq!(governor.stops_by_basis()[PressureBasis::InUse.index()].1, 1);
+
+        // Past the grace the smaller one stops too.
+        let past = governor
+            .millis_since_created()
+            .saturating_sub(VICTIM_GRACE.as_millis() as u64 + 1)
+            .max(1);
+        governor.over_since_millis.store(past, Ordering::SeqCst);
+        assert!(governor.probe_running_query(&small_me).is_some());
+
+        // Back under: the episode ends.
+        W9V_IN_USE.store(max / 10, Ordering::SeqCst);
+        W9V_RSS.store(max / 10, Ordering::SeqCst);
+        assert!(governor.probe_running_query(&small_me).is_none());
+        assert_eq!(governor.over_since_millis.load(Ordering::SeqCst), 0);
+        drop(small);
+        assert!(
+            governor.probe_running_query(&small_me).is_none(),
+            "a finished statement's cell is harmless"
+        );
+    }
+
+    #[test]
+    fn guard_basis_parses_and_refuses_junk() {
+        assert_eq!(parse_guard_basis(None), Ok(GuardBasis::InUse));
+        assert_eq!(parse_guard_basis(Some(" ")), Ok(GuardBasis::InUse));
+        assert_eq!(parse_guard_basis(Some("IN_USE")), Ok(GuardBasis::InUse));
+        assert_eq!(parse_guard_basis(Some("rss")), Ok(GuardBasis::Rss));
+        assert!(parse_guard_basis(Some("heap")).is_err());
+    }
+
+    /// Small-plan defaults apply below 8 GiB with a ceiling, and the
+    /// switch turns them off.
+    #[test]
+    fn small_plan_defaults_apply_under_eight_gibibytes() {
+        let gib = 1usize << 30;
+        assert!(!small_plan_with(0, true), "no ceiling");
+        assert!(small_plan_with(6 * gib, true));
+        assert!(!small_plan_with(8 * gib, true));
+        assert!(!small_plan_with(6 * gib, false), "switched off");
+        if small_plan_enabled() {
+            assert_eq!(reclaim_percent_for(6 * gib), 85);
+            assert_eq!(reclaim_percent_for(64 * gib), 90);
+            assert_eq!(auto_query_memory_percent(6 * gib), 25);
+            assert_eq!(auto_query_memory_percent(64 * gib), 50);
+            assert_eq!(runtime_thread_keep_alive(6 * gib), Duration::from_secs(10));
+            assert_eq!(runtime_thread_keep_alive(64 * gib), Duration::from_secs(60));
+            assert_eq!(allocator_purge_delay_ms(6 * gib), Some(1_000));
+            assert_eq!(allocator_purge_delay_ms(64 * gib), None);
+            // The application-report target: 4.8 GiB ceiling, 1.2 GiB per query.
+            let ceiling = 4.8f64 * gib as f64;
+            let per_query =
+                resolve_query_memory_max_bytes_with("auto", ceiling as usize, None).unwrap();
+            assert_eq!(per_query, percent(ceiling as usize, 25));
+            let governor = MemoryGovernor::new(6 * gib);
+            assert_eq!(governor.reclaim_bytes(), percent(6 * gib, 85));
+            assert_eq!(governor.query_memory_max_bytes(), percent(6 * gib, 25));
+        }
+        // Pool floor: small plans need at most 64 MiB (and a sixteenth).
+        let pool = percent(6 * gib, 75);
+        let per = percent(6 * gib, 25);
+        assert_eq!(pool_admission_floor(per, pool, true), 64 << 20);
+        assert_eq!(pool_admission_floor(per, pool, false), per / 8);
+        assert_eq!(pool_admission_floor(16 << 20, 64 << 20, true), 2 << 20);
+        assert_eq!(pool_admission_floor(16 << 20, 64 << 20, false), 2 << 20);
+        assert_eq!(pool_admission_floor(64 << 20, 64 << 20, true), 4 << 20);
+    }
+
+    /// The watchdog's idle purge runs once per idle period after the idle
+    /// delay, only with enough retained; activity re-arms it.
+    #[test]
+    fn idle_purges_run_once_per_idle_period() {
+        let max = 4usize << 30;
+        let idle_after = Duration::from_secs(2);
+        let mut idle = IdlePurge::default();
+        let t0 = Instant::now();
+        let big = 512usize << 20;
+        // The retained trigger is off here (0%), so only idle can fire.
+        assert_eq!(idle.next(t0, 3, big, max, idle_after, 0), None, "busy");
+        assert_eq!(idle.next(t0, 0, big, max, idle_after, 0), None, "just idle");
+        let later = t0 + Duration::from_millis(2_100);
+        assert_eq!(
+            idle.next(later, 0, 1 << 20, max, idle_after, 0),
+            None,
+            "too little retained"
+        );
+        assert_eq!(
+            idle.next(later, 0, big, max, idle_after, 0),
+            Some(PurgeTrigger::Idle)
+        );
+        assert_eq!(
+            idle.next(later + Duration::from_secs(5), 0, big, max, idle_after, 0),
+            None,
+            "once per idle period"
+        );
+        assert_eq!(
+            idle.next(later, 1, big, max, idle_after, 0),
+            None,
+            "activity"
+        );
+        let again = later + Duration::from_secs(10);
+        assert_eq!(idle.next(again, 0, big, max, idle_after, 0), None);
+        assert_eq!(
+            idle.next(again + idle_after, 0, big, max, idle_after, 0),
+            Some(PurgeTrigger::Idle),
+            "re-armed by activity"
+        );
+        assert_eq!(
+            IdlePurge::default().next(again, 0, big, max, Duration::ZERO, 0),
+            None,
+            "idle purge off"
+        );
+    }
+
+    #[test]
+    fn rss_parts_parse_anon_and_shared() {
+        let status = "Name:\tnamidb\nVmRSS:\t  900000 kB\nRssAnon:\t  300000 kB\n\
+                      RssFile:\t  590000 kB\nRssShmem:\t   10000 kB\n";
+        assert_eq!(
+            parse_rss_parts(status),
+            Some((300_000 * 1024, 10_000 * 1024))
+        );
+        assert_eq!(parse_rss_parts("VmRSS:\t1 kB\n"), None, "old kernels");
+        assert_eq!(
+            parse_rss_parts("RssAnon:\t2 kB\n"),
+            Some((2048, 0)),
+            "no shared line"
+        );
+    }
+
+    /// A purge bumps the epoch; a thread collects once per epoch.
+    #[test]
+    fn a_thread_collects_once_per_purge_epoch() {
+        // Process-wide epoch and hook: own process.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "a_thread_collects_once_per_purge_epoch",
+        ) {
+            return;
+        }
+        static COLLECTS: AtomicU64 = AtomicU64::new(0);
+        fn reclaim() {
+            COLLECTS.fetch_add(1, Ordering::SeqCst);
+        }
+        set_allocator_reclaim(reclaim);
+        assert!(!collect_if_purged(), "no purge yet");
+        global_purge(PurgeTrigger::Idle, true);
+        let after_purge = COLLECTS.load(Ordering::SeqCst);
+        assert_eq!(after_purge, 1, "the purging thread collected");
+        assert!(!collect_if_purged(), "the purging thread is current");
+        let other = std::thread::spawn(|| (collect_if_purged(), collect_if_purged()));
+        assert_eq!(other.join().unwrap(), (true, false));
+        assert_eq!(COLLECTS.load(Ordering::SeqCst), 2);
+        assert_eq!(purges(PurgeTrigger::Idle), 1);
+        assert!(purge_thread_work().0 >= 1);
+        // Rate limit: a purge just ran.
+        assert!(!purge_due_peek(true));
     }
 }

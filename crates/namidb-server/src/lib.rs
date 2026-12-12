@@ -38,6 +38,7 @@ pub use maintenance::{configure_sweep_guards, SweepGuards};
 #[doc(hidden)]
 pub use read_body::set_read_body_on_query_thread_for_tests;
 pub(crate) mod admission; // 3.8 W7
+pub mod alloc_count; // 3.8 W9
 mod maintenance;
 pub mod memory;
 pub mod metrics;
@@ -1661,14 +1662,16 @@ pub async fn run_with_memory_limits(
             Arc::new(authz::NoOpAuthz)
         }
     };
+    memory::set_process_ceiling(memory_max_bytes);
     let memory = Arc::new(
         memory::MemoryGovernor::new(memory_max_bytes)
             .with_query_memory_max_bytes(query_memory_max_bytes)
             .with_admission_wait(admission_window(config.query_timeout)),
     );
     if memory.query_memory_max_bytes() > 0 {
-        // `auto` is 50% of the process ceiling (25% of the available memory
-        // without one); log the ceiling too so the ratio is visible.
+        // `auto` is 50% of the process ceiling (25% on a 3.8 W9 small plan;
+        // 25% of the available memory without a ceiling); log the ceiling
+        // too so the ratio is visible.
         info!(
             query_memory_max_bytes = memory.query_memory_max_bytes(),
             query_memory_pool_bytes = memory.query_memory_pool().map_or(0, |p| p.capacity_bytes()),
@@ -1687,10 +1690,21 @@ pub async fn run_with_memory_limits(
     if memory_max_bytes > 0 {
         info!(
             memory_max_bytes,
-            reclaim_at_bytes = memory_max_bytes.saturating_mul(90) / 100,
+            reclaim_at_bytes = memory.reclaim_bytes(),
             watchdog_interval_ms = 500,
-            "process resident-memory admission and watchdog enabled"
+            guard_basis = memory.basis().as_str(),
+            in_use_baseline_bytes = memory::in_use_available()
+                .then(memory::in_use_baseline_bytes)
+                .unwrap_or(0),
+            small_plan = memory::small_plan(memory_max_bytes),
+            "process memory admission and watchdog enabled"
         );
+        if memory::guard_basis() == memory::GuardBasis::InUse && !memory::in_use_available() {
+            info!(
+                "memory guard compares the resident set: this process does not count its \
+                 live heap (the namidb-server binary does)"
+            );
+        }
         let cache_max = namidb_storage::cache_max_bytes();
         if cache_max >= memory_max_bytes {
             warn!(
@@ -5282,11 +5296,28 @@ pub(crate) fn memory_pressure_refusal(pressure: memory::MemoryPressure) -> refus
         .resident_bytes
         .saturating_add(pressure.requested_headroom_bytes);
     let error = if pressure.requested_headroom_bytes == 0 {
-        format!(
-            "process memory pressure: resident {} bytes reached configured maximum {} bytes; \
-             reconstructible caches were reclaimed, retry after memory falls",
-            pressure.resident_bytes, pressure.max_bytes
-        )
+        // 3.8 W9: say which measure reached its limit.
+        match pressure.basis {
+            memory::PressureBasis::InUse => format!(
+                "process memory pressure: memory in use {} bytes (resident {}) reached \
+                 configured maximum {} bytes; reconstructible caches were reclaimed, retry \
+                 after memory falls",
+                pressure.resident_bytes, pressure.rss_bytes, pressure.max_bytes
+            ),
+            memory::PressureBasis::RssBackstop => format!(
+                "process memory pressure: resident {} bytes stayed at or above {}% of \
+                 configured maximum {} bytes after the allocator returned its free memory; \
+                 retry after memory falls",
+                pressure.rss_bytes,
+                memory::BACKSTOP_PERCENT,
+                pressure.max_bytes
+            ),
+            memory::PressureBasis::Rss => format!(
+                "process memory pressure: resident {} bytes reached configured maximum {} \
+                 bytes; reconstructible caches were reclaimed, retry after memory falls",
+                pressure.resident_bytes, pressure.max_bytes
+            ),
+        }
     } else {
         let advice = if (pressure.requested_headroom_bytes as u64) >= SPLIT_ADVICE_MIN_HEADROOM {
             "split the request or retry after memory falls"
@@ -5304,6 +5335,8 @@ pub(crate) fn memory_pressure_refusal(pressure: memory::MemoryPressure) -> refus
     };
     refusal::Refusal::new("memory_pressure", error)
         .detail("reason", "process_ceiling")
+        .detail("basis", pressure.basis.as_str())
+        .detail("rss_bytes", pressure.rss_bytes as u64)
         .detail("resident_bytes", pressure.resident_bytes as u64)
         .detail("max_bytes", pressure.max_bytes as u64)
         .detail(
@@ -11806,10 +11839,16 @@ mod tests {
             "no ceiling and unknown memory: off"
         );
         assert_eq!(resolve_with("0", 0, Some(1000)), Ok(0));
-        assert_eq!(resolve_with("auto", 1000, Some(1 << 40)), Ok(500));
-        assert_eq!(resolve("auto", 1000), Ok(500));
-        assert_eq!(resolve(" AUTO ", 1000), Ok(500));
-        assert_eq!(resolve("", 1000), Ok(500));
+        // Half of a ceiling above the 3.8 W9 small-plan range ...
+        let big = 1000usize << 30;
+        assert_eq!(resolve_with("auto", big, Some(1 << 50)), Ok(big / 2));
+        assert_eq!(resolve("auto", big), Ok(big / 2));
+        assert_eq!(resolve(" AUTO ", big), Ok(big / 2));
+        assert_eq!(resolve("", big), Ok(big / 2));
+        // ... and a quarter of a small plan's (under 8 GiB).
+        if memory::small_plan(1000) {
+            assert_eq!(resolve("auto", 1000), Ok(250));
+        }
         assert_eq!(resolve("0", 1000), Ok(0));
         assert_eq!(resolve("4096", 0), Ok(4096));
         assert!(resolve("64MiB", 0)

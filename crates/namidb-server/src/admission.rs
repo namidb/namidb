@@ -65,7 +65,8 @@ pub const ADAPTIVE_MAX_ENV: &str = "NAMIDB_ADAPTIVE_READ_SLOTS_MAX";
 pub const LONG_SLOTS_ENV: &str = "NAMIDB_LONG_READ_SLOTS";
 /// Slot-hold time above which a statement counts as long.
 pub const LONG_READ_MS_ENV: &str = "NAMIDB_LONG_READ_MS";
-/// Live memory (resident minus caches), in percent of the memory the
+/// Live memory (what the memory guard measures, minus caches: 3.8 W9 the
+/// memory in use, before that the resident set), in percent of the memory the
 /// process may use, at which new reads wait (`0`: no bound).
 pub const LIVE_MEMORY_PERCENT_ENV: &str = "NAMIDB_READ_LIVE_MEMORY_PERCENT";
 
@@ -876,7 +877,10 @@ fn sample_live(limit: Option<usize>) {
         LIVE_OVER.store(false, Ordering::Relaxed);
         return;
     };
-    let Some(resident) = namidb_query::process_resident_bytes() else {
+    // 3.8 W9: what the memory guard measures (the memory in use on its
+    // default basis, so free memory the allocator keeps does not hold new
+    // reads back), minus the caches.
+    let Some(resident) = crate::memory::sample_guard_bytes() else {
         return;
     };
     let live = resident.saturating_sub(namidb_storage::shared_cache_usage_bytes());
