@@ -7759,9 +7759,9 @@ fn effective_node_projection(projection: &ProcNodeProjection) -> ProcNodeProject
 }
 
 /// Whether ranked hits under a property projection are read through the
-/// projected route (3.8, `NAMIDB_SEARCH_HYDRATE_PROJECTED`, default on).
+/// projected route (3.8, `NAMIDB_SEARCH_HYDRATE_PROJECTED`, default off).
 fn search_hydrate_projected_enabled() -> bool {
-    namidb_storage::search_query_telemetry::env_flag("NAMIDB_SEARCH_HYDRATE_PROJECTED", true)
+    namidb_storage::search_query_telemetry::env_flag("NAMIDB_SEARCH_HYDRATE_PROJECTED", false)
 }
 
 /// How a hit set of `hits` ids is hydrated under a non-`All` projection.
@@ -7874,13 +7874,16 @@ async fn hydrate_ranked(
         _ => Vec::new(),
     };
     if mode == HydrateMode::Point {
-        // 3.8: read only the kept properties through the projected route
+        // 3.8, opt-in (`NAMIDB_SEARCH_HYDRATE_PROJECTED=1`): read only the
+        // kept properties through the projected route
         // (`Snapshot::try_batch_lookup_nodes_projected`), so `RETURN
         // node.id` neither decodes a hit's text and embedding nor leaves
-        // its whole record in a node-view cache (on a replica, 2-3 GiB of
-        // views per node in the paid test). A chunk the route declines is
-        // read whole, as before. `NAMIDB_SEARCH_HYDRATE_PROJECTED=0`
-        // always reads whole records.
+        // its whole record in a node-view cache. A chunk the route declines
+        // is read whole, as before. Off by default: on the 200k NQ/Cohere
+        // set the route declined every top-k chunk (a sparse read of 10-40
+        // rows is cheaper than their property pages) and the attempt cost
+        // 2-7 % of a statement's CPU; the node views it would have saved
+        // are bounded inside the cache maximum on replicas instead.
         let keep: Option<BTreeSet<String>> =
             search_hydrate_projected_enabled().then(|| keys.iter().cloned().collect());
         for chunk in ids.chunks(POINT_BATCH) {

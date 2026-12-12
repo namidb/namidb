@@ -336,10 +336,11 @@ valuable first, at most half of each, `namidb_memory_reclaim_passes_total
 A replica process (`--role replica`) creates no process-wide node-view cache:
 its followers' private caches divide the node-view share between them, inside
 the maximum, instead of each taking a share on top of it (`replica_node_views`
-reports `budget="cache_max"` there). Search procedures that bind only some
-properties of a hit (`RETURN node.id`) read those through the projected route
-and no longer leave whole records, text and embedding included, in a node-view
-cache.
+reports `budget="cache_max"` there). Id-only search (`RETURN node.id`) still
+reads whole records into the node views: the projected route declines top-k
+hit sets (a sparse read of 10-40 rows is cheaper than their property pages),
+so `NAMIDB_SEARCH_HYDRATE_PROJECTED=1`, which tries it first, is opt-in; on a
+replica those views now stay inside the cache maximum.
 
 ### Search workspace (3.8)
 
