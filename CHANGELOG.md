@@ -196,24 +196,32 @@ crates.io release will establish and document that API explicitly.
   `namidb_range_cache_remote_fetches_total` counts one per object-store read
   (reads that join a span or coalesced run another read is fetching are
   misses, not fetches); a coalesced read no longer counts its lookup twice.
-  On a graph read run behind 20 ms store latency, 3.7 reported 15,130 remote
-  fetches and 9,782 disk hits for 202 object-store range reads; 3.8 reports
-  206 remote fetches for 206 reads and 24,852 disk hits.
+  On a graph read run behind 20 ms store latency (second pass, 256 MiB
+  cache maximum, 4 GiB device), 3.7 reported 15,213 remote fetches and
+  10,092 disk hits for 206 object-store range reads; 3.8 reports 177 remote
+  fetches for 177 reads and 24,923 disk hits.
 - Range cache (S6): the RAM tier evicts with S3-FIFO over up to 64 shards
   (3.7: LRU over 8). A hit takes the shard's read lock instead of its write
   lock, and a small probation queue keeps pages read once from pushing out
-  pages read again. With a RAM tier smaller than the working set, S3-FIFO
-  made 3-4 % fewer object-store reads than LRU on a graph read mix; with the
-  working set resident the two were within noise in q/s and CPU per
-  statement on 4 CPUs. `NAMIDB_RANGE_CACHE_EVICTION=lru` and
-  `NAMIDB_RANGE_CACHE_SHARDS=8` restore 3.7.
+  pages read again. Graph point reads with the working set resident (2 GiB
+  cache maximum, 16 cores, 64 connections): 65,000-66,000 statements/s at
+  0.223-0.226 ms CPU per statement against 64,000-64,700 at 0.233-0.235 ms
+  for 3.7, p99 of a person's friends 3.5 ms instead of 4.4 ms; the same
+  build with LRU over 8 shards gave 64,200 at 0.235 ms. With a RAM tier
+  much smaller than the working set (256 MiB maximum, every statement
+  waiting on the store) the policies were within noise.
+  `NAMIDB_RANGE_CACHE_EVICTION=lru` and `NAMIDB_RANGE_CACHE_SHARDS=8`
+  restore 3.7.
 - Cache budget (S6): when the tier requests do not fit
   `NAMIDB_CACHE_MAX_BYTES`, the proportional split now keeps each tier at a
   working floor (or its own smaller request): SST bodies and edge readers
   `min(128 MiB, max/16)`, SST metadata and bloom filters `min(64 MiB,
   max/32)`, the path registry `min(32 MiB, max/64)`, decoded search indexes
   `min(256 MiB, max/8)`; the rest is shared by the other tiers. An explicit
-  budget below its floor is kept, with a warning. New metrics:
+  budget below its floor is kept, with a warning (a floor never overrides
+  an operator's value). At small maxima the floors come out of the other
+  tiers: at a 256 MiB maximum the range pages get 38.8 MiB instead of
+  41.9 MiB. New metrics:
   `namidb_cache_tier_floor_bytes{tier}`, `namidb_cache_tier_below_floor{tier}`
   and `namidb_cache_tier_oversize_rejections_total{tier}` (entries a tier
   refused because one entry was larger than the tier), the last also as
