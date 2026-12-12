@@ -60,11 +60,15 @@ crates.io release will establish and document that API explicitly.
   Labels whose count the manifest cannot answer are now seeded during the
   warm-up, smallest first, bounded by `NAMIDB_WARM_COUNT_SEED_MAX_ROWS`
   (50,000,000), `NAMIDB_WARM_COUNT_SEED_MAX_BYTES` (8 GiB) and
-  `NAMIDB_WARM_COUNT_SEED_MAX_WAIT` (20 s). Measured on a 200,000-passage
-  namespace over a store with 25 ms latency: ready=warm after 4.1 s (plain
-  health 0.4 s); the first vector search after it took 1.2 x a new search on
-  the warm engine (2.2 x when routed at plain health), and the first label
-  count over overlapping node SSTs 0.6 ms (621 ms). See `docs/readiness.md`.
+  `NAMIDB_WARM_COUNT_SEED_MAX_WAIT` (20 s); a read replica, which has no
+  background seeds, reconciles its counts once instead
+  (`NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS`, 5,000,000 node rows). Measured on
+  a 200,000-passage namespace over a store with 25 ms latency: ready=warm
+  after 3.9 s (plain health 0.3 s); the first vector search after it took
+  136 ms against 112 ms for a new one on the warm engine (276 ms when routed
+  at plain health), and the first label count over overlapping node SSTs
+  0.5 ms (621 ms; 0.6 ms against 279 ms on a replica). See
+  `docs/readiness.md`.
 
 ### Changed
 

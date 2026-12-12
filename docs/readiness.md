@@ -119,17 +119,31 @@ warming holds readiness until it ends, within the same bound.
 ## Measured (3.8 W8)
 
 A 200,000-passage namespace (NQ text, Cohere 768-d embeddings, a full-text
-and a vector index) on an S3-compatible store with 25 ms added to every
-response, the engine on 4 cores with an 8 GiB memory ceiling and a 2 GiB
-cache, restarted and probed from the process start:
+and a vector index; 169 nodes rewritten after the load so the node SSTs
+overlap and the manifest cannot count `:Passage`) on an S3-compatible store
+with 25 ms or 60 ms added to every response, the engine on 4 cores with an
+8 GiB memory ceiling and a 2 GiB cache. Each run restarts the engine and
+probes from the process start; "new" is the median of seven statements of
+the same kind the engine had not run, once warm.
 
-| | 3.8 before W8, routed at `/v0/health` 200 | 3.8, routed at `?ready=warm` 200 |
+| | before W8, routed at `/v0/health` 200 | W8, routed at `?ready=warm` 200 |
 |---|---|---|
-| time to the gate | 0.37 s | 4.14 s |
-| first vector search / a new one on the warm engine | 253 ms / 116 ms (2.2 x) | 139 ms / 115 ms (1.2 x) |
-| first 12-term BM25 / a new one on the warm engine | 655 ms / 567 ms | 347 ms / 862 ms |
-| first `count(:Passage)` with overlapping node SSTs | 621 ms (the seed, inside the statement) | 0.6 ms (seeded before ready) |
+| 25 ms, primary: time to the gate | 0.31 s | 3.94 s |
+| first vector search (new on the warm engine) | 276 ms (112 ms) | 136 ms (112 ms) |
+| first 12-term BM25, two statements (new) | 544 and 2,632 ms (803 ms) | 348 and 861 ms (428 ms) |
+| first `count(:Passage)` | 621 ms | 0.5 ms |
+| 25 ms, read replica: time to the gate | 0.21 s | 3.90 s |
+| first vector search (new) | 251 ms (86 ms) | 139 ms (113 ms) |
+| first 12-term BM25, two statements (new) | 642 and 3,134 ms (716 ms) | 273 and 286 ms (329 ms) |
+| first `count(:Passage)` | 279 ms | 0.6 ms |
+| 60 ms, primary: time to the gate | 0.61 s | 8.77 s |
+| first vector search (new) | 630 ms (252 ms) | 313 ms (310 ms) |
+| first 12-term BM25, two statements (new) | 1,478 and 7,927 ms (1,782 ms) | 527 and 2,797 ms (1,346 ms) |
+| first `count(:Passage)` | 460 ms | 0.5 ms |
 
-A filtered vector search still pays its filter-membership set on first use
-(about 1.5 s here, 6 x a new one on the warm engine); that build belongs to
-the filtered-vector cold-start work, which registers it as a shared build.
+No statement timed out in any run. A filtered vector search still pays its
+filter-membership set on first use (1.3 to 3.5 s here; 16 concurrent ones
+right after the gate had a p50 of 1.1 to 1.6 s at 25 ms against about 0.1 s
+for a new one on the warm engine); that build belongs to the filtered-vector
+cold-start work, which can register it as a shared build so that readiness
+waits for it.
