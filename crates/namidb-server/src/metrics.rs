@@ -2284,6 +2284,173 @@ fn render_load(out: &mut String) {
     );
     let _ = writeln!(out, "# TYPE namidb_load_aware_enabled gauge");
     let _ = writeln!(out, "namidb_load_aware_enabled {}", u8::from(load.enabled));
+    render_w7_admission(out);
+}
+
+/// 3.8 W7: the admission gate's size, queues, refusals, wait time and the
+/// reads that outlived their client or their deadline.
+fn render_w7_admission(out: &mut String) {
+    use std::fmt::Write as _;
+    let (base, extra, owed, max, long) = crate::admission::slot_state();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_slots Read slots: base (configured or 2 x CPUs), extra (added by \
+         the adaptive controller), owed (being taken back), max (what it may grow to), \
+         long_class (permits long statements may hold)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_slots gauge");
+    for (kind, value) in [
+        ("base", base),
+        ("extra", extra),
+        ("owed", owed),
+        ("max", max),
+        ("long_class", long),
+    ] {
+        let _ = writeln!(out, "namidb_read_slots{{kind=\"{kind}\"}} {value}");
+    }
+    let (grows, shrinks) = crate::admission::slot_adjustments();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_slot_adjustments_total Steps the adaptive read-slot controller took."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_slot_adjustments_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_read_slot_adjustments_total{{direction=\"grow\"}} {grows}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_read_slot_adjustments_total{{direction=\"shrink\"}} {shrinks}"
+    );
+    let (slots, long_q, scan_q, lane_q) = crate::admission::queue_depths();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_queue_depth Reads waiting, by gate: read_slots, long (the long-read \
+         class), scan, lane (point/short lanes and namespace gates)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_queue_depth gauge");
+    for (gate, value) in [
+        ("read_slots", slots),
+        ("long", long_q),
+        ("scan", scan_q),
+        ("lane", lane_q),
+    ] {
+        let _ = writeln!(out, "namidb_read_queue_depth{{gate=\"{gate}\"}} {value}");
+    }
+    let (samples, rate) = crate::admission::drain_view();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_drain_per_second Reads per second the read gate drained while \
+         saturated, over the last 10 s (absent while unknown); samples is the completions it \
+         is computed from."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_drain_per_second gauge");
+    if let Some(rate) = rate {
+        let _ = writeln!(out, "namidb_read_drain_per_second {rate:.1}");
+    }
+    let _ = writeln!(out, "# TYPE namidb_read_drain_samples gauge");
+    let _ = writeln!(out, "namidb_read_drain_samples {samples}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_admission_refusals_total Reads refused at admission, by gate and \
+         reason (window: waited the whole window; expected_wait / queue_full: refused before \
+         waiting; live_memory: live memory stayed at its bound)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_admission_refusals_total counter");
+    for (gate, reason, count) in crate::admission::refusals() {
+        let _ = writeln!(
+            out,
+            "namidb_read_admission_refusals_total{{gate=\"{gate}\",reason=\"{reason}\"}} {count}"
+        );
+    }
+    let (buckets, sum) = crate::admission::wait_histogram();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_admission_wait_seconds Time admitted reads waited for admission."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_admission_wait_seconds histogram");
+    let mut cumulative = 0u64;
+    for (i, bound) in crate::admission::WAIT_BUCKETS.iter().enumerate() {
+        cumulative += buckets[i];
+        let _ = writeln!(
+            out,
+            "namidb_read_admission_wait_seconds_bucket{{le=\"{bound}\"}} {cumulative}"
+        );
+    }
+    cumulative += buckets[crate::admission::WAIT_BUCKETS.len()];
+    let _ = writeln!(
+        out,
+        "namidb_read_admission_wait_seconds_bucket{{le=\"+Inf\"}} {cumulative}"
+    );
+    let _ = writeln!(out, "namidb_read_admission_wait_seconds_sum {sum}");
+    let _ = writeln!(out, "namidb_read_admission_wait_seconds_count {cumulative}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_reads_abandoned_total Reads whose client went away (or whose request \
+         timed out) while they were queued for admission or running."
+    );
+    let _ = writeln!(out, "# TYPE namidb_reads_abandoned_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_reads_abandoned_total{{stage=\"queued\"}} {}",
+        crate::admission::abandoned_queued()
+    );
+    let _ = writeln!(
+        out,
+        "namidb_reads_abandoned_total{{stage=\"running\"}} {}",
+        crate::isolate::abandoned_running_total()
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_reads_abandoned_running Reads still running whose client is gone."
+    );
+    let _ = writeln!(out, "# TYPE namidb_reads_abandoned_running gauge");
+    let _ = writeln!(
+        out,
+        "namidb_reads_abandoned_running {}",
+        crate::isolate::abandoned_running_now()
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_reads_overrun_total Reads found still running at twice their time limit \
+         (logged once each)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_reads_overrun_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_reads_overrun_total {}",
+        crate::isolate::overruns_total()
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_reads_isolated Reads running on blocking threads now."
+    );
+    let _ = writeln!(out, "# TYPE namidb_reads_isolated gauge");
+    let _ = writeln!(
+        out,
+        "namidb_reads_isolated {}",
+        crate::isolate::running_isolated_reads()
+    );
+    let (live, limit, over) = crate::admission::live_memory();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_live_memory_bytes Resident memory outside the caches (live), the \
+         bound at which new reads wait, and whether it is reached (sampled every second)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_live_memory_bytes gauge");
+    let _ = writeln!(out, "namidb_read_live_memory_bytes{{kind=\"live\"}} {live}");
+    let _ = writeln!(
+        out,
+        "namidb_read_live_memory_bytes{{kind=\"limit\"}} {limit}"
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_live_memory_over gauge");
+    let _ = writeln!(out, "namidb_read_live_memory_over {}", u8::from(over));
+    let _ = writeln!(out, "# TYPE namidb_read_live_memory_waits_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_read_live_memory_waits_total {}",
+        crate::admission::live_memory_waits()
+    );
 }
 
 // 3.6 o: namespace open phases, pointer resolve routes and writer claims.
@@ -2665,6 +2832,8 @@ struct QueryEntry {
     statement: String,
     started: Instant,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// 3.8 W7: the handler is gone but the read still runs.
+    abandoned: bool,
 }
 
 /// A listed in-flight query, as served by `GET /v0/admin/queries`.
@@ -2675,6 +2844,9 @@ pub struct QueryInfo {
     pub namespace: String,
     pub statement: String,
     pub elapsed_ms: u64,
+    /// 3.8 W7: its client or handler is gone and the read has not stopped
+    /// yet (it has no cooperative check where it is).
+    pub abandoned: bool,
 }
 
 /// Registry of in-flight queries (field report 3, item 56). Lives on
@@ -2712,11 +2884,14 @@ impl QueryRegistry {
                 statement: sanitize_query(statement),
                 started: Instant::now(),
                 cancel: Arc::clone(&cancel),
+                abandoned: false,
             },
         );
         RegisteredQuery {
-            registry: Arc::clone(self),
-            id,
+            keeper: Arc::new(EntryKeeper {
+                registry: Arc::clone(self),
+                id,
+            }),
             trace: namidb_storage::op_timing::register_statement(&cancel),
             cancel,
             _foreground: namidb_storage::background::Foreground::new(),
@@ -2741,6 +2916,7 @@ impl QueryRegistry {
                 namespace: e.namespace.clone(),
                 statement: e.statement.clone(),
                 elapsed_ms: e.started.elapsed().as_millis() as u64,
+                abandoned: e.abandoned,
             })
             .collect();
         out.sort_by_key(|q| std::cmp::Reverse(q.elapsed_ms));
@@ -2771,8 +2947,9 @@ impl QueryRegistry {
 /// RAII registration: deregisters on Drop; exposes the cancel flag for the
 /// execution scope.
 pub struct RegisteredQuery {
-    registry: Arc<QueryRegistry>,
-    id: u64,
+    /// 3.8 W7: the entry lives as long as this and every isolated read that
+    /// took a share of it ([`RegisteredQuery::scope`]).
+    keeper: Arc<EntryKeeper>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     /// 3.8 W1: the statement's write phases and search rounds, recorded
     /// under its cancel flag.
@@ -2792,7 +2969,53 @@ impl RegisteredQuery {
     }
 }
 
+impl RegisteredQuery {
+    /// 3.8 W7: run `fut` with this registration as the current one, so an
+    /// isolated read it starts keeps the entry listed until it has stopped.
+    pub async fn scope<F: std::future::Future>(&self, fut: F) -> F::Output {
+        CURRENT_ENTRY.scope(Arc::clone(&self.keeper), fut).await
+    }
+}
+
 impl Drop for RegisteredQuery {
+    fn drop(&mut self) {
+        // An isolated read still holds a share: the statement stays listed,
+        // marked abandoned, until that read ends.
+        if Arc::strong_count(&self.keeper) > 1 {
+            if let Some(entry) = self
+                .keeper
+                .registry
+                .entries
+                .lock()
+                .expect("query registry lock")
+                .get_mut(&self.keeper.id)
+            {
+                entry.abandoned = true;
+            }
+        }
+    }
+}
+
+/// 3.8 W7: removes a query's registry entry when the last share is
+/// dropped (the handler's, then any isolated read's).
+pub struct EntryKeeper {
+    registry: Arc<QueryRegistry>,
+    id: u64,
+}
+
+impl EntryKeeper {
+    /// The listed statement text.
+    pub fn statement(&self) -> Option<String> {
+        self.registry
+            .entries
+            .lock()
+            .expect("query registry lock")
+            .get(&self.id)
+            .map(|entry| entry.statement.clone())
+    }
+}
+
+impl Drop for EntryKeeper {
     fn drop(&mut self) {
         self.registry
             .entries
@@ -2800,6 +3023,15 @@ impl Drop for RegisteredQuery {
             .expect("query registry lock")
             .remove(&self.id);
     }
+}
+
+tokio::task_local! {
+    static CURRENT_ENTRY: Arc<EntryKeeper>;
+}
+
+/// 3.8 W7: a share of the current request's registry entry, if any.
+pub fn current_entry_keeper() -> Option<Arc<EntryKeeper>> {
+    CURRENT_ENTRY.try_with(Arc::clone).ok()
 }
 
 /// 3.8 W1: see [`Metrics::writer_hold`].

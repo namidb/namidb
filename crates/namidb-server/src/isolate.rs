@@ -10,7 +10,7 @@
 //! (Bolt) could not be noticed until the query finished, because the task
 //! that would notice was the one running the query.
 //!
-//! [`run_read_isolated`] runs a read on a blocking-pool thread instead. The
+//! [`run_read_isolated_until`] runs a read on a blocking-pool thread instead. The
 //! operating system schedules those threads preemptively, so a huge query
 //! shares the CPU with the others instead of starving them, and the
 //! connection task stays free to notice its client. When the awaiting
@@ -19,9 +19,18 @@
 //! check, within milliseconds. Concurrency stays bounded by the read
 //! admission gate (`NAMIDB_MAX_CONCURRENT_QUERIES`).
 
+//!
+//! 3.8 W7: every isolated read is listed while it runs ([`RUNNING_READS`]):
+//! a read whose caller went away is counted as abandoned (it keeps its
+//! entry in `/v0/admin/queries`, marked `abandoned`, until it has really
+//! stopped), and [`spawn_overrun_watchdog`] logs, once, every read still
+//! running long after its deadline and counts it.
+
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Reads currently executing on an isolated thread, including any whose
 /// caller has gone away and that have not reached their next cooperative
@@ -37,31 +46,169 @@ pub fn running_isolated_reads() -> usize {
     RUNNING.load(Ordering::Acquire)
 }
 
-/// Decrements [`RUNNING`] when the isolated read ends, however it ends.
-struct Running;
+/// 3.8 W7: one isolated read while it runs.
+struct ReadEntry {
+    started: Instant,
+    deadline: Option<Instant>,
+    /// Raised when the caller went away before the read finished.
+    abandoned: Arc<AtomicBool>,
+    /// Logged by the overrun watchdog already.
+    warned: bool,
+    /// Keeps the statement's `/v0/admin/queries` entry while the read runs.
+    keeper: Option<Arc<crate::metrics::EntryKeeper>>,
+}
+
+static NEXT_READ: AtomicU64 = AtomicU64::new(0);
+
+fn running_reads() -> &'static Mutex<HashMap<u64, ReadEntry>> {
+    static READS: std::sync::OnceLock<Mutex<HashMap<u64, ReadEntry>>> = std::sync::OnceLock::new();
+    READS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_reads() -> std::sync::MutexGuard<'static, HashMap<u64, ReadEntry>> {
+    running_reads()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+static ABANDONED_RUNNING: AtomicU64 = AtomicU64::new(0);
+static OVERRUNS: AtomicU64 = AtomicU64::new(0);
+
+/// Reads whose caller went away while they ran (client gone, request
+/// timeout, Bolt RESET).
+pub fn abandoned_running_total() -> u64 {
+    ABANDONED_RUNNING.load(Ordering::Relaxed)
+}
+
+/// Reads the watchdog found still running long after their deadline.
+pub fn overruns_total() -> u64 {
+    OVERRUNS.load(Ordering::Relaxed)
+}
+
+/// Isolated reads running now whose caller is gone.
+pub fn abandoned_running_now() -> usize {
+    lock_reads()
+        .values()
+        .filter(|entry| entry.abandoned.load(Ordering::Relaxed))
+        .count()
+}
+
+/// Decrements [`RUNNING`] and removes the read's entry when the isolated
+/// read ends, however it ends.
+struct Running(u64);
 
 impl Running {
-    fn enter() -> Self {
+    fn enter(deadline: Option<Instant>, abandoned: Arc<AtomicBool>) -> Self {
         RUNNING.fetch_add(1, Ordering::AcqRel);
-        Running
+        let id = NEXT_READ.fetch_add(1, Ordering::Relaxed);
+        lock_reads().insert(
+            id,
+            ReadEntry {
+                started: Instant::now(),
+                deadline,
+                abandoned,
+                warned: false,
+                keeper: crate::metrics::current_entry_keeper(),
+            },
+        );
+        Running(id)
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
+        // The keeper (and with it the admin entry) goes after the lock.
+        let entry = lock_reads().remove(&self.0);
+        drop(entry);
         RUNNING.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 /// Raises the query's cancel flag when dropped while armed.
-struct CancelOnDrop(Option<Arc<AtomicBool>>);
+struct CancelOnDrop(Option<Arc<AtomicBool>>, Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if let Some(flag) = &self.0 {
             flag.store(true, Ordering::Relaxed);
+            // 3.8 W7: the caller left before the read finished.
+            if !self.1.swap(true, Ordering::Relaxed) {
+                ABANDONED_RUNNING.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
+}
+
+/// When a read counts as overrun: twice its time limit after it started,
+/// and at least a second past its deadline.
+pub(crate) fn overrun_at(started: Instant, deadline: Instant) -> Instant {
+    let limit = deadline.saturating_duration_since(started);
+    deadline + limit.max(Duration::from_secs(1))
+}
+
+/// How often the overrun watchdog looks.
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// One pass of the overrun watchdog at `now`: the reads newly overrun, as
+/// (elapsed, deadline passed by, abandoned, statement).
+fn overrun_pass(now: Instant) -> Vec<(Duration, Duration, bool, Option<String>)> {
+    let mut found = Vec::new();
+    let mut reads = lock_reads();
+    for entry in reads.values_mut() {
+        let Some(deadline) = entry.deadline else {
+            continue;
+        };
+        if entry.warned || now < overrun_at(entry.started, deadline) {
+            continue;
+        }
+        entry.warned = true;
+        found.push((
+            now.saturating_duration_since(entry.started),
+            now.saturating_duration_since(deadline),
+            entry.abandoned.load(Ordering::Relaxed),
+            entry.keeper.as_ref().and_then(|keeper| keeper.statement()),
+        ));
+    }
+    found
+}
+
+/// 3.8 W7: start the overrun watchdog. It never holds the list's lock
+/// across anything but a scan of it, and logs outside it.
+pub(crate) fn spawn_overrun_watchdog(
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(WATCHDOG_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            if *shutdown.borrow_and_update() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    for (elapsed, past, abandoned, statement) in overrun_pass(Instant::now()) {
+                        OVERRUNS.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            elapsed_ms = elapsed.as_millis() as u64,
+                            past_deadline_ms = past.as_millis() as u64,
+                            abandoned,
+                            statement = statement.as_deref().unwrap_or(""),
+                            isolated_reads = running_isolated_reads(),
+                            "a read is still running long after its deadline \
+                             (namidb_reads_overrun_total); it has no cooperative check \
+                             where it is stuck"
+                        );
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Run `fut` on a blocking-pool thread under the cancel flag in scope (the
@@ -69,15 +216,27 @@ impl Drop for CancelOnDrop {
 /// returned future before it completes cancels the query; awaiting it
 /// returns the query's own output. The memory budget, deadline and row cap
 /// must be scoped inside `fut` (task-locals do not cross threads).
+#[cfg(test)]
 pub(crate) async fn run_read_isolated<T, F>(fut: F) -> T
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
+    run_read_isolated_until(None, fut).await
+}
+
+/// `run_read_isolated` for a read whose deadline is `deadline` (3.8 W7:
+/// the overrun watchdog judges it by that).
+pub(crate) async fn run_read_isolated_until<T, F>(deadline: Option<Instant>, fut: F) -> T
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
     let flag = namidb_storage::cancel::current_cancel_flag().unwrap_or_default();
-    let mut guard = CancelOnDrop(Some(Arc::clone(&flag)));
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let mut guard = CancelOnDrop(Some(Arc::clone(&flag)), Arc::clone(&abandoned));
     let handle = tokio::runtime::Handle::current();
-    let running = Running::enter();
+    let running = Running::enter(deadline, abandoned);
     let worker = tokio::task::spawn_blocking(move || {
         let _running = running;
         let output = handle.block_on(namidb_storage::cancel::with_cancel_flag(flag, fut));
@@ -169,6 +328,73 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(5), "never released");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    // 3.8 W7: a read whose caller left is counted, stays listed in the
+    // query registry (marked abandoned) until it has really stopped, and
+    // the overrun watchdog reports it once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_read_stays_listed_until_it_stops_and_overruns_are_reported_once() {
+        let registry = Arc::new(crate::metrics::QueryRegistry::default());
+        let registered = registry.register(
+            crate::metrics::Protocol::Http,
+            "w7",
+            "MATCH (n) RETURN n // w7 abandoned",
+        );
+        let release = Arc::new(AtomicBool::new(false));
+        let abandoned_before = abandoned_running_total();
+        let read = {
+            let release = Arc::clone(&release);
+            registered.scope(namidb_storage::cancel::with_cancel_flag(
+                registered.cancel_flag(),
+                run_read_isolated_until(
+                    Some(Instant::now() + Duration::from_millis(10)),
+                    async move {
+                        // No cooperative check: only `release` ends it.
+                        while !release.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    },
+                ),
+            ))
+        };
+        let outcome = tokio::time::timeout(Duration::from_millis(100), read).await;
+        assert!(outcome.is_err(), "the read finished on its own");
+        assert!(abandoned_running_total() > abandoned_before);
+        drop(registered);
+        let listed = registry.list(None);
+        assert_eq!(listed.len(), 1, "still running, still listed");
+        assert!(listed[0].abandoned);
+        assert!(abandoned_running_now() >= 1);
+        // Past twice its limit (and a second past the deadline): reported,
+        // with its statement, and only once.
+        let later = Instant::now() + Duration::from_secs(3);
+        let found = overrun_pass(later);
+        assert!(found.iter().any(|(_, _, abandoned, statement)| *abandoned
+            && statement.as_deref() == Some("MATCH (n) RETURN n // w7 abandoned")));
+        assert!(overrun_pass(later)
+            .iter()
+            .all(|(_, _, _, statement)| statement.as_deref()
+                != Some("MATCH (n) RETURN n // w7 abandoned")));
+        release.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        while !registry.list(None).is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "never removed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn overrun_is_twice_the_limit_and_at_least_a_second_late() {
+        let start = Instant::now();
+        assert_eq!(
+            overrun_at(start, start + Duration::from_secs(30)),
+            start + Duration::from_secs(60)
+        );
+        assert_eq!(
+            overrun_at(start, start + Duration::from_millis(100)),
+            start + Duration::from_millis(1100)
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

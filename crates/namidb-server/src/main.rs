@@ -832,6 +832,9 @@ fn main() -> anyhow::Result<()> {
         // tear threads down and respawn them, and tokio spawns a thread while
         // holding the pool's queue lock; keep idle threads around longer.
         .thread_keep_alive(std::time::Duration::from_secs(60))
+        // 3.8 W7: reads hold a blocking thread each; size the pool above
+        // the most reads admission can run at once.
+        .max_blocking_threads(namidb_server::max_blocking_threads())
         .build()?;
     let served = rt.block_on(namidb_server::run_with_memory_limits(
         config,

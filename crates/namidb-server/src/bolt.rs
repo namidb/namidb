@@ -21,7 +21,6 @@ use namidb_query::{
     Row, WriteOutcome,
 };
 use namidb_storage::{PinnedSnapshot, WriterSession};
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -1573,29 +1572,30 @@ impl ServerBackend {
             // dropping it cancels the query mid-operator.
             let plan = std::sync::Arc::new(plan);
             let hints = namidb_query::AutoIndexHints::new();
-            let read = crate::isolate::run_read_isolated({
-                let plan = std::sync::Arc::clone(&plan);
-                let budget = budget.clone();
-                let deadline = request.query_deadline(timeouts.query);
-                let row_cap = self.state.query_row_cap();
-                let admission = std::sync::Arc::clone(&admission);
-                let hints = hints.clone();
-                let target = self.state.auto_index_target();
-                async move {
-                    let _admission = admission;
-                    let snap = owned.borrow();
-                    let rows = namidb_query::with_auto_index_hints(
-                        hints.clone(),
-                        namidb_query::with_query_memory(
-                            budget,
-                            execute_with_limits(&plan, &snap, &params, deadline, row_cap),
-                        ),
-                    )
-                    .await;
-                    crate::auto_index::offer(&target, hints.take());
-                    rows
-                }
-            });
+            let read =
+                crate::isolate::run_read_isolated_until(request.query_deadline(timeouts.query), {
+                    let plan = std::sync::Arc::clone(&plan);
+                    let budget = budget.clone();
+                    let deadline = request.query_deadline(timeouts.query);
+                    let row_cap = self.state.query_row_cap();
+                    let admission = std::sync::Arc::clone(&admission);
+                    let hints = hints.clone();
+                    let target = self.state.auto_index_target();
+                    async move {
+                        let _admission = admission;
+                        let snap = owned.borrow();
+                        let rows = namidb_query::with_auto_index_hints(
+                            hints.clone(),
+                            namidb_query::with_query_memory(
+                                budget,
+                                execute_with_limits(&plan, &snap, &params, deadline, row_cap),
+                            ),
+                        )
+                        .await;
+                        crate::auto_index::offer(&target, hints.take());
+                        rows
+                    }
+                });
             tokio::pin!(read);
             let rows = tokio::select! {
                 rows = &mut read => rows,
@@ -2225,22 +2225,23 @@ impl ServerBackend {
         // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
         let ticket = std::sync::OnceLock::new();
         let repin = crate::replica_answer::RepinSlot::default();
-        let mut obs = namidb_storage::cancel::with_cancel_flag(
-            registered.cancel_flag(),
-            // 3.6 c-int2: boxed, so the RUN future (and every caller's
-            // frame that moves it) stays a pointer, not the whole statement
-            // state: the merged 3.6 statement path overflowed a 2 MiB stack.
-            // 3.7 o-replica: with the slot a replica read records the
-            // snapshot it moves to once it has its read slot.
-            request.scope(repin.scope(Box::pin(self.run_query(
-                cypher,
-                params,
-                &cancellation,
-                timeouts,
-                &ticket,
-            )))),
-        )
-        .await;
+        let mut obs = registered
+            .scope(namidb_storage::cancel::with_cancel_flag(
+                registered.cancel_flag(),
+                // 3.6 c-int2: boxed, so the RUN future (and every caller's
+                // frame that moves it) stays a pointer, not the whole statement
+                // state: the merged 3.6 statement path overflowed a 2 MiB stack.
+                // 3.7 o-replica: with the slot a replica read records the
+                // snapshot it moves to once it has its read slot.
+                request.scope(repin.scope(Box::pin(self.run_query(
+                    cypher,
+                    params,
+                    &cancellation,
+                    timeouts,
+                    &ticket,
+                )))),
+            ))
+            .await;
         let trace = registered.trace();
         drop(registered);
         if let (Some(link), Some(ticket)) = (&self.state.replica, ticket.get()) {
@@ -3389,7 +3390,8 @@ async fn serve_tenancy(
     )?;
     // `Duration::ZERO` disables the per-transaction idle timeout.
     let tx_idle_timeout = (!tx_timeout.is_zero()).then_some(tx_timeout);
-    let listener = TcpListener::bind(listen).await?;
+    // 3.8 W7: the same deep accept backlog as the HTTP listener.
+    let listener = crate::bind_listener(listen)?;
     info!(addr = %listen, "namidb bolt listening");
     // The HELLO `server` agent must look like a Neo4j build or the
     // official drivers (and GUIs built on them: gdotv, Neo4j Browser,

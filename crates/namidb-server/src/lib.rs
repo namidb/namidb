@@ -37,6 +37,7 @@ pub use isolate::running_isolated_reads;
 pub use maintenance::{configure_sweep_guards, SweepGuards};
 #[doc(hidden)]
 pub use read_body::set_read_body_on_query_thread_for_tests;
+pub(crate) mod admission; // 3.8 W7
 mod maintenance;
 pub mod memory;
 pub mod metrics;
@@ -950,13 +951,17 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state.clone());
 
+    // 3.8 W7: the probes and metrics sit outside the request cap, so they
+    // answer while it is full (a full cap now refuses at once).
+    let probes = timeout_router(public).with_state(state.clone());
     normalize_router(
         limit_router(
             Router::new()
-                .merge(timeout_router(Router::new().merge(public).merge(admitted)))
+                .merge(timeout_router(admitted))
                 .merge(maintenance)
                 .with_state(state),
         )
+        .merge(probes)
         .merge(replication),
     )
 }
@@ -1046,6 +1051,36 @@ fn http_request_timeout() -> Duration {
         .unwrap_or(DEFAULT_HTTP_REQUEST_TIMEOUT)
 }
 
+/// 3.8 W7: default of `NAMIDB_HTTP_LISTEN_BACKLOG`.
+pub const DEFAULT_LISTEN_BACKLOG: u32 = 4096;
+
+/// 3.8 W7: the accept backlog of the HTTP and Bolt listeners
+/// (`NAMIDB_HTTP_LISTEN_BACKLOG`; the kernel caps it at
+/// `net.core.somaxconn`). tokio's default of 1024 overflowed when thousands
+/// of clients connected at once, and the SYN retransmits that follow (1, 3,
+/// 7, 15 s) are waiting the engine cannot see or bound.
+pub(crate) fn listen_backlog() -> u32 {
+    std::env::var("NAMIDB_HTTP_LISTEN_BACKLOG")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_LISTEN_BACKLOG)
+}
+
+/// 3.8 W7: bind a listener with [`listen_backlog`] (and `SO_REUSEADDR`, as
+/// `TcpListener::bind` sets it).
+pub(crate) fn bind_listener(addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(listen_backlog())
+}
+
 fn http_max_concurrency() -> usize {
     std::env::var("NAMIDB_HTTP_MAX_CONCURRENCY")
         .ok()
@@ -1089,13 +1124,55 @@ fn normalize_router(router: Router) -> Router {
 /// semaphore. Memory-pressure query rejections complete quickly and release
 /// their permits, so the relief route remains reachable without admitting an
 /// unbounded number of waiting tasks.
-fn limit_router<S>(router: Router<S>) -> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    router.layer(tower::limit::GlobalConcurrencyLimitLayer::new(
-        http_max_concurrency(),
+///
+/// 3.8 W7: a request over the cap is refused at once (503 `overloaded`,
+/// `details.gate: "http"`, `reason: "queue_full"`) instead of waiting, with
+/// no bound, in front of the request timeout; `NAMIDB_HTTP_SHED=0` restores
+/// the waiting cap. The probes and metrics are outside it.
+fn limit_router(router: Router) -> Router {
+    let cap = http_max_concurrency();
+    if !http_shed() {
+        return router.layer(tower::limit::GlobalConcurrencyLimitLayer::new(cap));
+    }
+    let permits = Arc::new(tokio::sync::Semaphore::new(cap));
+    router.layer(middleware::from_fn(
+        move |request: axum::extract::Request, next: middleware::Next| {
+            let permits = Arc::clone(&permits);
+            async move {
+                match permits.try_acquire_owned() {
+                    Ok(permit) => {
+                        let response = next.run(request).await;
+                        drop(permit);
+                        response
+                    }
+                    Err(_) => {
+                        admission::count_refusal("http", "queue_full");
+                        refusal::Refusal::new(
+                            "overloaded",
+                            format!(
+                                "too many HTTP requests in flight ({cap}; \
+                                 NAMIDB_HTTP_MAX_CONCURRENCY) — retry after Retry-After"
+                            ),
+                        )
+                        .detail("reason", "queue_full")
+                        .detail("gate", "http")
+                        .with_queue(refusal::queue_estimate())
+                        .into_response()
+                    }
+                }
+            }
+        },
     ))
+}
+
+/// `NAMIDB_HTTP_SHED=0`: requests over the HTTP cap wait (3.7).
+fn http_shed() -> bool {
+    !matches!(
+        std::env::var("NAMIDB_HTTP_SHED")
+            .map(|raw| raw.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
 }
 
 /// Build the multi-tenant router with namespace extraction.
@@ -1199,18 +1276,17 @@ pub fn build_multi_tenant_router(shared: SharedAppState) -> Router {
         ))
         .with_state(shared.clone());
 
+    // 3.8 W7: probes and metrics outside the request cap (see build_router).
+    let probes = timeout_router(Router::new().merge(public).merge(namespace_public))
+        .with_state(shared.clone());
     normalize_router(
         limit_router(
             Router::new()
-                .merge(timeout_router(
-                    Router::new()
-                        .merge(public)
-                        .merge(namespace_public)
-                        .merge(namespace_admitted),
-                ))
+                .merge(timeout_router(namespace_admitted))
                 .merge(namespace_maintenance)
                 .with_state(shared),
         )
+        .merge(probes)
         .merge(namespace_replication),
     )
 }
@@ -1628,6 +1704,13 @@ pub async fn run_with_memory_limits(
     // Process CPU sampling for load-aware reads (`NAMIDB_LOAD_AWARE=0` starts
     // nothing). Detached like the watchdog; shutdown stops it.
     drop(namidb_storage::load::spawn_cpu_sampler(shutdown_rx.clone()));
+    // 3.8 W7: adaptive read slots and the live-memory bound of admission.
+    drop(admission::spawn_controller(
+        memory_max_bytes,
+        shutdown_rx.clone(),
+    ));
+    // 3.8 W7: reads still running long after their deadline are logged.
+    drop(isolate::spawn_overrun_watchdog(shutdown_rx.clone()));
 
     // Multi-tenant mode: create a registry and build the multi-tenant router.
     // The registry lazily creates WriterSessions per namespace on first access.
@@ -2437,13 +2520,13 @@ async fn serve_http_with_grace(
             });
             let rustls = axum_server::tls_rustls::RustlsConfig::from_config(server_config);
             info!(addr = %config.listen, "namidb-server listening (TLS)");
-            axum_server::bind_rustls(config.listen, rustls)
+            axum_server::from_tcp_rustls(bind_listener(config.listen)?.into_std()?, rustls)
                 .handle(handle)
                 .serve(app.into_make_service())
                 .await?;
         }
         None => {
-            let listener = TcpListener::bind(config.listen).await?;
+            let listener = bind_listener(config.listen)?;
             info!(addr = %config.listen, "namidb-server listening");
             let drain_signalled = Arc::clone(&signalled);
             let mut drain_deadline = http_shutdown.clone();
@@ -2959,17 +3042,29 @@ pub(crate) fn scan_needs_permit(
 ///
 /// `NAMIDB_MAX_CONCURRENT_QUERIES` overrides the default of
 /// [`default_max_concurrent_queries`]; `0` disables the gate.
-fn read_admission_gate() -> Option<&'static tokio::sync::Semaphore> {
+///
+/// 3.8 W7: this is the gate's base size; the admission controller
+/// ([`admission::spawn_controller`]) adds slots above it while reads queue
+/// with the CPUs idle and takes them back.
+pub(crate) fn read_gate_semaphore() -> Option<&'static tokio::sync::Semaphore> {
     static GATE: std::sync::OnceLock<Option<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     GATE.get_or_init(|| {
-        let default = default_max_concurrent_queries(available_cpus());
-        let permits = std::env::var("NAMIDB_MAX_CONCURRENT_QUERIES")
-            .ok()
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .unwrap_or(default);
+        let (permits, _) = read_gate_base();
         (permits > 0).then(|| tokio::sync::Semaphore::new(permits))
     })
     .as_ref()
+}
+
+/// 3.8 W7: the read gate's base size and whether the operator set it
+/// (`NAMIDB_MAX_CONCURRENT_QUERIES`).
+pub(crate) fn read_gate_base() -> (usize, bool) {
+    match std::env::var("NAMIDB_MAX_CONCURRENT_QUERIES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+    {
+        Some(permits) => (permits, true),
+        None => (default_max_concurrent_queries(available_cpus()), false),
+    }
 }
 
 /// Env knob for the per-namespace read cap in `--multi-tenant` mode, so one
@@ -3055,10 +3150,31 @@ pub fn default_max_concurrent_queries(cpus: usize) -> usize {
     cpus.saturating_mul(2).max(4)
 }
 
+/// 3.8 W7: the blocking-thread ceiling of the server runtime. Every
+/// isolated read holds a blocking thread for its whole run, so tokio's
+/// default of 512 could be the real admission limit (and queue reads where
+/// nothing counts them) once adaptive slots and the lanes add up: at least
+/// twice the most reads that can run at once, plus room for store and
+/// file I/O.
+pub fn max_blocking_threads() -> usize {
+    let settings = admission::settings();
+    let slots = settings.max_slots.max(settings.base_slots);
+    let lanes = available_cpus().max(4).saturating_mul(2);
+    slots
+        .saturating_add(lanes)
+        .saturating_mul(2)
+        .saturating_add(128)
+        .max(512)
+}
+
 /// Default for [`read_admission_wait`]: long enough for a queue of a few
 /// dozen statements to drain on a small server, short enough that a client
 /// hears back well inside the HTTP request ceiling.
-pub const DEFAULT_QUERY_ADMISSION_WAIT: Duration = Duration::from_secs(30);
+///
+/// 3.8 W7: 10 s (was 30 s). A read that cannot be admitted in time is now
+/// refused early from the queue's drain rate ([`admission`]), so the window
+/// only bounds the reads that are expected to make it.
+pub const DEFAULT_QUERY_ADMISSION_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a statement may queue for admission (a concurrency slot and
 /// memory headroom) before the retryable 503 with `Retry-After`
@@ -3157,12 +3273,17 @@ pub struct ReadAdmission {
     _namespace: Option<tokio::sync::OwnedSemaphorePermit>,
     _admission: Option<tokio::sync::SemaphorePermit<'static>>,
     _scan: Option<tokio::sync::SemaphorePermit<'static>>,
+    /// 3.8 W7: a long statement's permit of the long-read class.
+    _long: Option<tokio::sync::SemaphorePermit<'static>>,
     /// Counts this read in [`namidb_storage::load`] while it executes.
     _load: namidb_storage::load::AdmittedRead,
     /// A short-read-lane candidate's learning ticket: records how long the
     /// read held its slot when the admission is dropped. Declared after the
     /// permits so it is dropped after them; it only measures.
     _short: Option<short_reads::Ticket>,
+    /// 3.8 W7: records how long the statement held its admission (the
+    /// long-read class learns from it).
+    _hold: Option<admission::HoldTicket>,
     /// 3.8 W6: counts the read as drained from the queue when it ends (the
     /// `overloaded` Retry-After is sized from that rate).
     _drain: Option<refusal::DrainTick>,
@@ -3227,8 +3348,8 @@ impl AdmissionRefused {
     }
 }
 
-/// [`acquire_read_admission_until`] that also waits, holding its slot, for
-/// memory headroom ([`memory::MemoryGovernor::await_query_headroom`]): the
+/// [`acquire_read_admission_until`] that also waits (3.8 W7: before it
+/// takes a slot) for memory headroom ([`memory::MemoryGovernor::await_query_headroom`]): the
 /// process below its ceiling and room in the query working-memory pool.
 /// Both waits share `deadline` (the request's [`RequestAdmission`]), and a
 /// statement refused for memory gives its slot back on the way out.
@@ -3258,16 +3379,20 @@ pub async fn acquire_read_admission_for_statement(
     deadline: tokio::time::Instant,
     catalog: Option<&StatsCatalog>,
 ) -> Result<ReadAdmission, AdmissionRefused> {
-    let admission = acquire_read_slots(plan, statement_key, namespace_gate, deadline, catalog)
-        .await
-        .map_err(AdmissionRefused::Queue)?;
+    // 3.8 W7: memory first, so a read waiting for memory headroom does not
+    // hold a read slot another read could use meanwhile.
     if let Some(memory) = memory {
         memory
             .await_query_headroom(deadline)
             .await
             .map_err(AdmissionRefused::Memory)?;
     }
-    Ok(admission)
+    admission::await_live_memory(deadline)
+        .await
+        .map_err(|()| AdmissionRefused::Queue(LIVE_MEMORY_KNOB))?;
+    acquire_read_slots(plan, statement_key, namespace_gate, deadline, catalog)
+        .await
+        .map_err(AdmissionRefused::Queue)
 }
 
 /// 3.8 W6: admit one read of a statement whose time limit is `timeout`.
@@ -3343,11 +3468,47 @@ async fn acquire_read_slots(
             _namespace: None,
             _admission: None,
             _scan: None,
+            _long: None,
             _load: namidb_storage::load::AdmittedRead::enter(),
             _short: None,
+            _hold: None,
             _drain: None,
         });
     }
+    let waited_from = std::time::Instant::now();
+    // 3.8 W7: the scan permit first. Taken after the read slot (3.7), a scan
+    // waiting behind the scan gate's few permits held a read slot that
+    // other reads could have used for its whole wait.
+    let scan = acquire_scan_permit_until(plan, catalog, Some(deadline))
+        .await
+        .map_err(|()| SCAN_GATE_ENV)?;
+    let point_lane = statement::point_read_lane(plan);
+    // 3.8 W7: a statement that recently held its slot long takes a permit of
+    // the long-read class first, so long statements leave a reserve of read
+    // slots to the short ones.
+    let long = match (admission::long_gate(), statement_key) {
+        (Some(gate), Some(key)) if point_lane.is_none() && admission::is_long(key) => {
+            let sem = gate.semaphore();
+            match sem.try_acquire() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let _queued = queued_read();
+                    let waiting = admission::Waiting::enter(admission::Queue::Long);
+                    match tokio::time::timeout_at(deadline, sem.acquire()).await {
+                        Ok(permit) => {
+                            waiting.done();
+                            Some(permit.expect("long-read gate is never closed"))
+                        }
+                        Err(_) => {
+                            waiting.done();
+                            return Err(LONG_SLOTS_KNOB);
+                        }
+                    }
+                }
+            }
+        }
+        _ => None,
+    };
     let mut short = short_reads::Ticket::for_plan(plan, statement_key);
     let mut on_short_lane = false;
     // A read counts as queued (`namidb_storage::load`) only while it
@@ -3358,21 +3519,28 @@ async fn acquire_read_slots(
             Ok(permit) => Some(permit),
             Err(_) => {
                 let _queued = queued_read();
+                let waiting = admission::Waiting::enter(admission::Queue::Lane);
                 match tokio::time::timeout_at(deadline, gate.clone().acquire_owned()).await {
-                    Ok(permit) => Some(permit.expect("namespace query gate is never closed")),
-                    Err(_) => return Err(PER_NAMESPACE_QUERIES_ENV),
+                    Ok(permit) => {
+                        waiting.done();
+                        Some(permit.expect("namespace query gate is never closed"))
+                    }
+                    Err(_) => {
+                        waiting.done();
+                        return Err(PER_NAMESPACE_QUERIES_ENV);
+                    }
                 }
             }
         },
     };
-    let admission = match read_admission_gate() {
+    let admission = match read_gate_semaphore() {
         None => None,
         Some(gate) => match gate.try_acquire() {
             Ok(permit) => Some(permit),
             // Every read slot is taken: a bounded point read takes a slot
             // of the point-read lane instead, now or as soon as either a
             // read slot or a lane slot frees up.
-            Err(_) => match statement::point_read_lane(plan) {
+            Err(_) => match point_lane {
                 Some(lane) => match lane.try_acquire() {
                     Ok(permit) => {
                         statement::count_point_read_on_lane();
@@ -3380,6 +3548,7 @@ async fn acquire_read_slots(
                     }
                     Err(_) => {
                         let _queued = queued_read();
+                        let waiting = admission::Waiting::enter(admission::Queue::Lane);
                         let either = async {
                             tokio::select! {
                                 permit = gate.acquire() => permit,
@@ -3389,7 +3558,9 @@ async fn acquire_read_slots(
                                 }
                             }
                         };
-                        match tokio::time::timeout_at(deadline, either).await {
+                        let outcome = tokio::time::timeout_at(deadline, either).await;
+                        waiting.done();
+                        match outcome {
                             Ok(permit) => {
                                 Some(permit.expect("read admission gates are never closed"))
                             }
@@ -3409,13 +3580,16 @@ async fn acquire_read_slots(
                         }
                         Err(_) => {
                             let _queued = queued_read();
+                            let waiting = admission::Waiting::enter(admission::Queue::Lane);
                             let either = async {
                                 tokio::select! {
                                     permit = gate.acquire() => (permit, false),
                                     permit = lane.acquire() => (permit, true),
                                 }
                             };
-                            match tokio::time::timeout_at(deadline, either).await {
+                            let outcome = tokio::time::timeout_at(deadline, either).await;
+                            waiting.done();
+                            match outcome {
                                 Ok((permit, lane)) => {
                                     on_short_lane = lane;
                                     Some(permit.expect("read admission gates are never closed"))
@@ -3425,8 +3599,21 @@ async fn acquire_read_slots(
                         }
                     },
                     None => {
+                        // 3.8 W7: refused now when it cannot be admitted in
+                        // time (or the queue is at its bound), instead of
+                        // waiting out the window first.
+                        if let Some(early) = admission::early_refusal(deadline) {
+                            return Err(match early {
+                                admission::EarlyRefusal::ExpectedWait => EXPECTED_WAIT_KNOB,
+                                admission::EarlyRefusal::QueueFull
+                                | admission::EarlyRefusal::ColdQueueFull => QUEUE_FULL_KNOB,
+                            });
+                        }
                         let _queued = queued_read();
-                        match tokio::time::timeout_at(deadline, gate.acquire()).await {
+                        let waiting = admission::Waiting::enter(admission::Queue::ReadSlots);
+                        let outcome = tokio::time::timeout_at(deadline, gate.acquire()).await;
+                        waiting.done();
+                        match outcome {
                             Ok(permit) => {
                                 Some(permit.expect("read admission gate is never closed"))
                             }
@@ -3437,22 +3624,19 @@ async fn acquire_read_slots(
             },
         },
     };
-    // 3.8 W6: the scan permit's wait shares the admission deadline (it had
-    // none: a scan waited behind the gate's permits for as long as they were
-    // held, holding its read slot, bounded only by the HTTP request ceiling).
-    let scan = acquire_scan_permit_until(plan, catalog, Some(deadline))
-        .await
-        .map_err(|()| SCAN_GATE_ENV)?;
     if let Some(short) = short.as_mut() {
         short.admitted(on_short_lane);
     }
+    admission::observe_wait(waited_from.elapsed());
     Ok(ReadAdmission {
         _trivial: None,
         _namespace: namespace,
         _admission: admission,
         _scan: scan,
+        _long: long,
         _load: namidb_storage::load::AdmittedRead::enter(),
         _short: short,
+        _hold: statement_key.map(admission::HoldTicket::new),
         _drain: Some(refusal::DrainTick::new()),
     })
 }
@@ -3504,34 +3688,78 @@ fn admission_gate_name(knob: &str) -> &'static str {
     match knob {
         PER_NAMESPACE_QUERIES_ENV => "namespace",
         SCAN_GATE_ENV => "scan",
+        LONG_SLOTS_KNOB => "long",
+        LIVE_MEMORY_KNOB => "memory",
         _ => "read_slots",
     }
 }
 
+/// 3.8 W7: pseudo-knobs of the early refusals and the live-memory bound
+/// ([`admission`]).
+pub(crate) const EXPECTED_WAIT_KNOB: &str = "expected_wait";
+pub(crate) const QUEUE_FULL_KNOB: &str = "queue_full";
+pub(crate) const LIVE_MEMORY_KNOB: &str = "live_memory";
+/// 3.8 W7: the knob of the long-read class.
+pub(crate) const LONG_SLOTS_KNOB: &str = admission::LONG_SLOTS_ENV;
+
 /// 3.8 W6: the `overloaded` refusal of a read that left the admission queue
 /// without a slot, with its queue time and a `Retry-After` from the queue's
 /// drain rate (both protocols).
+/// 3.8 W7: also the early refusals (`details.reason` `expected_wait` or
+/// `queue_full`, answered before any wait) and the live-memory bound
+/// (`memory_pressure`, reason `live_memory`).
 pub(crate) fn admission_exhausted_refusal(gate: &str) -> refusal::Refusal {
     let queued = RequestAdmission::current_or_now(Duration::ZERO)
         .arrived
         .elapsed();
-    let reason = if gate == DEADLINE_IN_QUEUE {
-        "deadline_in_queue"
-    } else {
-        "window"
+    let queued_ms = u64::try_from(queued.as_millis()).unwrap_or(u64::MAX);
+    let gate_name = admission_gate_name(gate);
+    if gate == LIVE_MEMORY_KNOB {
+        admission::count_refusal("memory", "live_memory");
+        let (live, limit, _) = admission::live_memory();
+        return refusal::Refusal::new(
+            "memory_pressure",
+            format!(
+                "process memory pressure: {live} bytes of live memory (resident outside the \
+                 caches) reached the read bound of {limit} bytes \
+                 ({}); no running read finished within the admission window — retry",
+                admission::LIVE_MEMORY_PERCENT_ENV
+            ),
+        )
+        .detail("reason", "live_memory")
+        .detail("live_bytes", live as u64)
+        .detail("limit_bytes", limit as u64)
+        .detail("queued_ms", queued_ms)
+        .retry_after(refusal::memory_retry_after());
+    }
+    let (reason, message) = match gate {
+        DEADLINE_IN_QUEUE => (
+            "deadline_in_queue",
+            "the statement's time limit was nearly spent when a read slot freed up; retry"
+                .to_string(),
+        ),
+        EXPECTED_WAIT_KNOB => (
+            "expected_wait",
+            "too many concurrent queries: at the rate reads are finishing, no read slot \
+             would free up for this statement within its admission window — retry after \
+             Retry-After"
+                .to_string(),
+        ),
+        QUEUE_FULL_KNOB => (
+            "queue_full",
+            format!(
+                "too many concurrent queries: the read queue is full (raise {} or \
+                 NAMIDB_MAX_CONCURRENT_QUERIES) — retry after Retry-After",
+                admission::QUEUE_MAX_ENV
+            ),
+        ),
+        _ => ("window", admission_exhausted_message(gate)),
     };
-    let message = if gate == DEADLINE_IN_QUEUE {
-        "the statement's time limit was nearly spent when a read slot freed up; retry".to_string()
-    } else {
-        admission_exhausted_message(gate)
-    };
+    admission::count_refusal(gate_name, reason);
     refusal::Refusal::new("overloaded", message)
         .detail("reason", reason)
-        .detail("gate", admission_gate_name(gate))
-        .detail(
-            "queued_ms",
-            u64::try_from(queued.as_millis()).unwrap_or(u64::MAX),
-        )
+        .detail("gate", gate_name)
+        .detail("queued_ms", queued_ms)
         .with_queue(refusal::queue_estimate())
 }
 
@@ -3567,13 +3795,16 @@ pub(crate) async fn acquire_scan_permit_until(
         Ok(permit) => Ok(Some(permit)),
         Err(_) => {
             let _queued = queued_read();
-            match deadline {
+            let waiting = admission::Waiting::enter(admission::Queue::Scan);
+            let outcome = match deadline {
                 None => Ok(gate.acquire().await.ok()),
                 Some(deadline) => match tokio::time::timeout_at(deadline, gate.acquire()).await {
                     Ok(permit) => Ok(permit.ok()),
                     Err(_) => Err(()),
                 },
-            }
+            };
+            waiting.done();
+            outcome
         }
     }
 }
@@ -6223,11 +6454,14 @@ async fn cypher_one(
     // 3.7 o-replica: the snapshot a replica read moves to once it has its
     // read slot.
     let repin = replica_answer::RepinSlot::default();
-    let obs = namidb_storage::cancel::with_cancel_flag(
-        registered.cancel_flag(),
-        repin.scope(run_cypher(state, &req, principal)),
-    )
-    .await;
+    // 3.8 W7: boxed, so the extra task-local scope does not grow the
+    // caller's frame by a whole statement future (see bolt.rs, 3.6 c-int2).
+    let obs = registered
+        .scope(Box::pin(namidb_storage::cancel::with_cancel_flag(
+            registered.cancel_flag(),
+            repin.scope(run_cypher(state, &req, principal)),
+        )))
+        .await;
     let trace = registered.trace();
     drop(registered);
     state.metrics.observe_query_traced(
@@ -7021,7 +7255,9 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         };
         let result = match inline {
             Some(_slot) => read.await,
-            None => isolate::run_read_isolated(read).await,
+            None => {
+                isolate::run_read_isolated_until(request.query_deadline(read_timeout), read).await
+            }
         };
         auto_index::offer(&state.auto_index_target(), hints.take());
         let (elapsed, result) = result;
@@ -8739,11 +8975,14 @@ async fn dispatch_cypher_multi(
     // 3.7 o-replica: the snapshot a replica read moves to once it has its
     // read slot.
     let repin = replica_answer::RepinSlot::default();
-    let obs = namidb_storage::cancel::with_cancel_flag(
-        registered.cancel_flag(),
-        repin.scope(run_cypher_multi(&ns_state, shared, &req, principal)),
-    )
-    .await;
+    // 3.8 W7: boxed, so the extra task-local scope does not grow the
+    // caller's frame by a whole statement future (see bolt.rs, 3.6 c-int2).
+    let obs = registered
+        .scope(Box::pin(namidb_storage::cancel::with_cancel_flag(
+            registered.cancel_flag(),
+            repin.scope(run_cypher_multi(&ns_state, shared, &req, principal)),
+        )))
+        .await;
     let trace = registered.trace();
     drop(registered);
     shared.metrics.observe_query_traced(
@@ -9577,7 +9816,7 @@ async fn run_cypher_multi(
         // On a thread of its own: a client that disconnects (or the request
         // timeout) drops this future, which cancels the query.
         let hints = namidb_query::AutoIndexHints::new();
-        let result = isolate::run_read_isolated({
+        let result = isolate::run_read_isolated_until(request.query_deadline(read_timeout), {
             let plan = Arc::clone(&plan);
             let budget = budget.clone();
             // Counted from arrival: queueing is part of the read budget.

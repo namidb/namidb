@@ -598,23 +598,24 @@ pub(crate) async fn read_outer(
     let budget = read.memory.query_budget();
     let plan = Arc::new(plan);
     let owned = read.owned;
-    let rows = crate::isolate::run_read_isolated({
-        let plan = Arc::clone(&plan);
-        let budget = budget.clone();
-        let deadline = request.query_deadline(read.query_timeout);
-        let params = params.clone();
-        async move {
-            let _admission = admission;
-            let snap = owned.borrow();
-            namidb_query::with_query_memory(
-                budget,
-                namidb_query::execute_with_limits(&plan, &snap, &params, deadline, None),
-            )
-            .await
-        }
-    })
-    .await
-    .map_err(OuterError::Exec)?;
+    let rows =
+        crate::isolate::run_read_isolated_until(request.query_deadline(read.query_timeout), {
+            let plan = Arc::clone(&plan);
+            let budget = budget.clone();
+            let deadline = request.query_deadline(read.query_timeout);
+            let params = params.clone();
+            async move {
+                let _admission = admission;
+                let snap = owned.borrow();
+                namidb_query::with_query_memory(
+                    budget,
+                    namidb_query::execute_with_limits(&plan, &snap, &params, deadline, None),
+                )
+                .await
+            }
+        })
+        .await
+        .map_err(OuterError::Exec)?;
     Ok((rows, budget))
 }
 

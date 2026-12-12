@@ -108,9 +108,9 @@ impl CodeContract {
 pub(crate) const CONTRACT: &[CodeContract] = &[
     // ── load and waiting ────────────────────────────────────────────────
     row("overloaded", 503, true, TRANSIENT, "53000", 2_000, true,
-        "No read slot (or scan permit) within the admission window, or the deadline passed while the statement queued for a shared resource (details.reason: window or deadline_in_queue; details.gate). Retry-After from the queue's drain rate, 1-30 s plus up to 20% jitter."),
+        "No read slot (or scan permit) within the admission window, refused at once because the queue's drain rate says none would free up in time or the queue is at its bound, or the deadline passed while the statement queued for a shared resource (details.reason: window, expected_wait, queue_full or deadline_in_queue; details.gate; HTTP gate http when the request cap is full). Retry-After from the queue's drain rate, 1-30 s plus up to 20% jitter."),
     row("memory_pressure", 503, true, TRANSIENT, "53000", 2_000, true,
-        "The process memory ceiling or the shared query working-memory pool is full, at admission or while running. Retry-After: the average statement time plus the next reclaim, 1-30 s."),
+        "The process memory ceiling or the shared query working-memory pool is full, at admission or while running, or live memory outside the caches stayed at its read bound for the whole admission window (details.reason: live_memory). Retry-After: the average statement time plus the next reclaim, 1-30 s."),
     row("warming", 503, true, TRANSIENT, "53000", 5_000, true,
         "The deadline passed while the statement waited on a shared warm-up build that is really running (details.what, eta_ms). Retry-After: at least as long as the build has already run, 1-60 s."),
     row("index_building", 503, true, TRANSIENT, "53000", 5_000, true,
@@ -230,6 +230,8 @@ impl DrainTick {
 impl Drop for DrainTick {
     fn drop(&mut self) {
         DRAINED.fetch_add(1, Ordering::Relaxed);
+        // 3.8 W7: the saturated-drain meter behind the early refusals.
+        crate::admission::note_drained();
     }
 }
 
