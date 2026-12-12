@@ -3208,6 +3208,38 @@ mod cache_tier_tests {
                     evictions
                 );
             }
+            // 3.8 (S6): entries refused for being larger than the tier.
+            let oversize = format!(
+                "namidb_cache_tier_oversize_rejections_total{{tier=\"{}\"}}",
+                tier.name
+            );
+            match tier.oversize_rejections {
+                Some(rejections) => assert_eq!(sample(&out, &oversize), rejections),
+                None => assert!(!out.contains(&oversize), "{oversize}"),
+            }
+        }
+        // 3.8 (S6): every tier with a working floor reports it, and whether
+        // an explicit budget left it below.
+        let floors = namidb_storage::shared_cache_capacities().tier_floors();
+        assert!(
+            floors.iter().any(|f| f.tier == "bloom_filters"),
+            "{floors:?}"
+        );
+        for floor in &floors {
+            assert_eq!(
+                sample(
+                    &out,
+                    &format!("namidb_cache_tier_floor_bytes{{tier=\"{}\"}}", floor.tier)
+                ),
+                floor.floor_bytes as u64
+            );
+            assert_eq!(
+                sample(
+                    &out,
+                    &format!("namidb_cache_tier_below_floor{{tier=\"{}\"}}", floor.tier)
+                ),
+                u64::from(floor.is_below())
+            );
         }
         for tier in [
             "node_views",
