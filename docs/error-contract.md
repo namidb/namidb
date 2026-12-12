@@ -184,6 +184,12 @@ and `namidb_read_live_memory_bytes{kind}`. A read whose client left stays in
   (`live_memory`); see "Read admission (3.8)".
 - `Retry-After` of `overloaded` and `memory_pressure` is computed from the
   queue instead of a constant 2 s.
+- A `memory_pressure` refusal at the process ceiling (`details.reason:
+  "process_ceiling"`) adds `details.basis`: `in_use` (the memory in use
+  reached the ceiling), `rss_backstop` (the resident set stayed at 105% of
+  it after a purge) or `rss` (`NAMIDB_MEMORY_GUARD_BASIS=rss`), and
+  `details.rss_bytes`. `details.resident_bytes` is the measure compared. See
+  `docs/memory-guard.md`.
 - New codes on answers that had none: `writer_busy`, `writer_unavailable`,
   `namespace_unavailable`, `storage_degraded` (the persistence-degraded 507),
   `storage_error`, `internal_error`, `unavailable`, `request_timeout`.

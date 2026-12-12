@@ -70,6 +70,18 @@ crates.io release will establish and document that API explicitly.
   0.5 ms (621 ms; 0.6 ms against 279 ms on a replica). See
   `docs/readiness.md`.
 
+- **Memory guard metrics (W9).** `namidb_memory_guard_basis{basis}`,
+  `namidb_memory_in_use_bytes`, `namidb_memory_allocator_retained_bytes`
+  (RSS minus in use), `namidb_memory_live_heap_bytes`,
+  `namidb_memory_in_use_baseline_bytes`,
+  `namidb_memory_guard_refusals_total{stage=admission|running,basis=in_use|rss|rss_backstop}`,
+  `namidb_memory_purges_total{trigger=reclaim|probe|idle|retained}`,
+  `namidb_memory_purge_thread_collects_total` and
+  `namidb_memory_purge_sweep_tasks_total`. New settings:
+  `NAMIDB_MEMORY_GUARD_BASIS`, `NAMIDB_MEMORY_SMALL_PLAN`,
+  `NAMIDB_MEMORY_PURGE_IDLE_MS`, `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`. See
+  `docs/memory-guard.md`.
+
 ### Changed
 
 - **A malformed `NAMIDB_SEARCH_LSM_*` value stops the start-up, naming the
@@ -358,6 +370,50 @@ crates.io release will establish and document that API explicitly.
   `namidb_read_admission_refusals_total{gate,reason}`,
   `namidb_read_admission_wait_seconds`, `namidb_reads_isolated`,
   `namidb_read_live_memory_bytes{kind}`.
+- **The memory ceiling guards the memory in use, not the resident set
+  (W9).** `NAMIDB_MEMORY_MAX_BYTES` is compared with live heap bytes (a
+  counting wrapper around the allocator) plus shared resident pages plus
+  the start-up baseline. Memory the allocator keeps after it was freed no
+  longer refuses or stops statements: RSS at the ceiling makes every
+  runtime thread return its free pages (a purge) and is sampled again; RSS
+  at 105% of the ceiling is a backstop that refuses and, as on the old
+  basis, clears the caches. At the ceiling only the running statement
+  holding the most working memory is stopped (any growing one after 1 s).
+  `NAMIDB_MEMORY_GUARD_BASIS=rss` restores the 3.7 guard. The 503 body adds
+  `details.basis` (`in_use`, `rss`, `rss_backstop`) and
+  `details.rss_bytes`; `details.reason` stays `process_ceiling`. The read
+  admission live bound (W7) compares the same measure. Measured (2 CPUs,
+  50,000 NQ passages, 60 sequential BM25 k=40): at a 64 MiB ceiling 60 of
+  60 answered (6 of 60 before; the rest were `memory_pressure`); at 128,
+  256 and 512 MiB all answered on both. At 20,000,000 bytes, under the
+  process's own footprint, every BM25 is still refused, and RETURN 1 is now
+  refused too (0 of 20, was 18 of 20): the idle RSS (21.3-21.9 MB) stays
+  above the 21 MB backstop. On a 4.8 GiB ceiling with 2 CPUs (the 6 GiB
+  plan) and 4 hybrid k=40 + 1 chained OPTIONAL MATCH clients over 200,000
+  passages with embeddings, neither build refused anything (0
+  `memory_pressure` before and after, so that report did not reproduce
+  here); peak RSS 1,375 MiB against 1,888 MiB, 1,212 against 1,792 MiB at
+  the end; hybrid 47.1/s against 47.7/s (37.6/s against 39.3/s with 8 + 2
+  clients; single runs). Counting costs nothing
+  measurable: vector search k=10 at 64 connections on 16 cores ran
+  2,516/s counting, 2,491/s with the wrapper only forwarding and 2,487/s
+  before W9 (3 rounds each, spread about 2%).
+- **Small plans (W9).** Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0`
+  turns it off): mimalloc purge delay 1 s (was 10 s), the `auto`
+  per-query budget is 25% of the ceiling (was 50%), a statement's
+  guaranteed share of the query pool is min(budget/8, pool/16, 64 MiB),
+  caches are reclaimed at 85% (was 90%) and idle runtime threads leave
+  after 10 s (was 60 s). For every plan a concurrent write's fork reserves
+  at most 1/16 of the ceiling for its projected growth.
+- **Retained memory is returned (W9).** The watchdog purges when RSS minus
+  in use is above 10% of the ceiling (at most every 5 s) and once per idle
+  period after 2 s with no statement running. After a 20 s burst of 8
+  hybrid k=40 clients on the 6 GiB plan, RSS fell from 943 to 860 MiB in
+  1 s and to 730 MiB in 30 s (before W9: 1,078, then 937 MiB after 30 s).
+  What stays (about 300 MiB over 420 MiB in use) did not go with more
+  purges; most likely pages that still hold a live block, which mimalloc
+  cannot return (not verified). The design's "retained memory gone within
+  5 s" was not reached.
 
 ## [3.7.0] - 2026-12-08
 

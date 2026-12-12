@@ -1,0 +1,195 @@
+# Memory guard (3.8)
+
+`NAMIDB_MEMORY_MAX_BYTES` sets a process memory ceiling. Up to 3.7 the
+engine compared the process's resident set (RSS) with it: at the ceiling new
+statements were refused with 503 `memory_pressure`, and running ones were
+stopped as they grew.
+
+The resident set also holds memory that nobody uses any more. mimalloc keeps
+freed pages committed for its purge delay (10 s in the server), and the free
+pages of a thread's heap stay in that heap until the thread allocates or
+collects again. On small plans that retained memory was a large share of
+the ceiling, so a quiet engine refused statements, and a burst of a few
+search statements stopped the others, for memory that was already free.
+
+From 3.8 the guard compares the **memory in use**:
+
+```
+in use = live heap bytes + shared resident pages (RssShmem) + boot baseline
+```
+
+- **Live heap bytes**: a counting wrapper around the global allocator adds
+  each allocation and subtracts each free. A thread keeps a small running
+  delta and adds it to one of 64 process counters only when it passes
+  16 KiB, so the cost is one thread-local add and one compare per
+  allocation (see "Cost").
+- **RssShmem**: shared memory the process maps (counted as it is, as before).
+- **Boot baseline**: what was resident outside the heap once the engine had
+  started (its code, thread stacks, the allocator's own tables), measured
+  once at start-up as anonymous resident memory minus the live heap. It
+  goes stale as the process runs (more threads, more stacks); the RSS
+  backstop below covers what it misses.
+
+The guard value is `min(in use, RSS)`: memory in use never counts above what
+is resident.
+
+## What happens at the ceiling
+
+| condition | answer |
+|---|---|
+| in use under the ceiling, RSS under it | admitted |
+| in use under the ceiling, RSS at or above it | the allocator returns its free memory (a purge, below), RSS is sampled again, and the statement is admitted |
+| in use at or above the ceiling | refused, 503 `memory_pressure`, `details.basis: "in_use"` |
+| RSS at or above 105% of the ceiling, after a purge | refused, 503 `memory_pressure`, `details.basis: "rss_backstop"` |
+
+A running statement that grows samples the same way. When the ceiling is
+reached, only the **largest** running statement (by working memory charged
+to its budget) is stopped, so one search that grew past its share no longer
+takes the small statements beside it down. If memory is still at the
+ceiling one second later, any statement that grows is stopped, as in 3.7.
+
+The reclaim watchdog (every 500 ms) clears the reconstructible caches when
+the guard value reaches the reclaim threshold: 90% of the ceiling, 85% on a
+small plan. When only RSS is that high, it purges instead of clearing the
+caches. When RSS is at or above the backstop, RSS decides, as on the `rss`
+basis: the caches are cleared, because a purge cannot bring down what it
+does not see (pages that still hold one live block, memory outside the
+counted heap).
+
+The 503 body keeps `details.reason: "process_ceiling"` and adds
+`details.basis` (`in_use`, `rss` or `rss_backstop`) and
+`details.rss_bytes`. `details.resident_bytes` is the measure the guard
+compared, which on the `in_use` basis is the memory in use.
+
+## Purges
+
+A purge asks mimalloc to give back the free memory it keeps
+(`mi_collect`) and the C allocator to trim (`malloc_trim`). mimalloc
+collects a thread's heap only on that thread, so a purge moves a process
+epoch and every runtime thread collects once when it sees the epoch move:
+
+- a blocking thread at the end of each statement it ran,
+- an async worker when it parks,
+- any runtime thread when it stops,
+- and, while no statement runs, idle blocking threads are woken with a short
+  task that collects (a sweep).
+
+Purges run:
+
+- at admission or in a running statement, when RSS but not in use is at the
+  ceiling (at most once a second),
+- from the watchdog, when retained memory (RSS minus in use) is more than
+  `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` of the ceiling (10%), at most once
+  every 5 s,
+- from the watchdog, once per idle period, after
+  `NAMIDB_MEMORY_PURGE_IDLE_MS` (2 s) with no statement running and at least
+  32 MiB (or 1% of the ceiling) retained.
+
+`namidb_memory_purges_total{trigger="reclaim|probe|idle|retained"}` counts
+them.
+
+## Small plans
+
+A ceiling under 8 GiB is a small plan. Unless `NAMIDB_MEMORY_SMALL_PLAN=0`:
+
+| setting | small plan | otherwise |
+|---|---|---|
+| mimalloc purge delay (`MIMALLOC_PURGE_DELAY` still wins) | 1 s | 10 s |
+| `NAMIDB_QUERY_MEMORY_MAX_BYTES=auto` | 25% of the ceiling | 50% |
+| a statement's guaranteed share of the shared query pool | min(per-query budget / 8, pool / 16, 64 MiB) | min(per-query budget / 8, pool / 8) |
+| cache reclaim threshold | 85% of the ceiling | 90% |
+| idle runtime thread kept for | 10 s | 60 s |
+
+For every plan a concurrent write's fork reserves at most 1/16 of the
+ceiling for its projected growth (it reserved up to the whole projection
+before).
+
+## Settings
+
+| variable | default | meaning |
+|---|---|---|
+| `NAMIDB_MEMORY_GUARD_BASIS` | `in_use` | `in_use`: guard the memory in use, with the 105% RSS backstop. `rss`: the 3.7 guard on RSS alone; the allocator then only forwards and does not count. Any other value stops the start-up. |
+| `NAMIDB_MEMORY_SMALL_PLAN` | on | `0` keeps the large-plan defaults under 8 GiB. |
+| `NAMIDB_MEMORY_PURGE_IDLE_MS` | `2000` | Idle time before the once-per-idle-period purge; `0` turns it off. |
+| `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` | `10` | Retained memory (RSS minus in use), as a share of the ceiling, above which the watchdog purges. |
+
+The live bound of read admission (`NAMIDB_READ_LIVE_MEMORY_PERCENT`, 3.8 W7)
+compares the same memory in use minus the caches.
+
+## Metrics
+
+- `namidb_memory_guard_basis{basis}`: 1 for the basis in force.
+- `namidb_memory_in_use_bytes`: the guard's measure (the last sample).
+- `namidb_memory_allocator_retained_bytes`: RSS minus in use.
+- `namidb_memory_live_heap_bytes`, `namidb_memory_in_use_baseline_bytes`:
+  the parts of in use.
+- `namidb_memory_guard_refusals_total{stage="admission|running",basis}`:
+  refusals and stops by the measure that reached its limit.
+- `namidb_memory_purges_total{trigger}`,
+  `namidb_memory_purge_thread_collects_total`,
+  `namidb_memory_purge_sweep_tasks_total`.
+
+`namidb_memory_resident_bytes`, `namidb_memory_rejected_queries_total` and
+`namidb_query_memory_stops_total{reason}` are unchanged.
+
+## Cost
+
+The wrapper's methods are out of line: inlined into every allocation site
+(the allocator shim is inlined under LTO) they grew the server's code from
+45.8 to 62.6 MiB and cost 1-2% of throughput whether counting was on or
+off. Out of line, vector search (k=10, 200,000 Cohere 768-d vectors, 64
+connections, engine on 16 cores, 3 rounds of 30 s each, rotating order):
+
+| build | statements/s (mean of 3) |
+|---|---|
+| 3.8 before W9 | 2,487 |
+| W9, counting on (`in_use`) | 2,516 |
+| W9, wrapper only forwarding (`rss`) | 2,491 |
+
+The spread between rounds was about 2%, so the cost is below what this
+measures.
+
+## Measured
+
+All on 2 CPUs (cores 64-65), local file store, sequential or closed-loop
+HTTP clients on other cores. Baseline: the 3.8 lane before W9. Raw outputs
+in the W9 results folder of the 3.8 bench.
+
+Tiny ceilings, 50,000 NQ passages with a full-text index, 60 sequential
+`search.bm25` k=40 then 20 `RETURN 1`, admission window 1 s:
+
+| ceiling | before: BM25 / RETURN 1 answered | W9 |
+|---|---|---|
+| 20,000,000 B | 0/60, 18/20 | 0/60, 0/20 (`rss_backstop`) |
+| 64 MiB | 6/60, 20/20 | 60/60, 20/20 |
+| 128, 256, 512 MiB | 60/60, 20/20 | 60/60, 20/20 |
+
+A 20 MB ceiling is under the process's own footprint: the idle resident set
+stays at 21.3-21.9 MB with the caches cleared, above the 21 MB backstop, so
+W9 refuses every statement where the old guard let most `RETURN 1` through
+when RSS dipped under 20 MB. Give the process at least 64 MiB.
+
+The 6 GiB plan (ceiling 4.8 GiB, `NAMIDB_CACHE_MAX_BYTES` 1.5 GiB),
+200,000 passages with embeddings, closed loop for 60 s:
+
+| clients | before: refusals, peak / final RSS | W9 |
+|---|---|---|
+| 4 hybrid k=40 + 1 chained OPTIONAL MATCH | 0, 1,888 / 1,792 MiB | 0, 1,375 / 1,212 MiB (in use at most 801 MiB) |
+| 8 hybrid k=40 + 2 chained OPTIONAL MATCH | 0, 1,733 / 1,658 MiB | 0, 1,663 / 1,409 MiB |
+
+The baseline refused nothing here either, so the refusals the application
+report saw on this plan did not reproduce with this data.
+
+After a 20 s burst of 8 hybrid k=40 clients on the same plan:
+
+| | at the burst's end | +1 s | +5 s | +30 s |
+|---|---|---|---|---|
+| before, RSS | 1,078 MiB | 1,083 | 1,025 | 937 |
+| W9, RSS | 943 MiB | 860 | 860 | 730 |
+| W9, in use | 483 MiB | 494 | 473 | 421 |
+
+About 300 MiB of resident memory above what is in use stayed after more
+purges. It is most likely pages that still hold a live block, which
+mimalloc cannot return (not verified). In a separate run with 512 MiB and
+50,000 passages, `MIMALLOC_PURGE_DELAY=0` left 51 MB of it against 85 MB
+with the small-plan 1 s delay (one run each).
