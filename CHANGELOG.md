@@ -143,13 +143,17 @@ crates.io release will establish and document that API explicitly.
     rule) of the base, so a large base is no longer rebuilt every 32k rows.
     The flat tail is bounded by `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`
     (default 131,072), which plans a rebuild even under write pressure.
-  - A bucket over `NAMIDB_COMPACTION_MAX_L0_INPUTS` that still holds an
-    earlier tiered output (an L0 of at least half the cap times the median
-    L0, in bytes or LSN span) now merges its oldest run into the levels instead of tiering
-    another run back into L0, so at most one tiered output stays in L0
-    (`NAMIDB_COMPACTION_TIERED_DRAIN=0` keeps tiering). Such a merge never
-    rebuilds a search index from its winners. Counted as
-    `tiered_l0_drain` in `namidb_compaction_bounded_total`.
+  - New, off by default: with `NAMIDB_COMPACTION_TIERED_DRAIN=1`, a bucket
+    over `NAMIDB_COMPACTION_MAX_L0_INPUTS` that still holds an earlier
+    tiered output (an L0 of at least half the cap times the median L0, in
+    bytes or LSN span) merges its oldest run into the levels instead of
+    tiering another run back into L0, so at most one tiered output stays in
+    L0. Such a merge never rebuilds a search index from its winners, and is
+    counted as `tiered_l0_drain` in `namidb_compaction_bounded_total`. It
+    is off because each drain cascades into the deepest level once the
+    flushes outgrow the shallow level budgets, rewriting the base for a few
+    L0s: in the local benchmark below one run with it was as fast as
+    without (590 s against 603 s) and one was slower (876 s).
   - The node and edge buckets of one pass merge concurrently, up to
     `NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (default the build slots, at
     most 4), and each fetches its inputs up to
@@ -168,6 +172,19 @@ crates.io release will establish and document that API explicitly.
     and a `Retry-After` of what the running compaction pass still needs
     (judged by the last pass that merged, 1-60 s) instead of the generic
     writer-busy body with 2 s. Bolt refusals are unchanged.
+  Measured locally against an S3-compatible store with 30 ms added latency,
+  the engine on 4 CPUs of a shared, busy machine, loading 300,000 768-d
+  vectors (the vector index created first), each with two relationships, at
+  500 rows per statement on 4 connections, with low L0 bounds so the 3.7
+  stall shows within one load (L0 trigger 3, soft stall 5, hard stall 8, 4
+  L0 inputs per merge): the load took 1,292 s and 1,175 s on 3.7 (132 and
+  118 refused statements, the slowest 591 s and 493 s) and 565-603 s over
+  three runs with these defaults (36-44 refused, the slowest 169-220 s).
+  The vector base was rebuilt once or twice per load (twice on 3.7), and
+  with the buckets merging concurrently the Nodes and edge step took
+  0.77-0.88 of its summed bucket time (the Nodes bucket is most of it). With every new switch
+  off the load took 732 s (48 refused): the parked statements, the single
+  flush-loop wake and the longer `Retry-After` are not switchable.
 
 ## [3.7.0] - 2026-12-08
 

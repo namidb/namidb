@@ -197,6 +197,8 @@ fn versioned(key: u64, version: u64) -> NodeWriteRecord {
 async fn capped_l0_merges_converge_and_keep_last_writer_wins() {
     let _serial = SERIAL.lock().await;
     std::env::set_var("NAMIDB_COMPACTION_MAX_L0_INPUTS", "4");
+    // 3.8 W4: the opt-in drain of tiered outputs, under the same checks.
+    std::env::set_var("NAMIDB_COMPACTION_TIERED_DRAIN", "1");
     let drains_before = namidb_storage::compact::tiered_l0_drains();
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFileObjectStore::new(dir.path()).unwrap());
@@ -273,6 +275,7 @@ async fn capped_l0_merges_converge_and_keep_last_writer_wins() {
         l0 = after;
     }
     std::env::remove_var("NAMIDB_COMPACTION_MAX_L0_INPUTS");
+    std::env::remove_var("NAMIDB_COMPACTION_TIERED_DRAIN");
     assert!(
         passes >= 3,
         "19 inputs under a cap of 4 need several passes, ran {passes}"

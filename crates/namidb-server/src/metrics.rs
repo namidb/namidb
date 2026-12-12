@@ -3489,8 +3489,8 @@ fn render_memory_bound_counters(out: &mut String) {
     let _ = writeln!(
         out,
         "# HELP namidb_compaction_bounded_total Merges of a capped run of L0 SSTs written back \
-         to L0 (tiered_l0_merge), merges of the oldest L0 run into the levels because the \
-         oldest L0 was a tiered output (tiered_l0_drain), merge inputs released as soon as \
+         to L0 (tiered_l0_merge), merges of the oldest L0 run into the levels because L0 held \
+         a tiered output (tiered_l0_drain, opt-in), merge inputs released as soon as \
          they were consumed (input_released), and node row groups closed by their byte bound \
          (row_group_byte_bound)."
     );

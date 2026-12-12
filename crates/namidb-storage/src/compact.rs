@@ -1814,9 +1814,9 @@ fn plan_bucket_merge_capped_with<'a>(
         }
     }
     if cap >= 2 && l0.len() > cap {
-        // 3.8 W4 (ingest-stall fix 6): once the oldest L0 is an earlier tiered
-        // output, the oldest run goes down into the levels instead of being
-        // tiered again, so tiered outputs never pile up in L0.
+        // 3.8 W4 (ingest-stall fix 6, opt-in): once L0 holds an earlier
+        // tiered output, the oldest run goes down into the levels instead of
+        // tiering another run, so tiered outputs do not pile up in L0.
         if tiered_drain {
             if let Some(run) = oldest_l0_run_to_drain(&l0, cap) {
                 return leveled_plan(run, &leveled, base, ratio, false);
@@ -1885,11 +1885,19 @@ fn leveled_plan<'a>(
     })
 }
 
-/// `NAMIDB_COMPACTION_TIERED_DRAIN` (default on): see
-/// [`oldest_l0_run_to_drain`]. `0` keeps tiering whatever the oldest L0 is
-/// (3.7).
+/// `NAMIDB_COMPACTION_TIERED_DRAIN` (default off; `1`, `true`, `on` or
+/// `yes` turn it on): see [`oldest_l0_run_to_drain`]. Off keeps tiering
+/// (3.7). Off by default: once flushes outgrow the shallow level budgets,
+/// each drain cascades into the deepest level and rewrites the base for a
+/// few L0s, which cost more than it saved in the local sustained-ingest
+/// benchmark.
 fn tiered_drain_enabled() -> bool {
-    !crate::background::env_flag_off("NAMIDB_COMPACTION_TIERED_DRAIN")
+    matches!(
+        std::env::var("NAMIDB_COMPACTION_TIERED_DRAIN")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("1" | "true" | "on" | "yes")
+    )
 }
 
 /// An L0 counts as an earlier tiered output when it holds at least this

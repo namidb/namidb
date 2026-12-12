@@ -258,11 +258,13 @@ pass takes a run of that many L0s, consecutive in LSN order, and writes their
 merge back to L0 (a *tiered* step). Under a sustained load the bucket never
 gets back under the cap, and in 3.7 every pass tiered the cheapest run again,
 leaving one large output in L0 per pass while the oldest flushes stayed.
-Since 3.8, once L0 holds such an output (an L0 of at least half the cap times
-the median L0, in bytes or in LSN span), the next passes instead merge the oldest run into the levels
-with the ordinary cascade until that output went down, so at most one tiered
-output stays in L0 (`oldest_l0_run_to_drain`;
-`NAMIDB_COMPACTION_TIERED_DRAIN=0` keeps tiering).
+Since 3.8, with `NAMIDB_COMPACTION_TIERED_DRAIN=1` (off by default), once L0
+holds such an output (an L0 of at least half the cap times the median L0, in
+bytes or in LSN span), the next passes instead merge the oldest run into the
+levels with the ordinary cascade until that output went down, so at most one
+tiered output stays in L0 (`oldest_l0_run_to_drain`). It is off by default
+because once flushes outgrow the shallow level budgets, each drain cascades
+into the deepest level and rewrites the base for a few L0s.
 Every L0 left behind is newer than every input, so last-writer-wins and
 tombstone GC at the deepest level stay exact; such a plan has
 `covers_all_l0 = false` and is never used to rebuild a search index from its
