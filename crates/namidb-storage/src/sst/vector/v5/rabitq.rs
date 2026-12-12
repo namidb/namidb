@@ -5345,6 +5345,42 @@ mod tests {
         super::super::PROBE_FLOOR_OVERRIDE.with(|cell| cell.set(None));
     }
 
+    /// 3.8 S10: the leaf ranking from the precomputed leaf table returns
+    /// exactly 3.7's order for every metric, with and without the RaBitQ
+    /// section, for zero and mismatched-length queries too.
+    #[tokio::test]
+    async fn leaf_ranking_from_the_leaf_table_matches_the_3_7_ranking() {
+        let rows = clustered(6_000, 24, 20, 83);
+        for metric in [
+            VectorMetric::Cosine,
+            VectorMetric::Dot,
+            VectorMetric::Euclidean,
+        ] {
+            for with_section in [true, false] {
+                let body = build(metric, &rows, with_section, VectorFilterPostings::new());
+                let reader = open(&body).await;
+                let mut queries: Vec<Vec<f32>> = rows
+                    .iter()
+                    .step_by(397)
+                    .map(|(_, row)| row.clone())
+                    .collect();
+                queries.push(vec![0.0; 24]);
+                queries.push(rows[5].1[..16].to_vec());
+                let mut longer = rows[9].1.clone();
+                longer.extend([0.5, -0.25]);
+                queries.push(longer);
+                for query in &queries {
+                    assert_eq!(
+                        reader.rank_leaf_pages(query).unwrap(),
+                        reader.rank_leaf_pages_reference(query).unwrap(),
+                        "{metric:?} section={with_section} len={}",
+                        query.len()
+                    );
+                }
+            }
+        }
+    }
+
     /// 3.8 S10 default: a row floor of 28k rows at `ef = 64`, scaled with
     /// `ef`, capped at 3.7's page width, with 3.7's filtered widening budget.
     /// It never probes wider than 3.7 and covers at least the floor (or the

@@ -743,6 +743,45 @@ pub struct VectorV5Reader {
     raw_pages: Box<[AtomicU8]>,
     /// The RaBitQ navigation section, when the base carries a valid one.
     rabitq: RabitqState,
+    /// The leaf centroids every probe ranks, with their code norms
+    /// precomputed (3.8 S10).
+    leaves: LeafCentroids,
+}
+
+/// The leaf centroids of a base in footer order, for
+/// [`VectorV5Reader::rank_leaf_pages`]: the footer node and page of each
+/// leaf and `sqrt(sum(code²))` of its int8 code, which a cosine ranking
+/// used to recompute for every leaf on every query. Same values, same
+/// bits: the norm is the integer sum's square root as before.
+#[derive(Debug, Default)]
+struct LeafCentroids {
+    nodes: Vec<u32>,
+    pages: Vec<u32>,
+    code_roots: Vec<f32>,
+}
+
+impl LeafCentroids {
+    fn new(footer: &Footer) -> Self {
+        let mut leaves = Self::default();
+        for (index, node) in footer.nodes.iter().enumerate() {
+            let Some(page) = node.page else {
+                continue;
+            };
+            let code_sum = node
+                .codes
+                .iter()
+                .map(|code| i64::from(*code) * i64::from(*code))
+                .sum::<i64>();
+            leaves.nodes.push(u32::try_from(index).unwrap_or(u32::MAX));
+            leaves.pages.push(page);
+            leaves.code_roots.push((code_sum as f32).sqrt());
+        }
+        leaves
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.nodes.len() * 3 * std::mem::size_of::<u32>()
+    }
 }
 
 /// Whether a base carries a RaBitQ section ([`rabitq`]).
@@ -1107,6 +1146,7 @@ impl VectorV5Reader {
             tail,
         )
         .await?;
+        let leaves = LeafCentroids::new(&footer);
         Ok(Self {
             source,
             file_len,
@@ -1115,6 +1155,7 @@ impl VectorV5Reader {
             metric,
             raw_pages,
             rabitq,
+            leaves,
         })
     }
 
@@ -1254,6 +1295,7 @@ impl VectorV5Reader {
         };
         centroids
             .saturating_add(rabitq)
+            .saturating_add(self.leaves.resident_bytes())
             .saturating_add(self.footer.pages.len() * std::mem::size_of::<PageRef>())
             .saturating_add(
                 self.footer
@@ -1971,6 +2013,59 @@ impl VectorV5Reader {
     }
 
     fn rank_leaf_pages(&self, query: &[f32]) -> Result<Vec<u32>, Error> {
+        // Every leaf centroid is scored (see `rank_leaf_pages_reference`
+        // for why), from the precomputed leaf table: a cosine score needs
+        // only the dot product per leaf, the code norm is stored. The
+        // scores, and so the order, are bit for bit the reference's.
+        let leaves = &self.leaves;
+        if leaves.pages.len() != self.footer.pages.len() {
+            return Err(Error::invariant(
+                "vector v5 centroid traversal did not reach every page",
+            ));
+        }
+        let query_norm = lane_norm(query);
+        let mut ranked: Vec<(u32, f64)> = Vec::with_capacity(leaves.pages.len());
+        for ((node, page), code_root) in leaves
+            .nodes
+            .iter()
+            .zip(&leaves.pages)
+            .zip(&leaves.code_roots)
+        {
+            let node = &self.footer.nodes[*node as usize];
+            let score = match self.metric {
+                // The stored norm covers the whole code; a query of another
+                // length is scored over the common prefix as before.
+                _ if query.len() != node.codes.len() => {
+                    approximate_score(self.metric, query, query_norm, &node.codes, node.scale)
+                }
+                VectorMetric::Cosine => {
+                    if query_norm == 0.0 || *code_root == 0.0 || node.scale == 0.0 {
+                        0.0
+                    } else {
+                        lane_dot_i8(query, &node.codes) / (query_norm * code_root)
+                    }
+                }
+                VectorMetric::Dot => lane_dot_i8(query, &node.codes) * node.scale,
+                VectorMetric::Euclidean => {
+                    approximate_score(self.metric, query, query_norm, &node.codes, node.scale)
+                }
+            };
+            ranked.push((*page, quality(self.metric, score as f64)));
+        }
+        // Pages are unique, so the unstable sort orders exactly as the
+        // reference's stable one.
+        ranked.sort_unstable_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        Ok(ranked.into_iter().map(|(page, _)| page).collect())
+    }
+
+    /// 3.7's leaf ranking, kept to check [`Self::rank_leaf_pages`] against.
+    #[cfg(test)]
+    fn rank_leaf_pages_reference(&self, query: &[f32]) -> Result<Vec<u32>, Error> {
         let query_norm = lane_norm(query);
         // A parent centroid's score is not an upper bound on any descendant
         // (especially for inner product), so comparing nodes from different
@@ -3158,6 +3253,31 @@ fn lane_norm(query: &[f32]) -> f32 {
         sum += *q * *q;
     }
     sum.sqrt()
+}
+
+/// `query · codes` summed in the same eight fixed lanes as
+/// [`approximate_score`] (so the same bits as its dot product).
+fn lane_dot_i8(query: &[f32], codes: &[i8]) -> f32 {
+    const LANES: usize = 8;
+    let len = query.len().min(codes.len());
+    let (query, codes) = (&query[..len], &codes[..len]);
+    let split = len - len % LANES;
+    let mut dot = [0.0f32; LANES];
+    for (q, c) in query[..split]
+        .as_chunks::<LANES>()
+        .0
+        .iter()
+        .zip(codes[..split].as_chunks::<LANES>().0)
+    {
+        for lane in 0..LANES {
+            dot[lane] += q[lane] * c[lane] as f32;
+        }
+    }
+    let mut dot_sum = dot.iter().sum::<f32>();
+    for (q, c) in query[split..].iter().zip(&codes[split..]) {
+        dot_sum += *q * *c as f32;
+    }
+    dot_sum
 }
 
 /// Score of `query` (whose [`lane_norm`] is `query_norm`) against the int8
