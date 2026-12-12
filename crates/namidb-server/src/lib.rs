@@ -15680,6 +15680,8 @@ mod tests {
         assert_eq!(fresh["build_newest_storage_format"], newest);
         assert_eq!(fresh["build_base_storage_format"], base);
         assert_eq!(fresh["build_writes_storage_format"], writes);
+        // 3.8 W10: the commit acknowledgement point (tests never set it).
+        assert_eq!(fresh["build_commit_ack"], "pointer");
         // The 3.6 names keep their values.
         assert_eq!(fresh["storage_format"], base);
         assert_eq!(fresh["newest_storage_format"], newest);

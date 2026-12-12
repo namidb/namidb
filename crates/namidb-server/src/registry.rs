@@ -1419,6 +1419,20 @@ impl NamespaceState {
                             }
                         }
                     }
+                    // 3.8 W10: with `NAMIDB_COMMIT_ACK=body` the last
+                    // commit's pointer may still be owed: let it land, so
+                    // the next incarnation's claim does not wait for its
+                    // stall repair (nothing is lost either way).
+                    if writer.manifest_store().has_owed_pointer() {
+                        if let Err(error) = writer.settle_owed_pointer().await {
+                            warn!(
+                                namespace = %self.namespace,
+                                %error,
+                                "owed manifest pointer at eviction did not land; the next claim \
+                                 publishes it"
+                            );
+                        }
+                    }
                     // 3.7: the claim and the last commit or flush leave their
                     // advisory `current.json` PUT to the next flush tick.
                     // Settle it now, so the next open of this namespace

@@ -4344,6 +4344,32 @@ mod tests {
     }
 
     #[test]
+    fn the_commit_acknowledgement_mode_and_its_counters_are_rendered() {
+        let mut text = String::new();
+        render_w10_commit_ack(&mut text);
+        // Server tests never set NAMIDB_COMMIT_ACK: the 3.7 commit is active.
+        assert!(
+            text.contains("namidb_commit_ack_mode{mode=\"pointer\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("namidb_commit_ack_mode{mode=\"body\"} 0"),
+            "{text}"
+        );
+        for series in [
+            "namidb_commit_body_acks_total ",
+            "namidb_commit_owed_pointer_retries_total ",
+            "namidb_commit_owed_pointer_waits_total ",
+            "namidb_commit_owed_pointers_total{outcome=\"published\"} ",
+            "namidb_commit_owed_pointers_total{outcome=\"published_by_peer\"} ",
+            "namidb_commit_owed_pointers_total{outcome=\"failed\"} ",
+            "namidb_commit_owed_pointer_wait_seconds_total ",
+        ] {
+            assert!(text.contains(series), "{series} missing: {text}");
+        }
+    }
+
+    #[test]
     fn sanitize_collapses_whitespace_and_truncates() {
         assert_eq!(
             sanitize_query("MATCH (n)\n  RETURN   n"),
