@@ -130,7 +130,7 @@ pub use cache::{
 pub use cache_budget::{
     cache_max_bytes, default_cache_max_bytes, search_index_cache_max_bytes,
     set_memory_ceiling_bytes, shared_cache_capacities, shared_cache_capacity_bytes,
-    shared_cache_usage_bytes, validate_cache_configuration, CacheCapacities,
+    shared_cache_usage_bytes, validate_cache_configuration, CacheCapacities, CacheTierFloor,
     DEFAULT_CACHE_MAX_BYTES,
 };
 pub use cache_tiers::{cache_tiers, CacheTierStats, TierBudget};

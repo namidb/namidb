@@ -325,6 +325,32 @@ token, and canonical page range. A reader performs one `HEAD`, pins ETag,
 version, or create-only identity, and sends that precondition with every
 bounded range request. RAM and NVMe eviction never affects correctness.
 
+Sizing of the range cache (3.8). Its RAM side is the range-page assignment
+inside `NAMIDB_CACHE_MAX_BYTES` (by default at least a quarter of the
+maximum). With an NVMe tier, that assignment also holds Foyer's two write
+buffers and the RAM of Foyer's persistent hash index, about 128 bytes per
+device entry. 3.7 reserved the index for a device full of its smallest
+entries, whatever the device held: a 3.4 TB device took 6.7 GB of a 15.4 GB
+assignment while it held 28 GB, and the graph pages that no longer fitted
+in RAM were read again from the object store. 3.8 reserves what the index
+holds (the entry count or the measured tables, plus a quarter, plus 64 MiB
+of headroom) and resizes the RAM tier as the device fills, never past the
+full-device bound; at start, a device whose full bound and buffers would
+take more than half of the assignment is lowered to that half. The RAM tier
+evicts with S3-FIFO (a hit is a shared lock and a counter bump instead of
+an LRU move under the shard's write lock) over 64 shards.
+
+How the counters read (3.8). A read too small for the device (a node record,
+a 4 KiB index page) is backed by the device-sized span around it; when the
+span is on the device, the read is a `disk_hit`. 3.7 counted such a read as
+a miss and an object-store fetch, so `namidb_range_cache_lookups_total
+{outcome="disk_hit"}` stayed 0 while the device answered about half of the
+misses, and `namidb_range_cache_remote_fetches_total` (23,798 in one 40 s
+graph run) was twice the object-store reads (12,250). Now a remote fetch is
+one object-store read: a read that joins a span or a coalesced run another
+read is fetching is a miss but not a fetch of its own, and a lookup is
+counted once even when a coalesced read probes before it reads through.
+
 ## Ten-million-node deployment envelope
 
 Capacity depends more on embeddings, edge density, indexed text, and

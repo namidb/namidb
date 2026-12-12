@@ -1142,6 +1142,13 @@ impl Metrics {
             "namidb_range_cache_bytes{{tier=\"ram\",kind=\"persistent_index_estimate\"}} {}",
             range_cache.disk_index_estimate_bytes
         );
+        // 3.8: the index reservation follows what the device holds; this is
+        // the most it can reach (a device full of its smallest entries).
+        let _ = writeln!(
+            out,
+            "namidb_range_cache_bytes{{tier=\"ram\",kind=\"persistent_index_full_estimate\"}} {}",
+            range_cache.disk_index_full_estimate_bytes
+        );
         let accounted = range_cache
             .memory_capacity_bytes
             .saturating_add(range_cache.write_buffer_reservation_bytes)
@@ -1154,6 +1161,17 @@ impl Metrics {
             out,
             "namidb_range_cache_bytes{{tier=\"nvme\",kind=\"capacity\"}} {}",
             range_cache.disk_capacity_bytes
+        );
+        let _ = writeln!(
+            out,
+            "# HELP namidb_range_cache_nvme_index_entries Entries the NVMe tier's in-memory index \
+             held at its last refresh."
+        );
+        let _ = writeln!(out, "# TYPE namidb_range_cache_nvme_index_entries gauge");
+        let _ = writeln!(
+            out,
+            "namidb_range_cache_nvme_index_entries {}",
+            range_cache.disk_index_entries
         );
         let _ = writeln!(
             out,
@@ -3028,6 +3046,54 @@ fn render_cache_tiers(out: &mut String, tiers: &[namidb_storage::CacheTierStats]
                 tier.name
             );
         }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_cache_tier_oversize_rejections_total Entries a cache tier refused because \
+         one entry is larger than the tier admits, for the tiers that count them."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_cache_tier_oversize_rejections_total counter"
+    );
+    for tier in tiers {
+        if let Some(rejections) = tier.oversize_rejections {
+            let _ = writeln!(
+                out,
+                "namidb_cache_tier_oversize_rejections_total{{tier=\"{}\"}} {rejections}",
+                tier.name
+            );
+        }
+    }
+    // 3.8: the working floors of the proportional tiers, and which enabled
+    // tier an explicit budget left below its floor.
+    let floors = namidb_storage::shared_cache_capacities().tier_floors();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_cache_tier_floor_bytes Working floor of a cache tier: the proportional \
+         split never assigns it less."
+    );
+    let _ = writeln!(out, "# TYPE namidb_cache_tier_floor_bytes gauge");
+    for floor in &floors {
+        let _ = writeln!(
+            out,
+            "namidb_cache_tier_floor_bytes{{tier=\"{}\"}} {}",
+            floor.tier, floor.floor_bytes
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_cache_tier_below_floor 1 when an explicit budget leaves an enabled cache \
+         tier below its working floor."
+    );
+    let _ = writeln!(out, "# TYPE namidb_cache_tier_below_floor gauge");
+    for floor in &floors {
+        let _ = writeln!(
+            out,
+            "namidb_cache_tier_below_floor{{tier=\"{}\"}} {}",
+            floor.tier,
+            u8::from(floor.is_below())
+        );
     }
     let _ = writeln!(
         out,

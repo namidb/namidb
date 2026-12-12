@@ -166,6 +166,58 @@ crates.io release will establish and document that API explicitly.
   run still had 11 % contended reservations (7 s of waiting) at about the
   same throughput: on 2 CPUs the CPUs, not the pool, bound once the
   reservations fit. Every hybrid, vector and BM25 result was identical.
+- Range cache (S6): with an NVMe tier, the RAM reserved for Foyer's
+  persistent index now follows what the index holds (128 bytes per entry or
+  the measured tables, plus a quarter, plus 64 MiB, never more than the
+  full-device bound) and the RAM page tier is resized as the device fills.
+  3.7 always reserved the bound for a device full of its smallest entries,
+  which took 6.7 GB of a 15.4 GB assignment for a 3.4 TB device holding
+  28 GB. Measured with a sparse 512 GiB device, 4 GiB cache maximum and a
+  1.5 GiB range request: RAM page capacity 0.47 GiB instead of 0.30 GiB
+  (index reservation 64 MiB instead of 270 MiB).
+  `NAMIDB_NVME_CACHE_INDEX_RESERVATION=full` restores 3.7. A device whose full bound and buffers would
+  take more than half of the range assignment is lowered at start (3.7 only
+  when they did not fit at all), with a warning naming the settings.
+  New gauges: `namidb_range_cache_bytes{tier="ram",
+  kind="persistent_index_full_estimate"}` and
+  `namidb_range_cache_nvme_index_entries`; `kind="persistent_index_estimate"`
+  is now the reservation in effect.
+- Range cache (S6): the default range-page request is the larger of 1.5 GiB
+  and a quarter of `NAMIDB_CACHE_MAX_BYTES` (3.7: 1.5 GiB whatever the
+  maximum). At a 16 GiB maximum with a sparse 512 GiB device the range
+  assignment is 3.25 GiB instead of 1.22 GiB and the RAM page capacity
+  3.16 GiB instead of 0.19 GiB. An explicit
+  `NAMIDB_RAM_PAGE_CACHE_MAX_BYTES` is kept.
+- Range cache (S6): counters. A read too small for the device that is
+  served from the device-sized span around it is now a `disk_hit` (3.7
+  counted it as a miss and an object-store fetch, so
+  `namidb_range_cache_lookups_total{outcome="disk_hit"}` read 0 on graph
+  workloads while the device answered half the misses);
+  `namidb_range_cache_remote_fetches_total` counts one per object-store read
+  (reads that join a span or coalesced run another read is fetching are
+  misses, not fetches); a coalesced read no longer counts its lookup twice.
+  On a graph read run behind 20 ms store latency, 3.7 reported 15,130 remote
+  fetches and 9,782 disk hits for 202 object-store range reads; 3.8 reports
+  206 remote fetches for 206 reads and 24,852 disk hits.
+- Range cache (S6): the RAM tier evicts with S3-FIFO over up to 64 shards
+  (3.7: LRU over 8). A hit takes the shard's read lock instead of its write
+  lock, and a small probation queue keeps pages read once from pushing out
+  pages read again. With a RAM tier smaller than the working set, S3-FIFO
+  made 3-4 % fewer object-store reads than LRU on a graph read mix; with the
+  working set resident the two were within noise in q/s and CPU per
+  statement on 4 CPUs. `NAMIDB_RANGE_CACHE_EVICTION=lru` and
+  `NAMIDB_RANGE_CACHE_SHARDS=8` restore 3.7.
+- Cache budget (S6): when the tier requests do not fit
+  `NAMIDB_CACHE_MAX_BYTES`, the proportional split now keeps each tier at a
+  working floor (or its own smaller request): SST bodies and edge readers
+  `min(128 MiB, max/16)`, SST metadata and bloom filters `min(64 MiB,
+  max/32)`, the path registry `min(32 MiB, max/64)`, decoded search indexes
+  `min(256 MiB, max/8)`; the rest is shared by the other tiers. An explicit
+  budget below its floor is kept, with a warning. New metrics:
+  `namidb_cache_tier_floor_bytes{tier}`, `namidb_cache_tier_below_floor{tier}`
+  and `namidb_cache_tier_oversize_rejections_total{tier}` (entries a tier
+  refused because one entry was larger than the tier), the last also as
+  `oversize_rejections` in the cache-tier stats.
 
 ## [3.7.0] - 2026-12-08
 

@@ -830,6 +830,10 @@ where
         self.may_contains(hash)
     }
 
+    fn index_usage(&self) -> Option<crate::engine::IndexUsage> {
+        Some(self.inner.indexer.usage())
+    }
+
     fn destroy(&self) -> BoxFuture<'static, Result<()>> {
         self.destroy()
     }

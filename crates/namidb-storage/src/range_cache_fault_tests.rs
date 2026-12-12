@@ -821,20 +821,52 @@ async fn small_reads_come_back_from_the_device_after_eviction_and_restart() {
     );
     assert!(bytes >= OBJECTS as u64 * 8 * PAGE);
     assert!(cache.device_stats().small_read_span_fetches >= OBJECTS as u64 * 9);
+    // 3.8 accounting: one store fetch per GET; the reads that joined a
+    // span's GET are misses, not fetches of their own.
+    // Every read is one lookup (a read that found its span already
+    // persisted by another is a hit).
+    let stats = cache.stats();
+    assert_eq!(stats.outer_fetches, first, "{stats:?}");
+    assert_eq!(
+        stats.misses + stats.memory_hits + stats.disk_hits,
+        (OBJECTS * reads.len()) as u64,
+        "{stats:?}"
+    );
     // The RAM tier forgets everything: the device spans answer.
     cache.clear_memory();
+    let before = cache.stats();
     let (evicted, _) = small_reads(&fixture, &cache, &reads).await;
     assert_eq!(
         evicted, 0,
         "small reads went back to the store after eviction"
     );
     assert!(cache.device_stats().small_read_span_hits > 0);
+    // Each one is counted as a device hit (3.7 counted a miss and a remote
+    // fetch, so the device looked unused).
+    let after = cache.stats();
+    assert_eq!(after.outer_fetches, before.outer_fetches, "{after:?}");
+    assert_eq!(after.misses, before.misses, "{after:?}");
+    assert_eq!(
+        after.disk_hits - before.disk_hits,
+        (OBJECTS * reads.len()) as u64,
+        "{after:?}"
+    );
     // A restart: the device recovers the spans.
     let cache = reopened(dir.path(), cache).await;
     let (restarted, _) = small_reads(&fixture, &cache, &reads).await;
+    let stats = cache.stats();
     assert_eq!(
-        restarted, 0,
-        "small reads went back to the store after a restart"
+        restarted,
+        0,
+        "small reads went back to the store after a restart: {stats:?} {:?} capacity {} memory {}",
+        cache.device_stats(),
+        cache.disk_capacity_bytes(),
+        cache.memory_capacity_bytes()
+    );
+    assert_eq!(
+        (stats.outer_fetches, stats.misses, stats.disk_hits),
+        (0, 0, (OBJECTS * reads.len()) as u64),
+        "{stats:?}"
     );
 }
 

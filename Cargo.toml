@@ -156,7 +156,8 @@ debug = false
 opt-level = 1
 
 # foyer-storage 0.22.6 with one fix: a failed NVMe device write no longer
-# panics the flusher (and, with `panic = "abort"`, the server). See
+# panics the flusher (and, with `panic = "abort"`, the server), and (3.8) a
+# read-only accessor for the size of its in-memory index. See
 # crates/vendor/foyer-storage/Cargo.toml.
 [patch.crates-io]
 foyer-storage = { path = "crates/vendor/foyer-storage" }

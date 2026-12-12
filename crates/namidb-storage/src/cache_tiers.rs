@@ -54,6 +54,9 @@ pub struct CacheTierStats {
     pub misses: Option<u64>,
     /// Entries it evicted to stay within its ceiling, when it counts them.
     pub evictions: Option<u64>,
+    /// Entries it refused because one entry is larger than it admits
+    /// (3.8), when it counts them.
+    pub oversize_rejections: Option<u64>,
 }
 
 /// Where one tier's numbers come from.
@@ -65,6 +68,7 @@ pub struct Tier {
     hits: Option<fn() -> u64>,
     misses: Option<fn() -> u64>,
     evictions: Option<fn() -> u64>,
+    oversize: Option<fn() -> u64>,
 }
 
 impl std::fmt::Debug for Tier {
@@ -91,6 +95,7 @@ impl Tier {
             hits: None,
             misses: None,
             evictions: None,
+            oversize: None,
         }
     }
 
@@ -105,6 +110,11 @@ impl Tier {
         self
     }
 
+    const fn oversize(mut self, oversize: fn() -> u64) -> Self {
+        self.oversize = Some(oversize);
+        self
+    }
+
     fn read(&self) -> CacheTierStats {
         CacheTierStats {
             name: self.name,
@@ -114,6 +124,7 @@ impl Tier {
             hits: self.hits.map(|f| f()),
             misses: self.misses.map(|f| f()),
             evictions: self.evictions.map(|f| f()),
+            oversize_rejections: self.oversize.map(|f| f()),
         }
     }
 }
@@ -136,6 +147,13 @@ fn range_stats() -> crate::range_cache::RangeCacheStats {
         .unwrap_or_default()
 }
 
+#[cfg(any(feature = "text-index", feature = "vector-index"))]
+use crate::cache::SST_TIER_SEARCH_INDEXES;
+use crate::cache::{
+    sst_oversize_rejections as oversize, SST_TIER_BLOOM_FILTERS, SST_TIER_BODIES,
+    SST_TIER_EDGE_READERS, SST_TIER_EDGE_STREAMS, SST_TIER_METADATA, SST_TIER_NODE_ROW_GROUPS,
+    SST_TIER_PROPERTY_SIDECARS,
+};
 use TierBudget::{CacheMax, Own};
 
 /// Every registered tier. One line (one `Tier::new`, with its counters) per
@@ -153,24 +171,33 @@ use TierBudget::{CacheMax, Own};
 pub static TIERS: &[Tier] = &[
     // Inside NAMIDB_CACHE_MAX_BYTES.
     Tier::new("sst_bodies", CacheMax, || plan().sst_body_bytes, || sst_bytes(SstCache::usage))
-        .lookups(|| sst_count(SstCache::hits), || sst_count(SstCache::misses)),
+        .lookups(|| sst_count(SstCache::hits), || sst_count(SstCache::misses))
+        .oversize(|| oversize(SST_TIER_BODIES)),
     Tier::new("node_row_groups", CacheMax, || plan().decoded_node_row_group_bytes, || sst_bytes(SstCache::decoded_node_row_groups_usage))
-        .lookups(|| sst_count(SstCache::decoded_node_row_group_hits), || sst_count(SstCache::decoded_node_row_group_misses)),
+        .lookups(|| sst_count(SstCache::decoded_node_row_group_hits), || sst_count(SstCache::decoded_node_row_group_misses))
+        .oversize(|| oversize(SST_TIER_NODE_ROW_GROUPS)),
     Tier::new("property_sidecars", CacheMax, || plan().property_sidecar_bytes, || sst_bytes(SstCache::property_sidecar_usage_bytes))
-        .lookups(|| sst_count(SstCache::property_sidecar_hits), || sst_count(SstCache::property_sidecar_misses)),
+        .lookups(|| sst_count(SstCache::property_sidecar_hits), || sst_count(SstCache::property_sidecar_misses))
+        .oversize(|| oversize(SST_TIER_PROPERTY_SIDECARS)),
     Tier::new("sst_metadata", CacheMax, || plan().sst_metadata_bytes, || sst_bytes(SstCache::metadata_usage_bytes))
-        .lookups(|| sst_count(SstCache::metadata_hits), || sst_count(SstCache::metadata_misses)),
+        .lookups(|| sst_count(SstCache::metadata_hits), || sst_count(SstCache::metadata_misses))
+        .oversize(|| oversize(SST_TIER_METADATA)),
     Tier::new("edge_streams", CacheMax, || plan().edge_stream_bytes, || sst_bytes(SstCache::edge_streams_usage_bytes))
-        .lookups(|| sst_count(SstCache::edge_streams_hits), || sst_count(SstCache::edge_streams_misses)),
+        .lookups(|| sst_count(SstCache::edge_streams_hits), || sst_count(SstCache::edge_streams_misses))
+        .oversize(|| oversize(SST_TIER_EDGE_STREAMS)),
     Tier::new("edge_readers", CacheMax, || plan().edge_reader_bytes, || sst_bytes(SstCache::edge_readers_usage_bytes))
-        .lookups(|| sst_count(SstCache::edge_readers_hits), || sst_count(SstCache::edge_readers_misses)),
+        .lookups(|| sst_count(SstCache::edge_readers_hits), || sst_count(SstCache::edge_readers_misses))
+        .oversize(|| oversize(SST_TIER_EDGE_READERS)),
     Tier::new("bloom_filters", CacheMax, || plan().bloom_filter_bytes, || sst_bytes(SstCache::bloom_usage_bytes))
-        .lookups(|| sst_count(SstCache::bloom_hits), || sst_count(SstCache::bloom_misses)),
+        .lookups(|| sst_count(SstCache::bloom_hits), || sst_count(SstCache::bloom_misses))
+        .oversize(|| oversize(SST_TIER_BLOOM_FILTERS)),
     #[cfg(any(feature = "text-index", feature = "vector-index"))]
-    Tier::new("search_indexes", CacheMax, || plan().search_index_bytes, || sst_bytes(SstCache::search_index_usage_bytes)),
+    Tier::new("search_indexes", CacheMax, || plan().search_index_bytes, || sst_bytes(SstCache::search_index_usage_bytes))
+        .oversize(|| oversize(SST_TIER_SEARCH_INDEXES)),
     Tier::new("cache_path_registry", CacheMax, || plan().path_registry_bytes, || sst_bytes(SstCache::path_registry_usage_bytes)),
     Tier::new("range_pages", CacheMax, || plan().range_page_capacity_bytes(), crate::range_cache::shared_range_cache_usage_bytes)
-        .lookups(|| range_stats().memory_hits, || { let s = range_stats(); s.disk_hits.saturating_add(s.misses) }),
+        .lookups(|| range_stats().memory_hits, || { let s = range_stats(); s.disk_hits.saturating_add(s.misses) })
+        .oversize(|| range_stats().admission_rejections),
     Tier::new("index_pages", CacheMax, || plan().index_page_capacity_bytes(), crate::sst::paged_index::index_page_cache_bytes)
         .lookups(|| crate::sst::paged_index::index_page_cache_counts().0, || crate::sst::paged_index::index_page_cache_counts().1),
     Tier::new("node_views", CacheMax, || plan().node_view_capacity_bytes(), || crate::node_cache::shared_node_cache().as_ref().map_or(0, |c| c.used_bytes()))

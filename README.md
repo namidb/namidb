@@ -636,12 +636,16 @@ cache, and admission guarantees are specified in the
 | `NAMIDB_APPLY_CONCURRENCY` | `64` | Correlated subquery runs (`CALL { WITH ... }`) in flight at once, for subqueries whose per-row work is bounded (single-hop expansions, lookups by id, filters, projections, limits, per-row aggregation). `1` runs them one after the other. |
 | `NAMIDB_BACKGROUND_NICE` | `10` | Nice increment (0–19) of the threads that run compaction merges and search index builds, so queries get the CPU first. `0` keeps the normal priority. Linux only. |
 | `NAMIDB_PREOPEN_NAMESPACES` | unset | Multi-tenant only: comma-separated namespaces the server opens in the background at start (writer claim, recovery, metadata prefetch). Names without data are skipped, never created. |
-| `NAMIDB_RAM_PAGE_CACHE_MAX_BYTES` | `536870912` (512 MiB) requested, fitted proportionally into `NAMIDB_CACHE_MAX_BYTES` with the other tiers (about 15% of it) | Requested RAM assignment for immutable object-range pages, carved out of `NAMIDB_CACHE_MAX_BYTES` rather than added to it. Every paged read path — vector, full-text, property index and edge adjacency — serves point lookups from small ranges and benefits from this tier. In hybrid mode this includes both Foyer write buffers and a conservative bound for its persistent hash index; only the remainder is resident page capacity. |
+| `NAMIDB_RAM_PAGE_CACHE_MAX_BYTES` | the larger of `1610612736` (1.5 GiB) and a quarter of `NAMIDB_CACHE_MAX_BYTES` (3.8; 3.7 asked for 1.5 GiB whatever the maximum) requested, fitted proportionally into `NAMIDB_CACHE_MAX_BYTES` with the other tiers | Requested RAM assignment for immutable object-range pages, carved out of `NAMIDB_CACHE_MAX_BYTES` rather than added to it. Every paged read path — vector, full-text, property index and edge adjacency — serves point lookups from small ranges and benefits from this tier. In hybrid mode this includes both Foyer write buffers and the RAM reserved for the NVMe tier's persistent hash index (see `NAMIDB_NVME_CACHE_INDEX_RESERVATION`); only the remainder is resident page capacity. A sixteenth of the assignment goes to decoded index pages and an eighth to decoded full-text blocks. |
 | `NAMIDB_NVME_CACHE_PATH` | unset | Enables the persistent local range-cache tier. Must be paired with `NAMIDB_NVME_CACHE_MAX_BYTES`; the directory is process-exclusive and reconstructible from object storage. |
 | `NAMIDB_NVME_CACHE_MAX_BYTES` | unset | Exact Foyer filesystem-device capacity. It is independent of the RAM ceiling and never defaults to a percentage of the filesystem. |
 | `NAMIDB_RANGE_CACHE_NAMESPACE` | `memory-only`; required with NVMe | Stable, non-secret deployment + bucket/store identity mixed into every persistent cache key. A persistent cache refuses to start without it, preventing cross-bucket hits when an NVMe path is reused. |
 | `NAMIDB_RANGE_CACHE_PAGE_BYTES` | `262144` (256 KiB) | Aligned remote-read/cache page. Overlapping reads of the same generation coalesce onto the same single-flight page key. |
 | `NAMIDB_RANGE_CACHE_MAX_ENTRY_BYTES` | `4194304` (4 MiB) | Largest immutable range admitted to RAM/NVMe. |
+| `NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES` | `65536` (64 KiB) | Smallest entry written to the NVMe tier; smaller reads are served from the device-sized span around them. The persistent index costs about 128 bytes of RAM per entry, so a full device of minimum-size entries needs `capacity / min_entry × 128` bytes. If that bound and both write buffers would take more than half of the range-page assignment, the device capacity is lowered at start (3.8: half; 3.7 lowered it only when it did not fit at all) and a warning names this setting and `NAMIDB_RAM_PAGE_CACHE_MAX_BYTES`. |
+| `NAMIDB_NVME_CACHE_INDEX_RESERVATION` | `used` | `used` (3.8): the RAM reserved for the NVMe tier's persistent index follows what the index holds (128 bytes per entry or the measured tables, plus a quarter, plus 64 MiB of headroom, never more than the full-device bound), so the RAM page tier keeps its assignment while the device is mostly empty and shrinks only as it fills. `full` restores 3.7, which always reserved the bound for a device full of minimum-size entries (6.7 GB of a 15.4 GB assignment for a 3.4 TB device holding 28 GB). `namidb_range_cache_bytes{kind="persistent_index_estimate"}` is the reservation in effect, `kind="persistent_index_full_estimate"` the bound, and `namidb_range_cache_nvme_index_entries` the entries. |
+| `NAMIDB_RANGE_CACHE_EVICTION` | `s3fifo` | Eviction of the range cache's RAM tier (3.8). `s3fifo`: a hit takes its shard's read lock and bumps a counter, and a small probation queue keeps pages read once (scans, warm-up) from pushing out pages read again. `lru` restores 3.7, where every hit and every release of a hit took the shard's write lock. |
+| `NAMIDB_RANGE_CACHE_SHARDS` | `64` (3.7: 8) | Most independently locked parts of the range cache's RAM tier (1-1024); fewer when the tier cannot give each part at least one largest entry. |
 | `NAMIDB_NVME_CACHE_BLOCK_BYTES` | `16777216` (16 MiB) | Foyer disk eviction unit and serialized-entry ceiling. The device must hold at least eight blocks. |
 | `NAMIDB_NVME_CACHE_WRITE_BUFFER_BYTES` | one quarter of the effective page-cache RAM, capped at 16 MiB | Size of each Foyer active/rotating disk write buffer. Two such buffers are deducted from the page-cache RAM assignment rather than added to it. |
 | `NAMIDB_COUNT_SEED_ON_OPEN` | off | `1` seeds the count ledger of vector-indexed labels (and the presence of their vector properties) in the background as soon as a namespace opens. Off, the first count that needs the ledger seeds it on demand. |
@@ -739,6 +743,18 @@ below. The legacy knobs are
 the two search-index requests are combined into the shared pool when no
 explicit reservation is set. `NAMIDB_CACHE_MAX_BYTES` and
 `NAMIDB_SEARCH_INDEX_CACHE_MAX_BYTES` are expressed as exact bytes.
+When the requests do not fit the maximum, each tier gets a share in
+proportion to its request, but since 3.8 never less than a working floor
+(or its own smaller request): raw SST bodies and edge readers
+`min(128 MiB, max/16)`, SST metadata and bloom filters `min(64 MiB, max/32)`,
+the path registry `min(32 MiB, max/64)` and the decoded search indexes
+`min(256 MiB, max/8)`, where `max` is what is left for the proportional tiers
+after the projected-read, node-view and explicit search reservations. The
+floors are logged at start. An explicit budget below its floor is honoured
+with a warning and `namidb_cache_tier_below_floor{tier} 1`;
+`namidb_cache_tier_floor_bytes{tier}` reports the floors and
+`namidb_cache_tier_oversize_rejections_total{tier}` the entries a tier refused
+because a single entry was larger than the tier.
 This ceiling covers retained cache entries; memtables, active query rows,
 transient flush/compaction work, and writer-local reconstructible
 property/uniqueness maps are separate. Those writer-local maps are not charged
