@@ -233,10 +233,10 @@ pub use read::{
     set_csr_fast_partners_for_tests, NeighbourIds,
 };
 pub use read::{
-    equality_sidecar_probe_stats, property_index_population, EdgeListView, EdgeScanCursor,
-    EdgeView, IndexedNodeFilter, LabelSet, NodeDataIdentity, NodeDataLineage, NodeScanCursor,
-    NodeSstSpan, NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary, Snapshot, SnapshotCell,
-    VersionPin, PREFETCH_NODE_SST_LIMIT,
+    equality_sidecar_probe_stats, property_index_population, EdgeListView, EdgeProjection,
+    EdgeScanCursor, EdgeView, IndexedNodeFilter, LabelSet, NodeDataIdentity, NodeDataLineage,
+    NodeScanCursor, NodeSstSpan, NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary,
+    Snapshot, SnapshotCell, VersionPin, PREFETCH_NODE_SST_LIMIT,
 };
 // 3.6 l
 pub use read::{

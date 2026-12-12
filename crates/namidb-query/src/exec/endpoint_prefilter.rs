@@ -496,17 +496,45 @@ impl<'a> EndpointPrefilter<'a> {
         if !endpoint_prefilter_enabled() {
             return None;
         }
-        let projection = projection?;
-        let cut = cut.filter(|cut| {
-            cut.alias == alias && cut.reads.iter().all(|key| projection.contains(key))
-        });
+        Self::build_inner(predicates, alias, Some(projection?), params, cut, false)
+    }
+
+    /// 3.8 (`exec::rel_prefilter`): the leading run of `predicates` (the
+    /// Filters right after an Expand, innermost first) that reads the
+    /// relationship bound to `alias` only as `alias.key`, for a read whose
+    /// views hold the properties in `projection` (`None`: all of them).
+    /// `alias._id` is never pushed: a relationship computes it differently
+    /// from the node this filter binds for its evaluation. The predicates
+    /// are compiled for the read's cells whatever the node directory switch
+    /// says (they are decided on the views' maps). The caller checks its
+    /// own switch.
+    pub(crate) fn build_for_rel(
+        predicates: &[&'a Expression],
+        alias: &str,
+        projection: Option<&BTreeSet<String>>,
+        params: &'a Params,
+    ) -> Option<Self> {
+        Self::build_inner(predicates, alias, projection, params, None, true)
+    }
+
+    fn build_inner(
+        predicates: &[&'a Expression],
+        alias: &str,
+        projection: Option<&BTreeSet<String>>,
+        params: &'a Params,
+        cut: Option<&'a TopKCut<'a>>,
+        rel: bool,
+    ) -> Option<Self> {
+        let holds = |key: &String| projection.is_none_or(|projection| projection.contains(key));
+        let cut = cut.filter(|cut| cut.alias == alias && cut.reads.iter().all(holds));
         let mut pushed = Vec::new();
         let mut keys = BTreeSet::new();
         for predicate in predicates {
             let mut reads = BTreeSet::new();
             if !endpoint_only(predicate, alias, &mut reads)
                 || reads.is_empty()
-                || !reads.iter().all(|key| projection.contains(key))
+                || !reads.iter().all(holds)
+                || (rel && reads.contains("_id"))
             {
                 break;
             }
@@ -526,7 +554,7 @@ impl<'a> EndpointPrefilter<'a> {
             properties: Default::default(),
         };
         let properties: Vec<String> = keys.into_iter().collect();
-        let compiled = if typed_decisions_enabled() {
+        let compiled = if rel || typed_decisions_enabled() {
             compile(&pushed, cut, alias, &properties, params)
         } else {
             None

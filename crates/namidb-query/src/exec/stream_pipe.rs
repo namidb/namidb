@@ -483,6 +483,18 @@ fn run_stages<'a>(
                 })
                 .collect()
         };
+        // 3.8 (`exec::rel_prefilter`): the hop's relationship read, with the
+        // same leading Filters decided on each relationship as it is read.
+        let rel_filters = leading_filters(at + 1);
+        let rel_read = crate::exec::rel_prefilter::RelRead::build(
+            expand.rel_alias,
+            true,
+            expand.optional,
+            routing.edge_read_mode(expand.rel_alias, None),
+            routing.rel_projection(expand.rel_alias, None),
+            &rel_filters,
+            params,
+        );
         if at == pipe.last_expand {
             let after = &pipe.stages[at + 1..];
             let prefilter = if last.skip_materialize {
@@ -549,6 +561,7 @@ fn run_stages<'a>(
                             .as_ref()
                             .map(|filter| filter as &dyn ProjectedNodeFilter),
                         None,
+                        rel_read.as_ref(),
                     );
                     expanded.await?
                 };
@@ -635,6 +648,7 @@ fn run_stages<'a>(
                         Some(ExpandEmit::Borrowed(sink)),
                         prefilter,
                         None,
+                        rel_read.as_ref(),
                     )
                     .await?
                 };
@@ -669,6 +683,7 @@ fn run_stages<'a>(
                     None,
                     prefilter,
                     None,
+                    rel_read.as_ref(),
                 )
                 .await?;
                 let out = produced.len();

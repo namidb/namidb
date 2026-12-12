@@ -1399,6 +1399,22 @@ fn execute_operator<'a>(
                 // 3.7: the expansion's meter hands its tally of the rows to
                 // this operator's boundary.
                 let mut tally = None;
+                // 3.8 (`exec::rel_prefilter`): the relationship properties
+                // the statement reads, and the Filters right above decided
+                // on each relationship as it is read.
+                let edge_read_mode =
+                    routing.edge_read_mode(rel_alias.as_deref(), path_binding.as_deref());
+                let rel_read = crate::exec::rel_prefilter::RelRead::build(
+                    rel_alias.as_deref(),
+                    length.is_none()
+                        && path_binding.is_none()
+                        && *shortest == crate::plan::ShortestMode::None,
+                    *optional,
+                    edge_read_mode,
+                    routing.rel_projection(rel_alias.as_deref(), path_binding.as_deref()),
+                    &routing.rel_filters(plan),
+                    params,
+                );
                 let rows = execute_expand_projected_into(
                     rows,
                     source,
@@ -1414,7 +1430,7 @@ fn execute_operator<'a>(
                     path_binding.as_deref(),
                     unique_rels,
                     snapshot,
-                    routing.edge_read_mode(rel_alias.as_deref(), path_binding.as_deref()),
+                    edge_read_mode,
                     should_skip_target_materialize(
                         routing,
                         target_alias,
@@ -1429,6 +1445,7 @@ fn execute_operator<'a>(
                     None,
                     None,
                     Some(&mut tally),
+                    rel_read.as_ref(),
                 )
                 .await?;
                 crate::exec::memory::hand_off(
@@ -3682,6 +3699,7 @@ pub(crate) async fn execute_expand_projected(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -3757,8 +3775,14 @@ pub(crate) async fn execute_expand_projected_into(
     mut sink: Option<ExpandEmit<'_, '_>>,
     prefilter: Option<&dyn namidb_storage::read::ProjectedNodeFilter>,
     tally_out: Option<&mut Option<crate::exec::memory::RowsTally>>,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
 ) -> Result<Vec<Row>, ExecError> {
     namidb_core::profile_scope!("walker::execute_expand");
+    // 3.8 (`exec::rel_prefilter`): the relationship read applies to one
+    // plain hop only (its builder checks the same).
+    let rel = rel.filter(|_| {
+        length.is_none() && path_binding.is_none() && shortest == crate::plan::ShortestMode::None
+    });
     // The label set every id-only endpoint stub of this hop carries,
     // built once and shared.
     let stub_labels: namidb_storage::LabelSet = target_labels.iter().cloned().collect();
@@ -4051,6 +4075,7 @@ pub(crate) async fn execute_expand_projected_into(
                     &mut meter,
                     hub_read_ahead || memtable_edges,
                     degree_bound.filter(|_| hub_read_ahead),
+                    rel,
                 )
                 .await?;
                 if seed_prefetch && max == 1 && !back_reference && scanned_targets.is_none() {
@@ -4366,12 +4391,13 @@ pub(crate) async fn execute_expand_projected_into(
                     .filter(|tail| !neighbour_memo.contains_key(tail) && seen_tails.insert(*tail))
                     .collect();
                 if missing.len() > 1 {
-                    let lists = read_level_neighbours(
+                    let lists = read_level_neighbours_rel(
                         snapshot,
                         &edge_types,
                         direction,
                         &missing,
                         edge_read_mode,
+                        rel,
                     )
                     .await?;
                     for (tail, list) in missing.into_iter().zip(lists) {
@@ -4393,7 +4419,7 @@ pub(crate) async fn execute_expand_projected_into(
             for step in frontier.drain(..) {
                 probe.tick()?;
                 let neighbours: Arc<Vec<EdgeView>> = if back_reference && max == 1 {
-                    Arc::new(match existing_target_id {
+                    let mut exact = match existing_target_id {
                         Some(target) if exact_memo.contains_key(&(step.tail, target)) => {
                             exact_memo[&(step.tail, target)].clone()
                         }
@@ -4409,7 +4435,11 @@ pub(crate) async fn execute_expand_projected_into(
                             .await?
                         }
                         None => Vec::new(),
-                    })
+                    };
+                    if let Some(rel) = rel {
+                        rel.refine(&mut exact);
+                    }
+                    Arc::new(exact)
                 } else if let Some(hit) = neighbour_memo.get(&step.tail) {
                     Arc::clone(hit)
                 } else if let Some(hit) = level_lists.get(&step.tail) {
@@ -4422,6 +4452,7 @@ pub(crate) async fn execute_expand_projected_into(
                             direction,
                             step.tail,
                             edge_read_mode,
+                            rel,
                         )
                         .await?,
                     );
@@ -15919,6 +15950,20 @@ async fn read_level_neighbours(
     nodes: &[NodeId],
     mode: EdgeReadMode,
 ) -> Result<Vec<Vec<EdgeView>>, ExecError> {
+    read_level_neighbours_rel(snapshot, edge_types, direction, nodes, mode, None).await
+}
+
+/// [`read_level_neighbours`] with the Expand's relationship read
+/// (`exec::rel_prefilter`): the projected properties, and the relationships
+/// its pushed predicates refuse dropped.
+async fn read_level_neighbours_rel(
+    snapshot: &Snapshot<'_>,
+    edge_types: &[String],
+    direction: RelationshipDirection,
+    nodes: &[NodeId],
+    mode: EdgeReadMode,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
+) -> Result<Vec<Vec<EdgeView>>, ExecError> {
     use futures::stream::{self, StreamExt};
     let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); nodes.len()];
     let concurrency = crate::exec::traversal_work::read_concurrency(SEED_PREFETCH_CONCURRENCY);
@@ -15927,7 +15972,8 @@ async fn read_level_neighbours(
             let mut offset = 0;
             for chunk in nodes.chunks(EDGE_BATCH_KEYS) {
                 crate::exec::limits::check_deadline()?;
-                let read = neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                let read = neighbours_of_many_rel(snapshot, edge_type, direction, chunk, mode, rel)
+                    .await?;
                 for (index, edges) in read.into_iter().enumerate() {
                     lists[offset + index].extend(edges);
                 }
@@ -15937,7 +15983,7 @@ async fn read_level_neighbours(
         }
         let mut reads = stream::iter(nodes.iter().copied().enumerate())
             .map(|(index, node)| async move {
-                neighbours_of(snapshot, edge_type, direction, node, mode)
+                neighbours_of_rel(snapshot, edge_type, direction, node, mode, rel)
                     .await
                     .map(|edges| (index, edges))
             })
@@ -15951,11 +15997,11 @@ async fn read_level_neighbours(
     Ok(lists)
 }
 
-/// Keys one batched adjacency read ([`neighbours_of_many`]) asks for at once.
+/// Keys one batched adjacency read ([`neighbours_of_many_rel`]) asks for at once.
 const EDGE_BATCH_KEYS: usize = 256;
 
 /// Whether `count` nodes' adjacency along `edge_type` in `mode` is read with
-/// one batched storage call ([`neighbours_of_many`]) instead of one read per
+/// one batched storage call ([`neighbours_of_many_rel`]) instead of one read per
 /// node. Identity reads of types with parallel rows stay per node;
 /// `NAMIDB_EDGE_BATCH=0` turns it off.
 fn batched_neighbours(
@@ -15977,13 +16023,18 @@ fn batched_neighbours(
 /// read with one batched storage call per direction: a resident CSR answers
 /// every node, otherwise each edge SST page is read once for the batch. Only
 /// for the modes [`batched_neighbours`] admits.
-async fn neighbours_of_many(
+/// With the Expand's relationship read `rel` (3.8, `exec::rel_prefilter`;
+/// property reads only): the projected properties, and the relationships its
+/// pushed predicates refuse dropped.
+async fn neighbours_of_many_rel(
     snapshot: &Snapshot<'_>,
     edge_type: &str,
     direction: RelationshipDirection,
     nodes: &[NodeId],
     mode: EdgeReadMode,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
 ) -> Result<Vec<Vec<EdgeView>>, ExecError> {
+    let projection = rel.and_then(|rel| rel.projection());
     let read = |dir: EdgeDirection| async move {
         let lists: Vec<Vec<EdgeView>> = if mode == EdgeReadMode::SparseIdentity {
             snapshot
@@ -16013,10 +16064,14 @@ async fn neighbours_of_many(
                 .collect()
         } else if mode == EdgeReadMode::Properties {
             snapshot
-                .batch_edge_lookup_via_sst(edge_type, nodes, dir)
+                .batch_edge_lookup_via_sst_projected(edge_type, nodes, dir, projection)
                 .await?
                 .into_iter()
-                .map(|view| view.edges)
+                .map(|view| {
+                    let mut edges = view.edges;
+                    crate::exec::rel_prefilter::retain(rel, &mut edges);
+                    edges
+                })
                 .collect()
         } else {
             snapshot
@@ -16122,7 +16177,7 @@ pub(crate) async fn read_level_neighbour_ids(
     Ok(out)
 }
 
-/// 3.7: [`neighbours_of_many`] as partner ids ([`partner_from`] of each
+/// 3.7: [`neighbours_of_many_rel`] as partner ids ([`partner_from`] of each
 /// relationship, same order and multiplicity), for the modes
 /// [`batched_neighbours`] admits.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -16167,7 +16222,7 @@ async fn neighbour_ids_of_many(
     match direction {
         RelationshipDirection::Right => read(EdgeDirection::Forward).await,
         RelationshipDirection::Left => read(EdgeDirection::Inverse).await,
-        // Self-loops are dropped from the in half, as in `neighbours_of_many`.
+        // Self-loops are dropped from the in half, as in `neighbours_of_many_rel`.
         RelationshipDirection::Both => {
             let (outgoing, incoming) = if crate::exec::traversal_work::enabled(
                 crate::exec::traversal_work::Switch::TraversalBatch,
@@ -16196,9 +16251,10 @@ async fn neighbours_of_any(
     direction: RelationshipDirection,
     node: NodeId,
     mode: EdgeReadMode,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
 ) -> Result<Vec<EdgeView>, ExecError> {
     if edge_types.len() == 1 {
-        return neighbours_of(snapshot, &edge_types[0], direction, node, mode).await;
+        return neighbours_of_rel(snapshot, &edge_types[0], direction, node, mode, rel).await;
     }
     // An untyped pattern reads every relationship type of the namespace:
     // issue the per-type reads together (in type order, so the result order
@@ -16209,7 +16265,7 @@ async fn neighbours_of_any(
         let mut reads: Vec<BoxFuture<'_, Result<Vec<EdgeView>, ExecError>>> =
             Vec::with_capacity(chunk.len());
         for et in chunk {
-            reads.push(neighbours_of(snapshot, et, direction, node, mode).boxed());
+            reads.push(neighbours_of_rel(snapshot, et, direction, node, mode, rel).boxed());
         }
         for edges in futures::future::try_join_all(reads).await? {
             all.extend(edges);
@@ -16293,6 +16349,7 @@ async fn prefetch_seed_neighbours(
     meter: &mut crate::exec::memory::GrowthMeter,
     hubs: bool,
     hub_degree_bound: Option<u64>,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
 ) -> Result<bool, ExecError> {
     use futures::stream::{self, StreamExt};
     // With hubs in the edge type, fewer lists are in flight at once and the
@@ -16331,7 +16388,8 @@ async fn prefetch_seed_neighbours(
             crate::exec::limits::check_deadline()?;
             let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); chunk.len()];
             for edge_type in edge_types {
-                let read = neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                let read = neighbours_of_many_rel(snapshot, edge_type, direction, chunk, mode, rel)
+                    .await?;
                 for (list, edges) in lists.iter_mut().zip(read) {
                     list.extend(edges);
                 }
@@ -16368,7 +16426,8 @@ async fn prefetch_seed_neighbours(
                 let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); chunk.len()];
                 for edge_type in edge_types {
                     let read =
-                        neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                        neighbours_of_many_rel(snapshot, edge_type, direction, chunk, mode, rel)
+                            .await?;
                     for (list, edges) in lists.iter_mut().zip(read) {
                         list.extend(edges);
                     }
@@ -16393,7 +16452,7 @@ async fn prefetch_seed_neighbours(
     }
     let mut reads = stream::iter(seeds)
         .map(|id| async move {
-            neighbours_of_any(snapshot, edge_types, direction, id, mode)
+            neighbours_of_any(snapshot, edge_types, direction, id, mode, rel)
                 .await
                 .map(|edges| (id, edges))
         })
@@ -16858,6 +16917,19 @@ async fn neighbours_of(
     node: NodeId,
     mode: EdgeReadMode,
 ) -> Result<Vec<EdgeView>, ExecError> {
+    neighbours_of_rel(snapshot, edge_type, direction, node, mode, None).await
+}
+
+/// [`neighbours_of`] with the Expand's relationship read
+/// (`exec::rel_prefilter`; property reads only).
+async fn neighbours_of_rel(
+    snapshot: &Snapshot<'_>,
+    edge_type: &str,
+    direction: RelationshipDirection,
+    node: NodeId,
+    mode: EdgeReadMode,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
+) -> Result<Vec<EdgeView>, ExecError> {
     // Plan-aware routing (RFC-018 §4): when the rel binding the Expand
     // produces is consumed downstream as a whole value or as `r.prop`, we
     // force the SST path so `EdgeView.properties` is populated. A bare
@@ -16866,12 +16938,19 @@ async fn neighbours_of(
     // manifest-changing delete batch would be O(total edges) per batch.
     // Unreferenced topology-only expands retain the default CSR dispatch.
     if mode == EdgeReadMode::Properties {
-        return match direction {
+        let projection = rel.and_then(|rel| rel.projection());
+        let mut edges = match direction {
             RelationshipDirection::Right => {
-                Ok(snapshot.out_edges_via_sst(edge_type, node).await?.edges)
+                snapshot
+                    .out_edges_via_sst_projected(edge_type, node, projection)
+                    .await?
+                    .edges
             }
             RelationshipDirection::Left => {
-                Ok(snapshot.in_edges_via_sst(edge_type, node).await?.edges)
+                snapshot
+                    .in_edges_via_sst_projected(edge_type, node, projection)
+                    .await?
+                    .edges
             }
             // A self-loop (src == dst == node) is in BOTH out and in edges;
             // out_edges already yielded it, so `both_halves` drops it from the
@@ -16879,15 +16958,27 @@ async fn neighbours_of(
             RelationshipDirection::Both => {
                 both_halves(
                     async {
-                        Ok::<_, ExecError>(snapshot.out_edges_via_sst(edge_type, node).await?.edges)
+                        Ok::<_, ExecError>(
+                            snapshot
+                                .out_edges_via_sst_projected(edge_type, node, projection)
+                                .await?
+                                .edges,
+                        )
                     },
                     async {
-                        Ok::<_, ExecError>(snapshot.in_edges_via_sst(edge_type, node).await?.edges)
+                        Ok::<_, ExecError>(
+                            snapshot
+                                .in_edges_via_sst_projected(edge_type, node, projection)
+                                .await?
+                                .edges,
+                        )
                     },
                 )
-                .await
+                .await?
             }
         };
+        crate::exec::rel_prefilter::retain(rel, &mut edges);
+        return Ok(edges);
     }
     if mode == EdgeReadMode::SparseIdentity {
         return match direction {
@@ -19525,6 +19616,18 @@ async fn try_fused_expand_aggregate(
             params,
         )
     };
+    // 3.8 (`exec::rel_prefilter`): the relationship's read, with the
+    // leading Filters over it decided on each relationship as it is read.
+    let edge_read_mode = routing.edge_read_mode(rel_alias.as_deref(), None);
+    let rel_read = crate::exec::rel_prefilter::RelRead::build(
+        rel_alias.as_deref(),
+        true,
+        *optional,
+        edge_read_mode,
+        routing.rel_projection(rel_alias.as_deref(), None),
+        &filters,
+        params,
+    );
     let borrowed = crate::exec::id_pipe::enabled();
     if borrowed {
         crate::exec::id_pipe::record_borrowed_run();
@@ -19554,7 +19657,7 @@ async fn try_fused_expand_aggregate(
             None,
             unique_rels,
             snapshot,
-            routing.edge_read_mode(rel_alias.as_deref(), None),
+            edge_read_mode,
             skip_materialize,
             None,
             false,
@@ -19565,6 +19668,7 @@ async fn try_fused_expand_aggregate(
                 .as_ref()
                 .map(|filter| filter as &dyn namidb_storage::read::ProjectedNodeFilter),
             None,
+            rel_read.as_ref(),
         )
         .await
     };
@@ -21735,7 +21839,7 @@ async fn execute_expand_factor(
                         None => Vec::new(),
                     }
                 } else {
-                    neighbours_of_any(snapshot, &edge_types, direction, tail, edge_read_mode)
+                    neighbours_of_any(snapshot, &edge_types, direction, tail, edge_read_mode, None)
                         .await?
                 };
                 if !back_reference {
@@ -22851,6 +22955,10 @@ pub(crate) struct PlanRouting {
     /// 3.7: path bindings the statement reads only through `length()`
     /// (`exec::path_length`): their hops read topology, not properties.
     length_only_paths: BTreeSet<String>,
+    /// 3.8 (`exec::rel_prefilter`): per single-hop Expand that binds a
+    /// relationship variable (keyed by its address in the analysed plan),
+    /// the predicates of the Filters right above it, innermost first.
+    rel_filters: HashMap<usize, Vec<Expression>>,
 }
 
 impl PlanRouting {
@@ -22878,7 +22986,37 @@ impl PlanRouting {
                 std::collections::BTreeMap::new()
             },
             length_only_paths: crate::exec::path_length::length_only_paths(plan),
+            rel_filters: {
+                let mut out = HashMap::new();
+                collect_rel_filters(plan, &mut out);
+                out
+            },
         }
+    }
+
+    /// 3.8: the predicates of the Filters right above the Expand node
+    /// `plan`, innermost first, when it is a single hop binding a
+    /// relationship variable (see `exec::rel_prefilter`).
+    pub(crate) fn rel_filters(&self, plan: &LogicalPlan) -> Vec<&Expression> {
+        self.rel_filters
+            .get(&(plan as *const LogicalPlan as usize))
+            .map(|predicates| predicates.iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// 3.8: the properties the statement reads of relationship variable
+    /// `alias` (`None`: all of them), from the same analysis as
+    /// [`Self::target_projection`]. A path binding owns its relationships
+    /// whole.
+    pub(crate) fn rel_projection(
+        &self,
+        alias: Option<&str>,
+        path_binding: Option<&str>,
+    ) -> Option<&BTreeSet<String>> {
+        if path_binding.is_some() {
+            return None;
+        }
+        self.node_projection.get(alias?)?.as_ref()
     }
 
     // 3.6 ftrav
@@ -22976,6 +23114,33 @@ impl PlanRouting {
         } else {
             EdgeReadMode::Topology
         }
+    }
+}
+
+/// 3.8: [`PlanRouting::rel_filters`] of every Expand in `plan`.
+fn collect_rel_filters(plan: &LogicalPlan, out: &mut HashMap<usize, Vec<Expression>>) {
+    if let LogicalPlan::Filter { .. } = plan {
+        let mut predicates = Vec::new();
+        let mut cursor = plan;
+        while let LogicalPlan::Filter { input, predicate } = cursor {
+            predicates.push(predicate.clone());
+            cursor = input;
+        }
+        if let LogicalPlan::Expand {
+            rel_alias: Some(_),
+            length: None,
+            path_binding: None,
+            shortest: crate::plan::ShortestMode::None,
+            ..
+        } = cursor
+        {
+            predicates.reverse();
+            out.entry(cursor as *const LogicalPlan as usize)
+                .or_insert(predicates);
+        }
+    }
+    for child in plan.children() {
+        collect_rel_filters(child, out);
     }
 }
 

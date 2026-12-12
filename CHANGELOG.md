@@ -71,6 +71,30 @@ crates.io release will establish and document that API explicitly.
   | a.num])` over 700 rows sharing one `l` with 700 neighbours went from
   146 ms to 8 ms.
 
+- **Relationship predicates are decided as each relationship is read, and
+  relationships are read with only the properties the statement uses (Q5).**
+  The `WHERE` predicates right after a single-hop, non-`OPTIONAL`
+  relationship pattern that read only the relationship's properties
+  (`MATCH (friend)<-[m:HAS_MEMBER]-(forum) WHERE m.joinDate > $minDate`) are
+  evaluated on each relationship before its far node is looked up, so the
+  nodes of relationships the filter refuses are no longer read, bound and
+  dropped. The filter stays in the plan; a predicate that raises an error
+  keeps the row, so the error is raised as before. A relationship variable
+  read only as `r.key` is read with only those keys (declared property
+  streams it does not use are not fetched); any use of the whole
+  relationship (`RETURN r`, `properties(r)`, `keys(r)`, `r{.*}`, `type(r)`,
+  `startNode(r)`, `WITH r`, a write) reads it whole. Applies to the row
+  expansion, the streamed pipeline and both expand aggregates. Measured on a
+  local build with an LDBC SF1 subset (persons, forums, posts, `KNOWS`,
+  `HAS_MEMBER` and others; first 6 official parameters, median): LDBC
+  Interactive 5 from 5.9 s to 1.4 s warm on a file store (expansion
+  endpoints read as whole nodes from 14.4 M to 0.8 M), and from 20.2 s to
+  7.0 s cold on an S3-compatible store with 10 ms added per request (store
+  reads from about 6,600 to 300); Interactive 11 from 78 ms to 71 ms warm and
+  unchanged cold; Interactive 7 and Short 3 unchanged. Answers are identical.
+  `NAMIDB_REL_PREFILTER=0` and `NAMIDB_REL_PROJECTION=0` restore 3.7. See
+  `docs/architecture/relationship-reads.md`.
+
 ### Added
 
 - **`OPTIONAL CALL` (Q3).** `OPTIONAL CALL proc(...) YIELD ...` and
@@ -153,6 +177,10 @@ crates.io release will establish and document that API explicitly.
   rebuilds before the call returns). New metric
   `namidb_text_reanalysis_total{outcome="started"|"done"|"failed"|"gave_up"}`
   covers both the legacy migration and ALTER rebuilds.
+- Metrics `namidb_rel_prefilter_edges_total{outcome="kept"|"dropped"}`
+  (relationships decided on the adjacency read) and
+  `namidb_rel_projection_expands_total` (expansions that read their
+  relationships projected) (Q5).
 
 ## [3.7.0] - 2026-12-08
 

@@ -739,6 +739,7 @@ async fn pairwise(
                 direction,
                 node,
                 EdgeReadMode::Topology,
+                None,
             )
             .await?
         };

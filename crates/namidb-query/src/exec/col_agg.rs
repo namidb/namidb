@@ -579,6 +579,10 @@ type SeedClasses = (HashMap<String, u32>, Option<(u32, u32)>);
 
 /// Per-hop execution state.
 struct HopState<'r> {
+    /// 3.8 (`exec::rel_prefilter`): the relationship read of a hop that
+    /// binds its relationship variable: the projected properties and the
+    /// leading Filters decided on each relationship as it is read.
+    rel_read: Option<crate::exec::rel_prefilter::RelRead<'r>>,
     skip: bool,
     projection: Option<&'r BTreeSet<String>>,
     /// The hop's filters over the endpoint's own properties, run on the
@@ -767,6 +771,19 @@ impl<'a> Run<'a> {
                 let predicates: Vec<&'a Expression> =
                     hop.filters.iter().map(|f| f.predicate).collect();
                 HopState {
+                    rel_read: if hop.rel_alias.is_some() {
+                        crate::exec::rel_prefilter::RelRead::build(
+                            hop.rel_alias,
+                            true,
+                            hop.optional,
+                            hop.read_mode,
+                            routing.rel_projection(hop.rel_alias, None),
+                            &predicates,
+                            params,
+                        )
+                    } else {
+                        None
+                    },
                     skip,
                     projection,
                     prefilter: if skip || hop.optional {
@@ -1172,15 +1189,26 @@ impl<'a> Run<'a> {
             };
             let mut ids = NeighbourIds::with_keys(keys.len());
             let mut edges: Vec<EdgeView> = Vec::new();
+            let rel_read = self.states[hop].rel_read.as_ref();
             for chunk in keys.chunks(EDGE_READ_CHUNK) {
                 crate::exec::limits::check_deadline()?;
                 for (list, key) in snapshot
-                    .batch_edge_lookup_via_sst(spec.edge_type, chunk, direction)
+                    .batch_edge_lookup_via_sst_projected(
+                        spec.edge_type,
+                        chunk,
+                        direction,
+                        rel_read.and_then(|rel| rel.projection()),
+                    )
                     .await?
                     .into_iter()
                     .zip(chunk)
                 {
                     for edge in list.edges {
+                        // 3.8: a relationship the hop's leading Filters
+                        // refuse never reaches its endpoint's resolution.
+                        if rel_read.is_some_and(|rel| !rel.keeps(&edge)) {
+                            continue;
+                        }
                         ids.ids
                             .push(if edge.src == *key { edge.dst } else { edge.src });
                         edges.push(edge);

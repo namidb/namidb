@@ -255,6 +255,7 @@ async fn expand_ranked(
             None,
             None,
             None,
+            None,
         )
         .await?;
         out.extend(produced);

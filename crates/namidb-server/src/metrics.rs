@@ -1553,6 +1553,7 @@ impl Metrics {
         render_plan_routes(&mut out);
         // 3.8 Q1
         render_correlated_reuse(&mut out);
+        render_rel_read(&mut out);
         // 3.6 ftrav
         render_traversal_work(&mut out);
         render_label_members(&mut out);
@@ -3951,6 +3952,36 @@ fn render_plan_routes(out: &mut String) {
 /// Which batch route answered correlated subqueries and OPTIONAL MATCH
 /// (the 3.7 hash join, id-chain walks and statement memo), and how many
 /// correlated `Apply` rows ran their subplan or reused an earlier answer.
+/// 3.8 (`exec::rel_prefilter`): relationship predicates decided on the
+/// adjacency read, and Expands that read their relationships projected.
+fn render_rel_read(out: &mut String) {
+    use std::fmt::Write as _;
+    let (kept, dropped) = namidb_query::exec::rel_prefilter::rel_prefilter_counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_rel_prefilter_edges_total Relationships whose Filters were decided as \
+         they were read, before their far node was resolved (3.8): kept / dropped."
+    );
+    let _ = writeln!(out, "# TYPE namidb_rel_prefilter_edges_total counter");
+    for (outcome, value) in [("kept", kept), ("dropped", dropped)] {
+        let _ = writeln!(
+            out,
+            "namidb_rel_prefilter_edges_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_rel_projection_expands_total Expands that read their relationships \
+         with only the properties the statement reads (3.8)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_rel_projection_expands_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_rel_projection_expands_total {}",
+        namidb_query::exec::rel_prefilter::rel_projection_expands()
+    );
+}
+
 fn render_correlated_reuse(out: &mut String) {
     use std::fmt::Write as _;
     let (rows, build, probe) = namidb_query::exec::apply_join::counters();

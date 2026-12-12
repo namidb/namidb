@@ -1200,6 +1200,104 @@ pub struct EdgeView {
     pub ordinal: u32,
 }
 
+/// 3.8: the relationship properties a read keeps. A projected read
+/// ([`Snapshot::out_edges_via_sst_projected`],
+/// [`Snapshot::batch_edge_lookup_via_sst_projected`]) returns the same views,
+/// in the same order, as the whole read, except that each view's
+/// `properties` holds only these keys (with the values the whole read gives
+/// them): the declared property streams it does not keep are not read and
+/// the overflow rows are not turned into whole maps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeProjection {
+    /// The kept keys, sorted and deduplicated.
+    keys: Vec<String>,
+    /// `keys` plus the reserved parallel-relationship property, sorted: what
+    /// a stored row must keep until its relationships are expanded.
+    stored: Vec<String>,
+}
+
+impl EdgeProjection {
+    /// A projection keeping `keys`.
+    pub fn new<I, S>(keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut keys: Vec<String> = keys.into_iter().map(Into::into).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut stored = keys.clone();
+        if let Err(at) = stored
+            .binary_search_by(|key| key.as_str().cmp(crate::parallel_edges::PARALLEL_PROPERTY))
+        {
+            stored.insert(at, crate::parallel_edges::PARALLEL_PROPERTY.to_string());
+        }
+        Self { keys, stored }
+    }
+
+    /// The kept keys, sorted.
+    pub fn keys(&self) -> &[String] {
+        &self.keys
+    }
+
+    /// Whether `key` is kept.
+    pub fn keeps(&self, key: &str) -> bool {
+        self.keys
+            .binary_search_by(|kept| kept.as_str().cmp(key))
+            .is_ok()
+    }
+
+    /// Drop every property of `properties` this projection does not keep.
+    pub fn apply(&self, properties: &mut BTreeMap<String, Value>) {
+        if properties.keys().all(|key| self.keeps(key)) {
+            return;
+        }
+        properties.retain(|key, _| self.keeps(key));
+    }
+
+    /// What a stored row keeps before its relationships are expanded.
+    fn stored_keys(&self) -> &[String] {
+        &self.stored
+    }
+
+    /// [`Self::apply`] for a stored row (the reserved parallel property
+    /// stays, for the expansion).
+    fn apply_stored(&self, properties: &mut BTreeMap<String, Value>) {
+        let keep = |key: &str| {
+            self.stored
+                .binary_search_by(|kept| kept.as_str().cmp(key))
+                .is_ok()
+        };
+        if properties.keys().all(|key| keep(key)) {
+            return;
+        }
+        properties.retain(|key, _| keep(key));
+    }
+}
+
+/// Apply `projection` to every view of an expanded list.
+fn project_edge_views(edges: &mut [EdgeView], projection: Option<&EdgeProjection>) {
+    if let Some(projection) = projection {
+        for edge in edges {
+            projection.apply(&mut edge.properties);
+        }
+    }
+}
+
+/// The declared property names of a projected read: those it keeps.
+fn projected_declared_names(
+    names: Vec<String>,
+    projection: Option<&EdgeProjection>,
+) -> Vec<String> {
+    match projection {
+        None => names,
+        Some(projection) => names
+            .into_iter()
+            .filter(|name| projection.keeps(name))
+            .collect(),
+    }
+}
+
 /// Collection of edges incident to a single key (src for forward, dst
 /// for inverse). Sorted by the partner identifier for stable iteration.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -7267,7 +7365,19 @@ impl<'mt> Snapshot<'mt> {
     /// to compare against [`Self::out_edges_via_csr`] on the same
     /// snapshot without mutating global env state.
     pub async fn out_edges_via_sst(&self, edge_type: &str, src: NodeId) -> Result<EdgeListView> {
-        self.edge_lookup_via_sst(edge_type, src, EdgeDirection::Forward)
+        self.edge_lookup_via_sst(edge_type, src, EdgeDirection::Forward, None)
+            .await
+    }
+
+    /// 3.8: [`Self::out_edges_via_sst`] keeping only the relationship
+    /// properties `projection` names (see [`EdgeProjection`]).
+    pub async fn out_edges_via_sst_projected(
+        &self,
+        edge_type: &str,
+        src: NodeId,
+        projection: Option<&EdgeProjection>,
+    ) -> Result<EdgeListView> {
+        self.edge_lookup_via_sst(edge_type, src, EdgeDirection::Forward, projection)
             .await
     }
 
@@ -11060,7 +11170,19 @@ impl<'mt> Snapshot<'mt> {
     /// Force the legacy SST-scan path for `in_edges`. See
     /// [`Self::out_edges_via_sst`] for the rationale.
     pub async fn in_edges_via_sst(&self, edge_type: &str, dst: NodeId) -> Result<EdgeListView> {
-        self.edge_lookup_via_sst(edge_type, dst, EdgeDirection::Inverse)
+        self.edge_lookup_via_sst(edge_type, dst, EdgeDirection::Inverse, None)
+            .await
+    }
+
+    /// 3.8: [`Self::in_edges_via_sst`] keeping only the relationship
+    /// properties `projection` names (see [`EdgeProjection`]).
+    pub async fn in_edges_via_sst_projected(
+        &self,
+        edge_type: &str,
+        dst: NodeId,
+        projection: Option<&EdgeProjection>,
+    ) -> Result<EdgeListView> {
+        self.edge_lookup_via_sst(edge_type, dst, EdgeDirection::Inverse, projection)
             .await
     }
 
@@ -11403,7 +11525,8 @@ impl<'mt> Snapshot<'mt> {
                     .await;
             }
         }
-        self.edge_lookup_via_sst(edge_type, key, direction).await
+        self.edge_lookup_via_sst(edge_type, key, direction, None)
+            .await
     }
 
     /// Topology-only partner list: CSR when attached, else a SLIM SST
@@ -11432,7 +11555,9 @@ impl<'mt> Snapshot<'mt> {
             }
             crate::parallel_meta::note_fallback();
             crate::parallel_edges::note_topology_reroute();
-            return self.edge_lookup_via_sst(edge_type, key, direction).await;
+            return self
+                .edge_lookup_via_sst(edge_type, key, direction, None)
+                .await;
         }
         self.edge_lookup_topology_rows(edge_type, key, direction)
             .await
@@ -11629,12 +11754,28 @@ impl<'mt> Snapshot<'mt> {
         keys: &[NodeId],
         direction: EdgeDirection,
     ) -> Result<Vec<EdgeListView>> {
+        self.batch_edge_lookup_via_sst_projected(edge_type, keys, direction, None)
+            .await
+    }
+
+    /// 3.8: [`Self::batch_edge_lookup_via_sst`] keeping only the relationship
+    /// properties `projection` names (see [`EdgeProjection`]).
+    pub async fn batch_edge_lookup_via_sst_projected(
+        &self,
+        edge_type: &str,
+        keys: &[NodeId],
+        direction: EdgeDirection,
+        projection: Option<&EdgeProjection>,
+    ) -> Result<Vec<EdgeListView>> {
         use futures::stream::{self, StreamExt, TryStreamExt};
         namidb_core::profile_scope!("Snapshot::batch_edge_lookup_via_sst");
         if keys.len() < 2 || !edge_batch_enabled() {
             let mut out = Vec::with_capacity(keys.len());
             for key in keys {
-                out.push(self.edge_lookup_via_sst(edge_type, *key, direction).await?);
+                out.push(
+                    self.edge_lookup_via_sst(edge_type, *key, direction, projection)
+                        .await?,
+                );
             }
             return Ok(out);
         }
@@ -11670,7 +11811,10 @@ impl<'mt> Snapshot<'mt> {
                 let view = match &entry.op {
                     MemOp::Tombstone => None,
                     MemOp::Upsert(payload) => {
-                        let rec = EdgeWriteRecord::decode(payload)?;
+                        let mut rec = EdgeWriteRecord::decode(payload)?;
+                        if let Some(projection) = projection {
+                            projection.apply_stored(&mut rec.properties);
+                        }
                         Some(EdgeView {
                             edge_type: edge_type.to_string(),
                             src: *s,
@@ -11716,13 +11860,15 @@ impl<'mt> Snapshot<'mt> {
             key_indices.sort_by_key(|key_index| *keys[*key_index].as_bytes());
             probes.push((idx, key_indices));
         }
-        let declared_property_names: Vec<String> = self
-            .manifest
-            .manifest
-            .schema
-            .edge_type(edge_type)
-            .map(|def| def.properties.iter().map(|p| p.name.clone()).collect())
-            .unwrap_or_default();
+        let declared_property_names: Vec<String> = projected_declared_names(
+            self.manifest
+                .manifest
+                .schema
+                .edge_type(edge_type)
+                .map(|def| def.properties.iter().map(|p| p.name.clone()).collect())
+                .unwrap_or_default(),
+            projection,
+        );
         /// One key's rows in one SST: the lookup and its property rows.
         type Hydrated = (EdgeLookup, EdgeRowProperties);
         /// One declared property's values, per found key (taken once).
@@ -11829,7 +11975,8 @@ impl<'mt> Snapshot<'mt> {
                             EdgeDirection::Forward => (key, partner_node),
                             EdgeDirection::Inverse => (partner_node, key),
                         };
-                        let properties = row_properties.properties(lookup.edge_offset, i)?;
+                        let properties =
+                            row_properties.properties(lookup.edge_offset, i, projection)?;
                         Some(EdgeView {
                             edge_type: edge_type.to_string(),
                             src: src_id,
@@ -11850,6 +11997,7 @@ impl<'mt> Snapshot<'mt> {
             if self.edge_type_has_parallel_rows(edge_type) {
                 edges = crate::parallel_edges::expand_views(edges)?;
             }
+            project_edge_views(&mut edges, projection);
             out.push(EdgeListView { edges });
         }
         Ok(out)
@@ -11997,6 +12145,7 @@ impl<'mt> Snapshot<'mt> {
         edge_type: &str,
         key: NodeId,
         direction: EdgeDirection,
+        projection: Option<&EdgeProjection>,
     ) -> Result<EdgeListView> {
         namidb_core::profile_scope!("Snapshot::edge_lookup_via_sst");
         // Legacy path; behaviour unchanged from
@@ -12034,7 +12183,10 @@ impl<'mt> Snapshot<'mt> {
             let view = match &entry.op {
                 MemOp::Tombstone => None,
                 MemOp::Upsert(payload) => {
-                    let rec = EdgeWriteRecord::decode(payload)?;
+                    let mut rec = EdgeWriteRecord::decode(payload)?;
+                    if let Some(projection) = projection {
+                        projection.apply_stored(&mut rec.properties);
+                    }
                     Some(EdgeView {
                         edge_type: edge_type.to_string(),
                         src: *s,
@@ -12082,13 +12234,15 @@ impl<'mt> Snapshot<'mt> {
                 ..row_start
                     .checked_add(lookup.partners.len() as u64)
                     .ok_or_else(|| Error::invariant("edge lookup row range overflows u64"))?;
-            let declared_property_names: Vec<String> = self
-                .manifest
-                .manifest
-                .schema
-                .edge_type(edge_type)
-                .map(|def| def.properties.iter().map(|p| p.name.clone()).collect())
-                .unwrap_or_default();
+            let declared_property_names: Vec<String> = projected_declared_names(
+                self.manifest
+                    .manifest
+                    .schema
+                    .edge_type(edge_type)
+                    .map(|def| def.properties.iter().map(|p| p.name.clone()).collect())
+                    .unwrap_or_default(),
+                projection,
+            );
             // 3.7: typed pages from the shared decoded-page cache.
             let row_properties = match TypedEdgeColumns::load(
                 &paged_reader,
@@ -12127,7 +12281,8 @@ impl<'mt> Snapshot<'mt> {
                         EdgeDirection::Forward => (key, partner_node),
                         EdgeDirection::Inverse => (partner_node, key),
                     };
-                    let properties = row_properties.properties(lookup.edge_offset, i)?;
+                    let properties =
+                        row_properties.properties(lookup.edge_offset, i, projection)?;
                     Some(EdgeView {
                         edge_type: edge_type.to_string(),
                         src: src_id,
@@ -12152,6 +12307,7 @@ impl<'mt> Snapshot<'mt> {
             // together in ordinal order.
             edges = crate::parallel_edges::expand_views(edges)?;
         }
+        project_edge_views(&mut edges, projection);
         Ok(EdgeListView { edges })
     }
 
@@ -12188,7 +12344,9 @@ impl<'mt> Snapshot<'mt> {
             // sees every relationship of a parallel row.
             crate::parallel_edges::note_topology_reroute();
             let _ = cache;
-            return self.edge_lookup_via_sst(edge_type, key, direction).await;
+            return self
+                .edge_lookup_via_sst(edge_type, key, direction, None)
+                .await;
         }
         let adj = self
             .resolve_adjacency(&cache, edge_type, direction, true)
@@ -16028,15 +16186,30 @@ enum EdgeRowProperties {
 
 impl EdgeRowProperties {
     /// The property map of the list's `i`-th row; the list starts at SST
-    /// row `edge_offset`.
-    fn properties(&self, edge_offset: usize, i: usize) -> Result<BTreeMap<String, Value>> {
-        match self {
-            Self::Strings(overflow, declared) => decode_edge_properties(
-                overflow.as_ref().and_then(|values| values.get(i)),
-                declared,
-                i,
-            ),
-            Self::Typed(typed) => Ok(typed.properties((edge_offset + i) as u64)),
+    /// row `edge_offset`. With `projection` (3.8) only the kept properties,
+    /// plus the reserved parallel property its expansion reads.
+    fn properties(
+        &self,
+        edge_offset: usize,
+        i: usize,
+        projection: Option<&EdgeProjection>,
+    ) -> Result<BTreeMap<String, Value>> {
+        match (self, projection) {
+            (Self::Strings(overflow, declared), _) => {
+                let mut properties = decode_edge_properties(
+                    overflow.as_ref().and_then(|values| values.get(i)),
+                    declared,
+                    i,
+                )?;
+                if let Some(projection) = projection {
+                    projection.apply_stored(&mut properties);
+                }
+                Ok(properties)
+            }
+            (Self::Typed(typed), None) => Ok(typed.properties((edge_offset + i) as u64)),
+            (Self::Typed(typed), Some(projection)) => {
+                Ok(typed.properties_keys((edge_offset + i) as u64, projection.stored_keys()))
+            }
         }
     }
 }
@@ -21199,7 +21372,7 @@ pub(crate) mod tests {
             let mut with_properties = 0;
             for (i, key) in keys.iter().enumerate() {
                 let one = snap
-                    .edge_lookup_via_sst("KNOWS", *key, direction)
+                    .edge_lookup_via_sst("KNOWS", *key, direction, None)
                     .await
                     .unwrap();
                 assert_eq!(full[i].edges, one.edges, "{direction:?} key {i}");
@@ -21238,7 +21411,7 @@ pub(crate) mod tests {
             let mut one_strings = Vec::new();
             for key in &keys {
                 one_strings.push(
-                    snap.edge_lookup_via_sst("KNOWS", *key, direction)
+                    snap.edge_lookup_via_sst("KNOWS", *key, direction, None)
                         .await
                         .unwrap(),
                 );
@@ -21247,7 +21420,7 @@ pub(crate) mod tests {
             for (i, key) in keys.iter().enumerate() {
                 assert_eq!(cached[i].edges, strings[i].edges, "{direction:?} key {i}");
                 let one = snap
-                    .edge_lookup_via_sst("KNOWS", *key, direction)
+                    .edge_lookup_via_sst("KNOWS", *key, direction, None)
                     .await
                     .unwrap();
                 assert_eq!(one.edges, one_strings[i].edges, "{direction:?} key {i}");
@@ -21424,7 +21597,7 @@ pub(crate) mod tests {
                 let mut one_strings = Vec::new();
                 for key in keys.iter().step_by(7) {
                     one_strings.push(
-                        snap.edge_lookup_via_sst("KNOWS", *key, direction)
+                        snap.edge_lookup_via_sst("KNOWS", *key, direction, None)
                             .await
                             .unwrap(),
                     );
@@ -21471,7 +21644,7 @@ pub(crate) mod tests {
                         let mut one = Vec::new();
                         for key in keys.iter().step_by(7) {
                             one.push(
-                                snap.edge_lookup_via_sst("KNOWS", *key, direction)
+                                snap.edge_lookup_via_sst("KNOWS", *key, direction, None)
                                     .await
                                     .unwrap(),
                             );
