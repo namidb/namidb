@@ -2083,7 +2083,11 @@ impl VectorV5Reader {
         let (initial_nprobe, max_nprobe) = if member_scan {
             (initial_nprobe, max_nprobe)
         } else {
-            let initial = self.probe_extent(&leaf_order, initial_nprobe, options.min_probe_rows);
+            let initial = super::capped_initial_extent(
+                self.probe_extent(&leaf_order, initial_nprobe, options.min_probe_rows),
+                initial_nprobe,
+                options.max_initial_nprobe,
+            );
             let widest = self.probe_extent(&leaf_order, 0, options.max_probe_rows);
             (initial, max_nprobe.max(initial).max(widest))
         };
@@ -4943,6 +4947,7 @@ mod tests {
                 min_probe_rows: min_rows,
                 max_probe_rows: min_rows,
                 step_rows: 0,
+                max_initial_nprobe: 0,
             };
             let result = reader
                 .search_filter_groups(query, 10, options, &[])
@@ -5014,11 +5019,15 @@ mod tests {
             VectorFilterPostings::new(),
         );
         let reader = open(&body).await;
-        // Off by default: the page budget alone (3.5.5).
+        // Off by default: the page budget alone (3.5.5), here against 3.7's
+        // page floor (the 3.8 default row floor has its own test).
+        super::super::PROBE_FLOOR_OVERRIDE
+            .with(|cell| cell.set(Some(super::super::ProbeFloor::Pages)));
         assert_eq!(
             VectorV5SearchOptions::engine(&reader, 400).min_probe_rows,
             0
         );
+        super::super::PROBE_FLOOR_OVERRIDE.with(|cell| cell.set(None));
         super::super::PROBE_ROWS_OVERRIDE.with(|cell| cell.set(Some(true)));
         let at = |ef| VectorV5SearchOptions::engine(&reader, ef);
         assert_eq!(at(64).nprobe, at(400).nprobe.min(at(64).nprobe));
@@ -5057,6 +5066,10 @@ mod tests {
         let reader = open(&body).await;
         let pages = reader.page_count();
         assert!(pages > 16, "{pages} pages");
+        // Against 3.7's page floor (the 3.8 row floor default yields to
+        // `NAMIDB_VECTOR_MIN_NPROBE` too, checked below).
+        super::super::PROBE_FLOOR_OVERRIDE
+            .with(|cell| cell.set(Some(super::super::ProbeFloor::Pages)));
         let default = VectorV5SearchOptions::engine(&reader, 64);
         assert_eq!(default.nprobe, 128.min(pages));
         super::super::MIN_NPROBE_OVERRIDE.with(|cell| cell.set(Some(1)));
@@ -5083,6 +5096,11 @@ mod tests {
             VectorV5SearchOptions::engine(&reader, 64).nprobe,
             128.min(pages)
         );
+        super::super::PROBE_FLOOR_OVERRIDE.with(|cell| cell.set(None));
+        super::super::MIN_NPROBE_OVERRIDE.with(|cell| cell.set(Some(1)));
+        let min_nprobe = VectorV5SearchOptions::engine(&reader, 64);
+        assert_eq!((min_nprobe.nprobe, min_nprobe.min_probe_rows), (16, 0));
+        super::super::MIN_NPROBE_OVERRIDE.with(|cell| cell.set(None));
     }
 
     /// Adaptive termination: off (`step_rows = 0`) it is the fixed probe;
@@ -5106,6 +5124,7 @@ mod tests {
             min_probe_rows: 1_024,
             max_probe_rows: 12_000,
             step_rows: 0,
+            max_initial_nprobe: 0,
         };
         let adaptive = VectorV5SearchOptions {
             step_rows: 1_024,
@@ -5167,17 +5186,17 @@ mod tests {
         assert_eq!(super::super::adaptive_step_need(5_000), 50);
     }
 
-    /// 3.8 S1: the default first exact re-rank wave stays 3.7's (`8k` for
-    /// `k <= 128`). The opt-in smaller first waves (`half`: `4k` for
-    /// `k >= 32`; `bound`: `max(2k, k + 16)`, both plus every candidate whose
-    /// upper bound reaches the `k`-th best estimate) re-rank no more rows,
-    /// return exact scores, and keep recall against the exact top-`k` within
-    /// what the probabilistic code bound gives up (they are opt-in because
-    /// they give up some).
+    /// 3.8: the smaller first waves (`half`: `4k` for `k >= 32`, 3.7's `8k`
+    /// below; `bound`: `max(2k, k + 16)`, both plus every candidate whose
+    /// upper bound reaches the `k`-th best estimate) re-rank no more rows
+    /// than 3.7's first wave, return exact scores, and keep recall against
+    /// the exact top-`k` within what the probabilistic code bound gives up.
+    /// `half` is the default since S10 (calibrated on real embeddings);
+    /// `legacy` restores 3.7.
     #[tokio::test]
-    async fn smaller_first_waves_rerank_fewer_rows_and_stay_opt_in() {
+    async fn smaller_first_waves_rerank_fewer_rows_and_half_is_the_default() {
         use super::super::RerankFirstWave;
-        assert_eq!(super::super::rerank_first_wave(), RerankFirstWave::Legacy);
+        assert_eq!(super::super::rerank_first_wave(), RerankFirstWave::Half);
         let members = clustered(12_000, 32, 24, 41);
         let body = build(
             VectorMetric::Cosine,
@@ -5276,6 +5295,10 @@ mod tests {
         let reader = open(&body).await;
         let pages = reader.page_count();
         assert!(pages > 300, "{pages} pages");
+        // 3.7's page floor (`NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages`); the 3.8
+        // default row floor has its own test.
+        super::super::PROBE_FLOOR_OVERRIDE
+            .with(|cell| cell.set(Some(super::super::ProbeFloor::Pages)));
         let at = |ef| VectorV5SearchOptions::engine(&reader, ef);
         // 3.7's width at ef >= 64: max(ef / 4, 128) pages.
         for ef in [64usize, 100, 400, 512, 513, 1_000, 4_000] {
@@ -5302,7 +5325,8 @@ mod tests {
             last = result.eligible_rows_seen;
         }
         // A row floor: ef / 4 pages and at least that many rows.
-        super::super::PROBE_FLOOR_ROWS_OVERRIDE.with(|cell| cell.set(Some(4_096)));
+        super::super::PROBE_FLOOR_OVERRIDE
+            .with(|cell| cell.set(Some(super::super::ProbeFloor::Rows(4_096))));
         let options = at(64);
         assert_eq!(options.nprobe, 16);
         assert_eq!(options.min_probe_rows, 4_096);
@@ -5315,8 +5339,101 @@ mod tests {
             .unwrap();
         assert!(floored.eligible_rows_seen >= 4_096);
         assert_eq!(floored.hits.len(), 10);
-        super::super::PROBE_FLOOR_ROWS_OVERRIDE.with(|cell| cell.set(None));
+        super::super::PROBE_FLOOR_OVERRIDE
+            .with(|cell| cell.set(Some(super::super::ProbeFloor::Pages)));
         assert_eq!(at(64).nprobe, 128);
+        super::super::PROBE_FLOOR_OVERRIDE.with(|cell| cell.set(None));
+    }
+
+    /// 3.8 S10 default: a row floor of 28k rows at `ef = 64`, scaled with
+    /// `ef`, capped at 3.7's page width, with 3.7's filtered widening budget.
+    /// It never probes wider than 3.7 and covers at least the floor (or the
+    /// cap) rows.
+    #[tokio::test]
+    async fn the_default_row_floor_scales_with_ef_and_never_passes_the_3_7_width() {
+        use super::super::ProbeFloor;
+        assert_eq!(super::super::probe_floor_setting(), ProbeFloor::Default);
+        let rows = clustered(60_000, 8, 32, 79);
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let pages = reader.page_count();
+        assert!(pages > 300, "{pages} pages");
+        let at = |ef| VectorV5SearchOptions::engine(&reader, ef);
+        let o = at(64);
+        assert_eq!(o.nprobe, 16);
+        assert_eq!(o.min_probe_rows, 28_000);
+        assert_eq!(o.max_initial_nprobe, 128.min(pages));
+        assert_eq!(o.max_nprobe, (128 * 8).min(pages));
+        assert_eq!(o.max_probe_rows, 0);
+        assert_eq!(at(16).min_probe_rows, 7_000);
+        assert_eq!(at(16).max_initial_nprobe, 32);
+        assert_eq!(at(100).min_probe_rows, 43_750);
+        assert_eq!(at(100).max_initial_nprobe, 128.min(pages));
+        assert_eq!(at(4_000).nprobe, 1_000.min(pages));
+        assert_eq!(at(4_000).min_probe_rows, 60_000);
+        let query = &rows[17].1;
+        for ef in [16usize, 64, 100, 400] {
+            let k = 10.min(ef);
+            let new = reader
+                .search_filter_groups(query, k, at(ef), &[])
+                .await
+                .unwrap();
+            super::super::PROBE_FLOOR_OVERRIDE.with(|cell| cell.set(Some(ProbeFloor::Pages)));
+            let old = reader
+                .search_filter_groups(query, k, at(ef), &[])
+                .await
+                .unwrap();
+            super::super::PROBE_FLOOR_OVERRIDE.with(|cell| cell.set(None));
+            assert_eq!(new.hits.len(), k, "ef={ef}");
+            assert!(new.probed_pages <= old.probed_pages, "ef={ef}");
+            assert!(new.eligible_rows_seen <= old.eligible_rows_seen, "ef={ef}");
+            assert!(
+                new.eligible_rows_seen >= at(ef).min_probe_rows.min(old.eligible_rows_seen),
+                "ef={ef}: {} rows seen",
+                new.eligible_rows_seen
+            );
+        }
+        // The int8-only base keeps the page floor.
+        let plain = build(
+            VectorMetric::Cosine,
+            &rows[..20_000],
+            false,
+            VectorFilterPostings::new(),
+        );
+        let plain = open(&plain).await;
+        assert!(!plain.has_rabitq());
+        assert_eq!(VectorV5SearchOptions::engine(&plain, 64).min_probe_rows, 0);
+        assert_eq!(
+            VectorV5SearchOptions::engine(&plain, 64).max_initial_nprobe,
+            0
+        );
+        // The setting parses `pages`, `0` and numbers.
+        assert_eq!(super::super::parse_probe_floor(None), ProbeFloor::Default);
+        assert_eq!(
+            super::super::parse_probe_floor(Some("")),
+            ProbeFloor::Default
+        );
+        assert_eq!(
+            super::super::parse_probe_floor(Some("pages")),
+            ProbeFloor::Pages
+        );
+        assert_eq!(
+            super::super::parse_probe_floor(Some("0")),
+            ProbeFloor::Pages
+        );
+        assert_eq!(
+            super::super::parse_probe_floor(Some(" 9000 ")),
+            ProbeFloor::Rows(9_000)
+        );
+        assert_eq!(
+            super::super::parse_probe_floor(Some("wide")),
+            ProbeFloor::Default
+        );
     }
 
     #[tokio::test]

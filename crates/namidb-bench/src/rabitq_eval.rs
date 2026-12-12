@@ -935,6 +935,7 @@ pub async fn run(config: RabitqEvalConfig) -> Result<RabitqEvalReport> {
             options.max_nprobe = options.max_nprobe.max(1);
             options.min_probe_rows = rows;
             options.max_probe_rows = options.max_probe_rows.max(rows);
+            options.max_initial_nprobe = 0;
         }
         namidb_core::profile::reset();
         let int8 = if config.skip_int8 {
