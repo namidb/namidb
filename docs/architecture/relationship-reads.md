@@ -58,3 +58,32 @@ Interactive 5). Other routes read relationships as in 3.7.
   the pushed predicates decided.
 - `namidb_rel_projection_expands_total`: `Expand`s that read their
   relationships projected.
+
+## Where a warm relationship-property read spends its time (3.8, Q11)
+
+A hop that reads a relationship property (`[w:WORK_AT]` with `w.workFrom` in
+LDBC Interactive 11, `[l:LIKES]` with `l.creationDate` in Interactive 7)
+cannot use the in-memory CSR adjacency, which holds only the far node ids: it
+looks the source keys up in the edge SSTs (`batch_edge_lookup_via_sst_projected`
+→ `PagedEdgeReader::lookup_many`). Even with every page in the RAM range cache,
+each lookup re-verifies the 64 KiB checksum pages it touches (`xxh3_64`) and
+builds the range-cache key of each page read, because the cache hands out
+bytes, not verified pages. A sampling profile of the warm statement on SF1
+(30 cores, file store) put the SST lookups at 24-29% of the statement, of which
+checksum verification is 2.4% (ic11) and 4.3% (ic7) and the cache key and
+lookup 2.7% and 5.2%. Skipping the verification (an experiment, not shipped)
+saved 0.4-0.7 ms of ic11's 14 ms and 0.6-1.1 ms of ic7's 14 ms (two builds,
+two rounds each).
+
+This is the remaining structural gap to Neo4j on these two queries (box
+measurement, Neo4j 2026.10.2 over HTTP on the same cores: ic7 12.3 ms, ic11
+10.7 ms p50, against 14.7 ms and 13.7 ms in 3.8): Neo4j reads a relationship's
+properties from a fixed-size record in its page cache with no per-read
+checksum, while NamiDB's relationship properties live in immutable,
+checksummed SST pages behind a cache keyed by object and range. Closing it
+needs a verified-page tier (the range cache remembering that a page was
+verified, or a bounded per-reader memo of verified pages, accounted as a
+cache tier) and relationship properties carried next to the CSR adjacency;
+both are left for a later release. The other half of the difference is
+per-row work in the executor (binding maps, row values and the reference
+counts they copy), which 3.8 trims but does not remove.

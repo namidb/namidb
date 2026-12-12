@@ -4360,6 +4360,11 @@ pub(crate) async fn execute_expand_projected_into(
     // The label set every id-only endpoint stub of this hop carries,
     // built once and shared.
     let stub_labels: namidb_storage::LabelSet = target_labels.iter().cloned().collect();
+    // 3.8 (Q11): the binding names this hop sets on every row it builds,
+    // interned once here instead of once per edge (an allocation and an
+    // intern-table probe each, about 2% of LDBC ic11).
+    let target_name = crate::exec::row::Name::new(target_alias);
+    let rel_name = rel_alias.map(crate::exec::row::Name::new);
     let edge_types = resolve_edge_types(snapshot, edge_type);
     let min = length.as_ref().map(|l| l.min).unwrap_or(1);
     let raw_max = length.as_ref().map(|l| l.max).unwrap_or(1);
@@ -4390,7 +4395,7 @@ pub(crate) async fn execute_expand_projected_into(
     // Cross-seed emission dedup for the endpoint BFS. It is what makes a
     // pushed LIMIT budget (`cap`) exact: the capped prefix of a
     // globally-deduped stream is a prefix of the uncapped DISTINCT result.
-    let mut emitted: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    let mut emitted: crate::exec::id_hash::IdSet = crate::exec::id_hash::id_set(0);
     // In-seed budget exit (3.6). Not for shortest-path modes, whose
     // emission is decided per level.
     let cap_exit = cap.is_some()
@@ -4458,7 +4463,8 @@ pub(crate) async fn execute_expand_projected_into(
     // total memoized edges so a scan across millions of DISTINCT tails
     // cannot hold the whole graph resident.
     const NEIGHBOUR_MEMO_MAX_EDGES: usize = 1_000_000;
-    let mut neighbour_memo: HashMap<NodeId, Arc<Vec<EdgeView>>> = HashMap::new();
+    let mut neighbour_memo: crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>> =
+        crate::exec::id_hash::id_map(0);
     let mut neighbour_memo_edges: usize = 0;
     // Each adjacency read or Expand-Into probe is a few dependent range reads
     // of the edge SST; one seed after the other they add up to a
@@ -4861,11 +4867,10 @@ pub(crate) async fn execute_expand_projected_into(
         // Shortest-mode pruning pre-visits the seed (a path back to it is
         // never shortest); the endpoint BFS must NOT — the seed can be its
         // own endpoint through a cycle within [min..max].
-        let mut visited: std::collections::HashSet<NodeId> = if bfs_prune {
-            std::collections::HashSet::from([starting])
-        } else {
-            std::collections::HashSet::new()
-        };
+        let mut visited: crate::exec::id_hash::IdSet = crate::exec::id_hash::id_set(0);
+        if bfs_prune {
+            visited.insert(starting);
+        }
         // `*2..N` shortestPath needs walks longer than the shortest, which
         // node-visited pruning would drop; dedup the frontier on (node, hop)
         // instead so it stays O(V) per level rather than deg^hop. First-mode
@@ -4945,8 +4950,7 @@ pub(crate) async fn execute_expand_projected_into(
             let mut taken_step: Option<usize> = None;
             let mut next_frontier = Vec::new();
             let mut probe_len: Option<u32> = None;
-            let mut level_seen: std::collections::HashSet<NodeId> =
-                std::collections::HashSet::new();
+            let mut level_seen: crate::exec::id_hash::IdSet = crate::exec::id_hash::id_set(0);
             // Phase 1: pre-collect neighbours for every step so we can
             // batch-prewarm `Snapshot::lookup_node` once per hop (Fix #3b).
             // Without this, each (step, edge) pair issues its own
@@ -4965,9 +4969,10 @@ pub(crate) async fn execute_expand_projected_into(
             // endpoint BFS of `RETURN DISTINCT` and under a LIMIT). Read the
             // tails the memo lacks as one concurrent, type-major pass first;
             // the loop below consumes them in frontier order as before.
-            let mut level_lists: HashMap<NodeId, Arc<Vec<EdgeView>>> = HashMap::new();
+            let mut level_lists: crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>> =
+                crate::exec::id_hash::id_map(0);
             if traversal_batch && !(back_reference && max == 1) && frontier.len() > 1 {
-                let mut seen_tails = std::collections::HashSet::new();
+                let mut seen_tails = crate::exec::id_hash::id_set(frontier.len());
                 let missing: Vec<NodeId> = frontier
                     .iter()
                     .map(|step| step.tail)
@@ -5451,7 +5456,7 @@ pub(crate) async fn execute_expand_projected_into(
                             if rel_alias.is_some() {
                                 new_rel_values.extend(rel_value.clone());
                             }
-                        } else if let Some(name) = rel_alias {
+                        } else if let Some(name) = &rel_name {
                             // A fixed single relationship (`[r:KNOWS]`, no `*`)
                             // binds the scalar relationship.
                             if let Some(rel_value) = &rel_value {
@@ -5499,10 +5504,10 @@ pub(crate) async fn execute_expand_projected_into(
                             };
 
                         if let Some(value) = target_bound {
-                            new_row.set(target_alias.to_string(), value.clone());
+                            new_row.set(&target_name, value.clone());
                         } else if let Some(view) = target_view_opt {
                             new_row.set(
-                                target_alias.to_string(),
+                                &target_name,
                                 match view {
                                     // 3.7: one row value per endpoint, shared
                                     // by the rows that reach it.
@@ -5534,10 +5539,7 @@ pub(crate) async fn execute_expand_projected_into(
                             // `.id`; `label` is preserved so RuntimeValue::Node
                             // still type-checks for downstream Expand source reads.
                             if let Some(nv) = &target_node_value {
-                                new_row.set(
-                                    target_alias.to_string(),
-                                    RuntimeValue::Node(Arc::new(nv.clone())),
-                                );
+                                new_row.set(&target_name, RuntimeValue::Node(Arc::new(nv.clone())));
                             }
                         }
                         // Back-reference: the binding stays at the
@@ -16952,7 +16954,7 @@ async fn prefetch_seed_neighbours(
     direction: RelationshipDirection,
     snapshot: &Snapshot<'_>,
     mode: EdgeReadMode,
-    memo: &mut HashMap<NodeId, Arc<Vec<EdgeView>>>,
+    memo: &mut crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>>,
     memo_edges: &mut usize,
     max_memo_edges: usize,
     meter: &mut crate::exec::memory::GrowthMeter,
@@ -16974,7 +16976,7 @@ async fn prefetch_seed_neighbours(
         )
     };
     let mut window_edges = 0usize;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::exec::id_hash::id_set(rows.len());
     let seeds: Vec<NodeId> = rows
         .iter()
         .filter_map(|row| match row.get(source) {
@@ -17209,7 +17211,7 @@ async fn window_expand_targets(
     source: &str,
     direction: RelationshipDirection,
     snapshot: &Snapshot<'_>,
-    memo: &HashMap<NodeId, Arc<Vec<EdgeView>>>,
+    memo: &crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>>,
     target_labels: &[String],
     skip_target_materialize: bool,
     target_budget: Option<usize>,
@@ -19279,6 +19281,13 @@ fn fingerprint_value(v: &RuntimeValue) -> String {
     out
 }
 
+/// `id` as `Display` writes it (lowercase hyphenated uuid text).
+#[inline]
+fn push_node_id(out: &mut String, id: &NodeId) {
+    let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+    out.push_str(id.0.hyphenated().encode_lower(&mut buf));
+}
+
 pub(crate) fn fingerprint_into(out: &mut String, v: &RuntimeValue) {
     use std::fmt::Write;
     match v {
@@ -19338,18 +19347,20 @@ pub(crate) fn fingerprint_into(out: &mut String, v: &RuntimeValue) {
         }
         // A node's id is its identity; an edge's identity is (type, src, dst)
         // — the storage key for edges — with the type length-prefixed.
+        // 3.8 (Q11): the id text is written with the uuid encoder instead of
+        // `Display` through `fmt` (the same lowercase hyphenated text, so
+        // the fingerprint, and the group order it defines, are unchanged).
         RuntimeValue::Node(n) => {
-            let _ = write!(out, "N{};", n.id);
+            out.push('N');
+            push_node_id(out, &n.id);
+            out.push(';');
         }
         RuntimeValue::Rel(r) => {
-            let _ = write!(
-                out,
-                "R{}:{}{}>{};",
-                r.edge_type.len(),
-                r.edge_type,
-                r.src,
-                r.dst
-            );
+            let _ = write!(out, "R{}:{}", r.edge_type.len(), r.edge_type);
+            push_node_id(out, &r.src);
+            out.push('>');
+            push_node_id(out, &r.dst);
+            out.push(';');
             // A parallel relationship differs from the first of its pair
             // only by ordinal; the first keeps the 3.5.5 fingerprint.
             if r.ordinal != 0 {
@@ -24826,6 +24837,42 @@ mod tests {
             properties: Default::default(),
         }));
         assert_ne!(fingerprint_value(&slim), fingerprint_value(&other));
+    }
+
+    #[test]
+    /// 3.8 (Q11): node and relationship ids are written with the uuid
+    /// encoder; the text must stay the `Display` text, because the
+    /// fingerprint order is the group order of an aggregation.
+    fn identity_fingerprint_text_is_the_display_text() {
+        for _ in 0..64 {
+            let id = namidb_core::id::NodeId::new();
+            let node = RuntimeValue::Node(Arc::new(NodeValue {
+                heap: Default::default(),
+                id,
+                labels: std::collections::BTreeSet::new().into(),
+                properties: Default::default(),
+            }));
+            let mut text = String::new();
+            fingerprint_into(&mut text, &node);
+            assert_eq!(text, format!("N{id};"));
+            let dst = namidb_core::id::NodeId::new();
+            for ordinal in [0u32, 3] {
+                let rel = RuntimeValue::Rel(Box::new(crate::exec::value::RelValue {
+                    edge_type: "KNOWS".to_string(),
+                    src: id,
+                    dst,
+                    properties: BTreeMap::new(),
+                    ordinal,
+                }));
+                let mut text = String::new();
+                fingerprint_into(&mut text, &rel);
+                let mut old = format!("R5:KNOWS{id}>{dst};");
+                if ordinal != 0 {
+                    old.push_str(&format!("#{ordinal};"));
+                }
+                assert_eq!(text, old);
+            }
+        }
     }
 
     #[test]

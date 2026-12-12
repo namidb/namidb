@@ -272,6 +272,22 @@ crates.io release will establish and document that API explicitly.
   cache within run-to-run noise (median 35.4 s before, 36.3 s after), and
   passes that decode every node (cache off) 2-8% faster (medians of 2-4
   runs; other work on the host made single runs vary by up to 10%).
+- **Lower per-row cost in relationship expansion (Q11).** The expansion's
+  visited, emitted, per-level and neighbour-memo sets use the executor's
+  node-id hasher instead of SipHash; the binding names a hop sets on every
+  row are interned once per hop instead of once per edge; the cooperative
+  memory check reads the clock on every 64th call instead of every call (a
+  due process probe still runs within 64 checks); aggregation group keys
+  write node and relationship ids without `format!` (same text, so group
+  order is unchanged); the edge decode limit
+  (`NAMIDB_EDGE_DECODE_MAX_BYTES`) is read once per process instead of once
+  per decoded block. Answers are unchanged. Measured warm on LDBC SNB SF1
+  (3.18 M nodes, 17.26 M relationships, the local file store, server pinned
+  to 30 cores of a shared 96-core arm64 host), 20 official parameter rows
+  per query, 3 rounds of 3 passes alternating the two builds, p50 ms before
+  and after: ic3 396.8 to 388.5, ic5 420.0 to 409.5, ic6 390.1 to 374.5,
+  ic7 15.8 to 14.7, ic9 404.1 to 389.1, ic11 15.4 to 13.7, ic14 47.5 to
+  44.0; every answer of IS1-IS7 and IC1-IC14 equals 3.7.0's.
 
 ### Added
 

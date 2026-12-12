@@ -55,7 +55,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::hash::BuildHasherDefault;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -82,6 +82,14 @@ const PROBE_INTERVAL_BYTES: usize = 16 * 1024 * 1024;
 /// Those checks run every few thousand rows whatever the query charges, so
 /// they also catch growth the estimates do not see.
 const PROBE_INTERVAL_NANOS: u64 = 10_000_000;
+
+/// 3.8 (Q11): cooperative checks between two reads of the clock in
+/// [`QueryMemoryBudget::probe_now`]. The checks run once per row or edge in
+/// the hot loops (LDBC ic11 made about 10,000 of them per statement), and a
+/// clock read each time was 3% of the statement; the first check always
+/// reads it, so a probe still happens at most `PROBE_CLOCK_EVERY` checks
+/// after the interval has passed.
+const PROBE_CLOCK_EVERY: u32 = 64;
 
 /// Which limit a query ran into. See the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +307,9 @@ pub struct QueryMemoryBudget {
     created: Instant,
     /// Nanoseconds since `created` of the last time-based probe.
     last_timed_probe: AtomicU64,
+    /// Cooperative checks so far; the clock is read on every
+    /// [`PROBE_CLOCK_EVERY`]th one.
+    probe_calls: AtomicU32,
     /// 3.8 (Q2): the node values this statement built, each charged once
     /// and credited when it is dropped ([`NodeLedger`]). Counted on top of
     /// `used` by every check.
@@ -336,6 +347,7 @@ impl QueryMemoryBudget {
             tripped: AtomicBool::new(false),
             created: Instant::now(),
             last_timed_probe: AtomicU64::new(0),
+            probe_calls: AtomicU32::new(0),
             nodes: Arc::new(NodeLedger::default()),
         }
     }
@@ -474,6 +486,13 @@ impl QueryMemoryBudget {
         let Some(probe) = &self.probe else {
             return true;
         };
+        if !self
+            .probe_calls
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(PROBE_CLOCK_EVERY)
+        {
+            return true;
+        }
         let now = u64::try_from(self.created.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let last = self.last_timed_probe.load(Ordering::Acquire);
         if now.saturating_sub(last) < PROBE_INTERVAL_NANOS
@@ -2671,6 +2690,36 @@ mod tests {
         assert_eq!(err.scope, QueryMemoryScope::Process);
         assert_eq!((err.required_bytes, err.limit_bytes), (900, 800));
         assert!(err.to_string().starts_with("process memory pressure"));
+    }
+
+    #[test]
+    fn cooperative_probe_reads_the_clock_every_few_checks() {
+        // 3.8 (Q11): the clock is read on every PROBE_CLOCK_EVERY-th check,
+        // so a probe that is due still trips within that many checks.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let budget = QueryMemoryBudget::new(usize::MAX).with_probe(Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Some((900, 800))
+        }));
+        // Inside the first interval nothing is probed.
+        for _ in 0..PROBE_CLOCK_EVERY * 4 {
+            assert!(budget.probe_now());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        std::thread::sleep(std::time::Duration::from_nanos(2 * PROBE_INTERVAL_NANOS));
+        let mut checks = 0;
+        while budget.probe_now() {
+            checks += 1;
+            assert!(
+                checks < PROBE_CLOCK_EVERY,
+                "a due probe waited {checks} checks"
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // The refusal is sticky.
+        assert!(!budget.probe_now());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
