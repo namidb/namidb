@@ -3593,6 +3593,130 @@ mod tests {
         }
     }
 
+    /// 3.8 W11 (W3 left it to benchmark logs): the first base of a full-text
+    /// index a DDL created is built by the first-build lane while the
+    /// compaction worker is stuck in a long Nodes merge, so the index becomes
+    /// active without waiting for that pass. The worker's pass then still
+    /// installs or is redone; nothing is lost.
+    #[cfg(feature = "text-index")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_text_index_goes_active_beside_a_busy_compaction_worker() {
+        use namidb_storage::manifest::TextIndexDescriptor;
+        use namidb_storage::search_lsm::{SearchLsmKind, SearchLsmStatus};
+
+        let (_unused, paths) = namidb_storage::parse_uri("memory://w11-first-build-lane").unwrap();
+        let blocking = Arc::new(BlockFirstSstGet {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            should_block: AtomicBool::new(false),
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        let store: Arc<dyn ObjectStore> = blocking.clone();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        let state = AppState::new(writer, None, "w11-first-build-lane".into());
+        let mut ids = Vec::new();
+        for flush in 0..2 {
+            let mut writer = state.writer.lock().await;
+            for n in 0..50 {
+                let id = NodeId::new();
+                ids.push(id);
+                writer
+                    .upsert_node(
+                        "Doc",
+                        id,
+                        &NodeWriteRecord {
+                            properties: BTreeMap::from([(
+                                "body".into(),
+                                Value::Str(format!("pension {flush} {n}")),
+                            )]),
+                            schema_version: 0,
+                            labels: vec![],
+                        },
+                    )
+                    .unwrap();
+            }
+            writer.commit_batch().await.unwrap();
+            writer.flush(Schema::empty()).await.unwrap();
+            state.snapshot.store(writer.owned_snapshot());
+        }
+
+        // The worker's Nodes merge stops at its first input GET.
+        let scheduler = Arc::clone(&state.compaction_scheduler);
+        blocking.should_block.store(true, Ordering::SeqCst);
+        let worker = request_for_state(&state, &scheduler, CompactionTrigger::Reactive)
+            .expect("the trigger starts the worker");
+        tokio::time::timeout(Duration::from_secs(10), blocking.started.notified())
+            .await
+            .expect("the worker's merge reaches its first input GET");
+
+        // The DDL, as `apply_create_fulltext_index` runs it.
+        {
+            let mut writer = state.writer.lock().await;
+            writer
+                .register_text_index(
+                    TextIndexDescriptor::new("doc_ft".into(), "Doc".into(), vec!["body".into()]),
+                    false,
+                )
+                .await
+                .unwrap();
+            writer.start_idle_search_generations().await.unwrap();
+            state.snapshot.store(writer.owned_snapshot());
+        }
+        schedule_new_search_index_build(
+            &scheduler,
+            &state.writer,
+            &state.snapshot,
+            &state.writer_health,
+            &state.namespace,
+            &state.metrics,
+        );
+
+        let status = || async {
+            state
+                .writer
+                .lock()
+                .await
+                .current_manifest()
+                .search_lsm
+                .iter()
+                .find(|g| g.kind == SearchLsmKind::Text && g.index_name == "doc_ft")
+                .map(|g| g.status)
+        };
+        let started = Instant::now();
+        while status().await != Some(SearchLsmStatus::Active) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the index must go active beside the busy worker: {:?}",
+                status().await
+            );
+            assert!(!worker.is_finished(), "the worker must still be blocked");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!worker.is_finished(), "the worker must still be blocked");
+
+        blocking.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), worker)
+            .await
+            .expect("the worker ends once released")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), scheduler.wait_idle())
+            .await
+            .expect("the scheduler drains");
+        assert_eq!(status().await, Some(SearchLsmStatus::Active));
+        let pinned = state.snapshot.load();
+        for id in ids {
+            assert!(
+                pinned
+                    .borrow()
+                    .lookup_node("Doc", id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "every node survives both passes"
+            );
+        }
+    }
+
     /// 3.8 W11: `NAMIDB_SWEEP_IDLE_WAIT` parses durations; anything else
     /// keeps the default.
     #[test]
