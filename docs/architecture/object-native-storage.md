@@ -351,6 +351,37 @@ one object-store read: a read that joins a span or a coalesced run another
 read is fetching is a miss but not a fetch of its own, and a lookup is
 counted once even when a coalesced read probes before it reads through.
 
+Small reads on the NVMe tier (3.8). Device entries are at least 64 KiB, so
+posting blocks (about 5 KB), vector re-rank pages (16 KiB), index pages and
+node records live in the RAM tier only. Each object is therefore cut into
+device extents at fixed offsets: `NAMIDB_NVME_CACHE_EXTENT_BYTES` long
+(default 64 KiB, never below the device's smallest entry), the last one also
+taking the object's tail. A small read that misses RAM looks up the
+extent(s) that hold it on the device; the device read does not admit the
+extent to the RAM tier, and only the small entry itself is kept there. A
+store read of small entries (a coalesced posting-block span, a fine-page
+run, an exact read) is widened to extent boundaries, at most one extent on
+each side, and the extents that hold the requested entries are written to
+the device only. Every reader of a byte uses one device key for it. 3.7
+backed only exact small reads, with spans widened around each read (a read
+that crossed a 64 KiB boundary got a 128 KiB span holding the same bytes as
+two 64 KiB ones), read each device span through the RAM tier (evicting
+resident small entries for bytes that were dropped right after), and never
+used the device for coalesced posting-block or fine-page reads, so those
+went back to the object store after every RAM eviction and every restart.
+`NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS=off` restores 3.7;
+`namidb_range_cache_extent_lookups_total{outcome}` counts the lookups.
+
+Restarts keep the device (3.8). Foyer's block engine took an entry's
+sequence number before handing the entry to its flusher, so two threads
+could deliver entries to a block out of sequence order. Recovery stops
+reading a block at the first entry whose sequence is lower than the one
+before it (that is how it recognises the stale tail of a reused block), so
+every entry written after such a pair was lost on restart: in a test with
+eight threads writing 192 entries, 18 to 110 of them were gone after each
+of 40 restarts. The vendored foyer-storage takes the sequence and submits
+under one lock per flusher; the same test lost none in 80 restarts.
+
 ## Ten-million-node deployment envelope
 
 Capacity depends more on embeddings, edge density, indexed text, and

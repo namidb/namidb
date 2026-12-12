@@ -226,6 +226,50 @@ crates.io release will establish and document that API explicitly.
   and `namidb_cache_tier_oversize_rejections_total{tier}` (entries a tier
   refused because one entry was larger than the tier), the last also as
   `oversize_rejections` in the cache-tier stats.
+- NVMe tier (S7): reads smaller than a device entry (posting blocks of
+  about 5 KB, 16 KiB vector re-rank pages, index pages, node records) are
+  backed by aligned device extents. Each object is cut into extents of
+  `NAMIDB_NVME_CACHE_EXTENT_BYTES` (default 64 KiB, the last one also takes
+  the tail); a small read that misses RAM is served from its extent(s) on
+  the device, read without admitting the extent to the RAM tier, and a
+  store read of small entries is widened to extent boundaries (at most one
+  extent on each side) and writes the extents of the entries it fetched to
+  the device only. 3.7 used the device only for exact small reads, through
+  spans widened around each read (a read across a 64 KiB boundary got a
+  128 KiB span holding the same bytes again) that were read through the RAM
+  tier and evicted right after; coalesced posting-block reads and coalesced
+  fine-page re-rank reads never used the device, so after every RAM
+  eviction and every restart they went back to the object store. Measured
+  with 200,000 NQ passages and their Cohere embeddings, the store behind
+  20 ms, a 4 GiB device and a 59 MB RAM range assignment (16 cores, 16
+  connections, two runs each, warm pass / pass after a restart): BM25
+  169-191 / 174-195 statements/s became 849-855 / 753-856 (object-store
+  GETs per statement 4.0-4.5 to 0), vector k=10 127-131 / 128-130 became
+  325-327 / 318-320 (GETs per statement 39 to 0; p50 116 ms to 48 ms, CPU
+  per statement 7.0-7.2 ms to 4.0 ms), hybrid k=40 34-35 / 33-36 became
+  66-71 / 66-68 (GETs 141 to 0). The cost is device bandwidth: a 16 KiB
+  page served from the device reads its 64 KiB extent (the vector run read
+  about 1 GB/s from the device). `NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS=off`
+  restores 3.7. New counter `namidb_range_cache_extent_lookups_total{outcome}`.
+  Warm-up spans are now written as extents too, so the warm-up spans a 3.7
+  device holds are not read again after the upgrade (one re-fetch). A
+  RAM-only cache is unchanged (in the same cell without a device, BM25
+  varied from 190 to 640 statements/s between runs of either build; vector
+  and hybrid were within 5 %).
+- NVMe tier (S7): a restart no longer loses device entries. Foyer's block
+  engine took an entry's sequence number before handing it to its flusher,
+  so two threads could deliver entries out of sequence order, and recovery,
+  which stops reading a block at the first lower sequence, dropped every
+  entry after that point in the block. Eight threads writing 192 entries
+  lost 18 to 110 of them in each of 40 restarts; with the vendored
+  foyer-storage now taking the sequence and submitting under one lock per
+  flusher, none in 80. The 3.7 test of small reads after a restart, which
+  failed about one run in ten, passes 80 of 80.
+- Counters (S7): ranged GETs of coalesced fine-page runs (vector re-rank)
+  are now counted in `namidb_object_store_reads_total{path="range"}` (3.7
+  left them out: the vector run above showed 0 GETs per statement against
+  39 real ones), and a coalesced posting-block read counts a block's lookup
+  once and a span's GET as one store fetch.
 
 ## [3.7.0] - 2026-12-08
 
