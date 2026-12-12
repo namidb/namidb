@@ -463,7 +463,12 @@ struct MaintenanceThread;
 
 impl MaintenanceThread {
     fn enter() -> Self {
-        let holds_slot = build_slots().acquire();
+        Self::enter_holding(build_slots().acquire())
+    }
+
+    /// Mark the thread; `holds_slot` says whether it already holds a slot
+    /// (taken for it by `try_take_build_slots`).
+    fn enter_holding(holds_slot: bool) -> Self {
         MAINTENANCE.with(|state| {
             state.set(Some(SliceState {
                 holds_slot,
@@ -486,6 +491,48 @@ impl Drop for MaintenanceThread {
             build_slots().release();
         }
     }
+}
+
+/// 3.8 W5: up to `wanted` build slots that are free right now, taken
+/// without waiting. Each one is handed to a helper thread through
+/// [`run_as_maintenance_helper`] (with `holds_slot`), or given back with
+/// [`release_build_slots`].
+#[cfg(feature = "vector-index")]
+pub(crate) fn try_take_build_slots(wanted: usize) -> usize {
+    let slots = build_slots();
+    let mut free = slots.free.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = wanted.min(*free);
+    *free -= taken;
+    taken
+}
+
+/// Give back slots taken by [`try_take_build_slots`] that no helper used.
+#[cfg(feature = "vector-index")]
+pub(crate) fn release_build_slots(count: usize) {
+    for _ in 0..count {
+        build_slots().release();
+    }
+}
+
+/// 3.8 W5: run `f` on the calling thread (a helper a build spawned in a
+/// thread scope) as a maintenance thread: lower priority, [`pace`] yields
+/// to statements and to the memory gate, CPU counted as maintenance.
+/// `holds_slot` is whether the caller took a build slot for this helper
+/// with [`try_take_build_slots`]; the slot is released when `f` returns.
+#[cfg(feature = "vector-index")]
+pub(crate) fn run_as_maintenance_helper<T>(holds_slot: bool, f: impl FnOnce() -> T) -> T {
+    let already = MAINTENANCE.with(|state| state.get().is_some());
+    if already {
+        // Nested on a maintenance thread: it already paces; hand the
+        // extra slot back now.
+        if holds_slot {
+            build_slots().release();
+        }
+        return f();
+    }
+    lower_current_thread_priority(background_nice());
+    let _maintenance = MaintenanceThread::enter_holding(holds_slot);
+    f()
 }
 
 /// A yield point of maintenance work; call it from every hot loop of a

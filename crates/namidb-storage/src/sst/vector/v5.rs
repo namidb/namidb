@@ -2363,7 +2363,7 @@ fn kmeans_split_indices(
         .map(|index| rows[*index].vector.as_slice())
         .collect();
     let seed = indices.len() as u64 ^ u64::from_le_bytes(rows[indices[0]].id[..8].try_into().ok()?);
-    let centroids = kmeans_centroids(&sample, groups, metric, seed)?;
+    let centroids = kmeans_centroids(&sample, groups, metric, seed, BuildThreads::SERIAL)?;
     let norms: Vec<f32> = centroids.iter().map(|c| dot_lanes(c, c)).collect();
     let mut out = vec![Vec::new(); centroids.len()];
     for index in indices {
@@ -2461,6 +2461,137 @@ pub(super) fn kmeans_enabled() -> bool {
         true
     }
 }
+/// 3.8 W5 (ingest-stall fix 9): helper threads one external base build may
+/// use for a stage of its work (k-means training, the split of a large
+/// partition, the subtrees below the first split). Every per-row result is
+/// computed by the same code whatever thread runs it, and results are put
+/// together in row order, so the artifact does not depend on the count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BuildThreads {
+    helpers: usize,
+    /// Set by the caller (tests, benchmarks): helpers run without build
+    /// slots. Otherwise each stage takes only slots that are free.
+    explicit: bool,
+}
+
+impl BuildThreads {
+    pub(super) const SERIAL: Self = Self {
+        helpers: 0,
+        explicit: true,
+    };
+
+    pub(super) fn new(helpers: usize, explicit: bool) -> Self {
+        Self { helpers, explicit }
+    }
+
+    pub(super) fn helpers(&self) -> usize {
+        self.helpers
+    }
+
+    /// Helpers for one stage, at most `wanted` (and at most this build's).
+    pub(super) fn take(&self, wanted: usize) -> StageHelpers {
+        let wanted = wanted.min(self.helpers);
+        if wanted == 0 {
+            return StageHelpers { count: 0, slots: 0 };
+        }
+        if self.explicit {
+            return StageHelpers {
+                count: wanted,
+                slots: 0,
+            };
+        }
+        let slots = crate::background::try_take_build_slots(wanted);
+        StageHelpers {
+            count: slots,
+            slots,
+        }
+    }
+
+    /// `f` over contiguous chunks of `0..len` (each at least `min_chunk`
+    /// long) on the caller and the helpers it gets; one result per chunk,
+    /// in order.
+    pub(super) fn map_chunks<T, F>(&self, len: usize, min_chunk: usize, f: F) -> Vec<T>
+    where
+        T: Send,
+        F: Fn(Range<usize>) -> T + Sync,
+    {
+        let max_chunks = (len / min_chunk.max(1)).max(1);
+        let mut stage = self.take(max_chunks - 1);
+        let chunks = stage.count + 1;
+        if chunks == 1 {
+            return vec![f(0..len)];
+        }
+        let bound = |chunk: usize| chunk * len / chunks;
+        std::thread::scope(|scope| {
+            let f = &f;
+            let spawned: Vec<_> = (1..chunks)
+                .map(|chunk| {
+                    let range = bound(chunk)..bound(chunk + 1);
+                    let holds_slot = stage.hand_out_slot();
+                    let handle = std::thread::Builder::new()
+                        .name("namidb-maint".into())
+                        .spawn_scoped(scope, {
+                            let range = range.clone();
+                            move || {
+                                crate::background::run_as_maintenance_helper(holds_slot, || {
+                                    f(range)
+                                })
+                            }
+                        });
+                    (range, holds_slot, handle)
+                })
+                .collect();
+            let mut out = Vec::with_capacity(chunks);
+            out.push(f(bound(0)..bound(1)));
+            for (range, holds_slot, handle) in spawned {
+                match handle {
+                    Ok(handle) => match handle.join() {
+                        Ok(value) => out.push(value),
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    },
+                    Err(_) => {
+                        // No thread: run its chunk here.
+                        if holds_slot {
+                            crate::background::release_build_slots(1);
+                        }
+                        out.push(f(range));
+                    }
+                }
+            }
+            out
+        })
+    }
+}
+
+/// Helper threads granted to one stage, and the build slots taken for
+/// them; slots no helper used are given back on drop.
+#[derive(Debug)]
+pub(super) struct StageHelpers {
+    pub(super) count: usize,
+    slots: usize,
+}
+
+impl StageHelpers {
+    /// Whether the next helper gets one of the taken slots (it releases it
+    /// when it ends).
+    pub(super) fn hand_out_slot(&mut self) -> bool {
+        if self.slots == 0 {
+            return false;
+        }
+        self.slots -= 1;
+        true
+    }
+}
+
+impl Drop for StageHelpers {
+    fn drop(&mut self) {
+        crate::background::release_build_slots(self.slots);
+    }
+}
+
+/// Points per chunk of a parallel k-means step.
+const KMEANS_MIN_CHUNK: usize = 512;
+
 /// Training rows per child and in all for one k-means split.
 pub(super) const KMEANS_SAMPLE_PER_GROUP: usize = 48;
 pub(super) const KMEANS_MAX_SAMPLE: usize = 8192;
@@ -2493,6 +2624,7 @@ pub(super) fn kmeans_centroids(
     groups: usize,
     metric: VectorMetric,
     seed: u64,
+    threads: BuildThreads,
 ) -> Option<Vec<Vec<f32>>> {
     let dim = sample.first()?.len();
     if groups < 2 || sample.len() < groups || dim == 0 {
@@ -2555,9 +2687,16 @@ pub(super) fn kmeans_centroids(
         }
         let centre = points[chosen].clone();
         let centre_norm = norms[chosen];
-        for (point, d) in nearest.iter_mut().enumerate() {
-            crate::background::pace();
-            *d = d.min(distance(point, &centre, centre_norm));
+        let distances = threads.map_chunks(points.len(), KMEANS_MIN_CHUNK, |range| {
+            range
+                .map(|point| {
+                    crate::background::pace();
+                    distance(point, &centre, centre_norm)
+                })
+                .collect::<Vec<f32>>()
+        });
+        for (d, to_centre) in nearest.iter_mut().zip(distances.into_iter().flatten()) {
+            *d = d.min(to_centre);
         }
         centroids.push(centre);
     }
@@ -2566,14 +2705,25 @@ pub(super) fn kmeans_centroids(
         let centre_norms: Vec<f32> = centroids.iter().map(|c| dot_lanes(c, c)).collect();
         let mut changed = false;
         let mut worst: Vec<(f32, usize)> = Vec::with_capacity(points.len());
-        for (point, slot) in assignment.iter_mut().enumerate() {
-            crate::background::pace();
-            let best = nearest_centroid(&points[point], &centroids, &centre_norms, metric);
+        let nearest_pairs = threads.map_chunks(points.len(), KMEANS_MIN_CHUNK, |range| {
+            range
+                .map(|point| {
+                    crate::background::pace();
+                    let best = nearest_centroid(&points[point], &centroids, &centre_norms, metric);
+                    (best, distance(point, &centroids[best], centre_norms[best]))
+                })
+                .collect::<Vec<(usize, f32)>>()
+        });
+        for ((point, slot), (best, to_best)) in assignment
+            .iter_mut()
+            .enumerate()
+            .zip(nearest_pairs.into_iter().flatten())
+        {
             if *slot != best {
                 *slot = best;
                 changed = true;
             }
-            worst.push((distance(point, &centroids[best], centre_norms[best]), point));
+            worst.push((to_best, point));
         }
         let mut sums = vec![vec![0.0f64; dim]; groups];
         let mut counts = vec![0usize; groups];
