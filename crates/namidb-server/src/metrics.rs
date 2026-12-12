@@ -1395,6 +1395,105 @@ impl Metrics {
                 "namidb_filter_membership_carry_total{{outcome=\"{outcome}\"}} {value}"
             );
         }
+        // 3.8 (S8): filter sets skipped because the vector index decides
+        // the filter, and the background builds that replace the
+        // statement-side column reads.
+        let (skipped_native, skipped_late) =
+            namidb_query::exec::vector_routes::membership_skipped_totals();
+        let _ = writeln!(
+            out,
+            "# HELP namidb_filter_membership_skipped_total Filtered vector searches (and hybrid \
+             dense legs) that did not build the filter's member set because the vector index \
+             decides the filter natively (native), and those whose under-filled round built it \
+             afterwards (native_late)."
+        );
+        let _ = writeln!(out, "# TYPE namidb_filter_membership_skipped_total counter");
+        for (reason, value) in [("native", skipped_native), ("native_late", skipped_late)] {
+            let _ = writeln!(
+                out,
+                "namidb_filter_membership_skipped_total{{reason=\"{reason}\"}} {value}"
+            );
+        }
+        let builds = namidb_query::filter_membership_builds();
+        let _ = writeln!(
+            out,
+            "# HELP namidb_filter_membership_builds_total Background builds of a filter's member \
+             set over the flushed corpus, shared by every statement that needs it: started, \
+             joined by a statement, completed, failed (waiters read the set themselves, the \
+             next build backs off), cancelled (namespace closed), refused (back-off or memory \
+             ceiling: the statement read the set itself), and waits that ended at the \
+             statement's deadline while the build went on (wait_timed_out)."
+        );
+        let _ = writeln!(out, "# TYPE namidb_filter_membership_builds_total counter");
+        for (outcome, value) in [
+            ("started", builds.started),
+            ("joined", builds.joined),
+            ("completed", builds.completed),
+            ("failed", builds.failed),
+            ("cancelled", builds.cancelled),
+            ("refused", builds.refused),
+            ("wait_timed_out", builds.waits_timed_out),
+        ] {
+            let _ = writeln!(
+                out,
+                "namidb_filter_membership_builds_total{{outcome=\"{outcome}\"}} {value}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP namidb_filter_membership_partition_total Partitions of a String/Bool filter \
+             property (one column pass answering every value): built, abandoned over their \
+             caps (NAMIDB_FILTER_PARTITION_MAX_VALUES, NAMIDB_FILTER_CACHE_MAX_BYTES), and \
+             filter sets served from one."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE namidb_filter_membership_partition_total counter"
+        );
+        for (outcome, value) in [
+            ("built", builds.partitions_built),
+            ("abandoned", builds.partitions_abandoned),
+            ("served", builds.partition_sets_served),
+        ] {
+            let _ = writeln!(
+                out,
+                "namidb_filter_membership_partition_total{{outcome=\"{outcome}\"}} {value}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP namidb_filter_membership_warm_total Open-time partition builds of \
+             vector-index filter properties: built, skipped (label over \
+             NAMIDB_WARM_FILTER_SETS_MAX_ROWS or partition over its caps), failed."
+        );
+        let _ = writeln!(out, "# TYPE namidb_filter_membership_warm_total counter");
+        for (outcome, value) in [
+            ("built", builds.warm_built),
+            ("skipped", builds.warm_skipped),
+            ("failed", builds.warm_failed),
+        ] {
+            let _ = writeln!(
+                out,
+                "namidb_filter_membership_warm_total{{outcome=\"{outcome}\"}} {value}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP namidb_filter_membership_builds Background filter-set builds now: queued for \
+             a read slot (NAMIDB_FILTER_MEMBERSHIP_BUILDS_MAX), reading, and open-time \
+             partition builds not finished (warm_pending)."
+        );
+        let _ = writeln!(out, "# TYPE namidb_filter_membership_builds gauge");
+        for (state, value) in [
+            ("queued", builds.queued_now),
+            ("reading", builds.reading_now),
+            ("warm_pending", builds.warm_pending_now),
+        ] {
+            let _ = writeln!(
+                out,
+                "namidb_filter_membership_builds{{state=\"{state}\"}} {value}"
+            );
+        }
         let (seek_served, seek_declined) = namidb_query::filter_membership_seeks();
         let seek_cached = namidb_query::filter_membership_seek_cache_hits();
         let seek_declined_budget = namidb_query::filter_membership_seek_budget_declines();

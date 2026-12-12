@@ -270,6 +270,70 @@ crates.io release will establish and document that API explicitly.
   left them out: the vector run above showed 0 GETs per statement against
   39 real ones), and a coalesced posting-block read counts a block's lookup
   once and a span's GET as one store fetch.
+- Filtered vector search (S8): the first filtered search for each filter
+  value after a restart no longer reads the filter's column over the whole
+  label. In 3.7 a filter's exact member set was built from that column the
+  first time a value was seen on a process, inside the statement and its
+  deadline. Concurrent statements read the same column side by side, and a
+  statement that timed out threw its half-built set away; on the paid test's
+  labels this read outlasted the 30 s statement timeout. Three changes:
+  - A filter the vector index decides natively (every conjunct a String/Bool
+    equality or `IN` on a property the index keeps postings for,
+    `groups_native == Some(true)`) is answered without the set, which only
+    re-checked native hits. Hydrated rows are still checked against the
+    filter. If a native round under-fills and the member scan is needed, the
+    set is built then. More than `NAMIDB_VECTOR_NATIVE_DELTA_HYDRATE_MAX`
+    (default 4096) unflushed rows keep the set.
+    `NAMIDB_VECTOR_NATIVE_SKIP_MEMBERSHIP=0` (or
+    `NAMIDB_VECTOR_FILTER_LEGACY=1`) restores 3.7.
+  - Any other set over the flushed corpus is built once per process on a
+    background task, single-flight per node-data lineage, filter and
+    watermark. At most `NAMIDB_FILTER_MEMBERSHIP_BUILDS_MAX` (default 2)
+    builds read at once, each with its own memory account and a deadline of
+    `NAMIDB_FILTER_MEMBERSHIP_BUILD_TIMEOUT` (default 300 s). Statements wait
+    for the build only until their own deadline. A statement that times out
+    leaves the build running, so the next statement is answered from it.
+    Closing the namespace cancels the builds. The property-index seek still
+    runs first. Where it declines, a single String/Bool equality or `IN`
+    filter reads its column once as a partition of the property, which holds
+    every value's members (`NAMIDB_FILTER_PARTITION_MAX_VALUES`, default
+    1024, within `NAMIDB_FILTER_CACHE_MAX_BYTES`), so a 64-value tenant column
+    costs one read instead of 64. A kept set whose carry runs past the carry
+    wait is answered by whichever finishes first, the carry or a build of the
+    new corpus. In 3.7 the statement read the column itself.
+    `NAMIDB_FILTER_MEMBERSHIP_BACKGROUND=0` restores 3.7.
+  - At open, after the existing warm-up and in the background, the
+    partition of every vector index's native filter properties is built
+    (`NAMIDB_WARM_FILTER_SETS`, labels up to
+    `NAMIDB_WARM_FILTER_SETS_MAX_ROWS`, default 2,000,000).
+
+  Answers are unchanged: the tests compare every route with the exact member
+  scan, flushed, with unflushed writes and after compaction, for
+  `search.vector` and the hybrid dense leg.
+
+  Measured on the build box against a store with 20 ms added latency, using
+  450k `:Doc` nodes with 768-d embeddings and a 64-value skewed `tenant`
+  property that the vector index filters natively. The smallest tenant is
+  about 1 % of the label, so every seek declines. The engine ran on 16 cores
+  with a 2 GiB cache and a 30 s statement timeout.
+
+  | Measure | 3.7 (`c351b762`) | 3.8 default | 3.8, skip off |
+  |---|---|---|---|
+  | First 90 s after a start (16 connections, 30 % filtered): filtered p99 / max | 1411 / 2982 ms | 618 / 729 ms | 625 / 749 ms |
+  | Same run: column reads | 80 | 0 | 0 (warm partition) |
+  | Same run: engine CPU | 152 s | 77 s | 76 s |
+  | First sighting of each of the 64 tenants, after a restart and 30 s of unfiltered warm-up: p50 / max | 1083 / 1958 ms | 134 / 206 ms | 132 / 206 ms |
+
+  Without the open-time warm-up, 15 of the first 16 statements joined one
+  partition build, and the 64 values cost one read (max 2.7 s once, then
+  p99 723 ms). With every 3.8 switch off, the same binary measured like
+  3.7. `NAMIDB_PROJECTION_SCAN_FANOUT=32` did not shorten the 3.7 column
+  read (first-sighting p50 1081 ms). New series:
+  `namidb_filter_membership_skipped_total{reason}`,
+  `namidb_filter_membership_builds_total{outcome}`,
+  `namidb_filter_membership_partition_total{outcome}`,
+  `namidb_filter_membership_warm_total{outcome}` and the gauge
+  `namidb_filter_membership_builds{state}`.
 
 ## [3.7.0] - 2026-12-08
 
