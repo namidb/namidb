@@ -82,6 +82,52 @@ crates.io release will establish and document that API explicitly.
   `NAMIDB_MEMORY_PURGE_IDLE_MS`, `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`. See
   `docs/memory-guard.md`.
 
+- **One-round-trip commit, opt-in (W10).** `NAMIDB_COMMIT_ACK=body`
+  acknowledges a write once its WAL segment and manifest body have landed,
+  which is one object-store round trip instead of two. The manifest pointer
+  is created right after, and the next commit's first round waits for it
+  alongside its own PUTs. The body create decides who owns the version, so a
+  writer that dies between the acknowledgement and its pointer loses nothing:
+  the next claim's stall repair publishes exactly that pointer. At most one
+  pointer is owed, and every pointer create settles it first, so the pointer
+  family stays contiguous. An owed pointer is retried (8 attempts, 50 ms
+  doubling to 2 s) and never resolved by deleting the body. If it cannot
+  land, the session is poisoned, the next write answers
+  `commit_outcome_unknown`, and the reopen publishes the pointer.
+  - The default stays `pointer`, the 3.7 commit. Any other value stops the
+    start-up.
+  - `/v0/version` has a new field, `build_commit_ack`.
+  - New metrics: `namidb_commit_ack_mode{mode}`,
+    `namidb_commit_body_acks_total`,
+    `namidb_commit_owed_pointers_total{outcome=published|published_by_peer|failed}`,
+    `namidb_commit_owed_pointer_retries_total`,
+    `namidb_commit_owed_pointer_waits_total` and
+    `namidb_commit_owed_pointer_wait_seconds_total`.
+
+  Measurements were taken on the build box against a local rustfs with a
+  30 ms netem delay (50-60 ms per request), group commit at 5 ms, 30 s closed
+  loops, two rounds each. Throughput, before W10 then with `body`:
+
+  | load | before W10 | `body` |
+  |---|---|---|
+  | one connection, CREATE | 9.5 st/s (p50 105 ms) | 16.1 st/s (p50 61 ms) |
+  | MERGE update, one connection | 4.3 st/s (p50 238 ms) | 5.4 st/s (p50 182 ms) |
+  | CREATE, 16 connections | 152 st/s | 256 st/s |
+  | CREATE, 64 connections | 578 st/s | 960 st/s |
+  | 500-node UNWIND, 4 connections | 29.6 st/s | 43.3 st/s |
+
+  The commit wait fell from about 106 ms to about 62 ms. The MERGE update's
+  p50 is mostly its read: the 3.8 target of under 100 ms is not reached with
+  a store 30 ms away. With the store 10 ms away it was 79 ms against 104 ms,
+  but that is a single round, because the second round was disturbed by load
+  on the box.
+
+  A kill -9 test killed the engine 45 times during 8-connection writes in
+  `body` mode, then reopened it, in `body` mode and in `pointer` mode. Not
+  one of 24,224 acknowledged writes was lost, and no unwritten row appeared.
+  Not yet run: a long soak or a real cloud object store. See
+  `docs/commit-ack.md`.
+
 ### Changed
 
 - **A malformed `NAMIDB_SEARCH_LSM_*` value stops the start-up, naming the
@@ -414,6 +460,19 @@ crates.io release will establish and document that API explicitly.
   purges; most likely pages that still hold a live block, which mimalloc
   cannot return (not verified). The design's "retained memory gone within
   5 s" was not reached.
+- **Storage format 5 (W10).** While `NAMIDB_COMMIT_ACK=body` is on, every
+  manifest is stamped format 5, so 3.7 refuses a namespace whose newest
+  commits may still lack their pointer. A 3.8 writer started in `pointer`
+  mode relaxes an exact 5/5/5 stamp back to what the contents need, at its
+  claim (`NAMIDB_STORAGE_FORMAT_RELAX=0` keeps it). Rolling back to 3.7 from
+  `body` mode therefore takes one 3.8 start in `pointer` mode first.
+  - `NEWEST_STORAGE_FORMAT_VERSION` is now 5, so `/v0/version`
+    `build_newest_storage_format` reports 5. With the setting off, nothing 3.8
+    writes needs format 5.
+  - The janitor keeps the WAL segments and objects of manifest bodies above
+    the current pointer, whatever their age.
+  - Multi-tenant eviction settles an owed pointer before it lets the
+    namespace go.
 
 ## [3.7.0] - 2026-12-08
 
