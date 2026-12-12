@@ -628,7 +628,9 @@ struct ObserveWait<'a> {
 
 impl Drop for ObserveWait<'_> {
     fn drop(&mut self) {
-        self.histogram.observe(self.since.elapsed());
+        let waited = self.since.elapsed();
+        self.histogram.observe(waited);
+        crate::statement_waits::record(crate::statement_waits::WaitKind::Workspace, waited);
     }
 }
 

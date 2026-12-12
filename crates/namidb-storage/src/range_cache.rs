@@ -338,6 +338,8 @@ struct SpanRead {
     path: String,
     token: String,
     remote_limit: Option<Arc<Semaphore>>,
+    /// Which per-object gate `remote_limit` is (for wait accounting).
+    gate_kind: crate::statement_waits::WaitKind,
     counters: Option<Arc<PinnedObjectRangeCounters>>,
 }
 
@@ -2323,6 +2325,12 @@ impl ImmutableRangeCache {
         source_counters: Option<Arc<PinnedObjectRangeCounters>>,
         granularity: ReadGranularity,
     ) -> Result<Bytes, RangeCacheError> {
+        let gate_kind = match granularity {
+            ReadGranularity::Pages => crate::statement_waits::WaitKind::ObjectRangeGate,
+            ReadGranularity::Block | ReadGranularity::Fine => {
+                crate::statement_waits::WaitKind::ObjectSmallGate
+            }
+        };
         if range.start > range.end || range.end > object_size {
             return Err(RangeCacheError::InvalidKey(format!(
                 "requested range {}..{} is outside object {} of size {object_size}",
@@ -2413,6 +2421,7 @@ impl ImmutableRangeCache {
                                                 path,
                                                 token,
                                                 remote_limit: remote_limit.clone(),
+                                                gate_kind,
                                                 counters: source_counters.clone(),
                                             },
                                             spans,
@@ -2437,10 +2446,11 @@ impl ImmutableRangeCache {
                                 }
                                 let _permit = match remote_limit {
                                     Some(limit) => Some(
-                                        limit
-                                            .acquire_owned()
-                                            .await
-                                            .expect("pinned range semaphore is never closed"),
+                                        crate::statement_waits::acquire_gate_owned(
+                                            limit, gate_kind,
+                                        )
+                                        .await
+                                        .expect("pinned range semaphore is never closed"),
                                     ),
                                     None => None,
                                 };
@@ -2795,6 +2805,7 @@ impl ImmutableRangeCache {
             path,
             token,
             remote_limit,
+            gate_kind,
             counters,
         } = read;
         let expected = usize::try_from(span.end - span.start).ok()?;
@@ -2803,7 +2814,11 @@ impl ImmutableRangeCache {
                 Some(bytes) => bytes,
                 None => {
                     let _permit = match remote_limit {
-                        Some(limit) => Some(limit.acquire_owned().await.ok()?),
+                        Some(limit) => Some(
+                            crate::statement_waits::acquire_gate_owned(limit, gate_kind)
+                                .await
+                                .ok()?,
+                        ),
                         None => None,
                     };
                     if let Some(counters) = counters.as_ref() {
@@ -3109,12 +3124,17 @@ impl ImmutableRangeCache {
         let memory_first =
             self.is_hybrid() && !memory_only && self.config().device.memory_first_hits;
         let fetch_origin = origin.clone();
+        // A fetch may run on another task: it carries the wait account of
+        // the statement that started it.
+        let waits = crate::statement_waits::current();
         let (value, source) = self
             .cache
             .get_or_fetch(
                 &storage_key,
                 move || async move {
-                    let fetched = fetch().await.map_err(Into::into);
+                    let fetched = crate::statement_waits::scoped(waits, fetch())
+                        .await
+                        .map_err(Into::into);
                     let from = fetch_origin
                         .as_ref()
                         .map_or(FETCH_FROM_STORE, |origin| origin.load(Ordering::Acquire));
@@ -4015,11 +4035,12 @@ impl PinnedObjectRangeSource {
         if let Some(bytes) = self.fresh_read(&range) {
             return Ok(bytes);
         }
-        let _permit = self
-            .small_remote_limit
-            .acquire()
-            .await
-            .expect("pinned range semaphore is never closed");
+        let _permit = crate::statement_waits::acquire_gate(
+            &self.small_remote_limit,
+            crate::statement_waits::WaitKind::ObjectSmallGate,
+        )
+        .await
+        .expect("pinned range semaphore is never closed");
         self.counters
             .remote_requests
             .fetch_add(1, Ordering::Relaxed);
@@ -4672,11 +4693,12 @@ impl PinnedObjectRangeSource {
         if let Some(bytes) = self.fresh_read(&range) {
             return Ok(bytes);
         }
-        let _permit = self
-            .remote_limit
-            .acquire()
-            .await
-            .expect("pinned range semaphore is never closed");
+        let _permit = crate::statement_waits::acquire_gate(
+            &self.remote_limit,
+            crate::statement_waits::WaitKind::ObjectRangeGate,
+        )
+        .await
+        .expect("pinned range semaphore is never closed");
         self.counters
             .remote_requests
             .fetch_add(1, Ordering::Relaxed);

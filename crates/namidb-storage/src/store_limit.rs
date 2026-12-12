@@ -331,10 +331,17 @@ impl StoreLimits {
         let started = Instant::now();
         STATS.waits[class.index()].fetch_add(1, Ordering::Relaxed);
         let record_wait = || {
+            let waited = started.elapsed();
             STATS.wait_nanos[class.index()].fetch_add(
-                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX),
                 Ordering::Relaxed,
             );
+            if class == StoreClass::Read {
+                crate::statement_waits::record(
+                    crate::statement_waits::WaitKind::StorePermit,
+                    waited,
+                );
+            }
         };
         let acquire = semaphore.clone().acquire_owned();
         tokio::pin!(acquire);

@@ -1642,6 +1642,8 @@ impl Metrics {
         );
         // 3.8 S5
         render_search_workspace_readahead(&mut out, search_workspace.as_ref());
+        // 3.8 S10
+        render_statement_costs(&mut out);
         // 3.6 w0
         render_load(&mut out);
         // 3.6 l
@@ -1826,6 +1828,57 @@ fn render_seconds_snapshot(
 
 /// Optional read-ahead of search-workspace reservations (taken only from
 /// free workspace since 3.8) and the time reservations waited.
+/// 3.8 S10: CPU and waits per read statement, and waits for a pinned
+/// object's per-object read gates.
+fn render_statement_costs(out: &mut String) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_statement_cpu_seconds CPU time of each read statement run on a \
+         thread of its own (work it hands to other tasks is not included)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_statement_cpu_seconds histogram");
+    render_seconds_snapshot(
+        out,
+        "namidb_read_statement_cpu_seconds",
+        "",
+        &namidb_storage::statement_waits::statement_cpu_seconds(),
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_statement_wait_seconds Time each read statement waited for search \
+         workspace, store read permits and per-object read gates (every statement is observed, \
+         zero when it did not wait)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_statement_wait_seconds histogram");
+    for (kind, snapshot) in namidb_storage::statement_waits::statement_wait_seconds() {
+        render_seconds_snapshot(
+            out,
+            "namidb_read_statement_wait_seconds",
+            &format!("kind=\"{kind}\""),
+            &snapshot,
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_range_object_gate_wait_seconds Waits for a pinned object's per-object \
+         read gate (16 ranged, 128 small reads in flight per object); immediate grants are not \
+         observed."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_range_object_gate_wait_seconds histogram"
+    );
+    for (gate, snapshot) in namidb_storage::statement_waits::object_gate_wait_seconds() {
+        render_seconds_snapshot(
+            out,
+            "namidb_range_object_gate_wait_seconds",
+            &format!("gate=\"{gate}\""),
+            &snapshot,
+        );
+    }
+}
+
 fn render_search_workspace_readahead(
     out: &mut String,
     metrics: Option<&namidb_storage::search_workspace::SearchWorkspaceMetrics>,
@@ -4099,6 +4152,26 @@ mod tests {
         assert!(with_memory.contains("namidb_search_workspace_bytes{kind=\"reserved\"} "));
         assert!(with_memory
             .contains("namidb_search_workspace_reservations_total{outcome=\"rejected\"} "));
+    }
+
+    // 3.8 S10
+    #[test]
+    fn statement_costs_are_exported() {
+        let mut out = String::new();
+        render_statement_costs(&mut out);
+        for series in [
+            "# TYPE namidb_read_statement_cpu_seconds histogram",
+            "namidb_read_statement_cpu_seconds_bucket{le=\"+Inf\"} ",
+            "namidb_read_statement_cpu_seconds_count ",
+            "namidb_read_statement_wait_seconds_bucket{kind=\"workspace\",le=\"0.0005\"} ",
+            "namidb_read_statement_wait_seconds_count{kind=\"store_permit\"} ",
+            "namidb_read_statement_wait_seconds_count{kind=\"object_range_gate\"} ",
+            "namidb_read_statement_wait_seconds_count{kind=\"object_small_gate\"} ",
+            "namidb_range_object_gate_wait_seconds_bucket{gate=\"range\",le=\"+Inf\"} ",
+            "namidb_range_object_gate_wait_seconds_sum{gate=\"small\"} ",
+        ] {
+            assert!(out.contains(series), "missing {series}:\n{out}");
+        }
     }
 
     // 3.8 S5

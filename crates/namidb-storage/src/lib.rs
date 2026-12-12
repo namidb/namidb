@@ -72,6 +72,7 @@ pub mod search_workspace;
 pub mod sidecar_fanout;
 pub(crate) mod spooled_object;
 pub mod sst;
+pub mod statement_waits; // 3.8 S10 per-statement waits
 pub mod store_keepalive; // 3.6 fcold
 pub mod store_limit;
 #[cfg(test)]

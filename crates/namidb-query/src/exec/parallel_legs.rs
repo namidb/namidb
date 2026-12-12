@@ -172,6 +172,9 @@ struct StatementScope {
     /// 3.8: an enclosing read-ahead share of the search workspace, if the
     /// caller scoped one, so searches on both threads hold it together.
     search_share: Option<Arc<namidb_storage::search_workspace::StatementSearchShare>>,
+    /// 3.8 S10: the statement's wait account, so the second leg's waits
+    /// count for the statement too.
+    waits: Option<Arc<namidb_storage::statement_waits::StatementWaits>>,
 }
 
 impl StatementScope {
@@ -185,10 +188,12 @@ impl StatementScope {
             hints: super::auto_index::current_hints(),
             memos: super::walker::StatementMemos::capture(),
             search_share: namidb_storage::search_workspace::current_statement_search_share(),
+            waits: namidb_storage::statement_waits::current(),
         }
     }
 
     async fn run<F: Future>(self, fut: F) -> F::Output {
+        let fut = namidb_storage::statement_waits::scoped(self.waits, fut);
         let fut = namidb_storage::search_workspace::with_given_statement_search_share(
             self.search_share,
             fut,
