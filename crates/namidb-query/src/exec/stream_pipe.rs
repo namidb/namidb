@@ -562,6 +562,7 @@ fn run_stages<'a>(
                             .map(|filter| filter as &dyn ProjectedNodeFilter),
                         None,
                         rel_read.as_ref(),
+                        None,
                     );
                     expanded.await?
                 };
@@ -649,6 +650,7 @@ fn run_stages<'a>(
                         prefilter,
                         None,
                         rel_read.as_ref(),
+                        None,
                     )
                     .await?
                 };
@@ -684,6 +686,7 @@ fn run_stages<'a>(
                     prefilter,
                     None,
                     rel_read.as_ref(),
+                    None,
                 )
                 .await?;
                 let out = produced.len();

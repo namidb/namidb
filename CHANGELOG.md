@@ -95,6 +95,46 @@ crates.io release will establish and document that API explicitly.
   `NAMIDB_REL_PREFILTER=0` and `NAMIDB_REL_PROJECTION=0` restore 3.7. See
   `docs/architecture/relationship-reads.md`.
 
+- **`DISTINCT` over a variable-length hop walks each endpoint once in more
+  shapes (Q6).** The endpoint walk of 2.2 (one visit per endpoint and seed
+  instead of every path) now also serves (a) `WHERE` predicates between the
+  hop and the `DISTINCT` that read only the endpoint, the seed row,
+  parameters and literals (LDBC Interactive 5 and 11:
+  `WHERE NOT person = friend`), decided once per (seed, endpoint) before
+  the cross-seed deduplication; and (b) row-local, deterministic operators
+  between them (single hops, `[NOT] EXISTS`, projections, filters) with
+  `DISTINCT` keys that read the seed or what those operators bind (LDBC
+  Interactive 10): the operators above get one row per (seed, endpoint) in
+  the order the path enumeration first reaches it, so the answer and its
+  order are the same. An exact length of two (`*2..2`) enumerates trails
+  by relationship identity and binds only the distinct endpoints. An
+  undirected range past two hops takes the new routes only when a filter
+  drops the seed as its own endpoint (a 3.7 limitation, see
+  `docs/architecture/traversal-shapes.md`). `NAMIDB_ENDPOINT_BFS_FILTERS=0`
+  and `NAMIDB_ENDPOINT_DISTINCT_CHAIN=0` restore 3.7.
+- **A `WHERE` on an alias a `WITH` computes is also tried below the
+  projection (Q6).** `WITH friend, datetime({epochMillis: friend.birthday})
+  AS birthday WHERE birthday.month = $month ...` gets a copy with the
+  definition substituted, pushed down like any filter (EXPLAIN:
+  `(prefilter)`); the copy keeps a row on which it raises and the original
+  filter stays above, so answers and errors are unchanged. Only
+  deterministic definitions. `NAMIDB_PUSHDOWN_COMPUTED=0` restores 3.7.
+- **`DISTINCT` and the streamed grouping key rows by bytes (Q6).** One
+  reused buffer per operator with the raw 128-bit node id, the 8 bytes of an
+  integer, one byte for a boolean, and the old string form only for other
+  values, hashed with xxh3; same equality, same group order.
+  `NAMIDB_ID_FINGERPRINTS=0` restores 3.7.
+- Measured for the three entries above on a local build with the LDBC SF1
+  subset (file store, warm, first 20 official parameters, base = the Q5
+  build, medians over alternated server runs; the machine was shared with
+  other builds, load 17-23 on 16 cores, so differences under about 15% are
+  noise): Interactive 10's friend stage (`*2..2`, city, anti-join,
+  birthday filter, `DISTINCT`) from 76 ms to 46 ms, its bare
+  `*2..2` + `DISTINCT` from 29 ms to 24 ms; Interactive 10, 5 and 11 whole,
+  and their `*1..2` + filter + `DISTINCT` stage, within noise (Interactive
+  10's time is above the `DISTINCT`). Answers identical on all 200
+  statement x parameter pairs.
+
 ### Added
 
 - **`OPTIONAL CALL` (Q3).** `OPTIONAL CALL proc(...) YIELD ...` and
@@ -181,6 +221,24 @@ crates.io release will establish and document that API explicitly.
   (relationships decided on the adjacency read) and
   `namidb_rel_projection_expands_total` (expansions that read their
   relationships projected) (Q5).
+- Metrics `namidb_endpoint_distinct_total{route="bfs"|"bfs_filtered"|"chain_bfs"|"chain_exact2"}`
+  (statements whose `DISTINCT` over a variable-length hop walked each
+  endpoint once) and `namidb_pushdown_computed_copies_total` (tolerant
+  copies of filters on computed aliases planned) (Q6).
+
+### Fixed
+
+- **The endpoint walk of `DISTINCT` over an undirected variable-length hop
+  missed the seed reached back through a second relationship (Q6).** With
+  two relationships between `a` and `b`, `MATCH (a)-[:R*1..2]-(f) RETURN
+  DISTINCT f` dropped `a` (or returned it late, for another seed): the walk
+  back along the first relationship, refused by the trail rule, had taken
+  the seed's slot in the level. The slot is now taken after the trail
+  check.
+- **The endpoint walk under a pushed `LIMIT` could return fewer distinct
+  rows than asked for (Q6).** It counted an endpoint once per seed that
+  reached it; emission is now deduplicated across seeds when the
+  `DISTINCT` reads only the endpoint.
 
 ## [3.7.0] - 2026-12-08
 

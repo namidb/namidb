@@ -1554,6 +1554,7 @@ impl Metrics {
         // 3.8 Q1
         render_correlated_reuse(&mut out);
         render_rel_read(&mut out);
+        render_traversal_shapes(&mut out);
         // 3.6 ftrav
         render_traversal_work(&mut out);
         render_label_members(&mut out);
@@ -3979,6 +3980,38 @@ fn render_rel_read(out: &mut String) {
         out,
         "namidb_rel_projection_expands_total {}",
         namidb_query::exec::rel_prefilter::rel_projection_expands()
+    );
+}
+
+fn render_traversal_shapes(out: &mut String) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_endpoint_distinct_total Statements whose DISTINCT over a variable-length \
+         hop walked each endpoint once per seed instead of every path (3.8): bfs = the 3.7 \
+         endpoint BFS; bfs_filtered = with the Filters between as its emission check; \
+         chain_bfs / chain_exact2 = row-local operators between, over the BFS or the \
+         exact-length-two walk."
+    );
+    let _ = writeln!(out, "# TYPE namidb_endpoint_distinct_total counter");
+    for (route, value) in namidb_query::exec::traversal_shapes::route_counters() {
+        let _ = writeln!(
+            out,
+            "namidb_endpoint_distinct_total{{route=\"{}\"}} {value}",
+            route.label()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_pushdown_computed_copies_total Tolerant copies of filters on computed \
+         aliases the optimizer pushed below their projection (3.8; planning, a cached plan \
+         counts once)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_pushdown_computed_copies_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_pushdown_computed_copies_total {}",
+        namidb_query::optimize::pushdown::tolerant_copies_planned()
     );
 }
 

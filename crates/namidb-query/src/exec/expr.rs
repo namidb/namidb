@@ -181,6 +181,19 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             distinct: _,
         } => {
             let name_str = name.joined().to_ascii_lowercase();
+            // 3.8: the tolerant pushed copy of a filter on a computed alias
+            // (`optimize::pushdown`, `NAMIDB_PUSHDOWN_COMPUTED`). It drops a
+            // row only when its predicate is `false` or `null`; a row whose
+            // predicate raises (or yields another kind) is kept, so the
+            // original filter above decides it and raises as before.
+            if name_str == KEEP_ON_ERROR {
+                if let [predicate] = args.as_slice() {
+                    return Ok(match evaluate(predicate, row, params) {
+                        Ok(value @ (RuntimeValue::Bool(false) | RuntimeValue::Null)) => value,
+                        Ok(_) | Err(_) => RuntimeValue::Bool(true),
+                    });
+                }
+            }
             // Borrowed arguments: a function copies only what it returns.
             if let [single] = args.as_slice() {
                 let arg = evaluate_ref(single, row, params)?;
@@ -272,6 +285,11 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
 /// a parameter, a property of a bound node / relationship / map, or an
 /// element of a bound list or map. Anything computed comes back owned. The
 /// result is identical to `evaluate`'s; only the copy is skipped.
+/// Name of the tolerant pre-filter wrapper (3.8, see `optimize::pushdown`):
+/// `__keep_on_error(p)` is `p` when `p` evaluates to `false` or `null`, and
+/// `true` otherwise, an evaluation error included.
+pub const KEEP_ON_ERROR: &str = "__keep_on_error";
+
 pub fn evaluate_ref<'r>(
     expr: &Expression,
     row: &'r Row,

@@ -462,7 +462,29 @@ fn write_header(plan: &LogicalPlan, out: &mut String) {
             }
         }
         LogicalPlan::Filter { predicate, .. } => {
-            let _ = write!(out, "Filter ({})", predicate);
+            // 3.8: the tolerant pushed copy of a filter on a computed alias
+            // (`optimize::pushdown`) shows as `(prefilter) (...)`; the filter
+            // itself stays above.
+            let terms = crate::optimize::split_and_terms(predicate);
+            let (copies, plain): (Vec<_>, Vec<_>) = terms
+                .iter()
+                .partition(|term| crate::optimize::pushdown::is_tolerant_copy(term));
+            if copies.is_empty() {
+                let _ = write!(out, "Filter ({})", predicate);
+            } else {
+                out.push_str("Filter");
+                if !plain.is_empty() {
+                    let plain: Vec<String> = plain.iter().map(|t| format!("({t})")).collect();
+                    let _ = write!(out, " ({})", plain.join(" AND "));
+                }
+                for copy in copies {
+                    if let crate::parser::ast::ExpressionKind::FunctionCall { args, .. } =
+                        &copy.kind
+                    {
+                        let _ = write!(out, " (prefilter) ({})", args[0]);
+                    }
+                }
+            }
         }
         LogicalPlan::Project {
             items,

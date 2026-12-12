@@ -17,6 +17,7 @@ pub(crate) mod edge_row_batch; // 3.6 c-edges
 pub mod endpoint_prefilter; // 3.7
 pub mod expr;
 pub mod factor;
+pub mod fast_keys; // 3.8
 pub mod fusion;
 pub mod graph_routes;
 pub mod id_chain; // 3.7
@@ -56,6 +57,7 @@ pub mod show;
 pub mod spatial;
 pub mod temporal;
 pub mod text_scoring;
+pub mod traversal_shapes; // 3.8
 pub mod traversal_work;
 pub mod value;
 pub(crate) mod value_type; // 3.7
