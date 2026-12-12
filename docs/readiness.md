@@ -105,6 +105,21 @@ Other code can register a shared build with
 A build registered with `before_ready = true` while the namespace is still
 warming holds readiness until it ends, within the same bound.
 
+## Metrics
+
+`/v0/metrics` reports the warm-up of the open namespaces (one in
+single-tenant mode), with no namespace label:
+
+- `namidb_warm_namespaces{state="off"|"warming"|"warm"|"failed"|"timed_out"}`:
+  open namespaces by the `warm.state` of `/v0/health`;
+- `namidb_warm_ready_namespaces`: those whose `?ready=warm` answers 200;
+- `namidb_warm_ready_seconds_max`: the longest time from open to readiness
+  among the ready ones;
+- `namidb_warm_warming_seconds_max`: the longest a namespace that is not
+  ready yet has been warming;
+- `namidb_warm_background_namespaces`: those whose background
+  `sidecar_leaves` phase still runs.
+
 ## Settings
 
 | Env var | Default | What it does |

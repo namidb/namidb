@@ -304,6 +304,23 @@ async fn ready_warm_waits_for_the_warm_up_and_seeds_counts() {
         false
     );
 
+    // 3.8 W11: /v0/metrics reports the warm state too.
+    let metrics = reqwest::Client::new()
+        .get(format!("http://{addr}/v0/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for line in [
+        "namidb_warm_namespaces{state=\"warm\"} 1",
+        "namidb_warm_namespaces{state=\"warming\"} 0",
+        "namidb_warm_ready_namespaces 1",
+    ] {
+        assert!(metrics.contains(line), "{line} missing");
+    }
+
     // The plain probe is the old readiness: 200 while warming too (checked
     // here once warm; its body carries the same report).
     let plain = get(addr, "/v0/health").await;

@@ -1260,6 +1260,19 @@ impl NamespaceRegistry {
             .count()
     }
 
+    /// The warm-up state of every open namespace (3.8 W11: the
+    /// `namidb_warm_*` metrics).
+    pub(crate) async fn warm_reports(&self) -> Vec<namidb_storage::warm_status::WarmReport> {
+        let states: Vec<Arc<NamespaceState>> = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter_map(|slot| slot.get().cloned())
+            .collect();
+        states.iter().map(|state| state.warm.report()).collect()
+    }
+
     /// `true` when no namespaces are open.
     pub async fn is_empty(&self) -> bool {
         self.len().await == 0

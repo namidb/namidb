@@ -4400,6 +4400,43 @@ mod tests {
             .contains("namidb_compaction_ssts_total{trigger=\"reactive\",action=\"written\"} 2"));
     }
 
+    /// 3.8 W11: the warm-up states of the open namespaces, without a
+    /// namespace label.
+    #[test]
+    fn the_warm_up_state_of_the_open_namespaces_is_rendered() {
+        use namidb_storage::warm_status::{self, WarmStatus};
+        let off = WarmStatus::off();
+        let warming = WarmStatus::started(Duration::from_secs(60));
+        warming.begin(warm_status::PHASE_METADATA);
+        let warm = WarmStatus::started(Duration::from_secs(60));
+        for phase in [
+            warm_status::PHASE_METADATA,
+            warm_status::PHASE_VECTOR_CODES,
+            warm_status::PHASE_TEXT_METADATA,
+            warm_status::PHASE_COUNT_SEEDS,
+        ] {
+            warm.begin(phase);
+            warm.finish(phase, 0, 0);
+        }
+        warm.begin(warm_status::PHASE_SIDECAR_LEAVES);
+        let mut text = String::new();
+        render_warm_state(&mut text, &[off.report(), warming.report(), warm.report()]);
+        for line in [
+            "namidb_warm_namespaces{state=\"off\"} 1",
+            "namidb_warm_namespaces{state=\"warming\"} 1",
+            "namidb_warm_namespaces{state=\"warm\"} 1",
+            "namidb_warm_namespaces{state=\"failed\"} 0",
+            "namidb_warm_namespaces{state=\"timed_out\"} 0",
+            "namidb_warm_ready_namespaces 2",
+            "namidb_warm_background_namespaces 1",
+        ] {
+            assert!(text.contains(line), "{line} missing in\n{text}");
+        }
+        assert!(text.contains("namidb_warm_ready_seconds_max "), "{text}");
+        assert!(text.contains("namidb_warm_warming_seconds_max "), "{text}");
+        assert!(!text.contains("namespace="), "no namespace label: {text}");
+    }
+
     #[test]
     fn the_commit_acknowledgement_mode_and_its_counters_are_rendered() {
         let mut text = String::new();
@@ -4960,6 +4997,71 @@ fn render_commit_path(out: &mut String) {
         let _ = writeln!(out, "{name} {value}");
     }
     render_w10_commit_ack(out);
+}
+
+/// Warm-up states of `/v0/health`'s `warm` object, in exposition order.
+const WARM_STATES: [&str; 5] = ["off", "warming", "warm", "failed", "timed_out"];
+
+/// 3.8 W11 (W8's missing metric): the open-time warm-up of the open
+/// namespaces (one in single-tenant mode). No namespace label, so no
+/// user-controlled cardinality: namespaces counted by `warm` state, how
+/// many answer `?ready=warm` with 200, and the longest time to readiness and
+/// longest running warm-up among them.
+pub(crate) fn render_warm_state(
+    out: &mut String,
+    reports: &[namidb_storage::warm_status::WarmReport],
+) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_namespaces Open namespaces by warm-up state (the `warm.state` of /v0/health)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_namespaces gauge");
+    for state in WARM_STATES {
+        let n = reports.iter().filter(|r| r.state == state).count();
+        let _ = writeln!(out, "namidb_warm_namespaces{{state=\"{state}\"}} {n}");
+    }
+    let ready = reports.iter().filter(|r| r.ready).count();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_ready_namespaces Open namespaces whose /v0/health?ready=warm answers 200."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_ready_namespaces gauge");
+    let _ = writeln!(out, "namidb_warm_ready_namespaces {ready}");
+    let ready_max = reports.iter().filter_map(|r| r.ready_ms).max().unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_ready_seconds_max Longest time from open to readiness among the open namespaces that are ready."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_ready_seconds_max gauge");
+    let _ = writeln!(
+        out,
+        "namidb_warm_ready_seconds_max {:.3}",
+        ready_max as f64 / 1e3
+    );
+    let warming_max = reports
+        .iter()
+        .filter(|r| !r.ready)
+        .map(|r| r.elapsed_ms)
+        .max()
+        .unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_warming_seconds_max Longest time an open namespace that is not ready yet has been warming."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_warming_seconds_max gauge");
+    let _ = writeln!(
+        out,
+        "namidb_warm_warming_seconds_max {:.3}",
+        warming_max as f64 / 1e3
+    );
+    let background = reports.iter().filter(|r| r.background == "running").count();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_background_namespaces Open namespaces with a background warm-up phase still running."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_background_namespaces gauge");
+    let _ = writeln!(out, "namidb_warm_background_namespaces {background}");
 }
 
 /// 3.8 W10: the body-acknowledged commit (`NAMIDB_COMMIT_ACK=body`).

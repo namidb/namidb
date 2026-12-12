@@ -127,6 +127,11 @@ crates.io release will establish and document that API explicitly.
   one of 24,224 acknowledged writes was lost, and no unwritten row appeared.
   Not yet run: a long soak or a real cloud object store. See
   `docs/commit-ack.md`.
+- **Warm-up state on `/v0/metrics` (W11, the metric W8 left out).**
+  `namidb_warm_namespaces{state}`, `namidb_warm_ready_namespaces`,
+  `namidb_warm_ready_seconds_max`, `namidb_warm_warming_seconds_max` and
+  `namidb_warm_background_namespaces` report the open namespaces' warm-up
+  with no namespace label. See `docs/readiness.md`.
 
 ### Changed
 

@@ -5226,12 +5226,14 @@ async fn version_multi() -> impl IntoResponse {
 /// needs no bearer token.
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     let _ = state.memory.sample();
+    let mut text = state.metrics.render_with_memory(&state.memory);
+    metrics::render_warm_state(&mut text, &[state.warm.report()]);
     (
         [(
             axum::http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
         )],
-        state.metrics.render_with_memory(&state.memory),
+        text,
     )
 }
 
@@ -10242,12 +10244,14 @@ async fn run_admin_flush_multi(shared: SharedAppState, namespace: String) -> Res
 /// Prometheus metrics handler in multi-tenant mode.
 async fn metrics_handler_multi(State(shared): State<SharedAppState>) -> impl IntoResponse {
     let _ = shared.memory.sample();
+    let mut text = shared.metrics.render_with_memory(&shared.memory);
+    metrics::render_warm_state(&mut text, &shared.registry.warm_reports().await);
     (
         [(
             axum::http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
         )],
-        shared.metrics.render_with_memory(&shared.memory),
+        text,
     )
 }
 
