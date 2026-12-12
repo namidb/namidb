@@ -1523,6 +1523,8 @@ impl Metrics {
             out,
             "namidb_search_workspace_reservations_total{{outcome=\"rejected\"}} {workspace_rejected}"
         );
+        // 3.8 S5
+        render_search_workspace_readahead(&mut out, search_workspace.as_ref());
         // 3.6 w0
         render_load(&mut out);
         // 3.6 l
@@ -1665,6 +1667,100 @@ pub(crate) fn render_search_build(out: &mut String) {
             counters(kind).completed
         );
     }
+}
+
+// 3.8 S5
+/// Render a storage [`namidb_storage::search_workspace::SecondsHistogramSnapshot`]
+/// like [`Histogram::render_into`] (cumulative buckets clamped to the count).
+fn render_seconds_snapshot(
+    out: &mut String,
+    name: &str,
+    labels: &str,
+    snapshot: &namidb_storage::search_workspace::SecondsHistogramSnapshot,
+) {
+    use std::fmt::Write as _;
+    let separator = if labels.is_empty() { "" } else { "," };
+    let total = snapshot.count;
+    let mut cumulative = 0u64;
+    for (slot, bound) in namidb_storage::search_workspace::SECONDS_BUCKET_BOUNDS_S
+        .iter()
+        .enumerate()
+    {
+        cumulative = cumulative.saturating_add(snapshot.counts[slot]);
+        let _ = writeln!(
+            out,
+            "{name}_bucket{{{labels}{separator}le=\"{bound:?}\"}} {}",
+            cumulative.min(total)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{name}_bucket{{{labels}{separator}le=\"+Inf\"}} {total}"
+    );
+    let sum = snapshot.sum_micros as f64 / 1_000_000.0;
+    if labels.is_empty() {
+        let _ = writeln!(out, "{name}_sum {sum}");
+        let _ = writeln!(out, "{name}_count {total}");
+    } else {
+        let _ = writeln!(out, "{name}_sum{{{labels}}} {sum}");
+        let _ = writeln!(out, "{name}_count{{{labels}}} {total}");
+    }
+}
+
+/// Optional read-ahead of search-workspace reservations (taken only from
+/// free workspace since 3.8) and the time reservations waited.
+fn render_search_workspace_readahead(
+    out: &mut String,
+    metrics: Option<&namidb_storage::search_workspace::SearchWorkspaceMetrics>,
+) {
+    use std::fmt::Write as _;
+    let default = namidb_storage::search_workspace::SecondsHistogramSnapshot::default();
+    let (trimmed, wanted, granted, wait) = metrics.map_or((0, 0, 0, &default), |metrics| {
+        (
+            metrics.readahead_trimmed_reservations,
+            metrics.readahead_wanted_bytes,
+            metrics.readahead_granted_bytes,
+            &metrics.wait,
+        )
+    });
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_workspace_readahead_trimmed_total Search-workspace reservations \
+         whose optional read-ahead got less than it asked for (the search ran smaller batches \
+         instead of waiting)."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_search_workspace_readahead_trimmed_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_search_workspace_readahead_trimmed_total {trimmed}"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_workspace_readahead_bytes_total Optional read-ahead bytes \
+         search-workspace reservations asked for and were granted."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_search_workspace_readahead_bytes_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_search_workspace_readahead_bytes_total{{kind=\"wanted\"}} {wanted}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_search_workspace_readahead_bytes_total{{kind=\"granted\"}} {granted}"
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_workspace_wait_seconds Time search-workspace reservations waited \
+         for the bytes they cannot do without (reservations granted at once are not counted)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_workspace_wait_seconds histogram");
+    render_seconds_snapshot(out, "namidb_search_workspace_wait_seconds", "", wait);
 }
 
 // 3.6 v1
@@ -1902,37 +1998,41 @@ fn render_warm(out: &mut String) {
         "namidb_text_head_walk_dictionary_reads_total {}",
         warm.text_head_dictionary_reads
     );
-    let scoring = namidb_storage::sst::text::v4::text_scoring_counts();
-    let _ = writeln!(
-        out,
-        "# HELP namidb_text_postings_scored_total Postings the full-text block-max scorers walked \
-         (MaxScore essential terms and the window scorer)."
-    );
-    let _ = writeln!(out, "# TYPE namidb_text_postings_scored_total counter");
-    let _ = writeln!(
-        out,
-        "namidb_text_postings_scored_total {}",
-        scoring.postings_scored
-    );
-    let _ = writeln!(
-        out,
-        "# HELP namidb_text_bulk_windows_total Bulk MaxScore windows, by outcome (scored, or \
-         skipped by their block bounds without reading them)."
-    );
-    let _ = writeln!(out, "# TYPE namidb_text_bulk_windows_total counter");
-    for (outcome, value) in [
-        (
-            "scored",
-            scoring
-                .bulk_windows
-                .saturating_sub(scoring.bulk_windows_skipped),
-        ),
-        ("skipped", scoring.bulk_windows_skipped),
-    ] {
+    // The scorer counters exist only with the persistent full-text index.
+    #[cfg(feature = "text-index")]
+    {
+        let scoring = namidb_storage::sst::text::v4::text_scoring_counts();
         let _ = writeln!(
             out,
-            "namidb_text_bulk_windows_total{{outcome=\"{outcome}\"}} {value}"
+            "# HELP namidb_text_postings_scored_total Postings the full-text block-max scorers walked \
+             (MaxScore essential terms and the window scorer)."
         );
+        let _ = writeln!(out, "# TYPE namidb_text_postings_scored_total counter");
+        let _ = writeln!(
+            out,
+            "namidb_text_postings_scored_total {}",
+            scoring.postings_scored
+        );
+        let _ = writeln!(
+            out,
+            "# HELP namidb_text_bulk_windows_total Bulk MaxScore windows, by outcome (scored, or \
+             skipped by their block bounds without reading them)."
+        );
+        let _ = writeln!(out, "# TYPE namidb_text_bulk_windows_total counter");
+        for (outcome, value) in [
+            (
+                "scored",
+                scoring
+                    .bulk_windows
+                    .saturating_sub(scoring.bulk_windows_skipped),
+            ),
+            ("skipped", scoring.bulk_windows_skipped),
+        ] {
+            let _ = writeln!(
+                out,
+                "namidb_text_bulk_windows_total{{outcome=\"{outcome}\"}} {value}"
+            );
+        }
     }
     let _ = writeln!(
         out,
@@ -4732,6 +4832,22 @@ fn render_search_tiers_c_v2(out: &mut String) {
         ("spawn_failed", legs.spawn_failed),
     ] {
         let _ = writeln!(out, "namidb_hybrid_legs_total{{mode=\"{mode}\"}} {value}");
+    }
+    // 3.8 S5
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_hybrid_seconds Wall time of search.hybrid by part (dense and \
+         sparse: from the start until that leg finished; hydrate: loading the fused results; \
+         total: the whole procedure)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_search_hybrid_seconds histogram");
+    for (part, snapshot) in namidb_query::exec::parallel_legs::hybrid_part_seconds() {
+        render_seconds_snapshot(
+            out,
+            "namidb_search_hybrid_seconds",
+            &format!("part=\"{part}\""),
+            &snapshot,
+        );
     }
     let _ = writeln!(
         out,

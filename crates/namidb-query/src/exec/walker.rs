@@ -10715,6 +10715,8 @@ async fn hybrid_search_procedure(
     // the legs' CPU sections overlap too (see `parallel_legs`).
     let parallel =
         dense_input.is_some() && sparse_input.is_some() && super::parallel_legs::choose_parallel();
+    // Each leg's index search holds one read-ahead share of the search
+    // workspace for all its segments (3.8, `StatementSearchShare`).
     let ((dense, dense_elapsed), (sparse, sparse_elapsed)) = if parallel {
         with_eligibility_memo(async {
             let (dense, sparse) = super::parallel_legs::run_pair(dense_leg, sparse_leg);
@@ -10724,6 +10726,12 @@ async fn hybrid_search_procedure(
     } else {
         with_eligibility_memo(futures::future::try_join(dense_leg, sparse_leg())).await?
     };
+    if dense_input.is_some() {
+        super::parallel_legs::HYBRID_DENSE_SECONDS.observe(dense_elapsed);
+    }
+    if sparse_input.is_some() {
+        super::parallel_legs::HYBRID_SPARSE_SECONDS.observe(sparse_elapsed);
+    }
 
     let legs_done = std::time::Instant::now();
     // Both legs are filtered before fusion. RRF therefore uses ranks within the
@@ -10740,10 +10748,11 @@ async fn hybrid_search_procedure(
     // passed it in their respective retrieval leg.
     //
     // Hydrate in rank-order batches: one `batch_lookup_nodes` call resolves a
-    // whole window of sparse-leg ids together (the dense leg's nodes are
-    // already in the snapshot's node cache). Looking ids up one at a time made
-    // each sparse-only hit a separate cold walk over every node run, so a
-    // fused top-10 cost ten sequential object-store walks.
+    // whole window of fused ids together. Neither leg leaves its nodes in the
+    // snapshot's node cache (the dense leg runs IdentityOnly unless a residual
+    // filter made it read them), so every fused id is looked up here. Looking
+    // ids up one at a time made each hit a separate cold walk over every node
+    // run, so a fused top-10 cost ten sequential object-store walks.
     //
     // The statement may read only part of each node; the defensive filter
     // re-check reads the filter's properties, so those are bound too and
@@ -10800,6 +10809,8 @@ async fn hybrid_search_procedure(
             ]);
         }
     }
+    super::parallel_legs::HYBRID_HYDRATE_SECONDS.observe(legs_done.elapsed());
+    super::parallel_legs::HYBRID_TOTAL_SECONDS.observe(started.elapsed());
     tracing::debug!(
         target: "namidb::search_timing",
         k,

@@ -2051,19 +2051,31 @@ impl VectorV5Reader {
         let supported_groups = prepare_groups(&self.footer.filter_properties, groups);
         let applied_filter_groups = supported_groups.len();
         let filtered = applied_filter_groups > 0;
-        let plan = rabitq_plan(
-            &self.footer,
-            index,
-            final_k,
-            cap,
-            groups,
-            filtered,
-            members.is_some(),
-            search_planning_budget(),
-        );
-        let _workspace = shared_search_workspace()
-            .reserve("vector v5 rabitq search", plan.required_bytes)
+        let plan_with = |budget: usize| {
+            rabitq_plan(
+                &self.footer,
+                index,
+                final_k,
+                cap,
+                groups,
+                filtered,
+                members.is_some(),
+                budget,
+            )
+        };
+        // 3.8: one page of each kind is reserved fairly; batches beyond it
+        // (read-ahead) only from workspace that is free now, never waited
+        // for. Batch sizes change I/O only, never which pages are scored.
+        let plan = plan_with(search_planning_budget());
+        let smallest = plan_with(0).required_bytes.min(plan.required_bytes);
+        let (_workspace, held_bytes) = shared_search_workspace()
+            .reserve_with_readahead("vector v5 rabitq search", smallest, plan.required_bytes)
             .await?;
+        let plan = if held_bytes >= plan.required_bytes {
+            plan
+        } else {
+            plan_with(held_bytes)
+        };
         let leaf_order = {
             namidb_core::profile_scope!("v5.rank_leaves");
             self.rank_leaf_pages(query)?
@@ -5364,6 +5376,42 @@ mod tests {
         // Batches only grow with the share.
         assert!(shared.required_bytes >= minimal.required_bytes);
         assert!(shared.required_bytes <= whole_pool.required_bytes);
+    }
+
+    /// 3.8 S5: a search granted any amount of read-ahead between the
+    /// minimal plan and its full plan re-plans within what it holds, and
+    /// its batches never shrink below one page.
+    #[tokio::test]
+    async fn a_trimmed_grant_replans_within_it() {
+        let members = clustered(3_000, 96, 12, 21);
+        let body = build(
+            VectorMetric::Cosine,
+            &members,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let RabitqState::Present(index) = &reader.rabitq else {
+            panic!("the base carries a RaBitQ section");
+        };
+        let plan =
+            |budget: usize| rabitq_plan(&reader.footer, index, 10, 400, &[], false, false, budget);
+        let minimal = plan(0).required_bytes;
+        let full = plan(usize::MAX).required_bytes;
+        let mut previous = (0, 0);
+        for step in 0..=64 {
+            let granted = minimal + (full - minimal) * step / 64;
+            let replanned = plan(granted);
+            assert!(replanned.required_bytes <= granted, "step {step}");
+            assert!(replanned.code_batch_pages >= 1 && replanned.exact_batch_pages >= 1);
+            let batches = (replanned.code_batch_pages, replanned.exact_batch_pages);
+            assert!(
+                batches.0 >= previous.0 && batches.1 >= previous.1,
+                "monotone"
+            );
+            previous = batches;
+        }
+        assert_eq!(plan(full).required_bytes, full);
     }
 
     /// The planning share changes how many pages a search reads per round

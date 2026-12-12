@@ -2414,12 +2414,22 @@ impl TextV4Reader {
         // `run_maxscore_windows`); `NAMIDB_TEXT_BULK_SCORER=0` keeps 3.7's
         // document-at-a-time merge.
         let bulk = use_maxscore && bulk_scorer_enabled();
-        let workspace_bytes = if use_maxscore {
-            workspace_bytes
-                .saturating_add(maxscore_workspace_bytes(&cursors, maxscore_budget))
-                .saturating_add(if bulk { bulk_window_bytes(&cursors) } else { 0 })
+        // 3.8: what the search cannot do without is reserved fairly (it
+        // waits for it up to the deadline); its read-ahead (the MaxScore
+        // fetch rounds beyond their smallest size and the first posting
+        // round) only from workspace that is free now. A trimmed grant
+        // makes the rounds smaller, never the results different.
+        let smallest_budget = maxscore_budget.smallest();
+        let (required_bytes, fetch_readahead) = if use_maxscore {
+            let smallest = maxscore_workspace_bytes(&cursors, smallest_budget);
+            (
+                workspace_bytes
+                    .saturating_add(smallest)
+                    .saturating_add(if bulk { bulk_window_bytes(&cursors) } else { 0 }),
+                maxscore_workspace_bytes(&cursors, maxscore_budget).saturating_sub(smallest),
+            )
         } else {
-            workspace_bytes
+            (workspace_bytes, 0)
         };
         // The window scorer walks every list of a multi-term query: when the
         // whole query fits its prefetch budget, all of it comes in the first
@@ -2430,15 +2440,51 @@ impl TextV4Reader {
         } else {
             query_prefetch_bytes(workspace_capacity)
         };
-        let first_round = plan_first_posting_round(
-            &cursors,
-            whole_query_budget,
-            first_round_bytes(workspace_capacity, cursors.len()),
-        )?;
-        let workspace_bytes = workspace_bytes.saturating_add(first_round.bytes);
-        let _workspace = shared_search_workspace()
-            .reserve("text v4 base block-max search", workspace_bytes)
+        let head_budget = first_round_bytes(workspace_capacity, cursors.len());
+        let first_round = plan_first_posting_round(&cursors, whole_query_budget, head_budget)?;
+        let wanted_readahead = fetch_readahead.saturating_add(first_round.bytes);
+        let (_workspace, held_bytes) = shared_search_workspace()
+            .reserve_with_readahead(
+                "text v4 base block-max search",
+                required_bytes,
+                required_bytes.saturating_add(wanted_readahead),
+            )
             .await?;
+        let granted_readahead = held_bytes.saturating_sub(required_bytes);
+        #[cfg(test)]
+        let granted_readahead = test_knobs::get()
+            .readahead_grant
+            .map_or(granted_readahead, |cap| granted_readahead.min(cap));
+        let (maxscore_budget, first_round) = if granted_readahead >= wanted_readahead {
+            (maxscore_budget, first_round)
+        } else {
+            // Split what was granted in proportion to what each part asked.
+            let fetch_granted = usize::try_from(
+                u128::try_from(granted_readahead).unwrap_or(u128::MAX)
+                    * u128::try_from(fetch_readahead).unwrap_or(u128::MAX)
+                    / u128::try_from(wanted_readahead.max(1)).unwrap_or(u128::MAX),
+            )
+            .unwrap_or(usize::MAX)
+            .min(fetch_readahead);
+            let first_granted =
+                u64::try_from(granted_readahead.saturating_sub(fetch_granted)).unwrap_or(u64::MAX);
+            (
+                smallest_budget.with_fetch_round_bytes(
+                    smallest_budget
+                        .fetch_round_bytes
+                        .saturating_add(fetch_granted)
+                        .min(maxscore_budget.fetch_round_bytes),
+                ),
+                plan_first_posting_round(
+                    &cursors,
+                    whole_query_budget.min(first_granted),
+                    head_budget.min(first_granted),
+                )?,
+            )
+        };
+        // The modeled peak is checked against what the search planned
+        // within (at most what it holds).
+        let workspace_bytes = required_bytes.saturating_add(granted_readahead);
         self.read_first_posting_round(&mut cursors, first_round)
             .await?;
         let (allowed, applied_filter_groups, filter_peak_bytes) =
@@ -5193,6 +5239,8 @@ mod test_knobs {
         pub(super) first_round_off: bool,
         pub(super) walk_limit: Option<u64>,
         pub(super) bulk_scorer: Option<bool>,
+        /// Caps the read-ahead a block-max search is granted (3.8 S5).
+        pub(super) readahead_grant: Option<usize>,
     }
 
     thread_local! {
@@ -5205,6 +5253,7 @@ mod test_knobs {
                 first_round_off: false,
                 walk_limit: None,
                 bulk_scorer: None,
+                readahead_grant: None,
             })
         };
     }
@@ -6476,6 +6525,9 @@ const MAXSCORE_FETCH_BLOCKS_MAX: usize = 8192;
 const MAXSCORE_FETCH_ROUND_BYTES: usize = 32 << 20;
 /// The fetch-round share of the search workspace (1/16).
 const MAXSCORE_FETCH_ROUND_WORKSPACE_DIVISOR: usize = 16;
+/// The fetch round a MaxScore search runs when the search workspace has no
+/// read-ahead to spare (3.8): the smallest round 3.8 sizes otherwise.
+const MAXSCORE_SMALLEST_FETCH_ROUND_BYTES: usize = 1 << 20;
 /// Candidates waiting for non-essential blocks before a fetch round, per
 /// block of the round's fetch limit.
 const MAXSCORE_PENDING_PER_FETCH_BLOCK: usize = 2;
@@ -6510,6 +6562,22 @@ struct MaxScoreBudget {
 }
 
 impl MaxScoreBudget {
+    /// The same budget with the smallest fetch round a search runs when the
+    /// workspace has no read-ahead to spare (3.8).
+    fn smallest(self) -> Self {
+        self.with_fetch_round_bytes(
+            self.fetch_round_bytes
+                .min(MAXSCORE_SMALLEST_FETCH_ROUND_BYTES),
+        )
+    }
+
+    fn with_fetch_round_bytes(self, fetch_round_bytes: usize) -> Self {
+        Self {
+            fetch_round_bytes,
+            ..self
+        }
+    }
+
     fn new(terms: usize, workspace_capacity: usize) -> Self {
         let candidates = MAXSCORE_FETCH_BLOCKS_MAX * MAXSCORE_PENDING_PER_FETCH_BLOCK;
         Self {
@@ -6990,11 +7058,23 @@ fn maxscore_workspace_bytes(cursors: &[PostingCursor], budget: MaxScoreBudget) -
             // A round's first candidate may pass the byte bound by its own
             // blocks: one per term at most (3.7 charged 64 terms' worth to
             // every query, whatever its term count).
-            largest_fetched.saturating_mul(cap).min(
-                budget
-                    .fetch_round_bytes
-                    .saturating_add(largest_fetched.saturating_mul(cursors.len())),
-            ),
+            largest_fetched
+                .saturating_mul(cap)
+                .min(
+                    budget
+                        .fetch_round_bytes
+                        .saturating_add(largest_fetched.saturating_mul(cursors.len())),
+                )
+                // 3.8: the batch cache holds distinct blocks, so never more
+                // than the query's lists hold in all (a small corpus or a
+                // rare term set reserves what it can use, not 32 MiB).
+                .min(
+                    cursors
+                        .iter()
+                        .flat_map(|cursor| cursor.blocks.iter())
+                        .map(maxscore_fetched_bytes)
+                        .fold(0usize, usize::saturating_add),
+                ),
         )
         .saturating_add(
             cap.saturating_mul(MAXSCORE_PENDING_PER_FETCH_BLOCK)
@@ -9668,6 +9748,70 @@ mod tests {
             assert!(fetched.0 <= fetched.1, "{fetched:?}");
         }
 
+        /// 3.8 S5: a search granted less read-ahead than it asked for (the
+        /// workspace had none to spare) runs smaller MaxScore fetch rounds
+        /// and a smaller first posting round, and returns the same hits and
+        /// scores bit for bit, within what it was granted (the search fails
+        /// if its modeled peak passes that), for MaxScore, the bulk window
+        /// scorer and the block-max window scorer.
+        #[tokio::test]
+        async fn trimmed_readahead_changes_rounds_never_results() {
+            if !alone_without_block_cache("trimmed_readahead_changes_rounds_never_results") {
+                return;
+            }
+            let (_source, reader) = reader(4_000, None).await;
+            let mut fetched = (0usize, 0usize);
+            for case in 0..21u64 {
+                let terms = [2usize, 3, 5, 8, 12, 30, 121][case as usize % 7];
+                let text = mixed_query(terms, case as usize % 3, case * 6_151 + 11);
+                let query = parse_query(&text);
+                let global = base_global_stats(&reader, &query).await;
+                for scorer in [
+                    test_knobs::Knobs {
+                        bulk_scorer: Some(true),
+                        ..Default::default()
+                    },
+                    test_knobs::Knobs {
+                        bulk_scorer: Some(false),
+                        ..Default::default()
+                    },
+                    // More terms than MaxScore takes: the window scorer.
+                    test_knobs::Knobs {
+                        maxscore_max_terms: Some(2),
+                        ..Default::default()
+                    },
+                ] {
+                    for k in [1usize, 10, 100] {
+                        let full = block_max(&reader, &query, &global, k, scorer)
+                            .await
+                            .unwrap();
+                        for grant in [0usize, 64 << 10, 1 << 20] {
+                            let trimmed = block_max(
+                                &reader,
+                                &query,
+                                &global,
+                                k,
+                                test_knobs::Knobs {
+                                    readahead_grant: Some(grant),
+                                    ..scorer
+                                },
+                            )
+                            .await
+                            .unwrap();
+                            assert_search_parity(&full, &trimmed);
+                            assert_eq!(trimmed.block_max_fallback, None, "{text} k={k}");
+                            fetched.0 += full.posting_blocks_fetched;
+                            fetched.1 += trimmed.posting_blocks_fetched;
+                        }
+                    }
+                }
+            }
+            println!(
+                "posting blocks fetched: full read-ahead {}, trimmed {}",
+                fetched.0, fetched.1
+            );
+        }
+
         /// The window's bucketing: a dense window takes the counting sort,
         /// a sparse one the comparison sort, and both give each document's
         /// entries in increasing term order.
@@ -10236,6 +10380,7 @@ mod tests {
                 window_bytes: Some(1 << 10),
                 walk_limit: None,
                 bulk_scorer: None,
+                readahead_grant: None,
             };
             // Unbounded it takes many 5 ms rounds.
             source.take();

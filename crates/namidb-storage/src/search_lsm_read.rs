@@ -1746,6 +1746,26 @@ pub(super) async fn vector_search_where(
     members: Option<&VectorMemberFilter<'_>>,
     exhaustive: bool,
 ) -> Result<ActiveSearch<CoordinatedVectorFilterResult>> {
+    // 3.8: the segments searched at once share one statement's read-ahead
+    // share (see `StatementSearchShare`).
+    crate::search_workspace::with_statement_search_share(vector_search_where_in_share(
+        snapshot, index_name, query, k, ef, groups, members, exhaustive,
+    ))
+    .await
+}
+
+#[cfg(feature = "vector-index")]
+#[allow(clippy::too_many_arguments)]
+async fn vector_search_where_in_share(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    query: &[f32],
+    k: usize,
+    ef: usize,
+    groups: &[(String, Vec<Value>)],
+    members: Option<&VectorMemberFilter<'_>>,
+    exhaustive: bool,
+) -> Result<ActiveSearch<CoordinatedVectorFilterResult>> {
     let generation = match open_vector_generation(snapshot, index_name).await? {
         ActiveSearch::NotActive => return Ok(ActiveSearch::NotActive),
         ActiveSearch::Unavailable => return Ok(ActiveSearch::Unavailable),
@@ -2821,6 +2841,25 @@ async fn segment_member_masks(
 #[cfg(feature = "text-index")]
 #[allow(clippy::too_many_arguments)]
 async fn text_search_with(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    query: &crate::text::TextQuery,
+    k: Option<usize>,
+    groups: &[(String, Vec<Value>)],
+    fresh: &TextFreshness,
+    members: Option<&[[u8; 16]]>,
+) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
+    // 3.8: the segments searched at once share one statement's read-ahead
+    // share (see `StatementSearchShare`).
+    crate::search_workspace::with_statement_search_share(text_search_in_share(
+        snapshot, index_name, query, k, groups, fresh, members,
+    ))
+    .await
+}
+
+#[cfg(feature = "text-index")]
+#[allow(clippy::too_many_arguments)]
+async fn text_search_in_share(
     snapshot: &Snapshot<'_>,
     index_name: &str,
     query: &crate::text::TextQuery,

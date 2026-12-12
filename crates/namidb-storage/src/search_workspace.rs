@@ -118,6 +118,181 @@ pub struct SearchWorkspaceMetrics {
     /// Waits that ended because the query timed out, was cancelled or ran
     /// out of memory before the workspace freed up.
     pub interrupted_reservations: u64,
+    /// 3.8: reservations whose optional read-ahead got less than it asked
+    /// for, because the pool (or the statement's share) did not have it
+    /// free. Such a search runs smaller batches instead of waiting.
+    pub readahead_trimmed_reservations: u64,
+    /// 3.8: optional read-ahead bytes asked for and granted, summed.
+    pub readahead_wanted_bytes: u64,
+    pub readahead_granted_bytes: u64,
+    /// 3.8: time spent waiting for the required part of a reservation (only
+    /// reservations that had to wait; an immediate grant is not observed).
+    pub wait: SecondsHistogramSnapshot,
+}
+
+/// Upper bounds (seconds) of [`SecondsHistogramSnapshot`]'s buckets, the same
+/// as the server's latency histograms.
+pub const SECONDS_BUCKET_BOUNDS_S: [f64; 14] = [
+    0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
+
+/// Per-bucket (not cumulative) counts of a [`SecondsHistogram`], one slot
+/// per bound of [`SECONDS_BUCKET_BOUNDS_S`] plus a `+Inf` slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SecondsHistogramSnapshot {
+    pub counts: [u64; SECONDS_BUCKET_BOUNDS_S.len() + 1],
+    pub sum_micros: u64,
+    pub count: u64,
+}
+
+/// A lock-free latency histogram over [`SECONDS_BUCKET_BOUNDS_S`] (3.8:
+/// search workspace waits, and the query layer's hybrid-search parts).
+#[derive(Debug, Default)]
+pub struct SecondsHistogram {
+    counts: [AtomicU64; SECONDS_BUCKET_BOUNDS_S.len() + 1],
+    sum_micros: AtomicU64,
+    count: AtomicU64,
+}
+
+impl SecondsHistogram {
+    pub const fn new() -> Self {
+        Self {
+            counts: [const { AtomicU64::new(0) }; SECONDS_BUCKET_BOUNDS_S.len() + 1],
+            sum_micros: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+        }
+    }
+
+    pub fn observe(&self, waited: std::time::Duration) {
+        let secs = waited.as_secs_f64();
+        let slot = SECONDS_BUCKET_BOUNDS_S
+            .iter()
+            .position(|bound| secs <= *bound)
+            .unwrap_or(SECONDS_BUCKET_BOUNDS_S.len());
+        self.counts[slot].fetch_add(1, Ordering::Relaxed);
+        self.sum_micros.fetch_add(
+            u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> SecondsHistogramSnapshot {
+        SecondsHistogramSnapshot {
+            counts: std::array::from_fn(|slot| self.counts[slot].load(Ordering::Relaxed)),
+            sum_micros: self.sum_micros.load(Ordering::Relaxed),
+            count: self.count.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// `NAMIDB_SEARCH_READAHEAD_WAIT=1`: a search waits for its read-ahead
+/// bytes as for the bytes it cannot do without (3.7 behaviour). Default
+/// off: read-ahead takes only workspace that is free (3.8).
+pub const SEARCH_READAHEAD_WAIT_ENV: &str = "NAMIDB_SEARCH_READAHEAD_WAIT";
+
+#[cfg_attr(
+    not(any(feature = "vector-index", feature = "text-index")),
+    allow(dead_code)
+)]
+fn readahead_waits() -> bool {
+    #[cfg(test)]
+    if let Some(waits) = READAHEAD_WAITS_FOR_TESTS.with(std::cell::Cell::get) {
+        return waits;
+    }
+    static WAITS: OnceLock<bool> = OnceLock::new();
+    *WAITS.get_or_init(|| {
+        matches!(
+            std::env::var(SEARCH_READAHEAD_WAIT_ENV)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("1" | "true" | "on" | "yes")
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`SEARCH_READAHEAD_WAIT_ENV`] on this thread.
+    pub(crate) static READAHEAD_WAITS_FOR_TESTS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The optional (read-ahead) workspace the searches in one scope hold
+/// together (3.8). One index search (`search.vector`, `search.bm25`, each
+/// leg of `search.hybrid`) scopes one, so the segments it searches at once
+/// share one planning share of read-ahead instead of taking a full share
+/// each. The bytes a search cannot do without are not limited by it.
+#[derive(Debug, Default)]
+pub struct StatementSearchShare {
+    held_bytes: AtomicUsize,
+}
+
+impl StatementSearchShare {
+    /// Optional bytes the statement's searches hold now.
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes.load(Ordering::Acquire)
+    }
+
+    /// Take up to `wanted` bytes within `limit`, returning what was taken.
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "text-index")),
+        allow(dead_code)
+    )]
+    fn take(&self, wanted: usize, limit: usize) -> usize {
+        let mut held = self.held_bytes.load(Ordering::Acquire);
+        loop {
+            let taken = wanted.min(limit.saturating_sub(held));
+            match self.held_bytes.compare_exchange_weak(
+                held,
+                held.saturating_add(taken),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return taken,
+                Err(actual) => held = actual,
+            }
+        }
+    }
+
+    fn give_back(&self, bytes: usize) {
+        self.held_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+tokio::task_local! {
+    static STATEMENT_SHARE: Arc<StatementSearchShare>;
+}
+
+/// Run `fut` with one [`StatementSearchShare`] for every search it starts
+/// on this task. Inside an enclosing share (a hybrid search's legs, a
+/// statement that scoped one) the enclosing share is kept.
+pub async fn with_statement_search_share<F: std::future::Future>(fut: F) -> F::Output {
+    if STATEMENT_SHARE.try_with(|_| ()).is_ok() {
+        fut.await
+    } else {
+        STATEMENT_SHARE
+            .scope(Arc::new(StatementSearchShare::default()), fut)
+            .await
+    }
+}
+
+/// The share in scope, if any: re-scope it with
+/// [`with_given_statement_search_share`] on another thread or task
+/// (task-locals do not cross threads).
+pub fn current_statement_search_share() -> Option<Arc<StatementSearchShare>> {
+    STATEMENT_SHARE.try_with(Arc::clone).ok()
+}
+
+/// Run `fut` under `share` (`None` runs it as it is).
+pub async fn with_given_statement_search_share<F: std::future::Future>(
+    share: Option<Arc<StatementSearchShare>>,
+    fut: F,
+) -> F::Output {
+    match share {
+        Some(share) => STATEMENT_SHARE.scope(share, fut).await,
+        None => fut.await,
+    }
 }
 
 /// A byte-accounted, fair Tokio semaphore shared by search implementations.
@@ -131,6 +306,10 @@ pub(crate) struct SearchWorkspacePool {
     contended_reservations: Arc<AtomicU64>,
     rejected_reservations: Arc<AtomicU64>,
     interrupted_reservations: Arc<AtomicU64>,
+    readahead_trimmed: AtomicU64,
+    readahead_wanted_bytes: AtomicU64,
+    readahead_granted_bytes: AtomicU64,
+    wait: SecondsHistogram,
     planned_searches: usize,
 }
 
@@ -152,6 +331,10 @@ impl SearchWorkspacePool {
             contended_reservations: Arc::new(AtomicU64::new(0)),
             rejected_reservations: Arc::new(AtomicU64::new(0)),
             interrupted_reservations: Arc::new(AtomicU64::new(0)),
+            readahead_trimmed: AtomicU64::new(0),
+            readahead_wanted_bytes: AtomicU64::new(0),
+            readahead_granted_bytes: AtomicU64::new(0),
+            wait: SecondsHistogram::default(),
             planned_searches: 1,
         }
     }
@@ -230,7 +413,138 @@ impl SearchWorkspacePool {
             permit,
             reserved_bytes,
             current: Arc::clone(&self.reserved_bytes),
+            optional: None,
         })
+    }
+
+    /// Reserve `required_bytes` that the search cannot do without, as
+    /// [`Self::reserve`] does (fair, waiting up to the query's deadline),
+    /// plus up to `wanted_bytes - required_bytes` of optional read-ahead
+    /// taken only from workspace that is free now: never waited for. Returns
+    /// the reservation and the bytes it holds in all (at least
+    /// `required_bytes`, at most `wanted_bytes` rounded up to whole units);
+    /// the caller sizes its batches to that.
+    ///
+    /// Read-ahead never takes the pool's last planning share, so a search
+    /// that arrives next finds room for its own required bytes, and the
+    /// read-ahead of one statement's searches together stays within one
+    /// planning share when a [`StatementSearchShare`] is in scope. A
+    /// trimmed grant counts as `readahead_trimmed_reservations`; it changes
+    /// I/O batching only, never results. `NAMIDB_SEARCH_READAHEAD_WAIT=1`
+    /// waits for all of `wanted_bytes` (3.7).
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "text-index")),
+        allow(dead_code)
+    )]
+    pub(crate) async fn reserve_with_readahead(
+        &self,
+        operation: &'static str,
+        required_bytes: usize,
+        wanted_bytes: usize,
+    ) -> Result<(SearchWorkspaceReservation, usize), Error> {
+        let wanted_bytes = wanted_bytes.max(required_bytes);
+        if wanted_bytes == required_bytes || readahead_waits() {
+            let reservation = self.reserve(operation, wanted_bytes).await?;
+            let held = reservation.reserved_bytes;
+            return Ok((reservation, held));
+        }
+        let mut reservation = self.reserve(operation, required_bytes).await?;
+        let wanted_units = units_for(wanted_bytes)
+            .saturating_sub(reservation.reserved_bytes / SEARCH_WORKSPACE_UNIT_BYTES);
+        let (permit, granted_units, share) = self.take_optional(wanted_units);
+        let granted_bytes = granted_units.saturating_mul(SEARCH_WORKSPACE_UNIT_BYTES);
+        self.readahead_wanted_bytes.fetch_add(
+            u64::try_from(wanted_units.saturating_mul(SEARCH_WORKSPACE_UNIT_BYTES))
+                .unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.readahead_granted_bytes.fetch_add(
+            u64::try_from(granted_bytes).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        if granted_units < wanted_units {
+            self.readahead_trimmed.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(permit) = permit {
+            let previous = self
+                .reserved_bytes
+                .fetch_add(granted_bytes, Ordering::AcqRel);
+            update_peak(
+                &self.peak_reserved_bytes,
+                previous.saturating_add(granted_bytes),
+            );
+            reservation.optional = Some(OptionalReadahead {
+                permit,
+                bytes: granted_bytes,
+                share,
+            });
+        }
+        let held = reservation.held_bytes();
+        tracing::trace!(
+            operation,
+            required_bytes,
+            wanted_bytes,
+            held_bytes = held,
+            "search workspace read-ahead"
+        );
+        Ok((reservation, held))
+    }
+
+    /// Up to `wanted_units` permits from what is free beyond one planning
+    /// share (and within the statement's share), without waiting.
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "text-index")),
+        allow(dead_code)
+    )]
+    fn take_optional(
+        &self,
+        wanted_units: usize,
+    ) -> (
+        Option<OwnedSemaphorePermit>,
+        usize,
+        Option<Arc<StatementSearchShare>>,
+    ) {
+        if wanted_units == 0 {
+            return (None, 0, None);
+        }
+        let headroom_units = if self.planned_searches > 1 {
+            units_for(self.planning_budget_bytes())
+        } else {
+            0
+        };
+        let free = self
+            .semaphore
+            .available_permits()
+            .saturating_sub(headroom_units);
+        let mut units = wanted_units.min(free).min(u32::MAX as usize);
+        let share = current_statement_search_share();
+        if let Some(share) = share.as_ref() {
+            let taken = share.take(
+                units.saturating_mul(SEARCH_WORKSPACE_UNIT_BYTES),
+                self.planning_budget_bytes(),
+            );
+            units = taken / SEARCH_WORKSPACE_UNIT_BYTES;
+            share.give_back(taken - units * SEARCH_WORKSPACE_UNIT_BYTES);
+        }
+        let taken_units = units;
+        while units > 0 {
+            match Arc::clone(&self.semaphore).try_acquire_many_owned(units as u32) {
+                Ok(permit) => {
+                    if let Some(share) = share.as_ref() {
+                        share.give_back((taken_units - units) * SEARCH_WORKSPACE_UNIT_BYTES);
+                    }
+                    return (Some(permit), units, share);
+                }
+                // Another search took the free units first (or a waiter is
+                // queued): settle for less, never wait.
+                Err(tokio::sync::TryAcquireError::NoPermits) => units /= 2,
+                Err(tokio::sync::TryAcquireError::Closed) => break,
+            }
+        }
+        if let Some(share) = share.as_ref() {
+            share.give_back(taken_units * SEARCH_WORKSPACE_UNIT_BYTES);
+        }
+        (None, 0, None)
     }
 
     /// The permits of one reservation. Uncontended it is one atomic
@@ -249,6 +563,11 @@ impl SearchWorkspacePool {
             Err(tokio::sync::TryAcquireError::Closed) => return Err(closed()),
             Err(tokio::sync::TryAcquireError::NoPermits) => {}
         }
+        let waiting_since = std::time::Instant::now();
+        let _observe = ObserveWait {
+            histogram: &self.wait,
+            since: waiting_since,
+        };
         let acquire = Arc::clone(&self.semaphore).acquire_many_owned(units);
         if !crate::cancel::guarded() || !reserve_interruptible() {
             return acquire.await.map_err(|_| closed());
@@ -285,6 +604,10 @@ impl SearchWorkspacePool {
             contended_reservations: self.contended_reservations.load(Ordering::Relaxed),
             rejected_reservations: self.rejected_reservations.load(Ordering::Relaxed),
             interrupted_reservations: self.interrupted_reservations.load(Ordering::Relaxed),
+            readahead_trimmed_reservations: self.readahead_trimmed.load(Ordering::Relaxed),
+            readahead_wanted_bytes: self.readahead_wanted_bytes.load(Ordering::Relaxed),
+            readahead_granted_bytes: self.readahead_granted_bytes.load(Ordering::Relaxed),
+            wait: self.wait.snapshot(),
         }
     }
 
@@ -297,6 +620,34 @@ impl SearchWorkspacePool {
     }
 }
 
+/// Records how long a reservation waited, however the wait ended.
+struct ObserveWait<'a> {
+    histogram: &'a SecondsHistogram,
+    since: std::time::Instant,
+}
+
+impl Drop for ObserveWait<'_> {
+    fn drop(&mut self) {
+        self.histogram.observe(self.since.elapsed());
+    }
+}
+
+#[cfg_attr(
+    not(any(feature = "vector-index", feature = "text-index")),
+    allow(dead_code)
+)]
+fn units_for(bytes: usize) -> usize {
+    bytes.div_ceil(SEARCH_WORKSPACE_UNIT_BYTES)
+}
+
+/// The optional read-ahead part of a reservation.
+#[derive(Debug)]
+struct OptionalReadahead {
+    permit: OwnedSemaphorePermit,
+    bytes: usize,
+    share: Option<Arc<StatementSearchShare>>,
+}
+
 /// RAII permit returned by [`SearchWorkspacePool::reserve`].
 #[derive(Debug)]
 pub struct SearchWorkspaceReservation {
@@ -304,10 +655,26 @@ pub struct SearchWorkspaceReservation {
     permit: Option<OwnedSemaphorePermit>,
     reserved_bytes: usize,
     current: Arc<AtomicUsize>,
+    optional: Option<OptionalReadahead>,
+}
+
+impl SearchWorkspaceReservation {
+    /// Bytes held: the required part plus any optional read-ahead.
+    pub fn held_bytes(&self) -> usize {
+        self.reserved_bytes
+            .saturating_add(self.optional.as_ref().map_or(0, |optional| optional.bytes))
+    }
 }
 
 impl Drop for SearchWorkspaceReservation {
     fn drop(&mut self) {
+        if let Some(optional) = self.optional.take() {
+            self.current.fetch_sub(optional.bytes, Ordering::AcqRel);
+            if let Some(share) = optional.share {
+                share.give_back(optional.bytes);
+            }
+            drop(optional.permit);
+        }
         self.current
             .fetch_sub(self.reserved_bytes, Ordering::AcqRel);
         // Keep the permit alive until after accounting has been decremented.
@@ -537,6 +904,184 @@ mod tests {
         let free =
             crate::cancel::with_deadline(Some(Instant::now()), pool.reserve("free", 1)).await;
         assert!(free.is_ok());
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// 3.8 S5: read-ahead takes only free workspace. With 6 of 8 MiB held,
+    /// a search that needs 1 MiB and wants 6 MiB gets at most the 2 free
+    /// MiB at once, without waiting and without counting as contended;
+    /// dropping it returns everything.
+    #[tokio::test]
+    async fn readahead_takes_only_free_workspace_and_never_waits() {
+        let pool = SearchWorkspacePool::new(8 * MIB);
+        let held = pool.reserve("holder", 6 * MIB).await.unwrap();
+        let (reservation, granted) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            pool.reserve_with_readahead("search", MIB, 6 * MIB),
+        )
+        .await
+        .expect("read-ahead never waits")
+        .unwrap();
+        assert!((MIB..=2 * MIB).contains(&granted), "{granted}");
+        assert_eq!(reservation.held_bytes(), granted);
+        let metrics = pool.metrics();
+        assert_eq!(metrics.contended_reservations, 0);
+        assert_eq!(metrics.readahead_trimmed_reservations, 1);
+        assert_eq!(metrics.reserved_bytes, 6 * MIB + granted);
+        assert_eq!(metrics.readahead_wanted_bytes, 5 * MIB as u64);
+        assert_eq!(metrics.readahead_granted_bytes, (granted - MIB) as u64);
+        drop(reservation);
+        drop(held);
+        assert_eq!(pool.metrics().reserved_bytes, 0);
+        assert_eq!(pool.metrics().wait.count, 0, "nothing waited");
+        // A free pool grants all of it.
+        let (full, granted) = pool
+            .reserve_with_readahead("search", MIB, 6 * MIB)
+            .await
+            .unwrap();
+        assert_eq!(granted, 6 * MIB);
+        assert_eq!(pool.metrics().readahead_trimmed_reservations, 1);
+        drop(full);
+    }
+
+    /// Read-ahead never takes the last planning share: the next search's
+    /// required bytes find room at once.
+    #[tokio::test]
+    async fn readahead_leaves_one_planning_share_free() {
+        let pool = SearchWorkspacePool::new(16 * MIB).with_planned_searches(4);
+        assert_eq!(pool.planning_budget_bytes(), 4 * MIB);
+        let (first, granted) = pool
+            .reserve_with_readahead("greedy", MIB, 16 * MIB)
+            .await
+            .unwrap();
+        assert_eq!(granted, 12 * MIB);
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            pool.reserve("next", 4 * MIB),
+        )
+        .await
+        .expect("one share stays free")
+        .unwrap();
+        assert_eq!(pool.metrics().contended_reservations, 0);
+        drop((first, next));
+        assert_eq!(pool.metrics().reserved_bytes, 0);
+    }
+
+    /// The searches of one statement hold one planning share of read-ahead
+    /// together; it comes back as they finish.
+    #[tokio::test]
+    async fn one_statement_holds_one_share_of_readahead() {
+        let pool = SearchWorkspacePool::new(64 * MIB).with_planned_searches(4);
+        let share_bytes = pool.planning_budget_bytes();
+        with_statement_search_share(async {
+            let share = current_statement_search_share().unwrap();
+            let (a, granted_a) = pool
+                .reserve_with_readahead("segment a", MIB, share_bytes + MIB)
+                .await
+                .unwrap();
+            assert_eq!(granted_a, share_bytes + MIB);
+            // A nested scope keeps the statement's share.
+            let (b, granted_b) = with_statement_search_share(pool.reserve_with_readahead(
+                "segment b",
+                MIB,
+                share_bytes + MIB,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(granted_b, MIB, "the share is spent");
+            assert_eq!(share.held_bytes(), share_bytes);
+            drop(a);
+            assert_eq!(share.held_bytes(), 0);
+            let (c, granted_c) = pool
+                .reserve_with_readahead("segment c", MIB, 3 * MIB)
+                .await
+                .unwrap();
+            assert_eq!(granted_c, 3 * MIB);
+            assert_eq!(share.held_bytes(), 2 * MIB);
+            drop((b, c));
+            assert_eq!(share.held_bytes(), 0);
+        })
+        .await;
+        // Another statement has its own share.
+        let (d, granted_d) = with_statement_search_share(pool.reserve_with_readahead(
+            "other statement",
+            MIB,
+            share_bytes + MIB,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(granted_d, share_bytes + MIB);
+        drop(d);
+        assert_eq!(pool.metrics().reserved_bytes, 0);
+    }
+
+    /// Permits released while a search is queued go to it: read-ahead
+    /// asked for meanwhile gets nothing (no barging past the queue).
+    #[tokio::test]
+    async fn readahead_does_not_barge_past_a_queued_search() {
+        let pool = Arc::new(SearchWorkspacePool::new(8 * MIB));
+        let a = pool.reserve("a", 6 * MIB).await.unwrap();
+        let b = pool.reserve("b", 2 * MIB).await.unwrap();
+        let waiter = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.reserve("queued", 4 * MIB).await.map(|_| ()) })
+        };
+        tokio::task::yield_now().await;
+        drop(b);
+        let (late, granted) = pool
+            .reserve_with_readahead("late", 0, 2 * MIB)
+            .await
+            .unwrap();
+        assert_eq!(granted, 0, "the freed bytes belong to the queued search");
+        drop(late);
+        assert!(!waiter.is_finished());
+        drop(a);
+        waiter.await.unwrap().unwrap();
+        let metrics = pool.metrics();
+        assert_eq!(metrics.reserved_bytes, 0);
+        assert_eq!(metrics.contended_reservations, 1);
+        assert_eq!(
+            metrics.wait.count, 1,
+            "the queued search's wait is observed"
+        );
+    }
+
+    /// The required part still waits fairly and still ends at the query's
+    /// deadline; `NAMIDB_SEARCH_READAHEAD_WAIT=1` waits for all of it.
+    #[tokio::test]
+    async fn required_bytes_wait_to_the_deadline_and_the_setting_restores_waiting() {
+        use std::time::{Duration, Instant};
+        let pool = Arc::new(SearchWorkspacePool::new(4 * MIB));
+        let held = pool.reserve("holder", 4 * MIB).await.unwrap();
+        let started = Instant::now();
+        let waited = crate::cancel::with_deadline(
+            Some(started + Duration::from_millis(100)),
+            pool.reserve_with_readahead("search", MIB, 2 * MIB),
+        )
+        .await;
+        assert!(matches!(waited, Err(Error::Timeout)), "{waited:?}");
+        assert!(started.elapsed() >= Duration::from_millis(90));
+        drop(held);
+
+        READAHEAD_WAITS_FOR_TESTS.with(|cell| cell.set(Some(true)));
+        let held = pool.reserve("holder", 3 * MIB).await.unwrap();
+        let waiter = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move {
+                READAHEAD_WAITS_FOR_TESTS.with(|cell| cell.set(Some(true)));
+                pool.reserve_with_readahead("3.7", MIB, 2 * MIB)
+                    .await
+                    .map(|(_, granted)| granted)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished(), "3.7 waits for its read-ahead");
+        drop(held);
+        assert_eq!(waiter.await.unwrap().unwrap(), 2 * MIB);
+        READAHEAD_WAITS_FOR_TESTS.with(|cell| cell.set(None));
+        assert_eq!(pool.metrics().reserved_bytes, 0);
+        assert!(pool.metrics().wait.count >= 2);
     }
 
     #[test]

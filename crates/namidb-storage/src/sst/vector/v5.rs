@@ -1474,9 +1474,19 @@ impl VectorV5Reader {
             groups,
             rabitq::search_planning_budget(),
         )?;
-        let _workspace = shared_search_workspace()
-            .reserve("vector v5 search", workspace_plan.required_bytes)
+        // 3.8: batches beyond one page come only from free workspace (see
+        // `SearchWorkspacePool::reserve_with_readahead`).
+        let smallest = vector_workspace_plan(&self.footer, rerank_k, final_k, groups, 0)?
+            .required_bytes
+            .min(workspace_plan.required_bytes);
+        let (_workspace, held_bytes) = shared_search_workspace()
+            .reserve_with_readahead("vector v5 search", smallest, workspace_plan.required_bytes)
             .await?;
+        let workspace_plan = if held_bytes >= workspace_plan.required_bytes {
+            workspace_plan
+        } else {
+            vector_workspace_plan(&self.footer, rerank_k, final_k, groups, held_bytes)?
+        };
         let supported_groups = prepare_groups(&self.footer.filter_properties, groups);
         let applied_filter_groups = supported_groups.len();
         let leaf_order = {
