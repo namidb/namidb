@@ -289,6 +289,37 @@ at pressure, rejects new work at the hard limit, and never treats `flush` as
 memory-free: flush and compaction have their own serialization and workspace
 gates.
 
+### Search workspace (3.8)
+
+Every object-native search reserves its transient memory (compressed ranges,
+decoded pages, candidate heaps) from one process-wide byte pool,
+`NAMIDB_SEARCH_WORKSPACE_MAX_BYTES`, before it reads. A reservation has two
+parts:
+
+- **Required bytes**: one page of each kind (navigation codes, an exact
+  re-rank page), the posting cursors' current blocks and read-ahead windows,
+  the smallest MaxScore fetch round (1 MiB), candidate heaps and filters. They
+  are reserved through a fair FIFO semaphore and may wait, up to the
+  statement's deadline (then `Timeout`) or until it is cancelled.
+- **Read-ahead**: navigation batches and re-rank waves beyond one page, VG6
+  scan waves beyond one page, MaxScore fetch rounds beyond 1 MiB and the first
+  posting round. It is taken only from workspace that is free at that moment,
+  never waited for, and never from the pool's last planning share
+  (`capacity / (2 x CPUs, at least 4)`), so the next search finds room for
+  its required bytes. The segments one index search reads at once
+  (`search.vector`, `search.bm25`, each leg of `search.hybrid`) hold at most
+  one planning share of read-ahead together. A search granted less runs
+  smaller batches; batch sizes change how many pages one store round trip
+  fetches, never which pages are scored, so results are identical.
+
+`NAMIDB_SEARCH_READAHEAD_WAIT=1` restores 3.7, where a search waited for its
+read-ahead too: with a few concurrent hybrid searches on a 2-CPU engine
+(256 MiB pool, about 110 MiB wanted per hybrid) most of them queued behind
+each other's read-ahead. Metrics: `namidb_search_workspace_readahead_trimmed_total`,
+`namidb_search_workspace_readahead_bytes_total{kind="wanted"|"granted"}`,
+`namidb_search_workspace_wait_seconds` (a histogram of the waits for required
+bytes) and `namidb_search_hybrid_seconds{part="dense"|"sparse"|"hydrate"|"total"}`.
+
 The persistent range cache is keyed by namespace, immutable path, generation
 token, and canonical page range. A reader performs one `HEAD`, pins ETag,
 version, or create-only identity, and sends that precondition with every

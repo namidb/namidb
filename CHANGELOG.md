@@ -136,6 +136,36 @@ crates.io release will establish and document that API explicitly.
   lists. Behind a store with 20 ms added latency, 200 cold queries took a
   median 31.0 / 23.6 s. nDCG@10 stays 0.5718 and every query's top-10 hits
   and scores are identical.
+- Search workspace (S5): a search no longer waits for its read-ahead. The
+  bytes it cannot do without (one page of each kind, the posting cursors'
+  current blocks and windows, a 1 MiB MaxScore fetch round, heaps, filters)
+  are still reserved through the fair queue, up to the statement's deadline;
+  vector batches and re-rank waves beyond one page, VG6 scan waves beyond one
+  page, MaxScore fetch rounds beyond 1 MiB and the first posting round are
+  taken only from workspace that is free at that moment, never from the
+  pool's last planning share, and the segments of one index search
+  (`search.vector`, `search.bm25`, each leg of `search.hybrid`) hold at most
+  one planning share of read-ahead together. A trimmed grant runs smaller
+  batches; results are identical. `NAMIDB_SEARCH_READAHEAD_WAIT=1` restores
+  3.7's waiting. The MaxScore fetch-round reservation is also capped by what
+  the query's posting lists hold in all (a short-list query reserved up to
+  32 MiB it could never fill).
+- New metrics (S5): `namidb_search_workspace_readahead_trimmed_total`,
+  `namidb_search_workspace_readahead_bytes_total{kind="wanted"|"granted"}`,
+  the histogram `namidb_search_workspace_wait_seconds` (waits for required
+  bytes), and the histogram `namidb_search_hybrid_seconds{part="dense"|
+  "sparse"|"hydrate"|"total"}`.
+- Measured (S5): 200,000 NQ passages with 768-d Cohere embeddings, engine on
+  2 CPUs (256 MiB workspace, 768 MiB cache), store behind 20 ms added
+  latency, 60 s of 8 closed-loop `search.hybrid` (k = 40) next to one
+  closed-loop 60-term `search.bm25`, two interleaved runs each on a loaded
+  shared host (lane head before S5 / after): contended reservations 35-39 %
+  / 0 %, hybrid 5.2-6.0 / 6.9 statements/s, hybrid p50 1.33-1.49 / 1.02-1.07
+  s, 60-term BM25 p50 2.25-2.46 / 1.52-1.78 s; one hybrid alone reserved
+  110 / 93 MiB at its peak. With `NAMIDB_SEARCH_READAHEAD_WAIT=1` the same
+  run still had 11 % contended reservations (7 s of waiting) at about the
+  same throughput: on 2 CPUs the CPUs, not the pool, bound once the
+  reservations fit. Every hybrid, vector and BM25 result was identical.
 
 ## [3.7.0] - 2026-12-08
 
