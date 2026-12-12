@@ -47,6 +47,24 @@ crates.io release will establish and document that API explicitly.
   a full-text or vector base build logs each phase (gate wait, scan, finish,
   upload and install) with fetch and checkpoint time and the wait since the
   index's DDL.
+- **Readiness that means "normal latency" (W8).** `/v0/health` (single- and
+  multi-tenant, primaries and replicas) carries a `warm` object: the
+  open-time warm-up's state (`off`, `warming`, `warm`, `failed`,
+  `timed_out`), each phase with its state, time, bytes and items, the time
+  to ready, and the shared builds running. `/v0/health?ready=warm` (and
+  `/<namespace>/v0/health?ready=warm`) answers 503 `warming` with
+  `Retry-After` until the read metadata, the vector codes and full-text
+  metadata (within their range-cache budgets, as before) and the label count
+  seeds are done, at most `NAMIDB_READY_MAX_WAIT` (60 s) after the open; a
+  failed phase does not hold it. The plain `/v0/health` answers as before.
+  Labels whose count the manifest cannot answer are now seeded during the
+  warm-up, smallest first, bounded by `NAMIDB_WARM_COUNT_SEED_MAX_ROWS`
+  (50,000,000), `NAMIDB_WARM_COUNT_SEED_MAX_BYTES` (8 GiB) and
+  `NAMIDB_WARM_COUNT_SEED_MAX_WAIT` (20 s). Measured on a 200,000-passage
+  namespace over a store with 25 ms latency: ready=warm after 4.1 s (plain
+  health 0.4 s); the first vector search after it took 1.2 x a new search on
+  the warm engine (2.2 x when routed at plain health), and the first label
+  count over overlapping node SSTs 0.6 ms (621 ms). See `docs/readiness.md`.
 
 ### Changed
 

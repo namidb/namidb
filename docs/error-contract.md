@@ -38,7 +38,7 @@ the two agree.
 |---|---|---|---|---|---|---|
 | `overloaded` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | No read slot (or scan permit) within the admission window, refused at once because the queue's drain rate says none would free up in time or the queue is at its bound, or the deadline passed while the statement queued for a shared resource (details.reason: window, expected_wait, queue_full or deadline_in_queue; details.gate; HTTP gate http when the request cap is full). Retry-After from the queue's drain rate, 1-30 s plus up to 20% jitter. |
 | `memory_pressure` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | The process memory ceiling or the shared query working-memory pool is full, at admission or while running, or live memory outside the caches stayed at its read bound for the whole admission window (details.reason: live_memory). Retry-After: the average statement time plus the next reclaim, 1-30 s. |
-| `warming` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 5 s default | The deadline passed while the statement waited on a shared warm-up build that is really running (details.what, eta_ms). Retry-After: at least as long as the build has already run, 1-60 s. |
+| `warming` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 5 s default | The deadline passed while the statement waited on a shared warm-up build that is really running (details.what, eta_ms), or /v0/health?ready=warm was asked while the namespace's open-time warm-up still holds readiness (details.what namespace_warm_up, waiting_for, elapsed_ms, max_wait_ms; body.warm). Retry-After: for a statement at least as long as the build has already run, 1-60 s; for the probe 0.1-5 s, never past NAMIDB_READY_MAX_WAIT. |
 | `index_building` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 5 s default | A vector search whose index is still building ran out of time on the exact scan it fell back to. |
 | `timeout` | 504 | no | `Neo.ClientError.Transaction.TransactionTimedOut` | 57014 | never | The statement ran out of its time limit while executing (details: queued_ms, executed_ms, timeout_ms). Retrying the same statement times out again. |
 | `request_timeout` | 408 | no | `Neo.ClientError.Transaction.TransactionTimedOut` | 57014 | never | The HTTP request ceiling (NAMIDB_HTTP_REQUEST_TIMEOUT) passed before the handler answered. A write may still have been applied. |
@@ -159,6 +159,8 @@ and `namidb_read_live_memory_bytes{kind}`. A read whose client left stays in
   (admitted reads over the drain rate) plus the 500 ms reclaim interval,
   between 1 and 30 seconds, plus jitter.
 - `warming`: at least as long as the build has already run, 1 to 60 seconds.
+  For `/v0/health?ready=warm` (3.8): a quarter of the warm-up's time so far,
+  0.5 to 5 seconds, never past `NAMIDB_READY_MAX_WAIT`.
 - `write_stall_l0`: from the running compaction pass (1 to 60 seconds).
 - Every other retryable code: the default in the table.
 
@@ -174,6 +176,8 @@ and `namidb_read_live_memory_bytes{kind}`. A read whose client left stays in
 - A deadline that passed in a queue or on a warm-up build is a retryable 503
   (`overloaded` or `warming`), not a 504.
 - The scan permit's wait is bounded by the admission window.
+- `/v0/health?ready=warm` answers 503 `warming` while the open-time warm-up
+  holds readiness; see `docs/readiness.md`.
 - Admission refuses early (`expected_wait`, `queue_full`), the HTTP request
   cap refuses instead of queueing, the default admission window is 10 s
   (was 30 s), and the live-memory bound refuses with `memory_pressure`
