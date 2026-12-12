@@ -1,0 +1,133 @@
+# Error contract (3.8)
+
+Every error the engine answers carries a machine `code`, and the code decides
+whether sending the same request again can succeed (`retryable`). This page is
+the contract for HTTP and Bolt. The table is generated from
+`crates/namidb-server/src/refusal.rs` (`CONTRACT`), and a unit test checks that
+the two agree.
+
+## Rules
+
+- **`Retry-After` if and only if retryable.** A retryable answer carries the
+  `Retry-After` header (whole seconds, rounded up) and `retry_after_ms` in the
+  body. An answer that is not retryable carries neither, so a client or proxy
+  that retries on `Retry-After` never replays a request that fails the same way
+  every time.
+- **HTTP body.** Every JSON error body has `error` (text), `code`, `neo4j_code`,
+  `gql_status` and `retryable`, plus `retry_after_ms` when retryable. Refusals
+  add a `details` object with what applies: `gate`, `reason`, `queued_ms`,
+  `executed_ms`, `timeout_ms`, `waited_ms`, `queue_depth`, `drain_per_s`,
+  `eta_ms`, `what`, `estimate`, `limit`, `setting`. Writes refused before
+  anything ran say `applied: false`; a commit whose outcome is unknown says
+  `committed: "unknown"`.
+- **Bolt.** The FAILURE code is the `neo4j_code` column. A refusal's message
+  starts with `[code] ` and, when retryable, ends with `; retry after N ms`.
+  Only retryable codes use a `TransientError` class (official drivers retry
+  those on their own). `cancelled` keeps Neo4j's `Transaction.Terminated`
+  convention.
+- **Statement lists and batched writes.** When a statement list
+  (`statements: [...]`) or a `CALL { ... } IN TRANSACTIONS` stops after earlier
+  statements or batches were applied, the answer says `retryable: false`
+  whatever the failing statement's own code: sending it again would apply them
+  twice.
+- Codes are stable strings. New codes are additive.
+
+## Codes
+
+| code | HTTP | retryable | Bolt / `neo4j_code` | GQLSTATUS | Retry-After | meaning |
+|---|---|---|---|---|---|---|
+| `overloaded` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | No read slot (or scan permit) within the admission window, or the deadline passed while the statement queued for a shared resource (details.reason: window or deadline_in_queue; details.gate). Retry-After from the queue's drain rate, 1-30 s plus up to 20% jitter. |
+| `memory_pressure` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | The process memory ceiling or the shared query working-memory pool is full, at admission or while running. Retry-After: the average statement time plus the next reclaim, 1-30 s. |
+| `warming` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 5 s default | The deadline passed while the statement waited on a shared warm-up build that is really running (details.what, eta_ms). Retry-After: at least as long as the build has already run, 1-60 s. |
+| `index_building` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 5 s default | A vector search whose index is still building ran out of time on the exact scan it fell back to. |
+| `timeout` | 504 | no | `Neo.ClientError.Transaction.TransactionTimedOut` | 57014 | never | The statement ran out of its time limit while executing (details: queued_ms, executed_ms, timeout_ms). Retrying the same statement times out again. |
+| `request_timeout` | 408 | no | `Neo.ClientError.Transaction.TransactionTimedOut` | 57014 | never | The HTTP request ceiling (NAMIDB_HTTP_REQUEST_TIMEOUT) passed before the handler answered. A write may still have been applied. |
+| `query_too_expensive` | 422 | no | `Neo.ClientError.Statement.ResourceLimitExceeded` | 54000 | never | The statement's cost, known before execution, exceeds a configured bound (details.estimate, limit, setting). Change the statement. |
+| `query_memory_limit` | 413 | no | `Neo.ClientError.Statement.ResourceLimitExceeded` | 54000 | never | The statement's own working-memory budget was exceeded. |
+| `row_cap` | 413 | no | `Neo.ClientError.Statement.ResourceLimitExceeded` | 54000 | never | An operator materialised more rows than the configured row cap. |
+| `search_workspace_capacity` | 413 | no | `Neo.ClientError.Statement.ResourceLimitExceeded` | 54000 | never | One search needs more than the whole search workspace pool (NAMIDB_SEARCH_WORKSPACE_MAX_BYTES). |
+| `search_result_limit` | 413 | no | `Neo.ClientError.Statement.ResourceLimitExceeded` | 54000 | never | A search's result would exceed its byte limit. |
+| `search_document_limit` | 413 | no | `Neo.ClientError.Statement.ResourceLimitExceeded` | 54000 | never | A document is larger than the exact full-text fallback accepts. |
+| `search_index_cache_capacity` | 500 | no | `Neo.DatabaseError.General.UnknownError` | 50N42 | never | A search index is larger than the cache configured to hold it: a configuration problem, not load. |
+| `writer_busy` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | The write lock was not acquired within the writer lock bound; nothing was applied (applied: false). |
+| `writer_unavailable` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | This engine does not hold the namespace's writer claim; nothing was applied (applied: false). A fenced or reopening writer answers storage_error. |
+| `write_stall_l0` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | Writes are paused while compaction catches up with the L0 bound. Retry-After from the running compaction pass. |
+| `write_rolled_back` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 1 s default | A grouped write whose staged rows were dropped before any commit; nothing was applied. |
+| `write_backlog` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 1 s default | A write staged behind a commit whose I/O is slow; nothing was applied. |
+| `commit_outcome_unknown` | 500 | no | `Neo.DatabaseError.General.UnknownError` | 50N42 | never | The store left the commit's outcome ambiguous: the write may be durable (committed: "unknown"). Never retried automatically. |
+| `storage_degraded` | 507 | no | `Neo.DatabaseError.General.UnknownError` | 50N42 | never | Local persistence (spool disk) is full or unwritable: writes are refused until an operator fixes it; reads keep serving. |
+| `constraint` | 409 | no | `Neo.ClientError.Schema.ConstraintValidationFailed` | 23000 | never | A schema constraint (for example a unique property) was violated. |
+| `relationship_limit` | 409 | no | `Neo.ClientError.Statement.ResourceLimitExceeded` | 54000 | never | A pair of nodes already holds NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR relationships of the type. |
+| `namespace_unavailable` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | The namespace could not be opened right now, or was evicted while the request waited for it. |
+| `namespace_not_found` | 404 | no | `Neo.ClientError.Database.DatabaseNotFound` | 22000 | never | The namespace does not exist. |
+| `unsupported_storage_format` | 409 | no | `Neo.DatabaseError.General.UnknownError` | 50N42 | never | The namespace is in a storage format this build cannot open. |
+| `not_primary` | 421 | no | `Neo.ClientError.Cluster.NotALeader` | 08000 | never | A write sent to a read replica: send it to the primary. |
+| `replica_behind` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 1 s default | The replica is below the requested minimum version: retry, or read from the primary. |
+| `replica_stale` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | The replica could not confirm the latest version recently: retry, or read from the primary. |
+| `storage_error` | 500 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 1 s default | An object-store or file-system request failed, or the writer lost its manifest race: transient. |
+| `internal_error` | 500 | no | `Neo.DatabaseError.General.UnknownError` | 50N42 | never | A failure retrying will not fix (corruption, an invariant, a format the build cannot read). |
+| `unavailable` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | Any other temporary refusal (an operator route already busy, for example). |
+| `rate_limited` | 429 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 1 s default | A request rate or concurrency limit in front of the engine. |
+| `cancelled` | 409 | no | `Neo.TransientError.Transaction.Terminated` | 57014 | never | An administrator cancelled the statement (Bolt keeps Neo4j's Transaction.Terminated class). |
+| `parse_error` | 400 | no | `Neo.ClientError.Statement.SyntaxError` | 42001 | never | The statement does not parse. |
+| `plan_error` | 400 | no | `Neo.ClientError.Statement.SemanticError` | 42000 | never | The statement parses but cannot be planned. |
+| `unsupported` | 400 | no | `Neo.ClientError.Statement.NotSupported` | 0A000 | never | A feature the engine does not implement. |
+| `eval_error` | 400 | no | `Neo.ClientError.Statement.ArgumentError` | 22000 | never | A runtime evaluation error (type mismatch, missing parameter, division by zero). |
+
+An HTTP error answer built outside these paths still follows the rules: a 5xx
+body without a code gets the fallback code of its status (`internal_error` for
+500, `unavailable` for 503, `timeout` for 504, `storage_degraded` for 507), and
+the request-timeout 408 gets a JSON body with `code: "request_timeout"`.
+
+## When a deadline is a 504 and when it is a 503
+
+A statement's time limit (`--query-timeout`, or a smaller `timeout_ms` in the
+request) counts from its arrival. What the engine answers when it passes
+depends on where the statement was:
+
+| where the time went | answer |
+|---|---|
+| Waiting for a read slot past the admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, at most half the time limit) | 503 `overloaded`, `details.reason: "window"`, `details.gate: "read_slots"` or `"namespace"` |
+| Waiting for a scan permit (`NAMIDB_MAX_CONCURRENT_SCANS`) past the same window | 503 `overloaded`, `details.gate: "scan"`. Before 3.8 this wait had no bound but the HTTP request ceiling (a 408). |
+| Admitted with less than 20 ms of its limit left after waiting in the queue (a limit shorter than 20 ms to begin with runs and gets its 504) | 503 `overloaded`, `details.reason: "deadline_in_queue"` |
+| Waiting for search workspace that other statements hold | 503 `overloaded`, `details.reason: "deadline_in_queue"`, `details.gate: "search_workspace"`, `details.waited_ms` |
+| Waiting on a shared warm-up build that is running (a label count seed) | 503 `warming`, `details.what`, `details.eta_ms`; Retry-After is at least as long as the build has already run |
+| Executing | 504 `timeout` with `details.queued_ms`, `executed_ms` and `timeout_ms`; not retryable |
+
+The admission window is computed from the statement's own time limit, so a
+request with a small `timeout_ms` is never admitted after its deadline.
+
+## How `Retry-After` is chosen
+
+- `overloaded`: the time the reads queued now need to drain at the rate reads
+  have been finishing (an average over about two seconds), between 1 and
+  30 seconds, plus up to 20% jitter so refused clients do not return in one
+  wave. Before a first measurement: 2 s.
+- `memory_pressure`: the average time an admitted read holds its slot now
+  (admitted reads over the drain rate) plus the 500 ms reclaim interval,
+  between 1 and 30 seconds, plus jitter.
+- `warming`: at least as long as the build has already run, 1 to 60 seconds.
+- `write_stall_l0`: from the running compaction pass (1 to 60 seconds).
+- Every other retryable code: the default in the table.
+
+## Changes in 3.8
+
+- `search_workspace_capacity` was a retryable 503; it is now 413, not
+  retryable (one search needs more than the whole pool).
+- `search_index_cache_capacity` was a retryable 503; it is now 500, not
+  retryable, Bolt `DatabaseError` (a configuration problem).
+- `query_too_expensive` (422) is new: a full-text search whose cost, known
+  before any posting is read, exceeds `NAMIDB_SEARCH_TEXT_MAX_TERMS` or
+  `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES`.
+- A deadline that passed in a queue or on a warm-up build is a retryable 503
+  (`overloaded` or `warming`), not a 504.
+- The scan permit's wait is bounded by the admission window.
+- `Retry-After` of `overloaded` and `memory_pressure` is computed from the
+  queue instead of a constant 2 s.
+- New codes on answers that had none: `writer_busy`, `writer_unavailable`,
+  `namespace_unavailable`, `storage_degraded` (the persistence-degraded 507),
+  `storage_error`, `internal_error`, `unavailable`, `request_timeout`.
+- Bolt: a write refused while local persistence is degraded, corruption, an
+  invariant violation and an index larger than its cache are no longer
+  `TransientError` (drivers retried them on their own).
+- `replica_behind` advises 1 s instead of 2 s.

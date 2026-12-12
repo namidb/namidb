@@ -235,6 +235,53 @@ crates.io release will establish and document that API explicitly.
   this shared machine (326 s default, 325 s key-range); the runs are too
   short to show the divergence.
 
+- **One error contract for every refusal (W6).** Every error answer carries
+  a machine `code` and `retryable`; the `Retry-After` header (and
+  `retry_after_ms` in the body) is sent exactly when `retryable` is true, so
+  a client or proxy that retries on `Retry-After` never replays a request
+  that fails the same way again. Refusals add a `details` object (`gate`,
+  `reason`, `queued_ms`, `executed_ms`, `timeout_ms`, `waited_ms`,
+  `queue_depth`, `drain_per_s`, `eta_ms`, ...). On Bolt a refusal's message
+  starts with `[code] ` and a retryable one ends with `; retry after N ms`;
+  only retryable codes use a `TransientError` class. The table of codes is
+  in `docs/error-contract.md`. Status changes, listed because clients that
+  match on status see them: `search_workspace_capacity` 503 -> 413 (not
+  retryable); `search_index_cache_capacity` 503 -> 500 (not retryable, Bolt
+  `DatabaseError`); a deadline that passed while the statement waited for
+  search workspace other statements held is a retryable 503 `overloaded`
+  (`reason: deadline_in_queue`, `gate: search_workspace`) instead of a 504;
+  a deadline that passed while a label count waited on a running count seed
+  is a retryable 503 `warming` (with `eta_ms`) instead of a 504. A 504
+  `timeout` now says how the time was spent (`queued_ms`, `executed_ms`,
+  `timeout_ms`). New `query_too_expensive` (422, gql 54000, Bolt
+  `ResourceLimitExceeded`) for a full-text search refused by its cost bound
+  before any read. Codes on answers that had none: `writer_busy`
+  (`applied: false`), `writer_unavailable`, `namespace_unavailable`,
+  `storage_degraded` (the persistence-degraded 507; Bolt no longer
+  `TransientError`), `storage_error` (retryable store or file-system
+  failures) and `internal_error` (corruption, invariants: Bolt
+  `DatabaseError`, no longer `TransientError`); any other uncoded 503 is
+  `unavailable`, and the request-timeout 408 has a JSON body with
+  `code: "request_timeout"`. A statement list or a `CALL { ... } IN
+  TRANSACTIONS` that stops after earlier statements or batches were applied
+  says `retryable: false`. `replica_behind` advises 1 s instead of 2 s.
+- **Waits bounded by the statement's deadline (W6).** The scan permit
+  (`NAMIDB_MAX_CONCURRENT_SCANS`) is now waited for only until the admission
+  window ends, then refused with 503 `overloaded` (`gate: scan`); before, a
+  scan held its read slot behind the permit with no bound but the HTTP
+  request ceiling and then timed out at once when it finally ran. The
+  admission window is computed from the statement's own limit (a request's
+  smaller `timeout_ms` included), and a read whose queue wait left it less
+  than 20 ms is refused as `overloaded` (`reason: deadline_in_queue`) instead
+  of running into a 504 (a statement whose own limit is shorter than that
+  still gets its 504).
+- **`Retry-After` from the queue (W6).** An `overloaded` refusal advises the
+  time the queued reads need to drain at the rate reads have been finishing
+  (about a 2 s average), 1-30 s plus up to 20% jitter (2 s before a first
+  measurement). `memory_pressure` advises the average statement time plus
+  the reclaim interval, 1-30 s; it says "split the request" only when the
+  request's projected headroom is at least 1 MiB.
+
 ## [3.7.0] - 2026-12-08
 
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take

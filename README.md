@@ -715,8 +715,9 @@ monolithic `.vg`/`.ft` readers. Unused text capacity is available to vectors
 and vice versa; an explicit reservation is carved out of, and never increases,
 `NAMIDB_CACHE_MAX_BYTES`. Admission estimates serialized expansion before a
 full-body GET/decode. If a valid monolithic index does not fit, NamiDB returns
-HTTP 503 with `code: "search_index_cache_capacity"` or a retryable Bolt
-storage error instead of silently selecting an `O(corpus)` scan. Missing,
+HTTP 500 with `code: "search_index_cache_capacity"` (not retryable: a
+configuration problem; Bolt `DatabaseError`) instead of silently selecting an
+`O(corpus)` scan. Missing,
 stale, legacy-unsupported, or corrupt optional indexes retain their
 correctness-preserving exact fallback.
 
@@ -877,9 +878,12 @@ shared query working-memory pool has room. Waiters are served in arrival
 order. One deadline, set when the request arrives, covers every stage of the
 wait: `NAMIDB_QUERY_ADMISSION_WAIT_MS` (30 s), but never more than half of
 `--query-timeout` (so 15 s with the default 30 s timeout). A statement still
-waiting then is refused with a 503 and a `Retry-After` header; every
-overload refusal (`overloaded`, `memory_pressure`, a full search workspace)
-carries `Retry-After`. The read timeout counts from arrival too, so a
+waiting then is refused with a 503 and a `Retry-After` header sized from
+the queue's drain rate (1-30 s plus jitter); every retryable refusal carries
+`Retry-After` and no other answer does (see
+[docs/error-contract.md](docs/error-contract.md) for every code). A scan also
+waits for its scan permit (`NAMIDB_MAX_CONCURRENT_SCANS`) only until the same
+deadline. The read timeout counts from arrival too, so a
 client or proxy that bounds a request by the read timeout always hears back
 from the server before its own deadline: an answer, a 504 for a statement
 that ran out of time, or a 503 to retry. A client that disconnects while
