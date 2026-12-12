@@ -21,7 +21,21 @@ turn each off.
    identity, such as `WHERE f IN friends`): the chain is walked over node
    ids for all rows at once. Under a `LIMIT` (3.8) the rows are walked 1,024
    at a time and the walk stops at the limit. Switch: `NAMIDB_ID_CHAINS=0`.
-   Counter: `namidb_id_chain_total`.
+   Counter: `namidb_id_chain_total`. With an `IN` test on the chain's last
+   node (3.8, the *late proof*), only the paths ending on a node some row's
+   list names are kept, and only their nodes are proved (label or existence)
+   once the last hop is read, instead of every node the walk reaches (LDBC
+   Interactive 5's `OPTIONAL MATCH (friend)<-[:HAS_CREATOR]-(post)
+   <-[:CONTAINER_OF]-(forum) WHERE friend IN friends` proved every post of
+   every forum). The same paths survive in the same order: a path is kept
+   exactly when every node on it passes, and the lists are plain variables
+   or parameters, so reading them for every row raises nothing. A correlated
+   `[NOT] EXISTS` over a chain that ends on a bound node is walked the same
+   way, with the bound node's partners as the filter. Switch:
+   `NAMIDB_ID_CHAIN_LATE_PROOF=0`. Counter:
+   `namidb_id_chain_late_proof_total`. Walking the last hop backwards from
+   the listed nodes and meeting in the middle was tried and measured slower
+   (the reverse `HAS_CREATOR` reads cost more than the forward walk saves).
 3. **Hash join** (an `OPTIONAL MATCH` or `CALL` whose subplan is filters over
    single hops from the imported row): the chain runs once per distinct key
    (the imported variables the chain reads), and each input row probes its
@@ -33,7 +47,26 @@ turn each off.
    limit. A window whose chain run or build-side predicate fails is answered
    row by row, so errors are the row-by-row path's. Switch:
    `NAMIDB_APPLY_HASH_JOIN=0`. Counter: `namidb_apply_join_total`.
-4. **Row loops.** A subplan whose per-row work is bounded runs up to
+4. **Batched list comprehension** (3.8): a list comprehension whose
+   predicate reads the graph, `[p IN posts WHERE (p)-[:HAS_TAG]->()
+   <-[:HAS_INTEREST]-(person)]` (LDBC Interactive 10), is hoisted as an
+   `Apply` over `Aggregate` (no grouping key) over row-local stages
+   (`Filter`, non-distinct projections, at least one `[NOT] EXISTS`) over
+   `UNWIND` over `Argument`. Its subplan holds an `UNWIND`, so it used to run
+   on the serial loop: one run per row, each with a `[NOT] EXISTS` batch over
+   that row's elements only. Now a window of up to 1,024 rows (or 16,384
+   elements) is unwound at once, each element tagged with its row, the
+   stages run once over every element of the window (the `[NOT] EXISTS`
+   batch and its id-only route see them all), and each row's surviving
+   elements are aggregated in their order, with the same aggregate code. An
+   aggregate without grouping key gives one row per run, also for an empty
+   list, so every row gets the row its own run would give; under a `LIMIT`
+   only the rows within it run. A window whose batched run fails (an element
+   whose predicate raises, a memory stop) is answered again by the serial
+   loop, so errors are the row-by-row path's; a timeout or a cancellation is
+   final. Switch: `NAMIDB_BATCHED_LIST_PATTERNS=0`. Counter:
+   `namidb_batched_list_total`.
+5. **Row loops.** A subplan whose per-row work is bounded runs up to
    `NAMIDB_APPLY_CONCURRENCY` (default 64) rows at once, others one after the
    other. In both loops (the concurrent one since 3.8) a row whose imported
    values equal an earlier row's takes that row's answer: from the statement
@@ -107,6 +140,8 @@ imported, the more rows share one run.
 | | `event="semi_rows"`, `"optional_rows"`, `"tail_rows"` | outer rows answered by each id-chain route |
 | | `event="declined"` | chains the id route declined |
 | `namidb_apply_subplan_runs_total` | `path="concurrent"\|"serial"`, `outcome="run"\|"reused"` | rows of the row loops that ran the subplan, or took an earlier row's answer |
+| `namidb_id_chain_late_proof_total` | | id-only chain walks that kept only the paths whose last node can match and proved only their nodes (3.8) |
+| `namidb_batched_list_total` | `event="rows"`, `"windows"`, `"fallback"` | rows answered by the batched list comprehension, its batched runs, windows handed back to the serial loop (3.8) |
 
 To see which route answered a statement, read the counters before and after
 running it alone.
@@ -137,3 +172,29 @@ inside `CASE`, function arguments and list comprehensions too.
   `e` is still evaluated for every match, so its errors stay.
 - What is left is a `reduce()` body, the clauses inside a `FOREACH` body and
   `DELETE` targets; the error names them.
+
+## Collected lists read by identity (3.8)
+
+`OPTIONAL MATCH (friend)<-[:HAS_CREATOR]-(post:Post) WITH friend,
+collect(post) AS posts` followed only by `size(posts)` and a comprehension
+over `posts` whose predicate walks from each element (LDBC Interactive 10)
+never reads a property, a label or the whole value of a post, yet each post
+used to be hydrated with all its properties, because a `collect(x)` argument
+counted as a full reference. Such a target now binds as the id-only stub
+(its labels or existence are still proved, see
+`should_skip_target_materialize`) when every value that may hold its node is
+read only in a way the stub answers exactly as the node:
+
+- `size(e)`, `e IS [NOT] NULL`, `count(e)`, `id(v)` and `elementId(v)`,
+  `=`, `<>` and `IN` (nodes compare by id), as values of their own;
+- the source of an Expand, the target of an Expand-Into without labels;
+- passing the value on: a bare name, a list literal, `collect()`, a `CASE`
+  branch, an index or a slice, a comprehension over it (its variable is then
+  followed too), `UNWIND`, a projection.
+
+Any other read of one of those names (a property, `labels()`, `keys()`,
+`properties()`, any other function or operator, a sort or grouping key, a
+result column, a write) keeps the target hydrated. Names are followed across
+the whole plan, subqueries included, without scoping, which can only keep a
+target hydrated. Switch: `NAMIDB_ID_LISTS=0`. The effect shows in
+`namidb_expand_hydrated_nodes_total`.

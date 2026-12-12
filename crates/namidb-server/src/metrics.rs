@@ -1555,6 +1555,7 @@ impl Metrics {
         render_correlated_reuse(&mut out);
         render_rel_read(&mut out);
         render_traversal_shapes(&mut out);
+        render_ic_routes(&mut out);
         // 3.6 ftrav
         render_traversal_work(&mut out);
         render_label_members(&mut out);
@@ -4012,6 +4013,39 @@ fn render_traversal_shapes(out: &mut String) {
         out,
         "namidb_pushdown_computed_copies_total {}",
         namidb_query::optimize::pushdown::tolerant_copies_planned()
+    );
+}
+
+/// 3.8 Q7 routes: batched list comprehensions and the late proof of the
+/// OPTIONAL chain walk.
+fn render_ic_routes(out: &mut String) {
+    use std::fmt::Write as _;
+    let (rows, windows, fallback) = namidb_query::exec::batched_list::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_batched_list_total Graph-reading list comprehensions answered a window \
+         of rows at a time (3.8): rows = outer rows answered; windows = batched runs; \
+         fallback = windows handed back to the per-row loop after a failed batched run."
+    );
+    let _ = writeln!(out, "# TYPE namidb_batched_list_total counter");
+    for (event, value) in [("rows", rows), ("windows", windows), ("fallback", fallback)] {
+        let _ = writeln!(
+            out,
+            "namidb_batched_list_total{{event=\"{event}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_id_chain_late_proof_total Id-only chain walks (a window of OPTIONAL MATCH \
+         rows with a list test on the last node, or a batch of [NOT] EXISTS rows ending on a \
+         bound node) that kept only the paths whose last node can match and proved only their \
+         nodes (3.8)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_id_chain_late_proof_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_id_chain_late_proof_total {}",
+        namidb_query::exec::id_chain::late_proof_counter()
     );
 }
 

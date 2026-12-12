@@ -8,7 +8,8 @@
 
 pub mod apply_join; // 3.7
 pub mod auto_index;
-// 3.7: columnar expand-to-aggregate.
+pub mod batched_list; // 3.8
+                      // 3.7: columnar expand-to-aggregate.
 pub mod col_agg;
 // 3.6 fmw: concurrent write statements.
 pub mod concurrent;
@@ -22,6 +23,7 @@ pub mod fusion;
 pub mod graph_routes;
 pub mod id_chain; // 3.7
 pub(crate) mod id_hash; // 3.7
+pub mod id_lists; // 3.8
 pub mod id_pipe; // 3.7
 pub mod late_expand; // 3.7
 pub mod late_topn;

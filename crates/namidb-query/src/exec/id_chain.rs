@@ -98,6 +98,35 @@ static SEMI_ROWS: AtomicU64 = AtomicU64::new(0);
 static OPTIONAL_ROWS: AtomicU64 = AtomicU64::new(0);
 static TAIL_ROWS: AtomicU64 = AtomicU64::new(0);
 static DECLINED: AtomicU64 = AtomicU64::new(0);
+static LATE_PROOF: AtomicU64 = AtomicU64::new(0);
+
+/// Environment switch of the late proof (3.8); `0` / `off` / `false`
+/// proves every node a walk reaches, as 3.7.
+pub const ID_CHAIN_LATE_PROOF_ENV: &str = "NAMIDB_ID_CHAIN_LATE_PROOF";
+
+thread_local! {
+    static LATE_PROOF_SWITCH: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Override the late-proof switch on the CURRENT thread (`None` restores
+/// the process setting). For differential tests.
+pub fn set_late_proof_for_tests(on: Option<bool>) {
+    LATE_PROOF_SWITCH.with(|cell| cell.set(on));
+}
+
+fn late_proof_enabled() -> bool {
+    if let Some(on) = LATE_PROOF_SWITCH.with(Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !namidb_storage::background::env_flag_off(ID_CHAIN_LATE_PROOF_ENV))
+}
+
+/// Chain walks run with the late proof (a window of OPTIONAL rows, or a
+/// batch of `[NOT] EXISTS` rows) since process start (3.8).
+pub fn late_proof_counter() -> u64 {
+    LATE_PROOF.load(Ordering::Relaxed)
+}
 
 /// `(start nodes walked, walks reused from the statement memo, outer rows
 /// answered by the [NOT] EXISTS route, by the OPTIONAL route, by the
@@ -393,7 +422,7 @@ pub(crate) async fn walk(
         out.push(known);
     }
     if !todo.is_empty() {
-        let Some(fresh) = walk_fresh(snapshot, hops, &todo, prove_last).await? else {
+        let Some(fresh) = walk_fresh(snapshot, hops, &todo, prove_last, None).await? else {
             return Ok(None);
         };
         WALKED.fetch_add(todo.len() as u64, Ordering::Relaxed);
@@ -410,12 +439,23 @@ pub(crate) async fn walk(
     Ok(Some(out.into_iter().map(|w| w.expect("filled")).collect()))
 }
 
+/// With `end_in` (3.8, the late proof): only paths whose last node is in
+/// it are kept, and no node is proved while walking; once the last hop is
+/// read, the nodes of the kept paths are proved level by level and a path
+/// through a node that fails is dropped. The same paths survive, in the
+/// same order, as when every reached node is proved before the next hop
+/// (a path is kept exactly when each of its nodes passes); only nodes off
+/// every kept path go unproved. Reading the partners of a node that would
+/// have failed its proof (a deleted node whose relationships remain) reads
+/// relationships the proof then drops. `prove_last` must be true with it.
 async fn walk_fresh(
     snapshot: &Snapshot<'_>,
     hops: &[ChainHop<'_>],
     starts: &[NodeId],
     prove_last: bool,
+    end_in: Option<&crate::exec::id_hash::IdSet>,
 ) -> Result<Option<Vec<Walked>>, ExecError> {
+    let late = end_in.is_some();
     // Hop pairs that could walk one relationship twice.
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for j in 0..hops.len() {
@@ -464,7 +504,7 @@ async fn walk_fresh(
                 }
             }
         }
-        let members = if prove_last || k + 1 < hops.len() {
+        let members = if !late && (prove_last || k + 1 < hops.len()) {
             match prove_members(snapshot, hop.target_labels, &reached).await? {
                 Some(members) => Some(members),
                 None => return Ok(declined()),
@@ -482,6 +522,9 @@ async fn walk_fresh(
                     .as_ref()
                     .is_some_and(|m| !m.get(partner).copied().unwrap_or(false))
                 {
+                    continue;
+                }
+                if k + 1 == hops.len() && end_in.is_some_and(|ends| !ends.contains(partner)) {
                     continue;
                 }
                 let parent = u32::try_from(p).map_err(|_| {
@@ -510,10 +553,60 @@ async fn walk_fresh(
         crate::exec::memory::check_transient(total.saturating_mul(12))?;
         levels.push((nodes, parents));
     }
+    let last = levels.len() - 1;
+    if late {
+        // The late proof: the nodes on the kept paths, level by level.
+        let mut used: Vec<Vec<bool>> = levels.iter().map(|(n, _)| vec![false; n.len()]).collect();
+        used[last].iter_mut().for_each(|u| *u = true);
+        for level in (1..=last).rev() {
+            for at in 0..levels[level].0.len() {
+                if used[level][at] {
+                    let parent = levels[level].1[at] as usize;
+                    used[level - 1][parent] = true;
+                }
+            }
+        }
+        let mut ok: Vec<Vec<bool>> = Vec::with_capacity(levels.len());
+        for (level, (nodes, parents)) in levels.iter().enumerate() {
+            crate::exec::limits::check_deadline()?;
+            let mut ids: Vec<NodeId> = Vec::new();
+            let mut seen = crate::exec::id_hash::id_set(0);
+            for (at, id) in nodes.iter().enumerate() {
+                if used[level][at] && seen.insert(*id) {
+                    ids.push(*id);
+                }
+            }
+            let Some(members) = prove_members(snapshot, hops[level].target_labels, &ids).await?
+            else {
+                return Ok(declined());
+            };
+            let row: Vec<bool> = nodes
+                .iter()
+                .enumerate()
+                .map(|(at, id)| {
+                    used[level][at]
+                        && members.get(id).copied().unwrap_or(false)
+                        && (level == 0 || ok[level - 1][parents[at] as usize])
+                })
+                .collect();
+            ok.push(row);
+        }
+        let (nodes, parents) = &mut levels[last];
+        let keep = &ok[last];
+        let mut at = 0usize;
+        nodes.retain(|_| {
+            at += 1;
+            keep[at - 1]
+        });
+        let mut at = 0usize;
+        parents.retain(|_| {
+            at += 1;
+            keep[at - 1]
+        });
+    }
     // Paths per start, in order: the last level's paths are grouped by their
     // start already (each level extends the previous one in order).
     let width = hops.len();
-    let last = levels.len() - 1;
     let mut root_of_last: Vec<u32> = levels[last].1.clone();
     for level in (0..last).rev() {
         for slot in root_of_last.iter_mut() {
@@ -556,6 +649,64 @@ async fn walk_fresh(
         walked.ends.shrink_to_fit();
     }
     Ok(Some(out))
+}
+
+/// [`walk`] with every node proved, keeping only the paths whose last node
+/// is in `end_in` (3.8, the late proof of [`walk_fresh`]). Not memoised:
+/// the filter belongs to one window of rows.
+async fn walk_filtered(
+    snapshot: &Snapshot<'_>,
+    hops: &[ChainHop<'_>],
+    starts: &[NodeId],
+    end_in: &crate::exec::id_hash::IdSet,
+) -> Result<Option<Vec<Arc<Walked>>>, ExecError> {
+    let mut unique: Vec<NodeId> = Vec::new();
+    let mut slot: crate::exec::id_hash::IdMap<usize> = crate::exec::id_hash::id_map(starts.len());
+    for start in starts {
+        slot.entry(*start).or_insert_with(|| {
+            unique.push(*start);
+            unique.len() - 1
+        });
+    }
+    if unique.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(fresh) = walk_fresh(snapshot, hops, &unique, true, Some(end_in)).await? else {
+        return Ok(None);
+    };
+    WALKED.fetch_add(unique.len() as u64, Ordering::Relaxed);
+    LATE_PROOF.fetch_add(1, Ordering::Relaxed);
+    let fresh: Vec<Arc<Walked>> = fresh.into_iter().map(Arc::new).collect();
+    Ok(Some(
+        starts
+            .iter()
+            .map(|start| Arc::clone(&fresh[slot[start]]))
+            .collect(),
+    ))
+}
+
+/// The late proof's filter for one window of OPTIONAL rows (3.8): the nodes
+/// any row's list names, for an `IN` test on the chain's last node. A path
+/// whose last node is in none of them fails that test on every row. `None`
+/// when no test reads the last node, the switch is off, or a list cannot be
+/// read (lists are plain variables or parameters, so reading them for
+/// every row raises nothing the per-path test would not).
+fn late_proof_filter(
+    tests: &[InTest<'_>],
+    hops: usize,
+    rows: &[Row],
+    params: &Params,
+) -> Option<crate::exec::id_hash::IdSet> {
+    if !late_proof_enabled() {
+        return None;
+    }
+    let test = tests.iter().find(|test| test.hop + 1 == hops)?;
+    let mut ends = crate::exec::id_hash::id_set(0);
+    for row in rows {
+        let value = evaluate(test.list, row, params).ok()?;
+        ends.extend(node_ids_in(&value));
+    }
+    Some(ends)
 }
 
 /// Whether each of `ids` exists and carries `labels` (existence alone for
@@ -740,9 +891,6 @@ impl IntoChain<'_> {
                 _ => return Ok(declined()),
             }
         }
-        let Some(walks) = walk(snapshot, &self.hops, &starts, true).await? else {
-            return Ok(None);
-        };
         // The bound ends' partners over the Into hop, seen from the end (a
         // walk of the reversed hop, so the statement memo keeps them too).
         let back = ChainHop {
@@ -769,6 +917,21 @@ impl IntoChain<'_> {
             .iter()
             .map(|walked| walked.ends().iter().map(|(id, _)| *id).collect())
             .collect();
+        // 3.8: a reached node outside every partner set matches no row, so
+        // the chain is walked with the late proof (only the paths ending in
+        // a set, only their nodes proved; see `walk_fresh`).
+        let walks = if late_proof_enabled() {
+            let mut union = crate::exec::id_hash::id_set(0);
+            for set in &sets {
+                union.extend(set.iter().copied());
+            }
+            walk_filtered(snapshot, &self.hops, &starts, &union).await?
+        } else {
+            walk(snapshot, &self.hops, &starts, true).await?
+        };
+        let Some(walks) = walks else {
+            return Ok(None);
+        };
         let mut out = Vec::with_capacity(rows.len());
         let mut probe = crate::exec::limits::DeadlineProbe::new();
         for (walked, end) in walks.iter().zip(&ends) {
@@ -956,7 +1119,15 @@ pub(crate) async fn optional_apply(
             }
         }
         let present: Vec<NodeId> = starts.iter().flatten().copied().collect();
-        let Some(walks) = walk(snapshot, &hops, &present, true).await? else {
+        // 3.8 (LDBC ic5): with a list test on the last node, only paths
+        // ending on a listed node can be kept: walk with that filter and
+        // prove only those paths' nodes.
+        let end_in = late_proof_filter(&tests, hops.len(), &pending[..take], params);
+        let walks = match &end_in {
+            Some(filter) => walk_filtered(snapshot, &hops, &present, filter).await?,
+            None => walk(snapshot, &hops, &present, true).await?,
+        };
+        let Some(walks) = walks else {
             return Ok(hand_back(answered_any, out, pending));
         };
         answered_any = true;

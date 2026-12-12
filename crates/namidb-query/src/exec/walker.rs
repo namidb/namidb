@@ -423,65 +423,7 @@ fn execute_operator<'a>(
             } => {
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
-                if rows.len() > 1
-                    && crate::exec::subquery_memo::batch_enabled()
-                    && semi_batchable(subplan)
-                {
-                    return semi_apply_batched(rows, subplan, *negated, snapshot, params, routing)
-                        .await;
-                }
-                if crate::exec::graph_routes::enabled(
-                    crate::exec::graph_routes::Switch::SemiApplyCapped,
-                ) {
-                    return semi_apply_capped(rows, subplan, *negated, snapshot, params, routing)
-                        .await;
-                }
-                let mut out = Vec::with_capacity(rows.len());
-                let mark = crate::exec::memory::frame_base();
-                for row in rows {
-                    let key = crate::exec::subquery_memo::key_for(
-                        snapshot,
-                        subplan,
-                        crate::exec::subquery_memo::MemoKind::Exists,
-                        &row,
-                        None,
-                    );
-                    let memoised = key
-                        .as_ref()
-                        .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
-                    let matched =
-                        if let Some(crate::exec::subquery_memo::Memoised::Exists(matched)) =
-                            memoised
-                        {
-                            matched
-                        } else {
-                            let sub_rows = execute_inner_with_routing(
-                                subplan,
-                                snapshot,
-                                params,
-                                Some(&row),
-                                routing,
-                            )
-                            .await?;
-                            let matched = !sub_rows.is_empty();
-                            // The per-row subquery output is dropped right here.
-                            drop(sub_rows);
-                            if let Some(key) = key {
-                                crate::exec::subquery_memo::store(
-                                    snapshot,
-                                    key,
-                                    crate::exec::subquery_memo::Memoised::Exists(matched),
-                                );
-                            }
-                            matched
-                        };
-                    crate::exec::memory::restore(mark);
-                    let keep = if *negated { !matched } else { matched };
-                    if keep {
-                        out.push(row);
-                    }
-                }
-                Ok(out)
+                semi_apply_rows(rows, subplan, *negated, snapshot, params, routing).await
             }
 
             LogicalPlan::Apply {
@@ -2173,6 +2115,31 @@ fn apply_rows_routed<'a>(
                 .await;
             }
         }
+        // 3.8: a hoisted graph-reading list comprehension runs its stages
+        // for a window of rows at once (`exec::batched_list`).
+        let rows = if optional.is_none() && crate::exec::batched_list::applies(subplan) {
+            use crate::exec::batched_list::Outcome;
+            match crate::exec::batched_list::try_apply(
+                rows,
+                subplan,
+                snapshot,
+                params,
+                routing,
+                cap,
+                keep,
+                |window| {
+                    apply_rows_loops(window, subplan, None, snapshot, params, routing, None, keep)
+                        .boxed()
+                },
+            )
+            .await?
+            {
+                Outcome::Answered(out) => return Ok(out),
+                Outcome::Declined(rows) => rows,
+            }
+        } else {
+            rows
+        };
         apply_rows_loops(
             rows, subplan, optional, snapshot, params, routing, cap, keep,
         )
@@ -2475,6 +2442,64 @@ async fn semi_join_build(
     .await?;
     crate::exec::graph_routes::record_semi_join_semi_build();
     Ok(Some(out))
+}
+
+/// The rows of `rows` a correlated `[NOT] EXISTS` keeps (the `SemiApply`
+/// operator over input it already has): the batched route for a
+/// [`semi_batchable`] subplan, the capped concurrent probes, or the per-row
+/// loop. Output keeps the input order.
+pub(crate) async fn semi_apply_rows(
+    rows: Vec<Row>,
+    subplan: &LogicalPlan,
+    negated: bool,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    routing: &PlanRouting,
+) -> Result<Vec<Row>, ExecError> {
+    if rows.len() > 1 && crate::exec::subquery_memo::batch_enabled() && semi_batchable(subplan) {
+        return semi_apply_batched(rows, subplan, negated, snapshot, params, routing).await;
+    }
+    if crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SemiApplyCapped) {
+        return semi_apply_capped(rows, subplan, negated, snapshot, params, routing).await;
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mark = crate::exec::memory::frame_base();
+    for row in rows {
+        let key = crate::exec::subquery_memo::key_for(
+            snapshot,
+            subplan,
+            crate::exec::subquery_memo::MemoKind::Exists,
+            &row,
+            None,
+        );
+        let memoised = key
+            .as_ref()
+            .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
+        let matched = if let Some(crate::exec::subquery_memo::Memoised::Exists(matched)) = memoised
+        {
+            matched
+        } else {
+            let sub_rows =
+                execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing).await?;
+            let matched = !sub_rows.is_empty();
+            // The per-row subquery output is dropped right here.
+            drop(sub_rows);
+            if let Some(key) = key {
+                crate::exec::subquery_memo::store(
+                    snapshot,
+                    key,
+                    crate::exec::subquery_memo::Memoised::Exists(matched),
+                );
+            }
+            matched
+        };
+        crate::exec::memory::restore(mark);
+        let keep = if negated { !matched } else { matched };
+        if keep {
+            out.push(row);
+        }
+    }
+    Ok(out)
 }
 
 /// Correlated `[NOT] EXISTS`: keep each outer row whose subplan has (or,
@@ -23629,7 +23654,9 @@ impl PlanRouting {
         collect_plan_value_referenced_variables(plan, &mut value_refs);
         let mut row_label_aliases: BTreeSet<String> = BTreeSet::new();
         collect_row_label_aliases(plan, &mut row_label_aliases);
-        let identity_only_aliases = collect_identity_only_aliases(plan, &refs);
+        let mut identity_only_aliases = collect_identity_only_aliases(plan, &refs);
+        // 3.8: targets collected into lists read only by identity.
+        identity_only_aliases.extend(crate::exec::id_lists::identity_list_aliases(plan));
         Self {
             identity_only_aliases,
             referenced_aliases: refs,

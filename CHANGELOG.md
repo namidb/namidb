@@ -134,6 +134,47 @@ crates.io release will establish and document that API explicitly.
   and their `*1..2` + filter + `DISTINCT` stage, within noise (Interactive
   10's time is above the `DISTINCT`). Answers identical on all 200
   statement x parameter pairs.
+- **A list comprehension whose predicate reads the graph runs batched (Q7).**
+  `size([p IN posts WHERE (p)-[:HAS_TAG]->()<-[:HAS_INTEREST]-(person)])`
+  (LDBC Interactive 10) is hoisted as a subquery holding an `UNWIND`, which
+  ran one row at a time, each with its own `[NOT] EXISTS` batch. Now up to
+  1,024 rows (16,384 elements) are unwound together, the predicate runs once
+  over all their elements, and each row's survivors are aggregated in
+  order. A window whose batched run fails is answered row by row again, so
+  errors are unchanged. `NAMIDB_BATCHED_LIST_PATTERNS=0` restores 3.7.
+- **Collected lists read only by identity are not hydrated (Q7).** An
+  expansion target gathered by `collect()` whose lists are read only by
+  `size()`, `IS NULL`, `IN`, `=`, as the source of a further hop or through
+  a comprehension that reads its elements the same way (Interactive 10's
+  `collect(post) AS posts`) binds as the id-only stub, labels still proved,
+  instead of reading every property of every element. Any other read keeps
+  it hydrated. `NAMIDB_ID_LISTS=0` restores 3.7.
+- **Late proof in the id-only chain walk (Q7).** `OPTIONAL MATCH
+  (friend)<-[:HAS_CREATOR]-(post)<-[:CONTAINER_OF]-(forum) WHERE friend IN
+  friends` (Interactive 5) proved the label of every post of every forum
+  while walking. With an `IN` test on the last node, the walk now keeps only
+  the paths ending on a listed node and proves only their nodes once the
+  last hop is read; same paths, same order. A correlated `[NOT] EXISTS`
+  ending on a bound node walks the same way. `NAMIDB_ID_CHAIN_LATE_PROOF=0`
+  restores 3.7. A meet-in-the-middle walk (reading the last hop backwards
+  from the listed nodes) was tried and measured 1.4x slower on the heaviest
+  parameter, so it is not in.
+- Measured for the three entries above on a local build with the LDBC SF1
+  subset with posts (file store, warm, first 10 official parameters x 2
+  passes x 3 rounds of alternated server runs, base = the lane head before
+  Q7; load 16-30 on 16 cores, so differences under about 20% are noise):
+  Interactive 10 from 704 ms to 310 ms, Interactive 5 from 2,474 ms to
+  2,042 ms and its `OPTIONAL MATCH ... WHERE friend IN friends` stage from
+  2,411 ms to 1,915 ms; per Interactive 10 statement, posts hydrated from
+  29,052 to 2,800. With the three switches off, within noise of the base.
+  Answers identical on all 50 statement x parameter pairs. On an S3 store
+  with 10 ms added per request (first 3 parameters, a fresh server per
+  run): Interactive 10's first run from 7.6-8.9 s to 5.7-5.8 s with object
+  reads from about 1,700 to about 870, Interactive 5's from 21.3 s to
+  16.8 s (reads 5,090 to 2,254) on the second parameter, and on the third
+  from a 30 s timeout to 25.4 s; warm runs on that store, Interactive 10
+  from 361 ms to 322 ms (within noise) and Interactive 5's `OPTIONAL MATCH`
+  stage from 2,215 ms to 1,785 ms.
 
 ### Added
 
@@ -225,6 +266,11 @@ crates.io release will establish and document that API explicitly.
   (statements whose `DISTINCT` over a variable-length hop walked each
   endpoint once) and `namidb_pushdown_computed_copies_total` (tolerant
   copies of filters on computed aliases planned) (Q6).
+- Metrics `namidb_batched_list_total{event="rows"|"windows"|"fallback"}`
+  (rows answered by the batched list comprehension, its batched runs,
+  windows handed back to the row-by-row loop) and
+  `namidb_id_chain_late_proof_total` (id-only chain walks with the late
+  proof) (Q7).
 
 ### Fixed
 
