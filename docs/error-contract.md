@@ -54,7 +54,7 @@ the two agree.
 | `write_stall_l0` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | Writes are paused while compaction catches up with the L0 bound. Retry-After from the running compaction pass. |
 | `write_rolled_back` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 1 s default | A grouped write whose staged rows were dropped before any commit; nothing was applied. |
 | `write_backlog` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 1 s default | A write staged behind a commit whose I/O is slow; nothing was applied. |
-| `commit_outcome_unknown` | 500 | no | `Neo.DatabaseError.General.UnknownError` | 50N42 | never | The store left the commit's outcome ambiguous: the write may be durable (committed: "unknown"). Never retried automatically. With `NAMIDB_COMMIT_ACK=body` (3.8) also the answer to the write after an owed manifest pointer could not be created: earlier acknowledged writes stay durable, the writer reopens and its claim publishes the pointer ([`commit-ack.md`](./commit-ack.md)). |
+| `commit_outcome_unknown` | 500 | no | `Neo.DatabaseError.General.UnknownError` | 50N42 | never | The store left the commit's outcome ambiguous: the write may be durable (committed: "unknown"). Never retried automatically. |
 | `storage_degraded` | 507 | no | `Neo.DatabaseError.General.UnknownError` | 50N42 | never | Local persistence (spool disk) is full or unwritable: writes are refused until an operator fixes it; reads keep serving. |
 | `constraint` | 409 | no | `Neo.ClientError.Schema.ConstraintValidationFailed` | 23000 | never | A schema constraint (for example a unique property) was violated. |
 | `relationship_limit` | 409 | no | `Neo.ClientError.Statement.ResourceLimitExceeded` | 54000 | never | A pair of nodes already holds NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR relationships of the type. |
@@ -78,6 +78,11 @@ An HTTP error answer built outside these paths still follows the rules: a 5xx
 body without a code gets the fallback code of its status (`internal_error` for
 500, `unavailable` for 503, `timeout` for 504, `storage_degraded` for 507), and
 the request-timeout 408 gets a JSON body with `code: "request_timeout"`.
+
+With `NAMIDB_COMMIT_ACK=body` (3.8), the write after an owed manifest pointer
+that could not be created answers `commit_outcome_unknown`. Writes acknowledged
+earlier stay durable: the writer reopens, and its claim publishes the pointer
+(see [`commit-ack.md`](./commit-ack.md)).
 
 ## When a deadline is a 504 and when it is a 503
 
