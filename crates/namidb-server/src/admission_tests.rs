@@ -21,7 +21,7 @@ fn defaults_follow_the_cpus_and_an_explicit_slot_count_turns_adaptation_off() {
     assert!(s.adaptive);
     assert!(s.early_refuse);
     assert_eq!(s.max_slots, 512);
-    assert_eq!(s.long_slots, 24, "three quarters of the CPUs");
+    assert_eq!(s.long_slots, 32, "one per CPU, half the slots");
     assert_eq!(s.queue_max, 0, "no fixed queue bound by default");
     assert_eq!(s.cold_queue_max, 1024);
     assert_eq!(s.long_read, Duration::from_millis(DEFAULT_LONG_READ_MS));

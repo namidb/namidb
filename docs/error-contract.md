@@ -130,7 +130,7 @@ could use. Every wait ends at the same admission deadline.
   It never goes below two slots per CPU (at least 4) or above
   `NAMIDB_ADAPTIVE_READ_SLOTS_MAX` (default 8 x that, at least 32).
 - **Long-read class.** Long statements hold at most `NAMIDB_LONG_READ_SLOTS`
-  slots (default three quarters of the CPUs, plus the adaptive extra; off
+  slots (default one per CPU, half the read slots, plus the adaptive extra; off
   when `NAMIDB_MAX_CONCURRENT_QUERIES` is set), so short statements keep a
   reserve of slots under a heavy mix.
 - **Live memory.** When resident memory outside the caches reaches

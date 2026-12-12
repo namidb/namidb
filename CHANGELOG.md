@@ -306,7 +306,7 @@ crates.io release will establish and document that API explicitly.
 - **A reserve of read slots for short statements (W7).** A statement whose
   recent executions held their slot longer than `NAMIDB_LONG_READ_MS`
   (100 ms) takes a permit of the long-read class first:
-  `NAMIDB_LONG_READ_SLOTS` (default three quarters of the CPUs, plus the
+  `NAMIDB_LONG_READ_SLOTS` (default one per CPU, half the slots, plus the
   adaptive extra; off when `NAMIDB_MAX_CONCURRENT_QUERIES` is set).
 - **Admission order (W7).** Memory headroom and the scan permit are now taken
   before the read slot, so a read waiting for them no longer holds a slot.

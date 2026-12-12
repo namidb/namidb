@@ -59,8 +59,8 @@ pub const COLD_QUEUE_MAX_ENV: &str = "NAMIDB_READ_QUEUE_COLD_MAX";
 pub const ADAPTIVE_ENV: &str = "NAMIDB_ADAPTIVE_READ_SLOTS";
 /// Most read slots the adaptive gate may grow to.
 pub const ADAPTIVE_MAX_ENV: &str = "NAMIDB_ADAPTIVE_READ_SLOTS_MAX";
-/// Permits of the long-read class (`0`: no class). Default: three quarters
-/// of the CPUs, below the read slots; none when
+/// Permits of the long-read class (`0`: no class). Default: one per CPU,
+/// below the read slots; none when
 /// `NAMIDB_MAX_CONCURRENT_QUERIES` is set.
 pub const LONG_SLOTS_ENV: &str = "NAMIDB_LONG_READ_SLOTS";
 /// Slot-hold time above which a statement counts as long.
@@ -134,7 +134,13 @@ impl Settings {
         let default_long = if explicit_slots || base_slots < 2 {
             0
         } else {
-            (cpus - cpus / 4).max(1).min(base_slots - 1)
+            // One per CPU: CPU-bound long statements can still use every
+            // CPU, and the other half of the two-per-CPU slots stays with
+            // short ones. The verifier's three quarters of the CPUs cost
+            // 25% of long throughput with a CPU idle (4 CPUs, 10% long
+            // reads at 64 connections: 37 -> 27.6 long/s); one per CPU kept
+            // 34.7 long/s and short p50 0.13 ms, p99 5.2 ms (wp/W7 C).
+            cpus.min(base_slots - 1)
         };
         let long_slots = match num(LONG_SLOTS_ENV) {
             Some(n) if base_slots >= 2 => n.min(base_slots - 1),
