@@ -193,7 +193,7 @@ async fn hybrid_takes_free_readahead_and_never_waits_for_it() {
         .map(|_| {
             let words = (0..8)
                 .map(|_| {
-                    if rng.next() % 3 == 0 {
+                    if rng.next().is_multiple_of(3) {
                         format!("c{}", rng.next() % 30)
                     } else {
                         format!("w{}", rng.next() % 300)
