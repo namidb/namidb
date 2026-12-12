@@ -244,6 +244,35 @@ crates.io release will establish and document that API explicitly.
     reads at all) `RETURN 1` still went from about 181,000 to 281,000
     statements/s at 64 connections. Answers are byte for byte the same.
 
+- **Node views take a third less memory, and the node-view cache weighs
+  them by what they really hold (Q10).** A decoded node view's properties
+  were an `Arc<BTreeMap<String, Value>>`: an owned `String` per key and a
+  B-tree leaf with room for eleven entries however few the node has, for
+  every node the node-view cache keeps. They are now one reference-counted
+  vector of entries sorted by key and trimmed to its length, with keys from
+  the process-wide property-name interner the query's node values already
+  used (moved to `namidb-core`; a key is two words, so an entry is 48
+  bytes), built straight from the SST and property-page columns; a query
+  value made from a view copies the key pointers instead of interning
+  again. The cache weighed every entry with a 96-byte allowance per
+  property and per label (labels are interned and cost nothing per view)
+  plus a flat 256 bytes, about 1.8 times what it held; it now weighs the
+  layout it keeps (the map slot with the hash table's slack, the queue and
+  ghost share, the key's scope, the property vector and the values' own
+  heap) and keeps each entry's sizes in 32 bits. New gauge
+  `namidb_node_view_cache_entries`. Answers are unchanged. Measured on a
+  shared 96-core arm64 host (server pinned to 30 cores, the local file
+  store), all 3.18 M LDBC SNB SF1 nodes with their full properties
+  (3,208,873 views, every one read by id twice per pass, base = the build
+  before this change): resident memory with every view cached from 5.37 to
+  4.10 GB; the views' own heap (resident memory with the cache on minus with
+  it off) from 1,016 to 643 bytes per view; their charge on the tier from
+  1,846 to 895 bytes per view (5.92 to 2.87 GB), so a 1 GiB node-view tier
+  holds 1.15 M views instead of about 0.58 M; passes answered from the
+  cache within run-to-run noise (median 35.4 s before, 36.3 s after), and
+  passes that decode every node (cache off) 2-8% faster (medians of 2-4
+  runs; other work on the host made single runs vary by up to 10%).
+
 ### Added
 
 - **`OPTIONAL CALL` (Q3).** `OPTIONAL CALL proc(...) YIELD ...` and
@@ -360,6 +389,11 @@ crates.io release will establish and document that API explicitly.
   (`--setup` loads `--count` of them), `--queries` times each at
   `--concurrency` connections; prints statements/s, p50 and p99 and, from a
   3.8 server, the mean of each `namidb_statement_overhead_seconds` phase.
+
+- Gauge `namidb_node_view_cache_entries` (Q10): node views and cached
+  absences the shared node-view cache keeps, so
+  `namidb_cache_tier_resident_bytes{tier="node_views"}` can be read per
+  entry.
 
 ### Fixed
 
