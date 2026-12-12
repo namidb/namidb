@@ -2594,6 +2594,26 @@ fn render_storage_tier(out: &mut String) {
     );
     let _ = writeln!(
         out,
+        "# HELP namidb_range_cache_extent_lookups_total Device extents looked up for small reads \
+         that missed RAM (posting blocks, vector re-rank pages, index pages, exact records): found \
+         on the device (hit) or not (miss); NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_range_cache_extent_lookups_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_extent_lookups_total{{outcome=\"hit\"}} {}",
+        device.extent_hits
+    );
+    let _ = writeln!(
+        out,
+        "namidb_range_cache_extent_lookups_total{{outcome=\"miss\"}} {}",
+        device.extent_misses
+    );
+    let _ = writeln!(
+        out,
         "# HELP namidb_range_cache_nvme_direct_io Whether the NVMe tier's device bypasses the page \
          cache (NAMIDB_NVME_CACHE_DIRECT_IO); 0 without a device."
     );
@@ -3904,6 +3924,8 @@ mod tests {
             .contains("namidb_range_cache_nvme_small_read_spans_total{outcome=\"hit\"} "));
         assert!(with_memory
             .contains("namidb_range_cache_nvme_small_read_spans_total{outcome=\"fetch\"} "));
+        assert!(with_memory.contains("namidb_range_cache_extent_lookups_total{outcome=\"hit\"} "));
+        assert!(with_memory.contains("namidb_range_cache_extent_lookups_total{outcome=\"miss\"} "));
         assert!(with_memory.contains("namidb_search_workspace_enabled "));
         assert!(with_memory.contains("namidb_search_workspace_bytes{kind=\"reserved\"} "));
         assert!(with_memory

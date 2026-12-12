@@ -276,6 +276,19 @@ pub const NVME_CACHE_SMALL_READ_SPANS_ENV: &str = "NAMIDB_NVME_CACHE_SMALL_READ_
 /// [`DeviceTierOptions::index_reservation_by_use`]).
 pub const NVME_CACHE_INDEX_RESERVATION_ENV: &str = "NAMIDB_NVME_CACHE_INDEX_RESERVATION";
 
+/// `on` (default) or `off`: back small reads (blocks, fine pages, exact
+/// records) with aligned device extents (see
+/// [`DeviceTierOptions::small_entry_extents`]).
+pub const NVME_CACHE_SMALL_ENTRY_EXTENTS_ENV: &str = "NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS";
+
+/// Length of a device extent (see [`DeviceTierOptions::extent_bytes`]).
+pub const NVME_CACHE_EXTENT_BYTES_ENV: &str = "NAMIDB_NVME_CACHE_EXTENT_BYTES";
+
+/// Default device extent: the device's smallest entry. A small read served
+/// from the device reads its whole extent, so a larger extent only costs
+/// device bandwidth per hit.
+pub const DEFAULT_NVME_CACHE_EXTENT_BYTES: usize = DISK_MIN_ENTRY_BYTES;
+
 /// Default headroom above the index's measured size in the by-use
 /// reservation ([`RangeCacheConfig::index_reservation_headroom_bytes`]): the
 /// index can grow by this much (about half a million entries) before a
@@ -309,8 +322,13 @@ const MAX_SMALL_READ_SPAN_FLIGHTS: usize = 4096;
 
 type SpanFlight = futures::future::Shared<futures::future::BoxFuture<'static, Option<Bytes>>>;
 
+/// The device extent(s) of a small read: one, or two adjacent ones when it
+/// crosses an extent boundary.
+type ExtentPair = (Range<u64>, Option<Range<u64>>);
+
 /// What a small read's device-span fetch needs (see
-/// [`ImmutableRangeCache::small_read_from_span`]).
+/// [`ImmutableRangeCache::small_read_from_spans`]).
+#[derive(Clone)]
 struct SpanRead {
     store: Arc<dyn ObjectStore>,
     location: ObjectPath,
@@ -386,6 +404,25 @@ pub struct DeviceTierOptions {
     /// entries; the RAM tier gets that back and shrinks only as the device
     /// fills (`NAMIDB_NVME_CACHE_INDEX_RESERVATION=full` restores 3.7).
     pub index_reservation_by_use: bool,
+    /// Back every small read (posting blocks, vector re-rank pages, index
+    /// pages, exact records) with the aligned device extent that holds it
+    /// (3.8). An object is cut into extents of
+    /// [`RangeCacheConfig::extent_unit_bytes`] at fixed offsets (the last
+    /// one also takes the tail), so every reader of a byte uses one device
+    /// key for it. A small read that misses RAM is looked up in its
+    /// extent(s) on the device, read without being admitted to the RAM
+    /// tier; a store read of small entries is widened to extent boundaries
+    /// and the extents it covers are written to the device only. 3.7 backed
+    /// only exact small reads, with spans widened around each read (two
+    /// keys, 64 and 128 KiB, could hold the same bytes) whose device reads
+    /// went through the RAM tier, and coalesced posting-block and fine-page
+    /// reads never used the device (`NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS=off`
+    /// restores 3.7). Needs [`Self::small_read_spans`].
+    pub small_entry_extents: bool,
+    /// Extent length (`NAMIDB_NVME_CACHE_EXTENT_BYTES`, default
+    /// [`DEFAULT_NVME_CACHE_EXTENT_BYTES`]); never below the device's
+    /// smallest entry.
+    pub extent_bytes: usize,
 }
 
 impl Default for DeviceTierOptions {
@@ -399,6 +436,8 @@ impl Default for DeviceTierOptions {
             preallocate: true,
             small_read_spans: true,
             index_reservation_by_use: true,
+            small_entry_extents: true,
+            extent_bytes: DEFAULT_NVME_CACHE_EXTENT_BYTES,
         }
     }
 }
@@ -415,6 +454,8 @@ impl DeviceTierOptions {
             preallocate: false,
             small_read_spans: false,
             index_reservation_by_use: false,
+            small_entry_extents: false,
+            extent_bytes: DEFAULT_NVME_CACHE_EXTENT_BYTES,
         }
     }
 
@@ -441,6 +482,17 @@ impl DeviceTierOptions {
         }
         if let Some(value) = optional_switch_env(NVME_CACHE_SMALL_READ_SPANS_ENV)? {
             options.small_read_spans = value;
+        }
+        if let Some(value) = optional_switch_env(NVME_CACHE_SMALL_ENTRY_EXTENTS_ENV)? {
+            options.small_entry_extents = value;
+        }
+        if let Some(value) = optional_usize_env(NVME_CACHE_EXTENT_BYTES_ENV)? {
+            if value == 0 || value > 64 * 1024 * 1024 {
+                return Err(RangeCacheError::Configuration(format!(
+                    "{NVME_CACHE_EXTENT_BYTES_ENV} must be between 1 and 67108864, got {value}"
+                )));
+            }
+            options.extent_bytes = value;
         }
         if let Some(value) = optional_usize_env("NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY")? {
             options.recover_concurrency = value.clamp(1, 1024);
@@ -966,6 +1018,42 @@ impl RangeCacheConfig {
         self.device_min_entry_bytes.min(self.page_size_bytes).max(1)
     }
 
+    /// Length of a device extent (3.8, see
+    /// [`DeviceTierOptions::small_entry_extents`]): the configured extent,
+    /// never below the device's smallest entry.
+    pub fn extent_unit_bytes(&self) -> usize {
+        self.device.extent_bytes.max(self.disk_min_entry_bytes())
+    }
+
+    /// The device extent of an object of `object_size` bytes that holds
+    /// byte `offset` (3.8). Extents are [`RangeCacheConfig::extent_unit_bytes`]
+    /// long and start at multiples of it; the last one runs to the end of
+    /// the object, so it also takes the tail (up to twice the unit). `None`
+    /// for an object shorter than one unit, or when that extent could not
+    /// be a device entry.
+    pub fn extent_at(&self, offset: u64, object_size: u64) -> Option<Range<u64>> {
+        let unit = self.extent_unit_bytes() as u64;
+        let full = object_size / unit;
+        if full == 0 || offset >= object_size {
+            return None;
+        }
+        let index = (offset / unit).min(full - 1);
+        let start = index * unit;
+        let end = if index + 1 == full {
+            object_size
+        } else {
+            start + unit
+        };
+        let len = usize::try_from(end - start).ok()?;
+        if len < self.disk_min_entry_bytes()
+            || len > self.disk_max_entry_bytes()
+            || len > self.max_entry_bytes
+        {
+            return None;
+        }
+        Some(start..end)
+    }
+
     /// Largest entry written to the device: the max entry, but never more
     /// than one write buffer holds (Foyer drops an entry its buffer cannot
     /// take) once [`DeviceTierOptions::sized_buffers`] applies. Larger
@@ -1250,6 +1338,10 @@ struct RangeCacheCounters {
     small_read_span_hits: AtomicU64,
     /// Device spans fetched from the store to serve a small read.
     small_read_span_fetches: AtomicU64,
+    /// Device extent lookups that found the extent (3.8).
+    extent_hits: AtomicU64,
+    /// Device extent lookups that did not.
+    extent_misses: AtomicU64,
 }
 
 /// Stable counter snapshot for diagnostics and tests.
@@ -1304,6 +1396,11 @@ pub struct DeviceTierStats {
     pub small_read_span_hits: u64,
     /// Device spans fetched from the store to serve a small read.
     pub small_read_span_fetches: u64,
+    /// Device extent lookups that found the extent (see
+    /// [`DeviceTierOptions::small_entry_extents`]).
+    pub extent_hits: u64,
+    /// Device extent lookups that did not find it.
+    pub extent_misses: u64,
     /// Whether the device was opened with direct I/O.
     pub direct_io: bool,
 }
@@ -1415,6 +1512,26 @@ impl RangeCacheBackend {
             Some(Self::Hybrid(cache)) => cache.storage_writer(key).insert(value).is_some(),
             _ => false,
         }
+    }
+
+    /// Look up a device-eligible key without admitting what the device
+    /// returns to the memory tier (3.8 extents): a plain memory lookup
+    /// (no in-flight fetch is joined), then the device itself. A hybrid
+    /// `get` inserts a device hit into the memory tier, which for an extent
+    /// read on behalf of one small entry evicted resident small entries to
+    /// make room for bytes that were dropped again right after.
+    async fn get_device(&self, key: &str) -> Result<Option<(Bytes, Source)>, RangeCacheError> {
+        let Some(Self::Hybrid(cache)) = self.current() else {
+            return Ok(None);
+        };
+        if let Some(entry) = cache.memory().get(key) {
+            return Ok(Some((entry.value().clone(), Source::Memory)));
+        }
+        Ok(match cache.storage().load(key).await? {
+            foyer::Load::Entry { value, .. } => Some((value, Source::Disk)),
+            foyer::Load::Piece { piece, .. } => Some((piece.value().clone(), Source::Disk)),
+            _ => None,
+        })
     }
 
     /// Drop the RAM copy of a hybrid cache's entry, keeping its device copy.
@@ -2034,6 +2151,8 @@ impl ImmutableRangeCache {
                 .counters
                 .small_read_span_fetches
                 .load(Ordering::Relaxed),
+            extent_hits: self.counters.extent_hits.load(Ordering::Relaxed),
+            extent_misses: self.counters.extent_misses.load(Ordering::Relaxed),
             direct_io: self.direct_io(),
         }
     }
@@ -2168,10 +2287,10 @@ impl ImmutableRangeCache {
                     // A page too small for the device is backed by the
                     // device-sized span around it (see
                     // `DeviceTierOptions::small_read_spans`).
-                    let span_backing = cache.small_read_span(&page, object_size).map(|span| {
+                    let span_backing = cache.small_read_spans(&page, object_size).map(|spans| {
                         (
                             cache.clone(),
-                            span,
+                            spans,
                             path_string.clone(),
                             generation_token.clone(),
                         )
@@ -2183,20 +2302,21 @@ impl ImmutableRangeCache {
                             page.clone(),
                             origin,
                             move || async move {
-                                if let Some((span_cache, span, path, token)) = span_backing {
+                                if let Some((span_cache, spans, path, token)) = span_backing {
                                     if let Some((bytes, from)) = span_cache
-                                        .small_read_from_span(
+                                        .small_read_from_spans(
                                             SpanRead {
                                                 store: store.clone(),
                                                 location: location.clone(),
                                                 generation: generation.clone(),
                                                 object_size,
-                                                span,
+                                                span: spans.0.clone(),
                                                 path,
                                                 token,
                                                 remote_limit: remote_limit.clone(),
                                                 counters: source_counters.clone(),
                                             },
+                                            spans,
                                             &fetch_page,
                                         )
                                         .await
@@ -2317,16 +2437,85 @@ impl ImmutableRangeCache {
         Ok(output.freeze())
     }
 
-    /// The device-sized span that backs a small read of `page` (see
-    /// [`DeviceTierOptions::small_read_spans`]): `page` widened to the
-    /// device's smallest entry on both sides, clipped to the object. `None`
-    /// when the option is off, the cache has no device, `page` is itself
-    /// device-sized, or the span would not be a device entry (too small an
-    /// object, or larger than two smallest entries or the largest one).
-    fn small_read_span(&self, page: &Range<u64>, object_size: u64) -> Option<Range<u64>> {
+    /// Whether small reads are backed by aligned device extents (see
+    /// [`DeviceTierOptions::small_entry_extents`]).
+    pub(crate) fn extents_enabled(&self) -> bool {
+        let device = &self.config().device;
+        device.small_read_spans && device.small_entry_extents && self.is_hybrid()
+    }
+
+    fn extent_at(&self, offset: u64, object_size: u64) -> Option<Range<u64>> {
+        self.config().extent_at(offset, object_size)
+    }
+
+    /// The extents (one, or two when it crosses a boundary) that hold the
+    /// small read `range`. `None` when extents are off, `range` is itself
+    /// device-sized (it is a device entry of its own) or empty, or a byte of
+    /// it has no usable extent.
+    fn extents_for(&self, range: &Range<u64>, object_size: u64) -> Option<ExtentPair> {
+        if !self.extents_enabled() || range.is_empty() {
+            return None;
+        }
+        if usize::try_from(range.end - range.start).ok()? >= self.config().disk_min_entry_bytes() {
+            return None;
+        }
+        let first = self.extent_at(range.start, object_size)?;
+        let last = self.extent_at(range.end - 1, object_size)?;
+        if first == last {
+            Some((first, None))
+        } else if first.end == last.start {
+            Some((first, Some(last)))
+        } else {
+            None
+        }
+    }
+
+    /// Look up one extent without admitting it to the RAM tier, counted as
+    /// an extent lookup. A damaged entry (wrong length) is removed and is a
+    /// miss.
+    async fn extent_lookup(&self, path: &str, token: &str, extent: &Range<u64>) -> Option<Bytes> {
+        let key = ImmutableRangeKey::new(path, token, extent.clone()).ok()?;
+        self.extent_lookup_key(&self.storage_key(&key), extent.end - extent.start)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    async fn extent_lookup_key(&self, storage_key: &str, len: u64) -> Option<(Bytes, Source)> {
+        match self.cache.get_device(storage_key).await {
+            Ok(Some((bytes, source))) if bytes.len() as u64 == len => {
+                self.counters.extent_hits.fetch_add(1, Ordering::Relaxed);
+                Some((bytes, source))
+            }
+            Ok(Some(_)) => {
+                self.cache.remove(storage_key);
+                self.counters
+                    .corrupt_entries
+                    .fetch_add(1, Ordering::Relaxed);
+                self.counters.extent_misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            _ => {
+                self.counters.extent_misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// The device-sized span(s) that back a small read of `page` (see
+    /// [`DeviceTierOptions::small_read_spans`]). With extents (3.8) the
+    /// aligned extent(s) that hold it. Without them (3.7), `page` widened to
+    /// the device's smallest entry on both sides, clipped to the object.
+    /// `None` when the option is off, the cache has no device, `page` is
+    /// itself device-sized, or the span would not be a device entry (too
+    /// small an object, or larger than two smallest entries or the largest
+    /// one).
+    fn small_read_spans(&self, page: &Range<u64>, object_size: u64) -> Option<ExtentPair> {
         let config = self.config();
         if !config.device.small_read_spans || !self.is_hybrid() || page.is_empty() {
             return None;
+        }
+        if config.device.small_entry_extents {
+            return self.extents_for(page, object_size);
         }
         let unit = config.disk_min_entry_bytes();
         let len = usize::try_from(page.end - page.start).ok()?;
@@ -2348,27 +2537,105 @@ impl ImmutableRangeCache {
         {
             return None;
         }
-        Some(start..end)
+        Some((start..end, None))
     }
 
-    /// Serve the small read `page` from its device span `read.span`: the
-    /// device copy when there is one, else one GET of the span (shared by
+    /// Serve the small read `page` from its device span(s) `spans`: the
+    /// device copy of each when there is one, else one GET of it (shared by
     /// every small read of that span in flight) that is written to the
     /// device only. `None` on any failure: the caller then fetches `page`
     /// itself, so a span problem only costs the old exact read. With the
-    /// bytes comes where they were found (a `FETCH_*` value).
-    async fn small_read_from_span(&self, read: SpanRead, page: &Range<u64>) -> Option<(Bytes, u8)> {
+    /// bytes comes where they were found (a `FETCH_*` value: the store if
+    /// any span was fetched, else joined if any waited on another's GET).
+    async fn small_read_from_spans(
+        &self,
+        read: SpanRead,
+        spans: ExtentPair,
+        page: &Range<u64>,
+    ) -> Option<(Bytes, u8)> {
+        let (first, second) = spans;
+        let first_read = SpanRead {
+            span: first.clone(),
+            ..read.clone()
+        };
+        let Some(second) = second else {
+            let (wire, from) = self.span_bytes(first_read).await?;
+            return Self::slice_spans(&[(first, wire)], page).map(|bytes| (bytes, from));
+        };
+        let second_read = SpanRead {
+            span: second.clone(),
+            ..read
+        };
+        let (a, b) = futures::join!(self.span_bytes(first_read), self.span_bytes(second_read));
+        let ((wire_a, from_a), (wire_b, from_b)) = (a?, b?);
+        let rank = |from: u8| match from {
+            FETCH_FROM_STORE => 3,
+            FETCH_JOINED => 2,
+            FETCH_FROM_DEVICE_SPAN => 1,
+            _ => 0,
+        };
+        let from = if rank(from_a) >= rank(from_b) {
+            from_a
+        } else {
+            from_b
+        };
+        Self::slice_spans(&[(first, wire_a), (second, wire_b)], page).map(|bytes| (bytes, from))
+    }
+
+    /// `page` copied out of the adjacent `spans` that cover it. A copy, not
+    /// a slice: the small entry is accounted at its own length, and a slice
+    /// would keep the whole span alive in RAM.
+    fn slice_spans(spans: &[(Range<u64>, Bytes)], page: &Range<u64>) -> Option<Bytes> {
+        let mut out = BytesMut::with_capacity(usize::try_from(page.end - page.start).ok()?);
+        for (span, wire) in spans {
+            if wire.len() as u64 != span.end - span.start {
+                return None;
+            }
+            let from = page.start.max(span.start);
+            let to = page.end.min(span.end);
+            if from >= to {
+                continue;
+            }
+            let start = usize::try_from(from - span.start).ok()?;
+            let end = usize::try_from(to - span.start).ok()?;
+            out.extend_from_slice(&wire[start..end]);
+        }
+        (out.len() as u64 == page.end - page.start).then(|| out.freeze())
+    }
+
+    /// One span of a small read: its resident copy (counted as a span hit),
+    /// else its single-flight GET (written to the device only). With
+    /// extents the device is read without admitting the span to the RAM
+    /// tier; 3.7 read it through the hybrid tier and evicted it after.
+    async fn span_bytes(&self, read: SpanRead) -> Option<(Bytes, u8)> {
         let span = read.span.clone();
         let key = ImmutableRangeKey::new(&read.path, &read.token, span.clone()).ok()?;
         let storage_key = self.storage_key(&key);
         let span_len = usize::try_from(span.end - span.start).ok()?;
-        let resident = match self.cache.get(&storage_key, false).await {
-            Ok(Some((bytes, source))) if bytes.len() == span_len => {
-                // The span is the device's copy; the RAM tier keeps only the
-                // small entries read from it.
-                if self.config().device.span_disk_only {
-                    self.cache.evict_memory(&storage_key);
+        let resident = if self.config().device.small_entry_extents {
+            self.extent_lookup_key(&storage_key, span_len as u64).await
+        } else {
+            match self.cache.get(&storage_key, false).await {
+                Ok(Some((bytes, source))) if bytes.len() == span_len => {
+                    // The span is the device's copy; the RAM tier keeps only
+                    // the small entries read from it.
+                    if self.config().device.span_disk_only {
+                        self.cache.evict_memory(&storage_key);
+                    }
+                    Some((bytes, source))
                 }
+                Ok(Some(_)) => {
+                    self.cache.remove(&storage_key);
+                    self.counters
+                        .corrupt_entries
+                        .fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+                _ => None,
+            }
+        };
+        let (wire, from) = match resident {
+            Some((bytes, source)) => {
                 self.counters
                     .small_read_span_hits
                     .fetch_add(1, Ordering::Relaxed);
@@ -2377,19 +2644,8 @@ impl ImmutableRangeCache {
                 } else {
                     FETCH_FROM_MEMORY_SPAN
                 };
-                Some((bytes, from))
+                (bytes, from)
             }
-            Ok(Some(_)) => {
-                self.cache.remove(&storage_key);
-                self.counters
-                    .corrupt_entries
-                    .fetch_add(1, Ordering::Relaxed);
-                None
-            }
-            _ => None,
-        };
-        let (wire, from) = match resident {
-            Some(found) => found,
             None => {
                 let cache = self.clone();
                 let fetch = async move { cache.fetch_small_read_span(read).await }
@@ -2425,14 +2681,7 @@ impl ImmutableRangeCache {
                 }
             }
         };
-        if wire.len() != span_len || page.start < span.start || page.end > span.end {
-            return None;
-        }
-        let start = usize::try_from(page.start - span.start).ok()?;
-        let end = usize::try_from(page.end - span.start).ok()?;
-        // A copy, not a slice: the small entry is accounted at its own
-        // length, and a slice would keep the whole span alive in RAM.
-        Some((Bytes::copy_from_slice(&wire[start..end]), from))
+        (wire.len() == span_len).then_some((wire, from))
     }
 
     /// One authoritative GET of a small read's device span, validated as an
@@ -2484,7 +2733,12 @@ impl ImmutableRangeCache {
         if bytes.len() != expected {
             return None;
         }
-        self.persist_span(&path, &token, span, bytes.clone());
+        if self.config().device.small_entry_extents {
+            // An extent lives on the device only, whatever span_disk_only says.
+            let _ = self.insert_disk_only(&path, &token, span, bytes.clone());
+        } else {
+            self.persist_span(&path, &token, span, bytes.clone());
+        }
         Some(bytes)
     }
 
@@ -3452,6 +3706,22 @@ impl PinnedObjectRangeSource {
                 }
             }
         }
+        // 3.8: pages not in RAM from their device extents.
+        let mut found_extents = std::collections::HashSet::new();
+        if cache.extents_enabled() {
+            let missing: Vec<usize> = (0..starts.len())
+                .filter(|slot| values[*slot].is_none())
+                .collect();
+            let pages: Vec<Range<u64>> =
+                missing.iter().map(|slot| page_of(starts[*slot])).collect();
+            let (served, found) = self.ranges_from_extents(cache, &path, &token, &pages).await;
+            for (slot, bytes) in missing.iter().zip(served) {
+                if bytes.is_some() {
+                    values[*slot] = bytes;
+                }
+            }
+            found_extents = found;
+        }
         let hits = values.iter().filter(|value| value.is_some()).count();
         // Runs of missing pages: `(first slot, end slot)` over `starts`.
         let mut runs: Vec<Vec<usize>> = Vec::new();
@@ -3472,13 +3742,22 @@ impl PinnedObjectRangeSource {
             }
         }
         crate::vector_telemetry::record_fine_coalesced(starts.len(), hits, runs.len());
+        let found_extents = &found_extents;
         let fetched: Vec<Vec<(usize, Bytes)>> = stream::iter(runs.into_iter().map(|run| {
             let span = starts[run[0]]..page_of(starts[*run.last().expect("non-empty")]).end;
             let pages: Vec<(usize, Range<u64>)> = run
                 .iter()
                 .map(|slot| (*slot, page_of(starts[*slot])))
                 .collect();
-            self.read_fine_run(cache, &path, &token, span, pages)
+            // With extents the run is widened to whole extents, which go to
+            // the device.
+            let (span, extents) = if cache.extents_enabled() {
+                let ranges: Vec<Range<u64>> = pages.iter().map(|(_, page)| page.clone()).collect();
+                self.extents_to_persist(cache, &ranges, found_extents, span)
+            } else {
+                (span, Vec::new())
+            };
+            self.read_fine_run(cache, &path, &token, span, pages, extents)
         }))
         .buffer_unordered(MAX_PINNED_OBJECT_SMALL_READS)
         .try_collect()
@@ -3555,6 +3834,7 @@ impl PinnedObjectRangeSource {
         token: &str,
         span: Range<u64>,
         pages: Vec<(usize, Range<u64>)>,
+        extents: Vec<Range<u64>>,
     ) -> crate::error::Result<Vec<(usize, Bytes)>> {
         // Checked before the run starts, never inside the shared fetch:
         // other readers awaiting these pages must not inherit it.
@@ -3562,9 +3842,17 @@ impl PinnedObjectRangeSource {
         let wire = {
             let source = self.clone();
             let span = span.clone();
-            async move { source.small_read(span).await.map_err(Arc::new) }
-                .boxed()
-                .shared()
+            let persist =
+                (!extents.is_empty()).then(|| (cache.clone(), path.to_owned(), token.to_owned()));
+            async move {
+                let wire = source.small_read(span.clone()).await.map_err(Arc::new)?;
+                if let Some((cache, path, token)) = persist {
+                    persist_extents(&cache, &path, &token, &span, &wire, &extents);
+                }
+                Ok::<_, Arc<crate::error::Error>>(wire)
+            }
+            .boxed()
+            .shared()
         };
         let slice = |bytes: &Bytes, page: &Range<u64>| {
             let start =
@@ -3651,6 +3939,9 @@ impl PinnedObjectRangeSource {
         self.counters
             .remote_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        // 3.8: counted like every other ranged GET (3.7 left fine runs out
+        // of `namidb_object_store_reads_total{path="range"}`).
+        record_object_store_read(ObjectReadKind::Range, bytes.len());
         Ok(bytes)
     }
 
@@ -3683,7 +3974,7 @@ impl PinnedObjectRangeSource {
         max_gap: u64,
         parallel: usize,
     ) -> crate::error::Result<Vec<Bytes>> {
-        self.prime_blocks_spans(blocks, span_bytes, max_gap, parallel, false)
+        self.prime_blocks_spans(blocks, span_bytes, max_gap, parallel, false, false)
             .await
     }
 
@@ -3709,10 +4000,12 @@ impl PinnedObjectRangeSource {
             ),
             _ => (false, span_bytes),
         };
-        self.prime_blocks_spans(blocks, span_bytes, max_gap, parallel, persist)
+        self.prime_blocks_spans(blocks, span_bytes, max_gap, parallel, persist, false)
             .await
     }
 
+    /// `probed`: the caller already looked every block up in the cache
+    /// (see [`Self::read_blocks_coalesced`]).
     async fn prime_blocks_spans(
         &self,
         blocks: &[Range<u64>],
@@ -3720,6 +4013,7 @@ impl PinnedObjectRangeSource {
         max_gap: u64,
         parallel: usize,
         persist_spans: bool,
+        probed: bool,
     ) -> crate::error::Result<Vec<Bytes>> {
         for block in blocks {
             self.validate_range(block)?;
@@ -3730,21 +4024,16 @@ impl PinnedObjectRangeSource {
                 detail: "primed blocks must be sorted and must not overlap".into(),
             });
         }
-        // Group consecutive blocks into spans; a gap above `max_gap` starts
-        // a new span.
-        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut start = 0usize;
-        for index in 1..=blocks.len() {
-            let split = index == blocks.len()
-                || blocks[index].start.saturating_sub(blocks[index - 1].end) > max_gap
-                || blocks[index].end - blocks[start].start > span_bytes.max(1);
-            if split {
-                if start < index {
-                    groups.push(start..index);
-                }
-                start = index;
-            }
+        if let Some(cache) = self
+            .range_cache
+            .as_ref()
+            .filter(|cache| cache.extents_enabled())
+        {
+            return self
+                .prime_blocks_extents(cache, blocks, span_bytes, max_gap, parallel, probed)
+                .await;
         }
+        let groups = group_blocks(blocks, span_bytes, max_gap);
         let token = match &self.range_cache {
             Some(_) => Some(format!(
                 "{}@{}",
@@ -3775,7 +4064,15 @@ impl PinnedObjectRangeSource {
                     if cached_span.is_none() {
                         if let (Some(cache), Some(token)) = (&self.range_cache, &token) {
                             return self
-                                .prime_span_cached(cache, path, token, members, span, persist_spans)
+                                .prime_span_cached(
+                                    cache,
+                                    path,
+                                    token,
+                                    members,
+                                    span,
+                                    persist_spans,
+                                    Vec::new(),
+                                )
                                 .await;
                         }
                     }
@@ -3825,7 +4122,11 @@ impl PinnedObjectRangeSource {
     /// caller is fetching (a query, or a concurrent warm-up of the same
     /// base) is awaited instead of read a second time. With `persist_span`
     /// the span is also kept as one entry of its own once it is read (see
-    /// [`Self::prime_blocks_persistent`]).
+    /// [`Self::prime_blocks_persistent`]), and each of `extents` (sub-ranges
+    /// of `span`) is written to the device only (3.8). The span's GET is
+    /// counted once as a store fetch; the other blocks that waited on it
+    /// count as joined.
+    #[allow(clippy::too_many_arguments)]
     async fn prime_span_cached(
         &self,
         cache: &ImmutableRangeCache,
@@ -3834,21 +4135,27 @@ impl PinnedObjectRangeSource {
         members: &[Range<u64>],
         span: Range<u64>,
         persist_span: bool,
+        extents: Vec<Range<u64>>,
     ) -> crate::error::Result<Vec<Bytes>> {
         let wire = {
             let source = self.clone();
             let span = span.clone();
-            let persist = persist_span.then(|| (cache.clone(), path.to_owned(), token.to_owned()));
+            let persist = (persist_span || !extents.is_empty())
+                .then(|| (cache.clone(), path.to_owned(), token.to_owned()));
             async move {
                 let wire = source.direct_read(span.clone()).await.map_err(Arc::new)?;
                 if let Some((cache, path, token)) = persist {
-                    cache.persist_span(&path, &token, span, wire.clone());
+                    persist_extents(&cache, &path, &token, &span, &wire, &extents);
+                    if persist_span {
+                        cache.persist_span(&path, &token, span, wire.clone());
+                    }
                 }
                 Ok::<_, Arc<crate::error::Error>>(wire)
             }
             .boxed()
             .shared()
         };
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let slice = |wire: &Bytes, block: &Range<u64>| {
             let start =
                 usize::try_from(block.start - span.start).expect("validated range fits usize");
@@ -3860,6 +4167,7 @@ impl PinnedObjectRangeSource {
         let reads = members.iter().map(|block| {
             let wire = wire.clone();
             let span_start = span.start;
+            let started = started.clone();
             async move {
                 if block.is_empty() || block.end - block.start > MAX_BLOCK_READ_BYTES {
                     let bytes = wire.await.map_err(|error| {
@@ -3873,8 +4181,13 @@ impl PinnedObjectRangeSource {
                     return Ok(slice(&bytes, block));
                 }
                 let fetch_block = block.clone();
+                let origin = fetch_origin();
+                let fetch_origin = origin.clone();
                 let fetched = cache
-                    .get_or_fetch(path, token, block.clone(), move || async move {
+                    .get_or_fetch_traced(path, token, block.clone(), origin, move || async move {
+                        if started.swap(true, Ordering::Relaxed) {
+                            fetch_origin.store(FETCH_JOINED, Ordering::Release);
+                        }
                         let bytes = wire.await?;
                         let start = usize::try_from(fetch_block.start - span_start)
                             .expect("validated range fits usize");
@@ -3903,6 +4216,195 @@ impl PinnedObjectRangeSource {
             }
         });
         futures::future::try_join_all(reads).await
+    }
+
+    /// The cache token of this object's keys.
+    fn range_token(&self) -> crate::error::Result<String> {
+        Ok(format!(
+            "{}@{}",
+            self.generation
+                .cache_token()
+                .map_err(|error| pinned_range_cache_error(&self.meta.location, error))?,
+            cache_store_token(&self.store)
+        ))
+    }
+
+    /// 3.8 extents: the small `ranges` (none of them in RAM) that device
+    /// extents hold, each extent read once however many ranges share it,
+    /// and never admitted to the RAM tier. A range found is admitted to the
+    /// RAM tier as its own entry and counted as a device hit. Returns the
+    /// bytes per range (`None`: not extent-backed, or an extent missed) and
+    /// the starts of the extents found.
+    async fn ranges_from_extents(
+        &self,
+        cache: &ImmutableRangeCache,
+        path: &str,
+        token: &str,
+        ranges: &[Range<u64>],
+    ) -> (Vec<Option<Bytes>>, std::collections::HashSet<u64>) {
+        let size = self.meta.size;
+        let pairs: Vec<Option<ExtentPair>> = ranges
+            .iter()
+            .map(|range| cache.extents_for(range, size))
+            .collect();
+        let mut wanted: std::collections::BTreeMap<u64, Range<u64>> = Default::default();
+        for (first, second) in pairs.iter().flatten() {
+            wanted.insert(first.start, first.clone());
+            if let Some(second) = second {
+                wanted.insert(second.start, second.clone());
+            }
+        }
+        if wanted.is_empty() {
+            return (vec![None; ranges.len()], Default::default());
+        }
+        let found: std::collections::HashMap<u64, Bytes> = stream::iter(wanted.into_values())
+            .map(|extent| async move {
+                cache
+                    .extent_lookup(path, token, &extent)
+                    .await
+                    .map(|bytes| (extent.start, bytes))
+            })
+            .buffer_unordered(EXTENT_LOOKUP_CONCURRENCY)
+            .filter_map(|found| async move { found })
+            .collect()
+            .await;
+        let served = ranges
+            .iter()
+            .zip(&pairs)
+            .map(|(range, pair)| {
+                let (first, second) = pair.as_ref()?;
+                let mut spans = vec![(first.clone(), found.get(&first.start)?.clone())];
+                if let Some(second) = second {
+                    spans.push((second.clone(), found.get(&second.start)?.clone()));
+                }
+                let bytes = ImmutableRangeCache::slice_spans(&spans, range)?;
+                // Refused by admission: only a later miss.
+                let _ = cache.insert(path, token, range.clone(), bytes.clone());
+                cache.record_source(Source::Disk);
+                Some(bytes)
+            })
+            .collect();
+        (served, found.into_keys().collect())
+    }
+
+    /// The extents to write for small `ranges` about to be read from the
+    /// store (those not in `found`), and `span` widened to cover them (at
+    /// most one extent on each side).
+    fn extents_to_persist(
+        &self,
+        cache: &ImmutableRangeCache,
+        ranges: &[Range<u64>],
+        found: &std::collections::HashSet<u64>,
+        span: Range<u64>,
+    ) -> (Range<u64>, Vec<Range<u64>>) {
+        let mut extents: Vec<Range<u64>> = Vec::new();
+        for (first, second) in ranges
+            .iter()
+            .filter_map(|range| cache.extents_for(range, self.meta.size))
+        {
+            for extent in std::iter::once(first).chain(second) {
+                if !found.contains(&extent.start) && extents.last() != Some(&extent) {
+                    extents.push(extent);
+                }
+            }
+        }
+        extents.sort_by_key(|extent| extent.start);
+        extents.dedup();
+        let start = extents
+            .first()
+            .map_or(span.start, |e| e.start.min(span.start));
+        let end = extents.last().map_or(span.end, |e| e.end.max(span.end));
+        (start..end, extents)
+    }
+
+    /// [`Self::prime_blocks_spans`] on a cache with device extents (3.8):
+    /// blocks found in RAM (unless `probed`) or in their extents on the
+    /// device cost no store read; the rest are read in spans as before,
+    /// each span widened to the extents of its small blocks, which are
+    /// written to the device only. No whole-span entry is kept: the extents
+    /// are what a warm-up after a restart finds.
+    async fn prime_blocks_extents(
+        &self,
+        cache: &ImmutableRangeCache,
+        blocks: &[Range<u64>],
+        span_bytes: u64,
+        max_gap: u64,
+        parallel: usize,
+        probed: bool,
+    ) -> crate::error::Result<Vec<Bytes>> {
+        let token = self.range_token()?;
+        let path = self.meta.location.to_string();
+        let (path, token) = (path.as_str(), token.as_str());
+        let cacheable = |block: &Range<u64>| {
+            !block.is_empty() && block.end - block.start <= MAX_BLOCK_READ_BYTES
+        };
+        let mut values: Vec<Option<Bytes>> = vec![None; blocks.len()];
+        if !probed {
+            // A local cache failure is only a miss here; the read below
+            // counts every miss once.
+            values = stream::iter(blocks.iter().cloned())
+                .map(|block: Range<u64>| async move {
+                    if !cacheable(&block) {
+                        return None;
+                    }
+                    match cache.probe(path, token, block.clone()).await {
+                        Ok(Some(bytes)) if bytes.len() as u64 == block.end - block.start => {
+                            Some(bytes)
+                        }
+                        _ => None,
+                    }
+                })
+                .buffered(coalesced_probe_concurrency())
+                .collect()
+                .await;
+        }
+        let missing: Vec<usize> = (0..blocks.len())
+            .filter(|index| values[*index].is_none() && cacheable(&blocks[*index]))
+            .collect();
+        let ranges: Vec<Range<u64>> = missing.iter().map(|index| blocks[*index].clone()).collect();
+        let (served, found) = self.ranges_from_extents(cache, path, token, &ranges).await;
+        for (index, bytes) in missing.iter().zip(served) {
+            if bytes.is_some() {
+                values[*index] = bytes;
+            }
+        }
+        let rest: Vec<usize> = (0..blocks.len())
+            .filter(|index| values[*index].is_none())
+            .collect();
+        if rest.is_empty() {
+            return Ok(values
+                .into_iter()
+                .map(|value| value.expect("filled"))
+                .collect());
+        }
+        let rest_blocks: Vec<Range<u64>> =
+            rest.iter().map(|index| blocks[*index].clone()).collect();
+        let groups = group_blocks(&rest_blocks, span_bytes, max_gap);
+        let rest_blocks = &rest_blocks;
+        let found = &found;
+        let fetched: Vec<Vec<Bytes>> = stream::iter(groups)
+            .map(|group| async move {
+                let members = &rest_blocks[group];
+                let span = members[0].start..members[members.len() - 1].end;
+                let (span, extents) = self.extents_to_persist(cache, members, found, span);
+                self.prime_span_cached(cache, path, token, members, span, false, extents)
+                    .await
+            })
+            .buffered(parallel.max(1))
+            .try_collect()
+            .await?;
+        for (index, bytes) in rest.into_iter().zip(fetched.into_iter().flatten()) {
+            values[index] = Some(bytes);
+        }
+        values
+            .into_iter()
+            .map(|value| {
+                value.ok_or_else(|| crate::error::Error::Corrupted {
+                    path: self.meta.location.to_string(),
+                    detail: "primed block read returned too few blocks".into(),
+                })
+            })
+            .collect()
     }
 
     /// Many small blocks of this object, in any order and possibly repeated:
@@ -3963,8 +4465,10 @@ impl PinnedObjectRangeSource {
                     if block.is_empty() || block.end - block.start > MAX_BLOCK_READ_BYTES {
                         return None;
                     }
-                    // A local cache failure is only a miss here.
-                    match cache.get(path, token, block.clone()).await {
+                    // A local cache failure is only a miss here. A miss is
+                    // counted once, by the read below (3.8; 3.7 counted it
+                    // here and again when the block was fetched).
+                    match cache.probe(path, token, block.clone()).await {
                         Ok(Some(bytes)) if bytes.len() as u64 == block.end - block.start => {
                             Some(bytes)
                         }
@@ -3990,23 +4494,23 @@ impl PinnedObjectRangeSource {
             .map(|(block, _)| block.clone())
             .collect::<Vec<_>>();
         if !missing.is_empty() {
-            let fetched = if persist_spans {
-                self.prime_blocks_persistent(
-                    &missing,
-                    COALESCED_SPAN_BYTES,
-                    COALESCED_MAX_GAP_BYTES,
-                    MAX_PINNED_OBJECT_SMALL_READS,
-                )
-                .await?
-            } else {
-                self.prime_blocks_with_gap(
-                    &missing,
-                    COALESCED_SPAN_BYTES,
-                    COALESCED_MAX_GAP_BYTES,
-                    MAX_PINNED_OBJECT_SMALL_READS,
-                )
-                .await?
+            let (persist, span_bytes) = match &self.range_cache {
+                Some(cache) if persist_spans && cache.is_hybrid() => (
+                    true,
+                    COALESCED_SPAN_BYTES.min(cache.config().disk_max_entry_bytes() as u64),
+                ),
+                _ => (false, COALESCED_SPAN_BYTES),
             };
+            let fetched = self
+                .prime_blocks_spans(
+                    &missing,
+                    span_bytes,
+                    COALESCED_MAX_GAP_BYTES,
+                    MAX_PINNED_OBJECT_SMALL_READS,
+                    persist,
+                    self.range_cache.is_some(),
+                )
+                .await?;
             let mut fetched = fetched.into_iter();
             for slot in values.iter_mut().filter(|value| value.is_none()) {
                 *slot = fetched.next();
@@ -4117,6 +4621,53 @@ impl PinnedObjectRangeSource {
         Ok(bytes)
     }
 }
+
+/// Group sorted, non-overlapping `blocks` into spans: a gap above `max_gap`
+/// or a span above `span_bytes` starts a new one. Returns index ranges.
+fn group_blocks(blocks: &[Range<u64>], span_bytes: u64, max_gap: u64) -> Vec<Range<usize>> {
+    let mut groups: Vec<Range<usize>> = Vec::new();
+    let mut start = 0usize;
+    for index in 1..=blocks.len() {
+        let split = index == blocks.len()
+            || blocks[index].start.saturating_sub(blocks[index - 1].end) > max_gap
+            || blocks[index].end - blocks[start].start > span_bytes.max(1);
+        if split {
+            if start < index {
+                groups.push(start..index);
+            }
+            start = index;
+        }
+    }
+    groups
+}
+
+/// Write each of `extents` (sub-ranges of `span`, whose bytes are `wire`)
+/// to the device only. A refusal (admission, a full queue) is only a later
+/// miss.
+fn persist_extents(
+    cache: &ImmutableRangeCache,
+    path: &str,
+    token: &str,
+    span: &Range<u64>,
+    wire: &Bytes,
+    extents: &[Range<u64>],
+) {
+    for extent in extents {
+        if extent.start < span.start || extent.end > span.end {
+            continue;
+        }
+        let start = (extent.start - span.start) as usize;
+        let end = (extent.end - span.start) as usize;
+        if end > wire.len() {
+            continue;
+        }
+        let _ = cache.insert_disk_only(path, token, extent.clone(), wire.slice(start..end));
+    }
+}
+
+/// Device extents [`PinnedObjectRangeSource::ranges_from_extents`] reads at
+/// once.
+const EXTENT_LOOKUP_CONCURRENCY: usize = 64;
 
 /// Cached-block lookups [`PinnedObjectRangeSource::read_blocks_coalesced`]
 /// keeps in flight (`NAMIDB_RANGE_CACHE_PROBE_CONCURRENCY`, default 16; `1`
@@ -6884,6 +7435,68 @@ mod tests {
     }
 
     #[test]
+    fn extents_are_aligned_and_the_last_one_takes_the_tail() {
+        const K: u64 = 1024;
+        let mut config = RangeCacheConfig::hybrid(64 << 20, "/nonexistent", 1 << 30);
+        config.max_entry_bytes = 1 << 20;
+        config.page_size_bytes = 256 * 1024;
+        config.write_buffer_bytes = 4 << 20;
+        assert_eq!(config.disk_min_entry_bytes(), 64 * 1024);
+        assert_eq!(config.extent_unit_bytes(), 64 * 1024);
+        let size = 1000 * K;
+        // Fixed offsets: every byte of an extent maps to the same one.
+        assert_eq!(config.extent_at(0, size), Some(0..64 * K));
+        assert_eq!(config.extent_at(64 * K - 1, size), Some(0..64 * K));
+        assert_eq!(config.extent_at(64 * K, size), Some(64 * K..128 * K));
+        // 1000 KiB = 15 whole extents and a 40 KiB tail, which the last
+        // extent takes: 896..1000 KiB.
+        assert_eq!(config.extent_at(900 * K, size), Some(896 * K..size));
+        assert_eq!(config.extent_at(960 * K, size), Some(896 * K..size));
+        assert_eq!(config.extent_at(size, size), None);
+        // An object shorter than one extent has none.
+        assert_eq!(config.extent_at(0, 63 * K), None);
+        assert_eq!(config.extent_at(0, 64 * K), Some(0..64 * K));
+        // A tail extent the device cannot take (above its largest entry) is
+        // not an extent.
+        config.max_entry_bytes = 100 * 1024;
+        assert_eq!(config.extent_at(900 * K, size), None);
+        assert_eq!(config.extent_at(800 * K, size), Some(768 * K..832 * K));
+        // A larger configured extent; never below the smallest device entry.
+        config.max_entry_bytes = 1 << 20;
+        config.device.extent_bytes = 256 * 1024;
+        assert_eq!(config.extent_at(300 * K, size), Some(256 * K..512 * K));
+        config.device.extent_bytes = 4 * 1024;
+        assert_eq!(config.extent_unit_bytes(), 64 * 1024);
+        // 3.5.4 had no extents.
+        assert!(!DeviceTierOptions::v354().small_entry_extents);
+        assert!(DeviceTierOptions::default().small_entry_extents);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_small_read_across_an_extent_boundary_uses_both_extents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = hybrid_config(dir.path());
+        config.device.extent_bytes = 16 * 1024;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
+        assert!(cache.extents_enabled());
+        let size = 100 * 1024;
+        let pair = cache.extents_for(&(16 * 1024 - 10..16 * 1024 + 10), size);
+        assert_eq!(pair, Some((0..16 * 1024, Some(16 * 1024..32 * 1024))));
+        assert_eq!(
+            cache.extents_for(&(1000..2000), size),
+            Some((0..16 * 1024, None))
+        );
+        // The 4 KiB tail belongs to the last extent (80..100 KiB).
+        assert_eq!(
+            cache.extents_for(&(99 * 1024..100 * 1024), size),
+            Some((80 * 1024..100 * 1024, None))
+        );
+        // A device-sized read is its own device entry.
+        assert_eq!(cache.extents_for(&(0..16 * 1024), size), None);
+        cache.close().await.unwrap();
+    }
+
+    #[test]
     fn range_cache_eviction_parses_its_spellings() {
         assert_eq!(
             RangeCacheEviction::parse(" S3FIFO "),
@@ -7138,9 +7751,16 @@ mod tests {
             .collect();
         let block_bytes: usize = blocks.iter().map(|b| (b.end - b.start) as usize).sum();
         let resident_blocks = block_bytes + blocks.len() * STORAGE_KEY_BYTES;
-        for (options, span_resident) in [
-            (DeviceTierOptions::default(), false),
-            (DeviceTierOptions::v354(), true),
+        // 3.8 writes the two 64 KiB extents that hold the blocks, 3.7 the
+        // span itself, 3.5.4 kept the span resident.
+        let without_extents = DeviceTierOptions {
+            small_entry_extents: false,
+            ..DeviceTierOptions::default()
+        };
+        for (options, span_resident, device_entries) in [
+            (DeviceTierOptions::default(), false, 2),
+            (without_extents, false, 1),
+            (DeviceTierOptions::v354(), true, 0),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let mut config = hybrid_config(directory.path());
@@ -7161,7 +7781,7 @@ mod tests {
                 assert!(usage >= resident_blocks + 60_000, "{options:?}: {usage}");
             } else {
                 assert!(usage <= resident_blocks + 4096, "{options:?}: {usage}");
-                assert_eq!(cache.device_stats().disk_only_inserts, 1);
+                assert_eq!(cache.device_stats().disk_only_inserts, device_entries);
             }
             cache.close().await.unwrap();
             drop(source);
