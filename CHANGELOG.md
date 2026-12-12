@@ -129,6 +129,45 @@ crates.io release will establish and document that API explicitly.
   passages is not reached: the single-threaded FT4 builder (one record per
   term occurrence, then posting-block compression) is most of what is left.
   The DDL statement itself took 3.8-7.8 s, most of it the flush.
+- **Sustained ingest keeps the L0 merge going (W4).** Under a sustained
+  load the compaction pass now does the work that frees writes first:
+  - When a bucket is at the soft write stall (`NAMIDB_WRITE_STALL_L0`, or
+    half `NAMIDB_WRITE_HARD_STALL_L0` without one), the pass runs the Nodes
+    and edge merges before the search base builds (the first base of an
+    index a user just created still goes first), and plans no opportunistic
+    vector base rebuild (row bound, idle rule, layout or RaBitQ upgrade); a
+    stall no longer makes an index look idle.
+    `NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST=0` keeps the 3.7 order.
+  - A vector base rebuild is due at the larger of 32,768 delta rows and
+    `NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT` (default 25, `0` = the 3.7
+    rule) of the base, so a large base is no longer rebuilt every 32k rows.
+    The flat tail is bounded by `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`
+    (default 131,072), which plans a rebuild even under write pressure.
+  - A bucket over `NAMIDB_COMPACTION_MAX_L0_INPUTS` that still holds an
+    earlier tiered output (an L0 of at least half the cap times the median
+    L0, in bytes or LSN span) now merges its oldest run into the levels instead of tiering
+    another run back into L0, so at most one tiered output stays in L0
+    (`NAMIDB_COMPACTION_TIERED_DRAIN=0` keeps tiering). Such a merge never
+    rebuilds a search index from its winners. Counted as
+    `tiered_l0_drain` in `namidb_compaction_bounded_total`.
+  - The node and edge buckets of one pass merge concurrently, up to
+    `NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (default the build slots, at
+    most 4), and each fetches its inputs up to
+    `NAMIDB_COMPACTION_FETCH_CONCURRENCY` (default 8) at once instead of one
+    after the other.
+  - A statement waiting for the writer or for memtable or L0 room no longer
+    holds maintenance at the foreground duty, and while statements run the
+    duty in force is the higher of the configured one and the CPU they leave
+    idle less 10% (`NAMIDB_INDEX_BUILD_DUTY_ADAPTIVE=0` keeps the fixed
+    duty). New metrics: `namidb_maintenance_duty_pauses_total{duty}` and
+    `namidb_parked_statements`.
+  - A held write wakes the flush loop once and then every 5 s, instead of
+    every 250 ms.
+  - An HTTP write refused because L0 is still at the hard bound now answers
+    `503` with `"code": "write_stall_l0"`, `l0_files` and `l0_hard_bound`,
+    and a `Retry-After` of what the running compaction pass still needs
+    (judged by the last pass that merged, 1-60 s) instead of the generic
+    writer-busy body with 2 s. Bolt refusals are unchanged.
 
 ## [3.7.0] - 2026-12-08
 

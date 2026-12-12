@@ -250,6 +250,51 @@ is_deepest = target ≥ deepest_present
 
 L0s always drain into L1. A merge **cascades** into the next deeper occupied level only when the accumulated bytes exceed a level's budget, so large base levels are rewritten rarely — this is what bounds write amplification while read amplification stays ≈ the number of levels. A brand-new bucket lands its first SST in L1 and cascades only on a later sweep once a shallow level overflows. The output at `target_level` is the bucket's **deepest occupied level** iff `is_deepest`, which gates all garbage collection below. `needs_compaction()` (`CompactionBasis`) is a metadata-only mirror (`any_bucket_plans`) that runs `plan_bucket_merge` over the manifest with no object-store I/O, so an idle maintenance tick skips the expensive phase; only `Nodes`, `EdgesFwd`, `EdgesInv` buckets are planned (vector/text SSTs are rebuilt, not merged).
 
+### Sustained ingest: the L0 cap, write pressure and concurrent merges
+
+A merge's memory grows with its inputs, so a bucket holding more than
+`NAMIDB_COMPACTION_MAX_L0_INPUTS` (default 32) L0s is not merged whole: the
+pass takes a run of that many L0s, consecutive in LSN order, and writes their
+merge back to L0 (a *tiered* step). Under a sustained load the bucket never
+gets back under the cap, and in 3.7 every pass tiered the cheapest run again,
+leaving one large output in L0 per pass while the oldest flushes stayed.
+Since 3.8, once L0 holds such an output (an L0 of at least half the cap times
+the median L0, in bytes or in LSN span), the next passes instead merge the oldest run into the levels
+with the ordinary cascade until that output went down, so at most one tiered
+output stays in L0 (`oldest_l0_run_to_drain`;
+`NAMIDB_COMPACTION_TIERED_DRAIN=0` keeps tiering).
+Every L0 left behind is newer than every input, so last-writer-wins and
+tombstone GC at the deepest level stay exact; such a plan has
+`covers_all_l0 = false` and is never used to rebuild a search index from its
+winners (it is not the whole corpus).
+
+Writes stop at `NAMIDB_WRITE_HARD_STALL_L0` L0s in a bucket. When the
+published state is at the soft stall (`write_stall_l0`, or half the hard bound
+without one), the server's pass runs the Nodes and edge merges before the
+search base builds: first only the first base of a Building generation (an
+index a user just created), then the merges, then the remaining base work
+(`NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST=0` keeps the 3.7 order). The basis is
+marked `under_write_pressure`: opportunistic vector rebuilds (the row bound,
+the idle rule, layout and RaBitQ upgrades) are not planned, and a generation
+whose flushes the stall stopped is not taken for idle. Repairs, Building
+activations, the segment cap and the flat-tail cap
+(`NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`, default 131,072 rows) still
+plan. Outside pressure a vector rebuild is due at the larger of the fixed row
+bound (32,768) and `NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT` (default 25)
+of the base, within that cap, so the base grows geometrically between
+rebuilds.
+
+Inside one prepare, every node and edge bucket merge is independent, so up to
+`NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (default the build slots, at most 4)
+run at once, and each bucket fetches its input bodies up to
+`NAMIDB_COMPACTION_FETCH_CONCURRENCY` (default 8) at once. Outcomes are folded
+in plan order. Maintenance threads still take build slots and pass the memory
+gate at every pace point. A statement waiting for the writer or for memtable
+or L0 room is *parked* and no longer holds maintenance at the foreground duty
+cycle, and while statements do run, the duty in force is the configured one
+or the CPU they leave idle (less a 10% margin), whichever is higher
+(`NAMIDB_INDEX_BUILD_DUTY_ADAPTIVE=0` keeps the fixed duty).
+
 ### Tombstone GC and index-rebuild authority
 
 A **tombstone** (a delete marker row) or a superseded version may be physically dropped only when no un-merged deeper level can still hold a live row it shadows. The rule (`prepare_leveled`) is:
