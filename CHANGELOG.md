@@ -185,6 +185,24 @@ crates.io release will establish and document that API explicitly.
   0.77-0.88 of its summed bucket time (the Nodes bucket is most of it). With every new switch
   off the load took 732 s (48 refused): the parked statements, the single
   flush-loop wake and the longer `Retry-After` are not switchable.
+- **Vector base builds run on several threads (W5).** The external V5 base
+  builder hands the subtrees below the first split of its centroid tree to
+  helper threads. Each builds into scratch files of its own, and the subtrees
+  are appended in order with their node, page and block offsets moved. Above
+  that split, the k-means steps of the large splits run per row on the same
+  threads. The artifact is byte for byte the serial (and 3.7.0) artifact for
+  any thread count. Threads: `NAMIDB_VECTOR_BUILD_THREADS` (default the build
+  slots, at most 8; `1` builds serially). A build gets no more threads than
+  `NAMIDB_INDEX_BUILD_MEMORY_BYTES` funds at its per-thread working-set bound,
+  and each parallel stage takes only build slots that are free when it
+  starts. The serial path also does less I/O. The collector's spool becomes
+  the root partition when no row is dropped (3.7 copied it). Partitions are
+  written and read through 64 KiB buffers (3.7 made three system calls per
+  record). The hash-sampled passes decode only the rows that enter the
+  sample. Measured on 200,000 real 768-d Cohere embeddings, 8 CPUs of a
+  shared, busy machine, three interleaved rounds: the build (`finish`) took
+  44-51 s on the 3.7.0 code. The new code took 24-25 s on one thread, 16-24 s
+  on two and 11.8-13.6 s on four, with the same artifact bytes in every run.
 
 ## [3.7.0] - 2026-12-08
 

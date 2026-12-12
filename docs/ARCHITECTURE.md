@@ -336,6 +336,25 @@ sort buffer holds each distinct term once with its records' bodies; a spill
 sorts the terms and writes each term's records in their order, the same run
 bytes a one-by-one sort wrote, so the artifact is unchanged.
 
+A vector base (V5, built externally from a NodeId-sorted spool) is a tree
+built depth first: a node is numbered before its children and each leaf
+appends its blocks in visit order, so a child's subtree is one contiguous run
+of node numbers, page numbers, artifact bytes and RaBitQ section bytes. Since
+3.8 the first node with children hands its children to up to
+`NAMIDB_VECTOR_BUILD_THREADS` threads (default the build slots, at most 8, and
+at most what `NAMIDB_INDEX_BUILD_MEMORY_BYTES` funds per thread). Each builds
+its subtrees into scratch files of its own, numbered from zero, and the
+caller appends them in child order with their numbers and offsets moved by
+where the run starts. Above that fork, the k-means steps of the large splits
+(training assignments and the nearest centroid of every row) run per row on
+the same threads and are put together in row order, while sums stay serial.
+The artifact is byte-identical to the serial build for any thread count. Each
+parallel stage takes only build slots that are free when it starts, and the
+helper threads pace like any maintenance thread. The serial path also does
+less I/O: the collector's spool is the root partition when no row is dropped,
+partitions are written and read through 64 KiB buffers, and the hash-sampled
+passes decode only the rows that enter the sample.
+
 ### The k-way streaming merge
 
 `merge_node_sources` / `merge_edge_sources` never materialise the whole decoded bucket. Node inputs begin as file-backed mappings. `NodeSourceCursor::open` parses metadata but does not decode a row; sources remain in an unopened min-heap until their manifest `min_key` reaches the active winner frontier, and an activated source retains at most one 64-row Arrow batch (`NODE_MERGE_INPUT_BATCH_ROWS = 64`), never a complete row group. `EdgeSourceCursor` walks one partner block plus one IPC mini-batch per property stream, decoding zstd through a streaming `Read`. A `BinaryHeap<Reverse<HeapEntry>>` is keyed **(key asc, lsn desc, source order)** — for nodes `key = node_id`, for edges `key = (key_id, partner_id)`. Popping yields, per key, the highest-LSN observation first (its winner), exact ties broken toward the earlier source, reproducing the stable `sort_by(key, lsn desc)` a materialised merge would produce. The first pop of a key is the winner: it is materialised (for nodes, the JSON property-map re-encode, typically 3–10× the Parquet size, is paid **only** for winners) and pushed into an `IncrementalNodeSstWriter` in bounded chunks of `NAMIDB_COMPACTION_MERGE_CHUNK_ROWS` rows (default `NODE_SST_BATCH_ROWS = 16·1024 = 16384`). Shadowed duplicates and, when `gc`, winning tombstones are skipped without ever being converted (`cursor.advance()` / `pop(false)` still steps the property streams in lockstep). Complexity is O(N log k) for N total input rows across k sources. Streaming collectors observe the winner stream in one pass: `UniqueSidecarCollector`, `EqualitySidecarCollector`, `LabelIndexCollector`, `PerLabelStatsCollector` (RFC-025), and — only for a stale authoritative search generation — the `VectorMemberCollector`/`TextMemberCollector` member harvesters. **Residual memory per bucket** (by design): file-backed input/output mappings, one 64-row decoded batch per activated node source, one winner chunk, compact sidecar maps/pages and multipart windows, plus the embeddings/documents only when a Vamana/BM25 rebuild inherently needs the complete corpus.
