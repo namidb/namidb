@@ -9,8 +9,8 @@
 //! [`CountingAlloc`] counts the bytes handed out and not yet returned, which
 //! is what [`crate::memory`] now guards (`NAMIDB_MEMORY_GUARD_BASIS`).
 //!
-//! Cost on the hot path: one thread-local add and one compare per
-//! allocation and per free. A thread's running delta goes to one of
+//! Cost on the hot path: one out-of-line call, one thread-local add and one
+//! compare per allocation and per free. A thread's running delta goes to one of
 //! [`SHARDS`] cache-line padded process counters only when it passes
 //! [`FLUSH_BYTES`] either way, so threads almost never touch a shared line.
 //! [`live_heap_bytes`] sums the shards.
@@ -143,11 +143,17 @@ impl<A> CountingAlloc<A> {
     }
 }
 
+// Out of line on purpose: with LTO the allocator shim is inlined into every
+// allocation site, and an inlined count (thread-local access, compare,
+// atomic) grew the server's `.text` from 45.8 to 62.6 MiB (measured), which
+// cost about 1-2% of vector search throughput with counting on or off.
+// One call level is cheaper than that.
+//
 // SAFETY: every method forwards to `A` with the caller's arguments
 // unchanged and returns `A`'s answer unchanged; the counting touches only
 // thread-local and atomic state and never allocates.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: forwarded as received (see the impl comment).
         let ptr = unsafe { self.inner.alloc(layout) };
@@ -157,7 +163,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
         ptr
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: forwarded as received.
         let ptr = unsafe { self.inner.alloc_zeroed(layout) };
@@ -167,7 +173,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
         ptr
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: forwarded as received.
         unsafe { self.inner.dealloc(ptr, layout) };
@@ -176,7 +182,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: forwarded as received.
         let new = unsafe { self.inner.realloc(ptr, layout, new_size) };
