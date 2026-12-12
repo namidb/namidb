@@ -72,6 +72,7 @@ fn defaults_follow_the_cpus_and_an_explicit_slot_count_turns_adaptation_off() {
 fn warm(rate: f64) -> DrainView {
     DrainView {
         samples: 1_000,
+        buckets: 10,
         rate: Some(rate),
     }
 }
@@ -84,6 +85,7 @@ fn a_fixed_queue_bound_refuses_the_excess_at_once() {
     s.queue_max = 4;
     let cold = DrainView {
         samples: 0,
+        buckets: 0,
         rate: None,
     };
     let refused = (1..=9)
@@ -121,9 +123,36 @@ fn expected_wait_refuses_only_what_cannot_make_it_with_margin() {
     // Too few samples (cold, just restarted): no expected-wait refusal.
     let thin = DrainView {
         samples: MIN_DRAIN_SAMPLES - 1,
+        buckets: 5,
         rate: Some(0.5),
     };
     assert_eq!(decide_early(40, Duration::from_millis(100), thin, &s), None);
+    // ... or measured within a single second.
+    let one_second = DrainView {
+        samples: 500,
+        buckets: 1,
+        rate: Some(0.5),
+    };
+    assert_eq!(
+        decide_early(40, Duration::from_millis(100), one_second, &s),
+        None
+    );
+    // A slow gate (6 reads/s, one slot of 160 ms reads) refuses early once
+    // it has the samples: 20 queued with 3 s left expect 3.5 s.
+    let slow = DrainView {
+        samples: MIN_DRAIN_SAMPLES,
+        buckets: 4,
+        rate: Some(6.0),
+    };
+    assert_eq!(
+        decide_early(21, Duration::from_secs(3), slow, &s),
+        None,
+        "21 / 6 = 3.5 s < 1.2 x 3 s"
+    );
+    assert_eq!(
+        decide_early(23, Duration::from_secs(3), slow, &s),
+        Some(EarlyRefusal::ExpectedWait)
+    );
     // ... only the cold bound applies.
     assert_eq!(
         decide_early(s.cold_queue_max + 1, Duration::from_secs(9), thin, &s),
@@ -151,6 +180,7 @@ fn the_drain_meter_measures_saturated_stretches_only() {
     assert_eq!(meter.view_at(SEC + 900_000_000).samples, 0);
     let view = meter.view_at(2 * SEC + 1);
     assert_eq!(view.samples, 101);
+    assert_eq!(view.buckets, 1);
     let rate = view.rate.unwrap();
     assert!((rate - 200.0).abs() < 1.0, "{rate}");
     // An idle stretch between saturated seconds does not dilute the rate.
@@ -159,6 +189,7 @@ fn the_drain_meter_measures_saturated_stretches_only() {
     }
     let view = meter.view_at(7 * SEC);
     assert_eq!(view.samples, 152);
+    assert_eq!(view.buckets, 2);
     let rate = view.rate.unwrap();
     // (100 + 50) intervals over (0.5 + 0.5) s.
     assert!((rate - 150.0).abs() < 1.0, "{rate}");

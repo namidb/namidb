@@ -3476,13 +3476,30 @@ async fn acquire_read_slots(
         });
     }
     let waited_from = std::time::Instant::now();
+    let point_lane = statement::point_read_lane(plan);
+    let mut short = short_reads::Ticket::for_plan(plan, statement_key);
+    // 3.8 W7: a read that will have to queue for a slot (no lane to take
+    // instead) is refused now when it cannot be admitted in time, or the
+    // queue is at its bound, instead of after waiting out the window.
+    let lane_eligible = point_lane.is_some()
+        || (short_reads::short_read_gate().is_some()
+            && short.as_ref().is_some_and(short_reads::Ticket::eligible));
+    if !lane_eligible {
+        if let Some(early) = admission::early_refusal(deadline) {
+            return Err(match early {
+                admission::EarlyRefusal::ExpectedWait => EXPECTED_WAIT_KNOB,
+                admission::EarlyRefusal::QueueFull | admission::EarlyRefusal::ColdQueueFull => {
+                    QUEUE_FULL_KNOB
+                }
+            });
+        }
+    }
     // 3.8 W7: the scan permit first. Taken after the read slot (3.7), a scan
     // waiting behind the scan gate's few permits held a read slot that
     // other reads could have used for its whole wait.
     let scan = acquire_scan_permit_until(plan, catalog, Some(deadline))
         .await
         .map_err(|()| SCAN_GATE_ENV)?;
-    let point_lane = statement::point_read_lane(plan);
     // 3.8 W7: a statement that recently held its slot long takes a permit of
     // the long-read class first, so long statements leave a reserve of read
     // slots to the short ones.
@@ -3509,7 +3526,6 @@ async fn acquire_read_slots(
         }
         _ => None,
     };
-    let mut short = short_reads::Ticket::for_plan(plan, statement_key);
     let mut on_short_lane = false;
     // A read counts as queued (`namidb_storage::load`) only while it
     // actually waits: a gate with a free permit hands it over at once.
@@ -3599,16 +3615,6 @@ async fn acquire_read_slots(
                         }
                     },
                     None => {
-                        // 3.8 W7: refused now when it cannot be admitted in
-                        // time (or the queue is at its bound), instead of
-                        // waiting out the window first.
-                        if let Some(early) = admission::early_refusal(deadline) {
-                            return Err(match early {
-                                admission::EarlyRefusal::ExpectedWait => EXPECTED_WAIT_KNOB,
-                                admission::EarlyRefusal::QueueFull
-                                | admission::EarlyRefusal::ColdQueueFull => QUEUE_FULL_KNOB,
-                            });
-                        }
                         let _queued = queued_read();
                         let waiting = admission::Waiting::enter(admission::Queue::ReadSlots);
                         let outcome = tokio::time::timeout_at(deadline, gate.acquire()).await;

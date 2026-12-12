@@ -114,7 +114,7 @@ could use. Every wait ends at the same admission deadline.
 - **Early refusal.** A read that would queue for a read slot is refused at
   once (`expected_wait`) when its place in the queue divided by the rate at
   which reads have left the gate while it was full (measured over the last
-  10 s, from at least 64 such completions) is more than 1.2 times the time
+  10 s, from at least 20 such completions in at least 2 seconds) is more than 1.2 times the time
   left in its window. A queue that drains fast serves everyone; a queue that
   cannot drain in time answers in milliseconds instead of after the window.
   `NAMIDB_ADMISSION_EARLY_REFUSE=0` turns it off. `NAMIDB_READ_QUEUE_MAX`

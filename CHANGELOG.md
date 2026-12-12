@@ -284,7 +284,8 @@ crates.io release will establish and document that API explicitly.
 - **Read admission that degrades gracefully (W7).** A read that would queue
   for a read slot is refused at once with 503 `overloaded`
   (`reason: expected_wait`) when, at the rate reads have been leaving the
-  full gate over the last 10 s (from at least 64 such completions), its turn
+  full gate over the last 10 s (from at least 20 such completions in at least
+  2 seconds), its turn
   would come more than 1.2 x after its admission window ends; a queue that
   drains fast still serves everyone. `NAMIDB_READ_QUEUE_MAX` (default 0,
   none) is an optional hard bound, and `NAMIDB_READ_QUEUE_COLD_MAX` (default

@@ -74,9 +74,17 @@ pub const DEFAULT_LONG_READ_MS: u64 = 100;
 /// Default of [`LIVE_MEMORY_PERCENT_ENV`].
 pub const DEFAULT_LIVE_MEMORY_PERCENT: usize = 80;
 
-/// Saturated completions the drain meter needs before an `expected_wait`
-/// refusal may happen.
-pub const MIN_DRAIN_SAMPLES: u64 = 64;
+/// Saturated completions the drain meter needs (over at least
+/// [`MIN_RATE_BUCKETS`] seconds) before an `expected_wait` refusal may
+/// happen. Not 64 as first designed: over a 10 s window that would keep a
+/// gate draining under 6.4 reads/s (one slot and 150 ms reads, or a small
+/// engine whose reads wait on a remote store) from ever refusing early,
+/// which is exactly where the window-long waits hurt most (measured: 55
+/// samples in 10 s with one slot).
+pub const MIN_DRAIN_SAMPLES: u64 = 20;
+/// Whole seconds with a measured drain span an `expected_wait` refusal
+/// needs.
+pub const MIN_RATE_BUCKETS: u32 = 2;
 /// An `expected_wait` refusal needs the expected wait to exceed the time
 /// left by this factor.
 pub const EXPECTED_WAIT_MARGIN: f64 = 1.2;
@@ -191,6 +199,8 @@ pub(crate) struct DrainMeter {
 pub(crate) struct DrainView {
     /// Saturated completions in the last ten whole seconds.
     pub samples: u64,
+    /// Seconds among those that gave a drain span.
+    pub buckets: u32,
     /// Reads per second the gate drained at while saturated.
     pub rate: Option<f64>,
 }
@@ -245,6 +255,7 @@ impl DrainMeter {
         let mut samples = 0u64;
         let mut intervals = 0u64;
         let mut span_ns = 0u64;
+        let mut buckets = 0u32;
         for bucket in &self.buckets {
             let stamp = bucket.stamp.load(Ordering::Acquire);
             // stamp = s + 1 for second s; keep s in [second - 10, second - 1].
@@ -258,10 +269,12 @@ impl DrainMeter {
             if count >= 2 && last > first && last - first >= MIN_BUCKET_SPAN_NS {
                 intervals += count - 1;
                 span_ns += last - first;
+                buckets += 1;
             }
         }
         DrainView {
             samples,
+            buckets,
             rate: (span_ns > 0).then(|| intervals as f64 / (span_ns as f64 / 1e9)),
         }
     }
@@ -392,7 +405,7 @@ pub(crate) fn decide_early(
     if !settings.early_refuse {
         return None;
     }
-    if view.samples < MIN_DRAIN_SAMPLES {
+    if view.samples < MIN_DRAIN_SAMPLES || view.buckets < MIN_RATE_BUCKETS {
         return (settings.cold_queue_max > 0 && position > settings.cold_queue_max)
             .then_some(EarlyRefusal::ColdQueueFull);
     }
@@ -401,9 +414,19 @@ pub(crate) fn decide_early(
     (expected > left.as_secs_f64() * EXPECTED_WAIT_MARGIN).then_some(EarlyRefusal::ExpectedWait)
 }
 
-/// [`decide_early`] for a read about to wait for a read slot now.
+/// [`decide_early`] for a read that will have to wait for a read slot:
+/// its place counts every read ahead of it on the way to a slot (waiting
+/// for a slot, a scan permit or a long-class permit). `None` at once when
+/// the gate has a free slot and nobody waits.
 pub(crate) fn early_refusal(deadline: tokio::time::Instant) -> Option<EarlyRefusal> {
-    let position = GATE_WAITING.load(Ordering::Relaxed) + 1;
+    let waiting = GATE_WAITING.load(Ordering::Relaxed);
+    let full = waiting > 0
+        || crate::read_gate_semaphore().is_some_and(|gate| gate.available_permits() == 0);
+    if !full {
+        return None;
+    }
+    let position =
+        waiting + SCAN_WAITING.load(Ordering::Relaxed) + LONG_WAITING.load(Ordering::Relaxed) + 1;
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
     decide_early(position, left, meter().view(), settings())
 }
