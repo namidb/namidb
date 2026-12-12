@@ -214,6 +214,36 @@ crates.io release will establish and document that API explicitly.
   14.1 ms, 5 from 1,243 to 1,304 ms (the late read of the twenty ranked
   forums is one more dependent store request), 2 and 4 within 5%.
 
+- **The fixed cost of an HTTP statement is lower (Q9).**
+  - A storage-free statement (`RETURN 1`, `RETURN $p`, the admission's
+    trivial class) runs on the connection's runtime worker straight away,
+    instead of hopping to a thread of its own and back, when its parameters
+    are at most 64 KiB. It uses the same bounded inline slots as the 3.7
+    inline reads (at most half the workers at once), and
+    `NAMIDB_HTTP_INLINE_READ_US=0` still runs every read on its own thread.
+    Anchored reads keep the 3.7 rule (four fast runs in a row first).
+  - The read path no longer copies the whole server state three times per
+    request (the memory admission and auth middlewares now take only what
+    they read; the handler shares one copy), the futures of the HTTP
+    handler are 10 KB instead of 137 KB (the executor and the rare schema
+    and `IN TRANSACTIONS` branches are boxed), and the in-flight query
+    registry behind `/v0/admin/queries` is split in 16 shards and keeps a
+    1,200-byte prefix of the statement, sanitized when it is listed rather
+    than on every request. A statement longer than that is listed cut, with
+    `...`.
+  - Measured on a shared 96-core arm64 host, server pinned to 24 cores, load
+    generator to 8 (closed loop, 3 rounds, median of rounds), 200,000
+    1,024-dim vectors on the local file store; base = the build before this
+    change: `RETURN 1` from 183,853 to 411,578 statements/s at 64
+    connections (p99 0.96 to 0.42 ms, server CPU 124 to 51 us per
+    statement), from 133,269 to 242,158 at 16, from 11,970 to 19,804 at 1
+    (p50 82 to 50 us); a point read by an indexed key from 192,191 to
+    292,933 at 64 connections (CPU 117 to 72 us per statement), 141,899 to
+    193,388 at 16 and 12,202 to 14,328 at 1; a vector search (5 ms of
+    execution) unchanged. With `NAMIDB_HTTP_INLINE_READ_US=0` (no inline
+    reads at all) `RETURN 1` still went from about 181,000 to 281,000
+    statements/s at 64 connections. Answers are byte for byte the same.
+
 ### Added
 
 - **`OPTIONAL CALL` (Q3).** `OPTIONAL CALL proc(...) YIELD ...` and
@@ -313,6 +343,23 @@ crates.io release will establish and document that API explicitly.
   (late-binding hydrations run, distinct nodes they read, rows they
   rewrote, rows a top-k left out before hydrating, top-ks that went back to
   their 3.7 routes) (Q8).
+
+- Metric `namidb_statement_overhead_seconds{phase="intake"|"parse"|"params"|"plan"|"admit"|"hop"|"exec"|"body"}`
+  (Q9): a histogram (5 us to 1 s buckets) of where every HTTP read's time
+  goes, from its arrival to its response bytes: the body read and JSON
+  decoding, parsing, parameter conversion, planning (with the catalog, the
+  caches and the authorization hook), the read admission (waits included),
+  the move to its own thread and back (0 when it runs on the connection's
+  worker), the executor, and the response.
+  `NAMIDB_STATEMENT_OVERHEAD_METRICS=0` stops recording (recording measured
+  within noise of off). Counter `namidb_http_trivial_inline_reads_total`:
+  storage-free statements that ran on the connection's worker (also
+  counted in `namidb_http_inline_reads_total`).
+- `namidb-bench http-load --scenario fixed-cost` (Q9): `RETURN 1`, the same
+  with a `--dim`-float list parameter, and a point read of a `Doc` by id
+  (`--setup` loads `--count` of them), `--queries` times each at
+  `--concurrency` connections; prints statements/s, p50 and p99 and, from a
+  3.8 server, the mean of each `namidb_statement_overhead_seconds` phase.
 
 ### Fixed
 

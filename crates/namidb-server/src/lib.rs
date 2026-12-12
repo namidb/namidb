@@ -59,6 +59,7 @@ pub mod shared;
 pub mod short_reads;
 mod single_tenant_warm;
 pub mod statement_cache;
+mod statement_overhead;
 #[cfg(test)]
 pub(crate) mod test_process;
 // 3.6 fw2: statement lifecycle and admission (write off the runtime, cancel
@@ -910,14 +911,22 @@ pub fn build_router(state: AppState) -> Router {
     // Cypher is the only private HTTP work that creates a query working set.
     // Admission reserves conservative Content-Length/body-limit amplification
     // before its JSON extractor and retains it through the complete response.
+    //
+    // 3.8 (Q9): every layer and the handler extract their state per request,
+    // so each gets a state that is cheap to clone (one reference count)
+    // rather than a copy of the whole `AppState`.
     let admitted = Router::new()
         .route("/v0/cypher", post(cypher))
         .layer(DefaultBodyLimit::max(state.http_body_limit))
         .layer(middleware::from_fn_with_state(
-            state.clone(),
+            HttpAdmissionState::of(&state),
             require_memory_admission,
         ))
-        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state.auth),
+            require_auth,
+        ))
+        .with_state(Arc::new(state.clone()));
     // Flush is an authenticated pressure-relief operation: rejecting it at
     // the same gate as new Cypher work can leave a large memtable with no
     // operator escape hatch. It is excluded from the request timeout; the
@@ -940,13 +949,19 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             replica::refuse_admin_single,
         ))
-        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state.auth),
+            require_auth,
+        ));
     // 3.6 c-replica: the published version, long-polled by replicas and
     // routers (both roles). Outside the request cap and timeout: waiting
     // long-polls are bounded by their own cap (`replica::head_on_cell`).
     let replication = Router::new()
         .route("/v0/replication/head", get(replica::head_single))
-        .layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state.auth),
+            require_auth,
+        ))
         .with_state(state.clone());
 
     limit_router(
@@ -2563,6 +2578,7 @@ async fn admit_http_cypher_request(
         Ok(reservation) => reservation,
         Err(pressure) => return memory_pressure_observation(started, pressure).response,
     };
+
     let response = admission.scope(next.run(req)).await;
     // Keep projected JSON/query amplification charged through extraction,
     // planning, execution, response construction, and every early error.
@@ -2570,8 +2586,27 @@ async fn admit_http_cypher_request(
     response
 }
 
+/// What [`require_memory_admission`] reads, cloned per request (3.8: one
+/// reference count instead of a whole [`AppState`]).
+#[derive(Clone)]
+struct HttpAdmissionState {
+    memory: Arc<memory::MemoryGovernor>,
+    http_body_limit: usize,
+    query_timeout: Duration,
+}
+
+impl HttpAdmissionState {
+    fn of(state: &AppState) -> Self {
+        Self {
+            memory: Arc::clone(&state.memory),
+            http_body_limit: state.http_body_limit,
+            query_timeout: state.query_timeout,
+        }
+    }
+}
+
 async fn require_memory_admission(
-    State(state): State<AppState>,
+    State(state): State<HttpAdmissionState>,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
@@ -2645,12 +2680,12 @@ async fn require_auth_multi(
 }
 
 async fn require_auth(
-    State(state): State<AppState>,
+    State(auth): State<Arc<AuthConfig>>,
     mut req: axum::extract::Request,
     next: Next,
 ) -> Response {
     // Open mode: serve every request as an anonymous read-write principal.
-    if state.auth.is_open() {
+    if auth.is_open() {
         req.extensions_mut().insert(Principal::anonymous_rw());
         return next.run(req).await;
     }
@@ -2659,7 +2694,7 @@ async fn require_auth(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(strip_bearer);
-    match presented.and_then(|token| state.auth.principal_for(token)) {
+    match presented.and_then(|token| auth.principal_for(token)) {
         Some(principal) => {
             // Carry the resolved principal to the handler (write gate + authz hook).
             req.extensions_mut().insert(principal);
@@ -3221,6 +3256,12 @@ pub struct ReadAdmission {
 }
 
 impl ReadAdmission {
+    /// 3.8 (Q9): whether this read was admitted as a storage-free trivial
+    /// read ([`statement::try_trivial_admission`]).
+    pub(crate) fn is_trivial(&self) -> bool {
+        self._trivial.is_some()
+    }
+
     /// Whether this read holds a permit of the scan gate.
     #[doc(hidden)]
     pub fn holds_scan_permit(&self) -> bool {
@@ -6095,7 +6136,7 @@ async fn run_create_property_ddl(
 }
 
 async fn cypher(
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     headers: axum::http::HeaderMap,
     Json(envelope): Json<multi_statement::CypherEnvelope>,
@@ -6442,7 +6483,11 @@ async fn run_write_section(
 /// parse/plan/execute logic is intentionally parallel.
 async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal) -> ObservedQuery {
     let started = std::time::Instant::now();
-
+    // 3.8 (Q9): the read's phases, from the request's arrival.
+    let mut clock = statement_overhead::Clock::since(
+        RequestAdmission::current_or_now(admission_window(state.query_timeout)).arrived,
+    );
+    clock.lap(statement_overhead::Phase::Intake);
     let parsed = match state.statement_cache.parse(&req.query) {
         Ok(p) => p,
         Err(errs) => {
@@ -6458,6 +6503,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             };
         }
     };
+    clock.lap(statement_overhead::Phase::Parse);
 
     let params = match req.params.to_runtime() {
         Ok(p) => p,
@@ -6470,6 +6516,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             };
         }
     };
+    clock.lap(statement_overhead::Phase::Params);
 
     // 3.6 c-replica: a read replica refuses schema DDL and batched write
     // transactions before anything runs.
@@ -6485,7 +6532,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
     // `CREATE VECTOR INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "vector-index")]
     if let Some(cvi) = parsed.as_create_vector_index() {
-        return run_create_vector_index(
+        return Box::pin(run_create_vector_index(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6495,14 +6542,14 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             cvi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `CREATE FULLTEXT INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "text-index")]
     if let Some(cfi) = parsed.as_create_fulltext_index() {
-        return run_create_fulltext_index(
+        return Box::pin(run_create_fulltext_index(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6512,14 +6559,14 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             cfi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `DROP VECTOR INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "vector-index")]
     if let Some(dvi) = parsed.as_drop_vector_index() {
-        return run_drop_vector_index(
+        return Box::pin(run_drop_vector_index(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6529,14 +6576,14 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             dvi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `DROP INDEX` / `DROP FULLTEXT INDEX` is schema DDL: intercept pre-plan.
     #[cfg(feature = "text-index")]
     if let Some(dfi) = parsed.as_drop_fulltext_index() {
-        return run_drop_fulltext_index(
+        return Box::pin(run_drop_fulltext_index(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6546,14 +6593,14 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             dfi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // 3.8: `ALTER FULLTEXT INDEX` is schema DDL: intercept pre-plan.
     #[cfg(feature = "text-index")]
     if let Some(afi) = parsed.as_alter_fulltext_index() {
-        return run_alter_fulltext_index(
+        return Box::pin(run_alter_fulltext_index(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6564,14 +6611,14 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             afi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `CREATE CONSTRAINT` / `CREATE INDEX` are schema DDL: intercept pre-plan.
     if let Some(c) = parsed.as_create_constraint() {
         let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
-        return run_create_property_ddl(
+        return Box::pin(run_create_property_ddl(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6588,12 +6635,12 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             c.if_not_exists,
             principal,
             started,
-        )
+        ))
         .await;
     }
     // 3.6 fddl: `DROP CONSTRAINT` is schema DDL: intercept pre-plan.
     if let Some(c) = parsed.as_drop_constraint() {
-        return drop_constraint::run_drop_constraint(
+        return Box::pin(drop_constraint::run_drop_constraint(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6603,12 +6650,12 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             c,
             principal,
             started,
-        )
+        ))
         .await;
     }
     if let Some(c) = parsed.as_create_index() {
         let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
-        return run_create_property_ddl(
+        return Box::pin(run_create_property_ddl(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6625,7 +6672,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             c.if_not_exists,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
@@ -6663,7 +6710,10 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
     // 3.6 fcy: `CALL { … } IN TRANSACTIONS` runs batch by batch, each batch
     // its own write statement.
     if let Some(prepared) = in_transactions::prepare(&parsed, &params) {
-        return in_transactions::run_http(state, prepared, &params, principal, started).await;
+        return Box::pin(in_transactions::run_http(
+            state, prepared, &params, principal, started,
+        ))
+        .await;
     }
 
     // Plan against the latest published snapshot — no writer lock yet.
@@ -6703,6 +6753,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 .into_response(),
         };
     }
+    clock.lap(statement_overhead::Phase::Plan);
 
     if parsed.explain {
         return explain_observation(&parsed, &plan, &owned, &catalog, started);
@@ -6908,6 +6959,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             }
             None => (owned, plan),
         };
+        clock.lap(statement_overhead::Phase::Admit);
         // Working-memory budget (#203): held until the response body is
         // built below, which charges its own copies of the result.
         let budget = state.memory.query_budget();
@@ -6916,7 +6968,13 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         let hints = namidb_query::AutoIndexHints::new();
         // 3.7 (`inline_reads`): a statement whose recent runs were very
         // short runs on this worker; every other read on its own thread.
-        let inline = inline_reads::try_inline(&plan, statement_key);
+        // 3.8 (Q9): so does a trivial read (storage-free, bounded
+        // expressions) with small parameters, from its first run.
+        let inline = if admission.is_trivial() {
+            inline_reads::try_inline_trivial(&params)
+        } else {
+            inline_reads::try_inline(&plan, statement_key)
+        };
         let read = {
             let plan = Arc::clone(&plan);
             let budget = budget.clone();
@@ -6932,19 +6990,23 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             let body_on_thread = read_body::on_query_thread();
             async move {
                 let _admission = admission;
+                let mut laps = statement_overhead::ThreadLaps::enter();
                 let timing = inline_reads::Timing::start(&plan, statement_key);
                 let rows = {
                     let snap = owned.borrow();
-                    namidb_query::with_auto_index_hints(
+                    // 3.8 (Q9): boxed, so the request's own future stays
+                    // small (it is built, moved and boxed on every request).
+                    Box::pin(namidb_query::with_auto_index_hints(
                         hints,
                         namidb_query::with_query_memory(
                             budget.clone(),
                             execute_with_limits(&plan, &snap, &params, deadline, row_cap),
                         ),
-                    )
+                    ))
                     .await
-                }
-                .and_then(|rows| charge_json_response(budget.as_deref(), rows));
+                };
+                laps.executed();
+                let rows = rows.and_then(|rows| charge_json_response(budget.as_deref(), rows));
                 let elapsed = started.elapsed();
                 // 3.6 gate r4 (T03.B): the body is built here, on the
                 // query's thread (`read_body`).
@@ -6953,22 +7015,31 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 if let Some(timing) = timing {
                     timing.finish();
                 }
-                (elapsed, output)
+                laps.leave();
+                (elapsed, output, laps)
             }
         };
+        clock.skip();
+        let spawned = std::time::Instant::now();
         let result = match inline {
             Some(_slot) => read.await,
             None => isolate::run_read_isolated(read).await,
         };
+        let (elapsed, result, laps) = result;
+        laps.note(&mut clock, spawned);
         auto_index::offer(&state.auto_index_target(), hints.take());
-        let (elapsed, result) = result;
         match result {
-            Ok(output) => ObservedQuery {
-                kind: Some(QueryKind::Read),
-                ok: true,
-                elapsed,
-                response: output.into_response(&plan),
-            },
+            Ok(output) => {
+                let response = output.into_response(&plan);
+                clock.lap(statement_overhead::Phase::Body);
+                clock.commit();
+                ObservedQuery {
+                    kind: Some(QueryKind::Read),
+                    ok: true,
+                    elapsed,
+                    response,
+                }
+            }
             Err(e) => ObservedQuery {
                 kind: Some(QueryKind::Read),
                 ok: false,
@@ -9073,7 +9144,7 @@ async fn run_cypher_multi(
     // `CREATE VECTOR INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "vector-index")]
     if let Some(cvi) = parsed.as_create_vector_index() {
-        return run_create_vector_index(
+        return Box::pin(run_create_vector_index(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -9083,14 +9154,14 @@ async fn run_cypher_multi(
             cvi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `CREATE FULLTEXT INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "text-index")]
     if let Some(cfi) = parsed.as_create_fulltext_index() {
-        return run_create_fulltext_index(
+        return Box::pin(run_create_fulltext_index(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -9100,14 +9171,14 @@ async fn run_cypher_multi(
             cfi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `DROP VECTOR INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "vector-index")]
     if let Some(dvi) = parsed.as_drop_vector_index() {
-        return run_drop_vector_index(
+        return Box::pin(run_drop_vector_index(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -9117,14 +9188,14 @@ async fn run_cypher_multi(
             dvi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `DROP INDEX` / `DROP FULLTEXT INDEX` is schema DDL: intercept pre-plan.
     #[cfg(feature = "text-index")]
     if let Some(dfi) = parsed.as_drop_fulltext_index() {
-        return run_drop_fulltext_index(
+        return Box::pin(run_drop_fulltext_index(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -9134,14 +9205,14 @@ async fn run_cypher_multi(
             dfi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // 3.8: `ALTER FULLTEXT INDEX` is schema DDL: intercept pre-plan.
     #[cfg(feature = "text-index")]
     if let Some(afi) = parsed.as_alter_fulltext_index() {
-        return run_alter_fulltext_index(
+        return Box::pin(run_alter_fulltext_index(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -9152,14 +9223,14 @@ async fn run_cypher_multi(
             afi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `CREATE CONSTRAINT` / `CREATE INDEX` are schema DDL: intercept pre-plan.
     if let Some(c) = parsed.as_create_constraint() {
         let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
-        return run_create_property_ddl(
+        return Box::pin(run_create_property_ddl(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -9176,12 +9247,12 @@ async fn run_cypher_multi(
             c.if_not_exists,
             principal,
             started,
-        )
+        ))
         .await;
     }
     // 3.6 fddl: `DROP CONSTRAINT` is schema DDL: intercept pre-plan.
     if let Some(c) = parsed.as_drop_constraint() {
-        return drop_constraint::run_drop_constraint(
+        return Box::pin(drop_constraint::run_drop_constraint(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -9191,12 +9262,12 @@ async fn run_cypher_multi(
             c,
             principal,
             started,
-        )
+        ))
         .await;
     }
     if let Some(c) = parsed.as_create_index() {
         let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
-        return run_create_property_ddl(
+        return Box::pin(run_create_property_ddl(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -9213,7 +9284,7 @@ async fn run_cypher_multi(
             c.if_not_exists,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
@@ -9260,7 +9331,10 @@ async fn run_cypher_multi(
             shared,
             started,
         };
-        return in_transactions::run_http(&host, prepared, &params, principal, started).await;
+        return Box::pin(in_transactions::run_http(
+            &host, prepared, &params, principal, started,
+        ))
+        .await;
     }
 
     // Plan against the latest published snapshot. The optimizer catalog is
@@ -9516,13 +9590,14 @@ async fn run_cypher_multi(
                 let _admission = admission;
                 let rows = {
                     let snap = owned.borrow();
-                    namidb_query::with_auto_index_hints(
+                    // 3.8 (Q9): boxed, as on the single-tenant path.
+                    Box::pin(namidb_query::with_auto_index_hints(
                         hints,
                         namidb_query::with_query_memory(
                             budget.clone(),
                             execute_with_limits(&plan, &snap, &params, deadline, row_cap),
                         ),
-                    )
+                    ))
                     .await
                 }
                 .and_then(|rows| charge_json_response(budget.as_deref(), rows));

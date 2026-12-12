@@ -195,6 +195,48 @@ pub(crate) fn try_inline(plan: &LogicalPlan, key: u64) -> Option<Slot> {
     Some(Slot(()))
 }
 
+/// Parameter bytes up to which a trivial read runs inline: its answer is a
+/// handful of values built from its parameters and literals, so this bounds
+/// the work it can do on the worker.
+pub(crate) const TRIVIAL_INLINE_PARAM_BYTES: usize = 64 * 1024;
+
+static TRIVIAL_INLINE_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Trivial reads that ran inline on a runtime worker (3.8; also counted in
+/// [`inline_reads`]).
+pub fn trivial_inline_reads() -> u64 {
+    TRIVIAL_INLINE_READS.load(Ordering::Relaxed)
+}
+
+/// 3.8 (Q9): a slot to run a trivial read inline, from its first run.
+///
+/// A trivial read ([`crate::statement::plan_is_trivial`]) reads nothing from
+/// storage and holds at most a few operators and a bounded number of
+/// expression nodes, none of which loop or amplify their input, so the
+/// streak that guards anchored reads is not needed: its cost is bounded by
+/// its parameters, which must stay under [`TRIVIAL_INLINE_PARAM_BYTES`]. It
+/// still takes one of the inline slots, and `NAMIDB_HTTP_INLINE_READ_US=0`
+/// turns it off with every other inline read.
+pub(crate) fn try_inline_trivial(params: &namidb_query::Params) -> Option<Slot> {
+    budget()?;
+    let mut bytes = 0usize;
+    for (name, value) in params {
+        bytes = bytes
+            .saturating_add(name.len())
+            .saturating_add(namidb_query::exec::memory::estimate_value_bytes(value));
+        if bytes > TRIVIAL_INLINE_PARAM_BYTES {
+            return None;
+        }
+    }
+    if RUNNING.fetch_add(1, Ordering::AcqRel) >= max_inline() {
+        RUNNING.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    INLINE_READS.fetch_add(1, Ordering::Relaxed);
+    TRIVIAL_INLINE_READS.fetch_add(1, Ordering::Relaxed);
+    Some(Slot(()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +298,14 @@ mod tests {
     }
 
     async fn post(app: &axum::Router, query: &str) -> (axum::http::StatusCode, Vec<u8>) {
+        post_with(app, query, serde_json::json!({})).await
+    }
+
+    async fn post_with(
+        app: &axum::Router,
+        query: &str,
+        params: serde_json::Value,
+    ) -> (axum::http::StatusCode, Vec<u8>) {
         use axum::body::{to_bytes, Body};
         use tower::ServiceExt;
         let response = app
@@ -266,7 +316,10 @@ mod tests {
                     .uri("/v0/cypher")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        serde_json::to_vec(&serde_json::json!({ "query": query })).unwrap(),
+                        serde_json::to_vec(
+                            &serde_json::json!({ "query": query, "params": params }),
+                        )
+                        .unwrap(),
                     ))
                     .unwrap(),
             )
@@ -302,19 +355,61 @@ mod tests {
              RETURN n, n.name AS name, n.f AS f, n.l AS l, r, m.k AS mk"
         );
         let scan = "MATCH (n:P) RETURN n.k AS k ORDER BY k";
+        // 3.8 (Q9): trivial reads, with and without parameters.
+        let trivial = "RETURN $p AS p, size($l) AS n, 1 + 2 AS three, 'x' AS s";
+        let trivial_params = serde_json::json!({
+            "p": {"a": 1, "b": [1.5, "x", null], "c": {"d": true}},
+            "l": [0.25, -1.5, 3.0, 1e-7],
+        });
+        let hops = crate::statement_overhead::count(crate::statement_overhead::Phase::Hop);
         set_inline_reads_for_tests(Some(false));
         let (_, isolated) = post(&app, &anchored).await;
         let (_, isolated_scan) = post(&app, scan).await;
+        let (_, isolated_trivial) = post_with(&app, trivial, trivial_params.clone()).await;
+        let (_, isolated_one) = post(&app, "RETURN 1 AS x").await;
         set_inline_reads_for_tests(Some(true));
         let before = inline_reads();
+        let trivial_before = trivial_inline_reads();
         for _ in 0..(STREAK + 4) {
             let (status, body) = post(&app, &anchored).await;
             assert_eq!(status, axum::http::StatusCode::OK);
             assert_eq!(body, isolated);
             let (_, body) = post(&app, scan).await;
             assert_eq!(body, isolated_scan);
+            let (status, body) = post_with(&app, trivial, trivial_params.clone()).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            assert_eq!(body, isolated_trivial);
+            let (_, body) = post(&app, "RETURN 1 AS x").await;
+            assert_eq!(body, isolated_one);
         }
+        // A trivial read runs inline from its first run while its
+        // parameters are small, and on its own thread past the bound.
+        assert!(
+            trivial_inline_reads() - trivial_before >= 1,
+            "a trivial read must have run inline"
+        );
+        let mut small = namidb_query::Params::new();
+        small.insert(
+            "l".into(),
+            namidb_query::RuntimeValue::List(vec![namidb_query::RuntimeValue::Integer(1); 16]),
+        );
+        assert!(try_inline_trivial(&small).is_some());
+        let mut big = namidb_query::Params::new();
+        big.insert(
+            "l".into(),
+            namidb_query::RuntimeValue::List(vec![
+                namidb_query::RuntimeValue::Integer(1);
+                TRIVIAL_INLINE_PARAM_BYTES
+            ]),
+        );
+        assert!(try_inline_trivial(&big).is_none());
         set_inline_reads_for_tests(None);
+        // Every read of the test recorded its phases (hop included: zero
+        // for an inline run).
+        assert!(
+            crate::statement_overhead::count(crate::statement_overhead::Phase::Hop) - hops
+                >= 4 * (STREAK as u64 + 4) + 4
+        );
         // Other tests of the crate may run inline reads of their own at the
         // same time, so only a lower bound is exact: the anchored statement
         // ran inline from its fifth run on.

@@ -1557,6 +1557,8 @@ impl Metrics {
         render_traversal_shapes(&mut out);
         render_ic_routes(&mut out);
         render_late_bind(&mut out);
+        // 3.8 Q9
+        crate::statement_overhead::render(&mut out);
         // 3.6 ftrav
         render_traversal_work(&mut out);
         render_label_members(&mut out);
@@ -2601,9 +2603,45 @@ fn render_storage_tier(out: &mut String) {
 struct QueryEntry {
     protocol: Protocol,
     namespace: String,
-    statement: String,
+    /// The start of the statement text, as sent; sanitized when listed
+    /// (3.8: not on every statement's way in).
+    statement: Box<str>,
+    /// The text went on past `statement`.
+    cut: bool,
     started: Instant,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl QueryEntry {
+    /// The statement as `GET /v0/admin/queries` shows it.
+    fn listed_statement(&self) -> String {
+        let mut shown = sanitize_query(&self.statement);
+        if self.cut && !shown.ends_with("...") {
+            shown.push_str("...");
+        }
+        shown
+    }
+}
+
+/// Shards of the in-flight query registry (3.8): every statement registers
+/// and deregisters itself, so one map behind one lock was a point every
+/// concurrent statement met twice.
+const QUERY_REGISTRY_SHARDS: usize = 16;
+
+/// Statement bytes an entry keeps: enough for the [`sanitize_query`] limit
+/// after whitespace collapses (in all but pathological texts).
+const REGISTERED_STATEMENT_BYTES: usize = 4 * 300;
+
+/// The first `max` bytes of `text`, cut at a character boundary.
+fn text_prefix(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// A listed in-flight query, as served by `GET /v0/admin/queries`.
@@ -2623,7 +2661,7 @@ pub struct QueryInfo {
 #[derive(Default)]
 pub struct QueryRegistry {
     next_id: AtomicU64,
-    entries: std::sync::Mutex<std::collections::HashMap<u64, QueryEntry>>,
+    shards: [std::sync::Mutex<std::collections::HashMap<u64, QueryEntry>>; QUERY_REGISTRY_SHARDS],
 }
 
 impl std::fmt::Debug for QueryRegistry {
@@ -2633,6 +2671,15 @@ impl std::fmt::Debug for QueryRegistry {
 }
 
 impl QueryRegistry {
+    fn shard(
+        &self,
+        id: u64,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<u64, QueryEntry>> {
+        self.shards[(id % QUERY_REGISTRY_SHARDS as u64) as usize]
+            .lock()
+            .expect("query registry lock")
+    }
+
     /// Register one query; the returned guard deregisters on Drop and
     /// carries the cancel flag to scope over the execution.
     pub fn register(
@@ -2643,16 +2690,15 @@ impl QueryRegistry {
     ) -> RegisteredQuery {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.entries.lock().expect("query registry lock").insert(
-            id,
-            QueryEntry {
-                protocol,
-                namespace: namespace.to_string(),
-                statement: sanitize_query(statement),
-                started: Instant::now(),
-                cancel: Arc::clone(&cancel),
-            },
-        );
+        let entry = QueryEntry {
+            protocol,
+            namespace: namespace.to_string(),
+            statement: text_prefix(statement, REGISTERED_STATEMENT_BYTES).into(),
+            cut: statement.len() > REGISTERED_STATEMENT_BYTES,
+            started: Instant::now(),
+            cancel: Arc::clone(&cancel),
+        };
+        self.shard(id).insert(id, entry);
         RegisteredQuery {
             registry: Arc::clone(self),
             id,
@@ -2666,21 +2712,25 @@ impl QueryRegistry {
     /// the view to one tenant so a namespace-scoped token can never read
     /// another tenant's statements.
     pub fn list(&self, namespace: Option<&str>) -> Vec<QueryInfo> {
-        let entries = self.entries.lock().expect("query registry lock");
-        let mut out: Vec<QueryInfo> = entries
-            .iter()
-            .filter(|(_, e)| namespace.is_none_or(|ns| e.namespace == ns))
-            .map(|(id, e)| QueryInfo {
-                id: *id,
-                protocol: match e.protocol {
-                    Protocol::Http => "http",
-                    Protocol::Bolt => "bolt",
-                },
-                namespace: e.namespace.clone(),
-                statement: e.statement.clone(),
-                elapsed_ms: e.started.elapsed().as_millis() as u64,
-            })
-            .collect();
+        let mut out: Vec<QueryInfo> = Vec::new();
+        for shard in &self.shards {
+            let entries = shard.lock().expect("query registry lock");
+            out.extend(
+                entries
+                    .iter()
+                    .filter(|(_, e)| namespace.is_none_or(|ns| e.namespace == ns))
+                    .map(|(id, e)| QueryInfo {
+                        id: *id,
+                        protocol: match e.protocol {
+                            Protocol::Http => "http",
+                            Protocol::Bolt => "bolt",
+                        },
+                        namespace: e.namespace.clone(),
+                        statement: e.listed_statement(),
+                        elapsed_ms: e.started.elapsed().as_millis() as u64,
+                    }),
+            );
+        }
         out.sort_by_key(|q| std::cmp::Reverse(q.elapsed_ms));
         out
     }
@@ -2690,7 +2740,7 @@ impl QueryRegistry {
     /// another query by construction: the flag lives on the entry's own Arc
     /// and the entry leaves the map when the query completes.
     pub fn cancel(&self, id: u64, namespace: Option<&str>) -> bool {
-        let entries = self.entries.lock().expect("query registry lock");
+        let entries = self.shard(id);
         match entries
             .get(&id)
             .filter(|e| namespace.is_none_or(|ns| e.namespace == ns))
@@ -2724,11 +2774,7 @@ impl RegisteredQuery {
 
 impl Drop for RegisteredQuery {
     fn drop(&mut self) {
-        self.registry
-            .entries
-            .lock()
-            .expect("query registry lock")
-            .remove(&self.id);
+        self.registry.shard(self.id).remove(&self.id);
     }
 }
 
@@ -3603,6 +3649,54 @@ fn render_cold_path(out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3.8 (Q9): the sharded registry lists, scopes, cancels and forgets
+    /// entries exactly as the single map did, and shows the statement
+    /// sanitized when listed.
+    #[test]
+    fn the_sharded_query_registry_lists_cancels_and_forgets() {
+        let registry = Arc::new(QueryRegistry::default());
+        let held: Vec<RegisteredQuery> = (0..40)
+            .map(|i| {
+                registry.register(
+                    Protocol::Http,
+                    if i % 2 == 0 { "a" } else { "b" },
+                    &format!("MATCH (n)\n\n   WHERE n.k = {i}\tRETURN n"),
+                )
+            })
+            .collect();
+        let all = registry.list(None);
+        assert_eq!(all.len(), 40);
+        assert_eq!(registry.list(Some("a")).len(), 20);
+        assert!(all
+            .iter()
+            .any(|q| q.statement == "MATCH (n) WHERE n.k = 7 RETURN n"));
+        // A cancel reaches the flag of that id only, and only in its namespace.
+        let target = held[7].id;
+        assert!(!registry.cancel(target, Some("a")));
+        assert!(registry.cancel(target, Some("b")));
+        for (i, query) in held.iter().enumerate() {
+            assert_eq!(
+                query
+                    .cancel_flag()
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                i == 7
+            );
+        }
+        drop(held);
+        assert!(registry.list(None).is_empty());
+        assert!(!registry.cancel(target, None));
+
+        // A long statement keeps only its start, and is still shown cut.
+        let long = format!("RETURN {}", "x ".repeat(10_000));
+        let _guard = registry.register(Protocol::Bolt, "a", &long);
+        let shown = &registry.list(None)[0].statement;
+        assert_eq!(*shown, sanitize_query(&long));
+        let spaced = format!("RETURN 1{}AS x", " ".repeat(5_000));
+        let _spaced = registry.register(Protocol::Http, "c", &spaced);
+        let shown = &registry.list(Some("c"))[0].statement;
+        assert_eq!(shown, "RETURN 1...");
+    }
 
     #[test]
     fn histogram_buckets_are_cumulative_with_sum_and_count() {
@@ -4575,7 +4669,7 @@ fn render_concurrent_writes(out: &mut String) {
 // ([`crate::statement`]).
 fn render_statement_lifecycle(out: &mut String) {
     use std::fmt::Write as _;
-    let counters: [(&str, &str, u64); 8] = [
+    let counters: [(&str, &str, u64); 9] = [
         (
             "namidb_writes_cancelled_on_disconnect_total",
             "HTTP writes cancelled because their client left before they finished; none of \
@@ -4616,6 +4710,13 @@ fn render_statement_lifecycle(out: &mut String) {
             "HTTP reads whose recent runs were very short, run on the connection's runtime worker \
              instead of a thread of their own (NAMIDB_HTTP_INLINE_READ_US).",
             crate::inline_reads::inline_reads(),
+        ),
+        (
+            "namidb_http_trivial_inline_reads_total",
+            "HTTP trivial reads (storage-free, bounded expressions, small parameters) run on the \
+             connection's runtime worker from their first run (3.8; also counted in \
+             namidb_http_inline_reads_total).",
+            crate::inline_reads::trivial_inline_reads(),
         ),
         (
             "namidb_packed_vector_params_total",
