@@ -1648,6 +1648,15 @@ pub async fn run_with_memory_limits(
             }
             None => store,
         };
+        // 3.8 W4: the L0 depth at which compaction puts the merges first.
+        maintenance::configure_write_pressure_l0(
+            config.write_stall_l0,
+            effective_write_hard_stall_l0(
+                configured_write_hard_stall_l0(),
+                config.flush_interval,
+                config.compaction_l0_trigger,
+            ),
+        );
         let metrics = Metrics::new(env!("CARGO_PKG_VERSION"), config.slow_query_threshold);
         let maintenance = registry::MaintenanceConfig {
             flush_interval: config.flush_interval,
@@ -1795,6 +1804,15 @@ pub async fn run_with_memory_limits(
     };
     let replica_link = replica_link.map(|(link, _)| link);
 
+    // 3.8 W4: the L0 depth at which compaction puts the merges first.
+    maintenance::configure_write_pressure_l0(
+        config.write_stall_l0,
+        effective_write_hard_stall_l0(
+            configured_write_hard_stall_l0(),
+            config.flush_interval,
+            config.compaction_l0_trigger,
+        ),
+    );
     let state = AppState::new(writer, None, namespace)
         .with_auth(auth)
         .with_authz(authz.clone())
@@ -3766,6 +3784,13 @@ where
     let started = std::time::Instant::now();
     let mut warned = false;
     let mut l0_waited = false;
+    // 3.8 W4 (ingest-stall fix 5): a statement waiting here uses no CPU and
+    // waits for maintenance (a flush or a compaction pass), so it does not
+    // hold maintenance at the foreground duty cycle.
+    let _parked = namidb_storage::background::Parked::new();
+    // 3.8 W4 (ingest-stall fix 8): when this write last woke the flush loop
+    // over L0 debt.
+    let mut l0_notified: Option<std::time::Instant> = None;
     loop {
         let remaining = if timeout.is_zero() {
             Duration::ZERO
@@ -3807,7 +3832,15 @@ where
         // A flush pass also re-checks the L0 high-water mark and asks the
         // compaction worker for a pass: waking it is how a write held back by
         // L0 debt gets compaction going even when no other write flushes.
-        flush_notify.notify_one();
+        // Over L0 debt alone, once, then every `L0_STALL_RENOTIFY`: the worker
+        // is already running its pass, and a wake every poll only turned into
+        // coalesced compaction requests (68,543 in one AWS load).
+        if memtable_full || l0_notified.is_none_or(|at| at.elapsed() >= L0_STALL_RENOTIFY) {
+            flush_notify.notify_one();
+            if l0_full {
+                l0_notified = Some(std::time::Instant::now());
+            }
+        }
         if l0_full && !l0_waited {
             l0_waited = true;
             tracing::warn!(
@@ -3835,6 +3868,10 @@ where
 
 /// How often a write held back by L0 debt re-checks it.
 const WRITE_HARD_STALL_POLL: Duration = Duration::from_millis(250);
+
+/// How often a write held back by L0 debt wakes the flush loop again after
+/// its first wake (3.8 W4).
+const L0_STALL_RENOTIFY: Duration = Duration::from_secs(5);
 
 /// Default L0 SSTs per bucket at which data writes stop being admitted
 /// (`NAMIDB_WRITE_HARD_STALL_L0`).
@@ -4514,6 +4551,48 @@ fn writer_busy_response() -> Response {
         )
             .into_response(),
     )
+}
+
+/// The refusal of a data write that did not get the writer with memtable and
+/// L0 room within its bound (3.8 W4, ingest-stall fix 8): when the
+/// namespace's deepest L0 bucket is at the hard bound now, a 503 that says so
+/// (`code: "write_stall_l0"`), with a `Retry-After` from the running
+/// compaction pass's expected time to room; otherwise the writer-busy 503.
+pub(crate) fn write_refusal_response(
+    snapshot: &SnapshotCell,
+    hard_l0: usize,
+    scheduler: &CompactionScheduler,
+) -> Response {
+    if hard_l0 > 0 {
+        let l0 = maintenance::max_l0_bucket_len(&snapshot.load().manifest().manifest);
+        if l0 >= hard_l0 {
+            return l0_stall_response(l0, hard_l0, scheduler.l0_stall_retry_after_secs());
+        }
+    }
+    writer_busy_response()
+}
+
+/// The 503 of a data write held back by L0 debt (see
+/// [`write_refusal_response`]).
+fn l0_stall_response(l0: usize, hard_l0: usize, retry_after_secs: u64) -> Response {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "error": format!(
+                "writes are paused while compaction catches up: an L0 bucket holds {l0} \
+                 files (hard bound {hard_l0}); retry after {retry_after_secs} s"
+            ),
+            "code": "write_stall_l0",
+            "l0_files": l0,
+            "l0_hard_bound": hard_l0,
+        })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from(retry_after_secs),
+    );
+    response
 }
 
 /// The uniform 503 body returned when a multi-tenant request waited on a
@@ -6715,7 +6794,11 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                     kind: Some(QueryKind::Write),
                     ok: false,
                     elapsed: started.elapsed(),
-                    response: writer_busy_response(),
+                    response: write_refusal_response(
+                        &state.snapshot,
+                        state.write_hard_stall_l0,
+                        &state.compaction_scheduler,
+                    ),
                 };
             };
             Some(writer)
@@ -6762,7 +6845,11 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                     kind: Some(QueryKind::Write),
                     ok: false,
                     elapsed: started.elapsed(),
-                    response: writer_busy_response(),
+                    response: write_refusal_response(
+                        &state.snapshot,
+                        state.write_hard_stall_l0,
+                        &state.compaction_scheduler,
+                    ),
                 };
             }
             Err(join_error) => (
@@ -9305,7 +9392,11 @@ async fn run_cypher_multi(
                     kind: Some(QueryKind::Write),
                     ok: false,
                     elapsed: started.elapsed(),
-                    response: writer_busy_response(),
+                    response: write_refusal_response(
+                        &ns_state.snapshot,
+                        shared.write_hard_stall_l0,
+                        &ns_state.compaction_scheduler,
+                    ),
                 };
             };
             Some(writer)
@@ -9346,7 +9437,11 @@ async fn run_cypher_multi(
                     kind: Some(QueryKind::Write),
                     ok: false,
                     elapsed: started.elapsed(),
-                    response: writer_busy_response(),
+                    response: write_refusal_response(
+                        &ns_state.snapshot,
+                        shared.write_hard_stall_l0,
+                        &ns_state.compaction_scheduler,
+                    ),
                 };
             }
             Ok(WriteSectionMulti::Retired) => return namespace_retired_observation(started),
@@ -14493,6 +14588,92 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body.contains("\"c\":0"), "the abandoned write ran: {body}");
+    }
+
+    /// 3.8 W4 (ingest-stall fix 8): a write refused at the L0 hard bound
+    /// says so (`code: "write_stall_l0"`) with a `Retry-After` from the
+    /// running pass, and a held write wakes the flush loop once, not every
+    /// poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_refused_at_the_l0_bound_says_so_and_wakes_the_flush_loop_once() {
+        const HARD_L0: usize = 3;
+        let (store, paths) = namidb_storage::parse_uri("memory://test-l0-stall-refusal").unwrap();
+        let state = AppState::new(
+            WriterSession::open(store, paths).await.unwrap(),
+            None,
+            "t".into(),
+        )
+        .with_write_hard_stall_l0(HARD_L0)
+        .with_writer_lock_timeout(Duration::from_millis(1500));
+        flush_l0_files(&state.writer, HARD_L0).await;
+        {
+            let w = state.writer.lock().await;
+            state.snapshot.store(w.owned_snapshot());
+        }
+
+        // Count the flush-loop wakes of one held write.
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = {
+            let state = state.clone();
+            let wakes = Arc::clone(&wakes);
+            tokio::spawn(async move {
+                loop {
+                    state.flush_notify.notified().await;
+                    wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+        tokio::task::yield_now().await;
+        let refused = lock_writer_with_room(
+            &state.writer,
+            Duration::from_millis(1500),
+            0,
+            HARD_L0,
+            &state.flush_notify,
+        )
+        .await;
+        assert!(refused.is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        counter.abort();
+        assert_eq!(
+            wakes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "about six polls, one wake"
+        );
+
+        // The refusal names the stall, with the overload default before any
+        // pass was measured...
+        let response =
+            write_refusal_response(&state.snapshot, HARD_L0, &state.compaction_scheduler);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()[axum::http::header::RETRY_AFTER],
+            OVERLOAD_RETRY_AFTER_SECS.to_string().as_str()
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "write_stall_l0");
+        assert_eq!(body["l0_files"], HARD_L0);
+        // ...and the writer-busy 503 below the bound.
+        let response =
+            write_refusal_response(&state.snapshot, HARD_L0 + 1, &state.compaction_scheduler);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("writer is busy"));
+
+        // Through HTTP.
+        let app = build_router(state.clone());
+        let (status, body) = post_json(
+            &app,
+            "/v0/cypher",
+            serde_json::json!({ "query": "CREATE (:Held {k: 1}) RETURN 1 AS ok" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("write_stall_l0"), "{body}");
     }
 
     #[tokio::test]

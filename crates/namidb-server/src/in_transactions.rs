@@ -769,7 +769,13 @@ impl HttpHost for crate::AppState {
                 .await
             {
                 Some(writer) => Some(writer),
-                None => return Err(crate::writer_busy_response()),
+                None => {
+                    return Err(crate::write_refusal_response(
+                        &self.snapshot,
+                        self.write_hard_stall_l0,
+                        &self.compaction_scheduler,
+                    ))
+                }
             }
         } else {
             None
@@ -802,7 +808,11 @@ impl HttpHost for crate::AppState {
                     crate::exec_failure_response("write execution failed", f.as_exec())
                 })
             }
-            Ok(crate::WriteSection::Busy) => Err(crate::writer_busy_response()),
+            Ok(crate::WriteSection::Busy) => Err(crate::write_refusal_response(
+                &self.snapshot,
+                self.write_hard_stall_l0,
+                &self.compaction_scheduler,
+            )),
             Err(join_error) => Err(crate::exec_failure_response(
                 "write execution failed",
                 &namidb_query::ExecError::Runtime(format!(
@@ -854,7 +864,13 @@ impl HttpHost for MultiHost<'_> {
         let writer = if crate::http_write_wait_in_handler() {
             match crate::lock_namespace_writer_for_write(self.ns, self.shared).await {
                 Some(writer) => Some(writer),
-                None => return Err(crate::writer_busy_response()),
+                None => {
+                    return Err(crate::write_refusal_response(
+                        &self.ns.snapshot,
+                        self.shared.write_hard_stall_l0,
+                        &self.ns.compaction_scheduler,
+                    ))
+                }
             }
         } else {
             None
@@ -896,7 +912,11 @@ impl HttpHost for MultiHost<'_> {
                     crate::exec_failure_response("write execution failed", f.as_exec())
                 })
             }
-            Ok(crate::WriteSectionMulti::Busy) => Err(crate::writer_busy_response()),
+            Ok(crate::WriteSectionMulti::Busy) => Err(crate::write_refusal_response(
+                &self.ns.snapshot,
+                self.shared.write_hard_stall_l0,
+                &self.ns.compaction_scheduler,
+            )),
             Ok(crate::WriteSectionMulti::Retired) => {
                 Err(crate::namespace_retired_observation(self.started).response)
             }

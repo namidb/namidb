@@ -3459,16 +3459,48 @@ fn render_memory_bound_counters(out: &mut String) {
             "namidb_maintenance_memory_gate_total{{event=\"{event}\"}} {value}"
         );
     }
+    // 3.8 W4 (ingest-stall fix 5).
+    let (configured_duty, raised_duty) = namidb_storage::background::duty_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_maintenance_duty_pauses_total Pauses of maintenance threads while a \
+         statement ran, at the configured duty cycle (configured) or at one raised by the CPU \
+         the statements left idle (raised)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_maintenance_duty_pauses_total counter");
+    for (duty, value) in [("configured", configured_duty), ("raised", raised_duty)] {
+        let _ = writeln!(
+            out,
+            "namidb_maintenance_duty_pauses_total{{duty=\"{duty}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_parked_statements Statements waiting for the writer or for memtable or \
+         L0 room now; maintenance does not yield to them."
+    );
+    let _ = writeln!(out, "# TYPE namidb_parked_statements gauge");
+    let _ = writeln!(
+        out,
+        "namidb_parked_statements {}",
+        namidb_storage::background::parked_statements()
+    );
     let (tiered, released) = namidb_storage::compact::compaction_bound_stats();
     let _ = writeln!(
         out,
         "# HELP namidb_compaction_bounded_total Merges of a capped run of L0 SSTs written back \
-         to L0 (tiered_l0_merge), merge inputs released as soon as they were consumed \
-         (input_released), and node row groups closed by their byte bound (row_group_byte_bound)."
+         to L0 (tiered_l0_merge), merges of the oldest L0 run into the levels because the \
+         oldest L0 was a tiered output (tiered_l0_drain), merge inputs released as soon as \
+         they were consumed (input_released), and node row groups closed by their byte bound \
+         (row_group_byte_bound)."
     );
     let _ = writeln!(out, "# TYPE namidb_compaction_bounded_total counter");
     for (event, value) in [
         ("tiered_l0_merge", tiered),
+        (
+            "tiered_l0_drain",
+            namidb_storage::compact::tiered_l0_drains(),
+        ),
         ("input_released", released),
         (
             "row_group_byte_bound",

@@ -78,6 +78,11 @@ pub(crate) struct CompactionScheduler {
         allow(dead_code)
     )]
     first_build_again: std::sync::atomic::AtomicBool,
+    /// 3.8 W4 (ingest-stall fix 8): when the running pass started (until its
+    /// Nodes and edge merges installed), and how long that took in the last
+    /// pass that merged any: the `Retry-After` of an L0-stall refusal.
+    room_pass_started: StdMutex<Option<Instant>>,
+    last_room_pass_ms: std::sync::atomic::AtomicU64,
 }
 
 /// What [`CompactionScheduler::text_reanalysis`] records about the running
@@ -97,6 +102,60 @@ struct TextReanalysisSlot {
 /// store's `last_modified`.
 #[cfg(feature = "text-index")]
 const TEXT_REANALYSIS_SWEEP_MARGIN: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Longest `Retry-After` of an L0-stall refusal (3.8 W4).
+pub(crate) const L0_STALL_RETRY_AFTER_MAX_SECS: u64 = 60;
+
+/// L0 SSTs in one bucket at which a compaction pass treats writes as held
+/// back (3.8 W4, ingest-stall fix 2): the soft write stall, or half the hard
+/// bound without one; `0` = never. Set from the server settings at start.
+static WRITE_PRESSURE_L0: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(24);
+
+/// Set the L0 depth at which compaction passes put the Nodes and edge merges
+/// first ([`run_compaction_pass`]): the soft stall `soft_l0`, or half the
+/// hard bound `hard_l0` when the soft stall is off; `0` when both are off.
+/// `NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST=0` turns it off (3.7 order).
+pub(crate) fn configure_write_pressure_l0(soft_l0: usize, hard_l0: usize) {
+    let threshold = write_pressure_threshold(
+        soft_l0,
+        hard_l0,
+        !namidb_storage::background::env_flag_off("NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST"),
+    );
+    WRITE_PRESSURE_L0.store(threshold, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn write_pressure_threshold(soft_l0: usize, hard_l0: usize, enabled: bool) -> usize {
+    if !enabled {
+        0
+    } else if soft_l0 > 0 {
+        soft_l0
+    } else {
+        (hard_l0 / 2).max(usize::from(hard_l0 > 0))
+    }
+}
+
+/// Deepest L0 bucket of `manifest` (as `CompactionBasis::max_l0_bucket_len`).
+pub(crate) fn max_l0_bucket_len(manifest: &namidb_storage::manifest::Manifest) -> usize {
+    let mut counts: std::collections::HashMap<(namidb_storage::manifest::SstKind, &str), usize> =
+        std::collections::HashMap::new();
+    for sst in &manifest.ssts {
+        if sst.level == namidb_storage::manifest::SstLevel::L0 {
+            *counts.entry((sst.kind, sst.scope.as_str())).or_insert(0) += 1;
+        }
+    }
+    counts.values().copied().max().unwrap_or(0)
+}
+
+/// Whether writes are held back by L0 debt in the published state now.
+fn write_pressure_now(snapshot: &SnapshotCell) -> Option<usize> {
+    let threshold = WRITE_PRESSURE_L0.load(std::sync::atomic::Ordering::Relaxed);
+    if threshold == 0 {
+        return None;
+    }
+    let pinned = snapshot.load();
+    let l0 = max_l0_bucket_len(&pinned.manifest().manifest);
+    (l0 >= threshold).then_some(l0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Admission {
@@ -285,6 +344,53 @@ impl CompactionScheduler {
         #[cfg(not(feature = "text-index"))]
         let _ = (basis, namespace);
         keys
+    }
+
+    /// Seconds a write refused at the L0 hard bound should wait before it
+    /// retries (3.8 W4, ingest-stall fix 8): what the running pass is
+    /// expected to need until its Nodes and edge merges install, judged by
+    /// the last such pass, within 1..=[`L0_STALL_RETRY_AFTER_MAX_SECS`]. With
+    /// no pass running, or none measured yet, the overload default.
+    pub(crate) fn l0_stall_retry_after_secs(&self) -> u64 {
+        let started = *self
+            .room_pass_started
+            .lock()
+            .expect("room pass clock poisoned");
+        let last = self
+            .last_room_pass_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        match started {
+            Some(started) if last > 0 => {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                last.saturating_sub(elapsed)
+                    .div_ceil(1000)
+                    .clamp(1, L0_STALL_RETRY_AFTER_MAX_SECS)
+            }
+            _ => crate::OVERLOAD_RETRY_AFTER_SECS,
+        }
+    }
+
+    fn room_pass_begin(&self) {
+        *self
+            .room_pass_started
+            .lock()
+            .expect("room pass clock poisoned") = Some(Instant::now());
+    }
+
+    /// The Nodes and edge step of the running pass ended; `merged` when it
+    /// installed a merge (only those passes measure the time to room).
+    fn room_pass_end(&self, merged: bool) {
+        let started = self
+            .room_pass_started
+            .lock()
+            .expect("room pass clock poisoned")
+            .take();
+        if let (true, Some(started)) = (merged, started) {
+            self.last_room_pass_ms.store(
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
     }
 
     #[cfg(test)]
@@ -1018,6 +1124,7 @@ async fn run_first_build_lane(
                 metrics,
                 None,
                 &scheduler.search_in_flight,
+                false,
             )
             .await
             {
@@ -1313,6 +1420,25 @@ async fn run_compaction_pass(
     // rewrites the corpus) nor a base build may hold back the cheap delta
     // consolidations that keep each index below its segment ceiling.
     let in_flight = &scheduler.search_in_flight;
+    // 3.8 W4 (ingest-stall fix 2): with writes held back by L0 debt, the
+    // Nodes and edge merges that make room for them go first. Only the first
+    // base of a Building generation (an index a user just created and waits
+    // for) still runs ahead of them; every other base build or activation
+    // runs after them, and the opportunistic vector rebuilds wait for the
+    // pressure to end (`CompactionBasis::under_write_pressure`). 3.7 ran a
+    // corpus-sized vector rebuild in front of the L0 merge in every pass, and
+    // a stall made the index look idle, which made that rebuild due.
+    let pressure = write_pressure_now(snapshot);
+    let write_pressure = pressure.is_some();
+    if let Some(l0) = pressure {
+        info!(
+            namespace,
+            ?trigger,
+            l0,
+            "write pressure: Nodes and edge merges run before search base builds; \
+             opportunistic vector rebuilds wait"
+        );
+    }
     let mut applied = None;
     match run_scoped_pass(
         scheduler,
@@ -1325,6 +1451,7 @@ async fn run_compaction_pass(
         metrics,
         cancel,
         in_flight,
+        write_pressure,
     )
     .await
     {
@@ -1343,54 +1470,68 @@ async fn run_compaction_pass(
     // index would change the segment prefix the base replaces.
     let long_done = std::sync::atomic::AtomicBool::new(false);
     let wake = tokio::sync::Notify::new();
+    let steps: &[PassScope] = if write_pressure {
+        &[
+            PassScope::FirstBuilds,
+            PassScope::WithoutSearch,
+            PassScope::SearchOnly,
+        ]
+    } else {
+        &[PassScope::SearchOnly, PassScope::WithoutSearch]
+    };
     let long = async {
         let mut search_applied = None;
-        match run_scoped_pass(
-            scheduler,
-            PassScope::SearchOnly,
-            trigger,
-            writer,
-            snapshot,
-            writer_health,
-            namespace,
-            metrics,
-            cancel,
-            in_flight,
-        )
-        .await
-        {
-            Ok(CompactionPass::Cancelled) => {
-                long_done.store(true, std::sync::atomic::Ordering::Release);
-                wake.notify_one();
-                return Ok(CompactionPass::Cancelled);
+        let mut full = None;
+        scheduler.room_pass_begin();
+        for &step in steps {
+            let result = run_scoped_pass(
+                scheduler,
+                step,
+                trigger,
+                writer,
+                snapshot,
+                writer_health,
+                namespace,
+                metrics,
+                cancel,
+                in_flight,
+                write_pressure,
+            )
+            .await;
+            if step == PassScope::WithoutSearch {
+                scheduler.room_pass_end(matches!(result, Ok(CompactionPass::Applied { .. })));
+                let cancelled = matches!(result, Ok(CompactionPass::Cancelled));
+                full = Some(result);
+                if cancelled {
+                    break;
+                }
+                continue;
             }
-            Ok(pass @ CompactionPass::Applied { .. }) => search_applied = Some(pass),
-            Ok(CompactionPass::Noop) => {}
-            Err(error) => {
-                // The next pass plans the remaining search work again; a
-                // persistent failure is reported by the periodic passes.
-                warn!(namespace, ?trigger, scope = ?PassScope::SearchOnly, %error, "search compaction pass failed");
+            match result {
+                Ok(CompactionPass::Cancelled) => {
+                    full = Some(Ok(CompactionPass::Cancelled));
+                    break;
+                }
+                Ok(pass @ CompactionPass::Applied { .. }) => {
+                    search_applied.get_or_insert(pass);
+                }
+                Ok(CompactionPass::Noop) => {}
+                Err(error) => {
+                    // The next pass plans the remaining search work again; a
+                    // persistent failure is reported by the periodic passes.
+                    warn!(namespace, ?trigger, scope = ?step, %error, "search compaction pass failed");
+                }
             }
         }
-        let full = run_scoped_pass(
-            scheduler,
-            PassScope::WithoutSearch,
-            trigger,
-            writer,
-            snapshot,
-            writer_health,
-            namespace,
-            metrics,
-            cancel,
-            in_flight,
-        )
-        .await;
+        // A pass cancelled before its Nodes and edge step leaves the clock.
+        scheduler.room_pass_end(false);
         long_done.store(true, std::sync::atomic::Ordering::Release);
         wake.notify_one();
-        full.map(|full| match (search_applied, full) {
-            (Some(applied), CompactionPass::Noop) => applied,
-            (_, full) => full,
-        })
+        full.unwrap_or(Ok(CompactionPass::Noop))
+            .map(|full| match (search_applied, full) {
+                (Some(applied), CompactionPass::Noop) => applied,
+                (_, full) => full,
+            })
     };
     let deltas = async {
         let mut delta_applied = None;
@@ -1410,6 +1551,7 @@ async fn run_compaction_pass(
                 metrics,
                 cancel,
                 in_flight,
+                write_pressure,
             )
             .await
             {
@@ -1898,6 +2040,7 @@ async fn run_scoped_pass(
     metrics: &Metrics,
     cancel: Option<&watch::Receiver<bool>>,
     in_flight: &StdMutex<SearchKeys>,
+    write_pressure: bool,
 ) -> namidb_storage::Result<CompactionPass> {
     let basis = {
         let wait_started = Instant::now();
@@ -1912,7 +2055,9 @@ async fn run_scoped_pass(
             metrics.observe_compaction_result(trigger, CompactionStatus::Cancelled, 0, 0, 0, 0);
             return Ok(CompactionPass::Cancelled);
         }
-        writer.compaction_basis()
+        writer
+            .compaction_basis()
+            .under_write_pressure(write_pressure)
     };
     // A search pass leaves alone the segment prefix another in-flight pass is
     // building a base over; a SearchOnly pass registers its own for the delta
@@ -3371,6 +3516,7 @@ mod tests {
             &state.metrics,
             None,
             &in_flight,
+            false,
         )
         .await
     }
@@ -3514,6 +3660,64 @@ mod tests {
 
     /// G6: the sweep runs on the first tick and then on every Nth; 1 (the
     /// default) and 0 (treated as 1) sweep every tick.
+    /// 3.8 W4 (ingest-stall fix 8): the `Retry-After` of an L0-stall
+    /// refusal is what the running pass still needs, judged by the last
+    /// pass that merged, within 1..=60 s.
+    #[test]
+    fn the_l0_stall_retry_after_follows_the_running_pass() {
+        let scheduler = CompactionScheduler::new();
+        assert_eq!(
+            scheduler.l0_stall_retry_after_secs(),
+            crate::OVERLOAD_RETRY_AFTER_SECS,
+            "nothing measured yet"
+        );
+        scheduler
+            .last_room_pass_ms
+            .store(20_000, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            scheduler.l0_stall_retry_after_secs(),
+            crate::OVERLOAD_RETRY_AFTER_SECS,
+            "no pass running"
+        );
+        scheduler.room_pass_begin();
+        let secs = scheduler.l0_stall_retry_after_secs();
+        assert!((19..=20).contains(&secs), "{secs}");
+        scheduler
+            .last_room_pass_ms
+            .store(3_600_000, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            scheduler.l0_stall_retry_after_secs(),
+            L0_STALL_RETRY_AFTER_MAX_SECS
+        );
+        // A pass that merged nothing does not measure.
+        scheduler.room_pass_end(false);
+        assert_eq!(
+            scheduler
+                .last_room_pass_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3_600_000
+        );
+        scheduler.room_pass_begin();
+        scheduler.room_pass_end(true);
+        assert!(
+            scheduler
+                .last_room_pass_ms
+                .load(std::sync::atomic::Ordering::Relaxed)
+                < 1_000
+        );
+    }
+
+    /// 3.8 W4 (ingest-stall fix 2): the pressure threshold follows the soft
+    /// stall, or half the hard bound without one.
+    #[test]
+    fn the_write_pressure_threshold_follows_the_stall_settings() {
+        assert_eq!(write_pressure_threshold(24, 64, true), 24);
+        assert_eq!(write_pressure_threshold(0, 64, true), 32);
+        assert_eq!(write_pressure_threshold(0, 1, true), 1);
+        assert_eq!(write_pressure_threshold(0, 0, true), 0);
+        assert_eq!(write_pressure_threshold(24, 64, false), 0);
+    }
+
     #[test]
     fn the_sweep_is_due_on_the_first_tick_and_every_nth() {
         let due = |every: u32| -> Vec<u64> {
