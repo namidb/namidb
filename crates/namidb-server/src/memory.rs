@@ -1513,7 +1513,23 @@ impl MemoryGovernor {
     /// requests continue but do not enqueue no-op blocking jobs. At the hard
     /// ceiling, another pass becomes eligible only after the monotonic retry
     /// cooldown.
+    /// 3.8 W9: the measure the reclaim decisions use. The guard value,
+    /// except on the in-use basis while the resident set is at or above the
+    /// backstop: what is resident then decides, as on the rss basis, so the
+    /// caches are cleared instead of the process refusing every statement
+    /// on a resident set a purge cannot bring down (fragmentation, memory
+    /// outside the counted heap).
+    fn reclaim_measure(&self, guard: usize) -> usize {
+        let rss = self.resident_bytes.load(Ordering::Relaxed);
+        if self.in_use_sampler.is_some() && rss >= self.backstop_bytes() {
+            guard.max(rss)
+        } else {
+            guard
+        }
+    }
+
     fn reclaim_job_due(&self, resident: usize) -> bool {
+        let resident = self.reclaim_measure(resident);
         if resident < self.reclaim_bytes {
             // 3.8 W9: the memory in use is under the threshold but the
             // resident set is over it: what the allocator keeps can go back
@@ -1611,12 +1627,12 @@ impl MemoryGovernor {
         if self.max_bytes == 0 {
             return None;
         }
-        let Some(mut resident) = self.sample_guard() else {
+        let Some(mut guard) = self.sample_guard() else {
             // Unsupported/temporarily unavailable sampling must not turn an
             // otherwise healthy server into a permanent fail-closed outage.
             return None;
         };
-        self.publish_pressure(resident);
+        self.publish_pressure(guard);
 
         // 3.8 W9: the memory in use is under the reclaim threshold but the
         // resident set is over it. That gap is free memory the allocator
@@ -1624,16 +1640,20 @@ impl MemoryGovernor {
         // make every thread hand it back instead of clearing warm caches.
         let rss = self.resident_bytes.load(Ordering::Relaxed);
         if self.in_use_sampler.is_some()
-            && resident < self.reclaim_bytes
+            && guard < self.reclaim_bytes
             && rss >= self.reclaim_bytes
             && purge_due(rss >= self.max_bytes)
         {
             global_purge(PurgeTrigger::Reclaim, self.idle_now());
             if let Some(after) = self.sample_guard() {
-                resident = after;
+                guard = after;
                 self.publish_pressure(after);
             }
         }
+        // The reclaim decisions below use `resident`: the guard value, or at
+        // or above the backstop the resident set (see `reclaim_measure`).
+        // Callers get the guard value.
+        let mut resident = self.reclaim_measure(guard);
 
         let new_pressure_episode = resident >= self.reclaim_bytes
             && self
@@ -1655,9 +1675,10 @@ impl MemoryGovernor {
                 global_purge(PurgeTrigger::Reclaim, self.idle_now());
                 match self.sample_guard() {
                     Some(after) => {
-                        resident = after;
+                        guard = after;
                         self.publish_pressure(after);
-                        after < self.reclaim_bytes
+                        resident = self.reclaim_measure(after);
+                        resident < self.reclaim_bytes
                     }
                     None => false,
                 }
@@ -1669,8 +1690,9 @@ impl MemoryGovernor {
                 global_purge(PurgeTrigger::Reclaim, self.idle_now());
                 RECLAIM_CLEARED.fetch_add(1, Ordering::Relaxed);
                 if let Some(after) = self.sample_guard() {
-                    resident = after;
+                    guard = after;
                     self.publish_pressure(after);
+                    resident = self.reclaim_measure(after);
                 }
             }
             self.reclaim_events.fetch_add(1, Ordering::Relaxed);
@@ -1690,7 +1712,7 @@ impl MemoryGovernor {
             request_pressure_flush();
         }
 
-        Some(resident)
+        Some(guard)
     }
 
     /// Tell storage's maintenance memory gate what the last sample showed.
@@ -3426,6 +3448,42 @@ mod tests {
     }
     fn w9v_in_use() -> Option<usize> {
         Some(W9V_IN_USE.load(Ordering::SeqCst))
+    }
+
+    static W9B_RSS: AtomicUsize = AtomicUsize::new(0);
+    static W9B_IN_USE: AtomicUsize = AtomicUsize::new(0);
+    fn w9b_rss() -> Option<usize> {
+        Some(W9B_RSS.load(Ordering::SeqCst))
+    }
+    fn w9b_in_use() -> Option<usize> {
+        Some(W9B_IN_USE.load(Ordering::SeqCst))
+    }
+
+    /// A resident set at the backstop that no purge brings down (measured:
+    /// a 20 MB ceiling under the process's own footprint) clears the caches
+    /// as the rss basis does, instead of refusing every statement while the
+    /// caches stay.
+    #[test]
+    fn the_backstop_clears_caches_when_a_purge_does_not_help() {
+        let max = 1usize << 30;
+        W9B_IN_USE.store(max / 10, Ordering::SeqCst);
+        W9B_RSS.store(max / 100 * 90, Ordering::SeqCst);
+        let governor = MemoryGovernor::new(max).with_samplers(w9b_rss, w9b_in_use);
+        // Resident over the reclaim threshold, under the backstop: purge
+        // only, the caches stay.
+        let _ = governor.reclaim_if_needed();
+        assert_eq!(
+            governor.reclaim_events(),
+            0,
+            "purge only under the backstop"
+        );
+        // Resident at 110% of the ceiling, in use at 10%: a full reclaim.
+        W9B_RSS.store(max + max / 10, Ordering::SeqCst);
+        // The watchdog samples first, then asks whether a pass is due.
+        assert_eq!(governor.sample(), Some(max + max / 10));
+        assert!(governor.reclaim_job_due(max / 10));
+        let _ = governor.reclaim_if_needed();
+        assert_eq!(governor.reclaim_events(), 1, "the caches were cleared");
     }
 
     /// Over the ceiling only the statement holding the most working memory
