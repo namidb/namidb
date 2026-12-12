@@ -36,8 +36,8 @@ the two agree.
 
 | code | HTTP | retryable | Bolt / `neo4j_code` | GQLSTATUS | Retry-After | meaning |
 |---|---|---|---|---|---|---|
-| `overloaded` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | No read slot (or scan permit) within the admission window, or the deadline passed while the statement queued for a shared resource (details.reason: window or deadline_in_queue; details.gate). Retry-After from the queue's drain rate, 1-30 s plus up to 20% jitter. |
-| `memory_pressure` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | The process memory ceiling or the shared query working-memory pool is full, at admission or while running. Retry-After: the average statement time plus the next reclaim, 1-30 s. |
+| `overloaded` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | No read slot (or scan permit) within the admission window, refused at once because the queue's drain rate says none would free up in time or the queue is at its bound, or the deadline passed while the statement queued for a shared resource (details.reason: window, expected_wait, queue_full or deadline_in_queue; details.gate; HTTP gate http when the request cap is full). Retry-After from the queue's drain rate, 1-30 s plus up to 20% jitter. |
+| `memory_pressure` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 2 s default | The process memory ceiling or the shared query working-memory pool is full, at admission or while running, or live memory outside the caches stayed at its read bound for the whole admission window (details.reason: live_memory). Retry-After: the average statement time plus the next reclaim, 1-30 s. |
 | `warming` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 5 s default | The deadline passed while the statement waited on a shared warm-up build that is really running (details.what, eta_ms). Retry-After: at least as long as the build has already run, 1-60 s. |
 | `index_building` | 503 | yes | `Neo.TransientError.General.DatabaseUnavailable` | 53000 | 5 s default | A vector search whose index is still building ran out of time on the exact scan it fell back to. |
 | `timeout` | 504 | no | `Neo.ClientError.Transaction.TransactionTimedOut` | 57014 | never | The statement ran out of its time limit while executing (details: queued_ms, executed_ms, timeout_ms). Retrying the same statement times out again. |
@@ -87,7 +87,11 @@ depends on where the statement was:
 
 | where the time went | answer |
 |---|---|
-| Waiting for a read slot past the admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, at most half the time limit) | 503 `overloaded`, `details.reason: "window"`, `details.gate: "read_slots"` or `"namespace"` |
+| Waiting for a read slot past the admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, 10 s since 3.8, at most half the time limit) | 503 `overloaded`, `details.reason: "window"`, `details.gate: "read_slots"`, `"long"` or `"namespace"` |
+| About to queue for a read slot when, at the rate reads have been leaving the full gate, its turn would come more than 1.2 x after its window ends (3.8) | 503 `overloaded` at once, `details.reason: "expected_wait"`, `details.gate: "read_slots"` |
+| About to queue when the queue holds `NAMIDB_READ_QUEUE_MAX` reads, or, before the drain rate is known (a just-started engine), `NAMIDB_READ_QUEUE_COLD_MAX` reads (3.8) | 503 `overloaded` at once, `details.reason: "queue_full"` |
+| An HTTP request over `NAMIDB_HTTP_MAX_CONCURRENCY` requests in flight (3.8; before, it waited) | 503 `overloaded` at once, `details.reason: "queue_full"`, `details.gate: "http"` |
+| Live memory (resident outside the caches) at its read bound for the whole window while other reads run (3.8) | 503 `memory_pressure`, `details.reason: "live_memory"` |
 | Waiting for a scan permit (`NAMIDB_MAX_CONCURRENT_SCANS`) past the same window | 503 `overloaded`, `details.gate: "scan"`. Before 3.8 this wait had no bound but the HTTP request ceiling (a 408). |
 | Admitted with less than 20 ms of its limit left after waiting in the queue (a limit shorter than 20 ms to begin with runs and gets its 504) | 503 `overloaded`, `details.reason: "deadline_in_queue"` |
 | Waiting for search workspace that other statements hold | 503 `overloaded`, `details.reason: "deadline_in_queue"`, `details.gate: "search_workspace"`, `details.waited_ms` |
@@ -96,6 +100,54 @@ depends on where the statement was:
 
 The admission window is computed from the statement's own time limit, so a
 request with a small `timeout_ms` is never admitted after its deadline.
+
+## Read admission (3.8)
+
+A read takes, in this order: memory headroom (when `NAMIDB_MEMORY_MAX_BYTES`
+is set) and the live-memory bound, a scan permit (a scan of a large label),
+a permit of the long-read class (a statement that recently held its slot
+longer than `NAMIDB_LONG_READ_MS`, 100 ms), and a read slot (or a slot of the
+point-read or short-read lane). Before 3.8 the scan permit and memory came
+after the read slot, so a read waiting for them held a slot other reads
+could use. Every wait ends at the same admission deadline.
+
+- **Early refusal.** A read that would queue for a read slot is refused at
+  once (`expected_wait`) when its place in the queue divided by the rate at
+  which reads have left the gate while it was full (measured over the last
+  10 s, from at least 64 such completions) is more than 1.2 times the time
+  left in its window. A queue that drains fast serves everyone; a queue that
+  cannot drain in time answers in milliseconds instead of after the window.
+  `NAMIDB_ADMISSION_EARLY_REFUSE=0` turns it off. `NAMIDB_READ_QUEUE_MAX`
+  (default 0, none) is a hard bound; `NAMIDB_READ_QUEUE_COLD_MAX` (default
+  16 x read slots, at least 64) bounds the queue only while the drain rate
+  is not known yet.
+- **Adaptive read slots.** Unless `NAMIDB_MAX_CONCURRENT_QUERIES` is set
+  (`NAMIDB_ADAPTIVE_READ_SLOTS=1` forces it on, `0` off), every second the
+  server adds an eighth more slots while reads queue and its CPUs are below
+  60% busy (reads waiting on the object store), keeps them only while the
+  drain rate rises with them, and gives them back when the CPUs pass 85%,
+  after 10 s without a queue, or at once when live memory reaches its bound.
+  It never goes below two slots per CPU (at least 4) or above
+  `NAMIDB_ADAPTIVE_READ_SLOTS_MAX` (default 4 x that, at least 16).
+- **Long-read class.** Long statements hold at most `NAMIDB_LONG_READ_SLOTS`
+  slots (default three quarters of the CPUs, plus the adaptive extra; off
+  when `NAMIDB_MAX_CONCURRENT_QUERIES` is set), so short statements keep a
+  reserve of slots under a heavy mix.
+- **Live memory.** When resident memory outside the caches reaches
+  `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of the memory the process may use
+  (`NAMIDB_MEMORY_MAX_BYTES`, else the container limit or physical memory),
+  new reads wait while at least one read runs, until it falls below 90% of
+  that bound.
+
+Metrics: `namidb_read_slots{kind}`, `namidb_read_slot_adjustments_total`,
+`namidb_read_queue_depth{gate}`, `namidb_read_drain_per_second`,
+`namidb_read_admission_refusals_total{gate,reason}`,
+`namidb_read_admission_wait_seconds`, `namidb_reads_abandoned_total{stage}`
+(queued or running when the client left), `namidb_reads_abandoned_running`,
+`namidb_reads_overrun_total` (reads still running at twice their time limit,
+each also logged once at WARN with its statement), `namidb_reads_isolated`
+and `namidb_read_live_memory_bytes{kind}`. A read whose client left stays in
+`/v0/admin/queries`, marked `abandoned: true`, until it has really stopped.
 
 ## How `Retry-After` is chosen
 
@@ -122,6 +174,10 @@ request with a small `timeout_ms` is never admitted after its deadline.
 - A deadline that passed in a queue or on a warm-up build is a retryable 503
   (`overloaded` or `warming`), not a 504.
 - The scan permit's wait is bounded by the admission window.
+- Admission refuses early (`expected_wait`, `queue_full`), the HTTP request
+  cap refuses instead of queueing, the default admission window is 10 s
+  (was 30 s), and the live-memory bound refuses with `memory_pressure`
+  (`live_memory`); see "Read admission (3.8)".
 - `Retry-After` of `overloaded` and `memory_pressure` is computed from the
   queue instead of a constant 2 s.
 - New codes on answers that had none: `writer_busy`, `writer_unavailable`,

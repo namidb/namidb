@@ -281,6 +281,60 @@ crates.io release will establish and document that API explicitly.
   measurement). `memory_pressure` advises the average statement time plus
   the reclaim interval, 1-30 s; it says "split the request" only when the
   request's projected headroom is at least 1 MiB.
+- **Read admission that degrades gracefully (W7).** A read that would queue
+  for a read slot is refused at once with 503 `overloaded`
+  (`reason: expected_wait`) when, at the rate reads have been leaving the
+  full gate over the last 10 s (from at least 64 such completions), its turn
+  would come more than 1.2 x after its admission window ends; a queue that
+  drains fast still serves everyone. `NAMIDB_READ_QUEUE_MAX` (default 0,
+  none) is an optional hard bound, and `NAMIDB_READ_QUEUE_COLD_MAX` (default
+  16 x read slots, at least 64) bounds the queue only while the drain rate is
+  not yet known (a just-started engine); both answer `reason: queue_full`.
+  `NAMIDB_ADMISSION_EARLY_REFUSE=0` turns the early refusals off.
+  **Behaviour change:** the default admission window
+  (`NAMIDB_QUERY_ADMISSION_WAIT_MS`) is 10 s (was 30 s), still at most half
+  the time limit.
+- **Adaptive read slots (W7).** Unless `NAMIDB_MAX_CONCURRENT_QUERIES` is
+  set, the read gate grows by an eighth every second while reads queue and
+  the CPUs are under 60% busy (reads waiting on object-store I/O held all
+  two-per-CPU slots with the CPUs idle), keeps a step only while it raises
+  the drain rate, and shrinks when the CPUs pass 85%, after 10 s without a
+  queue, or at once when live memory reaches its bound. It stays between two
+  slots per CPU and `NAMIDB_ADAPTIVE_READ_SLOTS_MAX` (4 x that, at least 16);
+  `NAMIDB_ADAPTIVE_READ_SLOTS=0|1` forces it off or on.
+- **A reserve of read slots for short statements (W7).** A statement whose
+  recent executions held their slot longer than `NAMIDB_LONG_READ_MS`
+  (100 ms) takes a permit of the long-read class first:
+  `NAMIDB_LONG_READ_SLOTS` (default three quarters of the CPUs, plus the
+  adaptive extra; off when `NAMIDB_MAX_CONCURRENT_QUERIES` is set).
+- **Admission order (W7).** Memory headroom and the scan permit are now taken
+  before the read slot, so a read waiting for them no longer holds a slot.
+- **A bound on the live memory of admitted reads (W7).** When resident
+  memory outside the caches reaches `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of
+  the memory the process may use (`NAMIDB_MEMORY_MAX_BYTES`, else the
+  container limit or physical memory), new reads wait while at least one
+  read runs and are refused at the end of their window with
+  `memory_pressure` (`reason: live_memory`).
+- **The HTTP request cap refuses instead of queueing (W7).** A request over
+  `NAMIDB_HTTP_MAX_CONCURRENCY` gets 503 `overloaded` (`gate: http`,
+  `reason: queue_full`) at once; before, it waited without a bound in front
+  of the request timeout. `NAMIDB_HTTP_SHED=0` restores the waiting cap.
+  `/v0/livez`, `/v0/health`, `/v0/version` and `/v0/metrics` are outside the
+  cap and answer while it is full. The HTTP and Bolt listeners accept with a
+  backlog of `NAMIDB_HTTP_LISTEN_BACKLOG` (4096; tokio's default was 1024),
+  and the runtime's blocking-thread ceiling is sized above the most reads
+  admission can run at once (at least tokio's 512).
+- **Reads that outlive their client (W7).** `namidb_reads_abandoned_total{stage=queued|running}`
+  counts reads whose client left while they queued or ran; a running one
+  stays in `/v0/admin/queries` with `abandoned: true` until it has really
+  stopped (`namidb_reads_abandoned_running`). A watchdog logs once, at WARN
+  with the statement, every read still running at twice its time limit and
+  counts it in `namidb_reads_overrun_total`. New admission metrics:
+  `namidb_read_slots{kind}`, `namidb_read_slot_adjustments_total`,
+  `namidb_read_queue_depth{gate}`, `namidb_read_drain_per_second`,
+  `namidb_read_admission_refusals_total{gate,reason}`,
+  `namidb_read_admission_wait_seconds`, `namidb_reads_isolated`,
+  `namidb_read_live_memory_bytes{kind}`.
 
 ## [3.7.0] - 2026-12-08
 

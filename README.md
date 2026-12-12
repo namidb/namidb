@@ -861,8 +861,12 @@ The server also takes durability/backpressure knobs for critical workloads:
 | `--restore-point-retention` (`NAMIDB_RESTORE_POINT_RETENTION`) | 0 (off) | Keep every committed version of this long (e.g. `24h`, `7d`) restorable for a point-in-time backup (`as_of`). Storage grows by what the namespace writes in the window. Needs `NAMIDB_COMPACTION_INTERVAL` above zero. |
 | `--http-max-body-bytes` (`NAMIDB_HTTP_MAX_BODY_BYTES`) | 16 MiB, at most what makes one request reserve 1/4 of `NAMIDB_MEMORY_MAX_BYTES` (never below 2 MiB) | Largest JSON body `/v0/cypher` accepts; larger requests get 413. 16 MiB holds several hundred 1024-dimension embeddings per request. Each request reserves about 16x its size of working memory before its JSON is decoded (16x the limit when it has no `Content-Length`), so with a small `NAMIDB_MEMORY_MAX_BYTES` send fewer large requests at a time. |
 | `NAMIDB_CREATE_ONLY_HEAD_CACHE_MAX_ENTRIES` (env only) | 16384 | How many object-size answers (HEADs) of immutable SST objects the process keeps, so a write or read does not re-HEAD the same SST sidecars after every commit. `0` disables it. |
-| `NAMIDB_MAX_CONCURRENT_QUERIES` (env only) | two per CPU, at least 4 | Reads that execute at once. CPUs are counted from the container's CPU quota, not the host's cores. Reads beyond this wait in a fair (first come, first served) admission queue. `0` disables the gate. |
-| `NAMIDB_QUERY_ADMISSION_WAIT_MS` (env only) | 30000, capped at half of `--query-timeout` (15 s with the default) | How long a statement waits in the admission queue, in total, for request memory, a slot and execution memory headroom (the process below `NAMIDB_MEMORY_MAX_BYTES`, room in the shared query working-memory pool) before it is refused with a retryable 503 (`code: "overloaded"` or `"memory_pressure"`) carrying `Retry-After`. Never more than half the read timeout, so a statement admitted late still has half its budget. Statements inside a Bolt explicit transaction never wait for memory. |
+| `NAMIDB_MAX_CONCURRENT_QUERIES` (env only) | two per CPU, at least 4, adaptive | Reads that execute at once. CPUs are counted from the container's CPU quota, not the host's cores. Reads beyond this wait in a fair (first come, first served) admission queue. `0` disables the gate. Unset, the gate grows while reads queue with the CPUs idle (up to `NAMIDB_ADAPTIVE_READ_SLOTS_MAX`, 4 x the default) and shrinks back; set, it is a fixed limit (`NAMIDB_ADAPTIVE_READ_SLOTS=1` keeps adapting). |
+| `NAMIDB_ADMISSION_EARLY_REFUSE` (env only) | on | Refuse a read at once (503 `overloaded`, `reason: expected_wait`) when the queue's measured drain rate says it cannot be admitted within its window. `NAMIDB_READ_QUEUE_MAX` (0: none) is a hard queue bound; `NAMIDB_READ_QUEUE_COLD_MAX` (16 x slots, at least 64) applies only before the drain rate is known. |
+| `NAMIDB_LONG_READ_SLOTS` / `NAMIDB_LONG_READ_MS` (env only) | three quarters of the CPUs / 100 | Statements that recently held their slot longer than `NAMIDB_LONG_READ_MS` share this many slots (plus the adaptive extra), so short statements keep a reserve. Off when `NAMIDB_MAX_CONCURRENT_QUERIES` is set; `0` turns it off. |
+| `NAMIDB_READ_LIVE_MEMORY_PERCENT` (env only) | 80 | When resident memory outside the caches reaches this share of the memory the process may use, new reads wait for running ones (and get 503 `memory_pressure`, `reason: live_memory`, at the end of their window). `0` turns it off. |
+| `NAMIDB_HTTP_SHED` / `NAMIDB_HTTP_LISTEN_BACKLOG` (env only) | on / 4096 | A request over `NAMIDB_HTTP_MAX_CONCURRENCY` is refused at once (503 `overloaded`, `gate: http`); `0` makes it wait as before 3.8. The backlog is the HTTP and Bolt accept queue. |
+| `NAMIDB_QUERY_ADMISSION_WAIT_MS` (env only) | 10000 (30000 before 3.8), capped at half of `--query-timeout` | How long a statement waits in the admission queue, in total, for request memory, a slot and execution memory headroom (the process below `NAMIDB_MEMORY_MAX_BYTES`, room in the shared query working-memory pool) before it is refused with a retryable 503 (`code: "overloaded"` or `"memory_pressure"`) carrying `Retry-After`. Never more than half the read timeout, so a statement admitted late still has half its budget. Statements inside a Bolt explicit transaction never wait for memory. |
 | `NAMIDB_LOCAL_IO_THREADS` (env only) | eight per CPU, 8 to 64 | Threads that serve ranged reads of a `file://` store. |
 | `NAMIDB_MAX_CONCURRENT_QUERIES_PER_NAMESPACE` (env only) | 0 (off) | In `--multi-tenant` mode, cap the concurrent reads of each namespace inside the process-wide read gate (`NAMIDB_MAX_CONCURRENT_QUERIES`), so one busy tenant cannot take every permit. |
 | `NAMIDB_LOAD_AWARE` (env only) | on | The server counts running and queued reads and samples its own CPU use every 250 ms (from its cgroup inside a container, else from the process), and reports the result as `namidb_reads_admitted`, `namidb_reads_queued`, `namidb_cpu_busy_ratio` and `namidb_load_pressure{level}` on `/v0/metrics`. `0` stops the sampling and reports the level as idle at all times. |
@@ -871,19 +875,21 @@ A poisoned writer, or a fenced one under the default `steal` policy, reopens its
 
 ### Concurrent queries and overload
 
-A burst of queries queues instead of failing. Each read takes a slot of
-`NAMIDB_MAX_CONCURRENT_QUERIES` (two per CPU by default) and then waits, at
-the head of the line, until the process is below its memory ceiling and the
-shared query working-memory pool has room. Waiters are served in arrival
-order. One deadline, set when the request arrives, covers every stage of the
-wait: `NAMIDB_QUERY_ADMISSION_WAIT_MS` (30 s), but never more than half of
-`--query-timeout` (so 15 s with the default 30 s timeout). A statement still
-waiting then is refused with a 503 and a `Retry-After` header sized from
-the queue's drain rate (1-30 s plus jitter); every retryable refusal carries
-`Retry-After` and no other answer does (see
-[docs/error-contract.md](docs/error-contract.md) for every code). A scan also
-waits for its scan permit (`NAMIDB_MAX_CONCURRENT_SCANS`) only until the same
-deadline. The read timeout counts from arrival too, so a
+A burst of queries queues instead of failing. Each read first waits until
+the process is below its memory ceiling and the shared query working-memory
+pool has room, takes its scan permit (`NAMIDB_MAX_CONCURRENT_SCANS`) when it
+scans a large label, and then takes a slot of `NAMIDB_MAX_CONCURRENT_QUERIES`
+(two per CPU by default, more while reads wait on the object store with the
+CPUs idle). Waiters are served in arrival order. One deadline, set when the
+request arrives, covers every stage of the wait:
+`NAMIDB_QUERY_ADMISSION_WAIT_MS` (10 s), but never more than half of
+`--query-timeout`. A statement still waiting then is refused with a 503 and
+a `Retry-After` header sized from the queue's drain rate (1-30 s plus
+jitter); a statement that, at the rate the queue drains, could not be
+admitted in time is refused at once instead of after the wait. Every
+retryable refusal carries `Retry-After` and no other answer does (see
+[docs/error-contract.md](docs/error-contract.md) for every code and the
+admission rules). The read timeout counts from arrival too, so a
 client or proxy that bounds a request by the read timeout always hears back
 from the server before its own deadline: an answer, a 504 for a statement
 that ran out of time, or a 503 to retry. A client that disconnects while
