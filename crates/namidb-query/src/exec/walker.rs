@@ -12611,7 +12611,8 @@ async fn vector_search_rows_routed(
                     }
                     for mut view in batch.drain(..) {
                         if let Some(requested) = &projection {
-                            Arc::make_mut(&mut view.properties)
+                            view.properties
+                                .make_mut()
                                 .retain(|name, _| requested.iter().any(|r| r == name));
                         }
                         consider(view)?;
@@ -13567,8 +13568,8 @@ async fn seek_filter_membership(
             labels: view.labels.clone(),
             properties: properties
                 .iter()
-                .filter_map(|p| view.properties.get(p).map(|v| (p.clone(), v.clone())))
-                .collect::<std::collections::BTreeMap<_, _>>()
+                .filter_map(|p| view.properties.get_entry(p).cloned())
+                .collect::<namidb_core::PropMap<_>>()
                 .into(),
             lsn: view.lsn,
             schema_version: view.schema_version,

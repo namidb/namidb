@@ -65,7 +65,7 @@ use parquet::file::metadata::ParquetMetaData;
 use tracing::instrument;
 use uuid::Uuid;
 
-use namidb_core::{DataType, LabelDef, LabelDictionary, LabelId, NodeId, Value};
+use namidb_core::{DataType, LabelDef, LabelDictionary, LabelId, NodeId, PropKey, PropMap, Value};
 
 use crate::adjacency::{
     adjacency_mode, AdjacencyCache, AdjacencyKey, AdjacencyMode, EdgeAdjacency,
@@ -713,8 +713,10 @@ pub type IndexedNodeFilter<'a> = dyn Fn(&NodeView) -> bool + Send + Sync + 'a;
 /// [`LabelSet::make_mut`]. See [`crate::label_set`].
 pub use crate::label_set::LabelSet;
 
-/// A node view's properties, shared by reference count like [`LabelSet`].
-pub type NodeProperties = Arc<BTreeMap<String, Value>>;
+/// A node view's properties, shared by reference count like [`LabelSet`]:
+/// since 3.8 a sorted vector with interned keys (see
+/// [`crate::node_properties`]).
+pub use crate::node_properties::NodeProperties;
 
 /// Projection of a node row materialised by the read path.
 ///
@@ -729,7 +731,7 @@ pub struct NodeView {
     /// caches and the query values bound from them all point at one set.
     pub labels: LabelSet,
     /// Shared like `labels`: a node-cache hit or a copied view points at the
-    /// same map. Change it with `Arc::make_mut`.
+    /// same map. Change it with [`NodeProperties::make_mut`].
     pub properties: NodeProperties,
     pub lsn: u64,
     pub schema_version: u64,
@@ -9085,8 +9087,9 @@ impl<'mt> Snapshot<'mt> {
                         continue;
                     }
                     if let Some(requested) = &requested_projection {
-                        Arc::make_mut(&mut view.properties)
-                            .retain(|property, _| requested.contains(property.as_str()));
+                        view.properties
+                            .make_mut()
+                            .retain(|property, _| requested.contains(property));
                     }
                     if retained.active() {
                         retained.add(view.estimated_bytes())?;
@@ -9218,8 +9221,9 @@ impl<'mt> Snapshot<'mt> {
                 if !node_view_matches_predicates(&view, predicates) {
                     continue;
                 }
-                std::sync::Arc::make_mut(&mut view.properties)
-                    .retain(|property, _| requested.contains(property.as_str()));
+                view.properties
+                    .make_mut()
+                    .retain(|property, _| requested.contains(property));
                 out.push(view);
             }
         }
@@ -9438,8 +9442,9 @@ impl<'mt> Snapshot<'mt> {
                     continue;
                 };
                 if let Some(requested) = &requested_projection {
-                    Arc::make_mut(&mut view.properties)
-                        .retain(|property, _| requested.contains(property.as_str()));
+                    view.properties
+                        .make_mut()
+                        .retain(|property, _| requested.contains(property));
                 }
                 if retained.active() {
                     retained.add(view.estimated_bytes())?;
@@ -9684,8 +9689,9 @@ impl<'mt> Snapshot<'mt> {
             }
             if let Some(requested) = &requested_projection {
                 for row in &mut rows {
-                    Arc::make_mut(&mut row.properties)
-                        .retain(|property, _| requested.contains(property.as_str()));
+                    row.properties
+                        .make_mut()
+                        .retain(|property, _| requested.contains(property));
                 }
             }
             rows.truncate(limit);
@@ -9847,9 +9853,9 @@ impl<'mt> Snapshot<'mt> {
                                     continue;
                                 }
                                 if let Some(requested) = &requested_projection {
-                                    Arc::make_mut(&mut view.properties).retain(|property, _| {
-                                        requested.contains(property.as_str())
-                                    });
+                                    view.properties
+                                        .make_mut()
+                                        .retain(|property, _| requested.contains(property));
                                 }
                                 if retained.active() {
                                     retained.add(view.estimated_bytes())?;
@@ -10075,7 +10081,9 @@ impl<'mt> Snapshot<'mt> {
         if let Some(requested) = projection {
             let keep: BTreeSet<&str> = requested.iter().map(String::as_str).collect();
             for row in &mut rows {
-                Arc::make_mut(&mut row.properties).retain(|name, _| keep.contains(name.as_str()));
+                row.properties
+                    .make_mut()
+                    .retain(|name, _| keep.contains(name));
             }
         }
         Ok(Some(rows))
@@ -10257,8 +10265,9 @@ impl<'mt> Snapshot<'mt> {
                 return false;
             }
             if let Some(requested) = requested_projection {
-                Arc::make_mut(&mut view.properties)
-                    .retain(|property, _| requested.contains(property.as_str()));
+                view.properties
+                    .make_mut()
+                    .retain(|property, _| requested.contains(property));
             }
             true
         });
@@ -10396,9 +10405,7 @@ impl<'mt> Snapshot<'mt> {
                 }
                 out[*position].properties = projected_node_properties(property_row).into();
                 if retained.active() {
-                    retained.add(crate::mem_estimate::map_heap_bytes(
-                        &out[*position].properties,
-                    ))?;
+                    retained.add(out[*position].properties.heap_bytes())?;
                 }
             }
         }
@@ -10456,9 +10463,7 @@ impl<'mt> Snapshot<'mt> {
                     )?
                     .into();
                     if retained.active() {
-                        retained.add(crate::mem_estimate::map_heap_bytes(
-                            &out[*position].properties,
-                        ))?;
+                        retained.add(out[*position].properties.heap_bytes())?;
                     }
                 }
             }
@@ -10711,8 +10716,9 @@ impl<'mt> Snapshot<'mt> {
                 continue;
             }
             if let Some(requested) = &requested_projection {
-                Arc::make_mut(&mut view.properties)
-                    .retain(|property, _| requested.contains(property.as_str()));
+                view.properties
+                    .make_mut()
+                    .retain(|property, _| requested.contains(property));
             }
             out.push(view);
         }
@@ -16039,8 +16045,9 @@ fn append_limited_node_batch(
             continue;
         }
         if let Some(requested) = requested_projection {
-            Arc::make_mut(&mut view.properties)
-                .retain(|property, _| requested.contains(property.as_str()));
+            view.properties
+                .make_mut()
+                .retain(|property, _| requested.contains(property));
         }
         if retained.active() {
             retained.add(view.estimated_bytes())?;
@@ -17252,8 +17259,13 @@ fn decode_node_row_properties(
     row: usize,
     label_def: &LabelDef,
     projection: Option<&BTreeSet<&str>>,
-) -> Result<BTreeMap<String, Value>> {
-    let mut properties: BTreeMap<String, Value> = BTreeMap::new();
+) -> Result<PropMap<Value>> {
+    // 3.8 (Q10): built straight into the view's sorted vector, keys interned
+    // (no `String` per key, no B-tree), sized for the declared columns kept.
+    let room = projection.map_or(label_def.properties.len(), |keep| {
+        keep.len().min(label_def.properties.len())
+    });
+    let mut properties: PropMap<Value> = PropMap::with_capacity(room);
     for p in &label_def.properties {
         // Skip properties not in the projection (when one is set). Engine
         // columns are still required and were included by the ProjectionMask.
@@ -17268,7 +17280,7 @@ fn decode_node_row_properties(
             continue;
         };
         if let Some(v) = arrow_value_to_value(col.as_ref(), row, &p.data_type)? {
-            properties.insert(p.name.clone(), v);
+            properties.insert_key(PropKey::new(&p.name), v);
         }
     }
     // Skip the per-row overflow JSON parse entirely when the projection keeps
@@ -17282,17 +17294,19 @@ fn decode_node_row_properties(
 }
 
 /// Properties of one property-page projection row. Absent cells stay absent.
-fn projected_node_properties(row: &NodePropertyProjection) -> BTreeMap<String, Value> {
-    let mut properties = BTreeMap::new();
+fn projected_node_properties(row: &NodePropertyProjection) -> PropMap<Value> {
+    // The row's cells are keyed by a `BTreeMap`: already in key order.
+    let mut properties = PropMap::with_capacity(
+        row.properties
+            .values()
+            .filter(|cell| !matches!(cell, PropertyCell::Absent))
+            .count(),
+    );
     for (name, cell) in &row.properties {
         match cell {
             PropertyCell::Absent => {}
-            PropertyCell::Null => {
-                properties.insert(name.clone(), Value::Null);
-            }
-            PropertyCell::Value(value) => {
-                properties.insert(name.clone(), value.clone());
-            }
+            PropertyCell::Null => properties.push_sorted(PropKey::new(name), Value::Null),
+            PropertyCell::Value(value) => properties.push_sorted(PropKey::new(name), value.clone()),
         }
     }
     properties
@@ -23467,8 +23481,8 @@ pub(crate) mod tests {
                         let mut whole = BTreeMap::from([("name".to_string(), name.clone())]);
                         whole.extend(emb.clone().map(|emb| ("emb".to_string(), emb)));
                         assert_eq!(
-                            (full[i].id, &*full[i].properties),
-                            (*id, &whole),
+                            (full[i].id, full[i].properties.to_btree_map()),
+                            (*id, whole.clone()),
                             "ranged={ranged}"
                         );
                         assert_eq!(

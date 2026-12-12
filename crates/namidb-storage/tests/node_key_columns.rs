@@ -120,7 +120,7 @@ fn same_views(a: &[Option<NodeView>], b: &[Option<NodeView>]) -> bool {
                 x.id == y.id
                     && x.labels == y.labels
                     && x.lsn == y.lsn
-                    && fmt(&x.properties) == fmt(&y.properties)
+                    && fmt(&x.properties.to_btree_map()) == fmt(&y.properties.to_btree_map())
             }
             _ => false,
         })
@@ -143,7 +143,7 @@ async fn check(snap: &Snapshot<'_>, model: &Model, rng: &mut Rng, nodes: u64, ro
         match (view, want) {
             (None, None) => {}
             (Some(view), Some(want)) => assert_eq!(
-                fmt(&view.properties),
+                fmt(&view.properties.to_btree_map()),
                 fmt(&want),
                 "node {i}: whole read differs from the model"
             ),
@@ -162,7 +162,9 @@ async fn check(snap: &Snapshot<'_>, model: &Model, rng: &mut Rng, nodes: u64, ro
         }
         let mut whole = snap.batch_lookup_nodes("", &ids).await.unwrap();
         for view in whole.iter_mut().flatten() {
-            std::sync::Arc::make_mut(&mut view.properties).retain(|name, _| keep.contains(name));
+            view.properties
+                .make_mut()
+                .retain(|name, _| keep.contains(name));
         }
         for reads in [true, false] {
             set_key_column_reads_for_tests(Some(reads));

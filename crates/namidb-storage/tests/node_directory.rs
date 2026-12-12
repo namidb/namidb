@@ -94,7 +94,9 @@ fn project(views: Vec<Option<NodeView>>, keep: &BTreeSet<String>) -> Vec<Option<
         .into_iter()
         .map(|view| {
             view.map(|mut view| {
-                Arc::make_mut(&mut view.properties).retain(|name, _| keep.contains(name));
+                view.properties
+                    .make_mut()
+                    .retain(|name, _| keep.contains(name));
                 view
             })
         })

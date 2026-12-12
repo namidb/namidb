@@ -48,6 +48,7 @@ pub mod mem_estimate;
 pub mod memtable;
 pub mod ndv_fold; // 3.6 c-write
 pub mod node_cache;
+pub mod node_properties; // 3.8 (Q10)
 pub mod parallel_edges;
 pub mod parallel_meta; // 3.6 c-edges
 pub mod parquet_loader;

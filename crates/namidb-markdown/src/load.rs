@@ -1562,7 +1562,7 @@ mod tests {
                 let mut props: Vec<(String, String)> = n
                     .properties
                     .iter()
-                    .map(|(k, v)| (k.clone(), format!("{v:?}")))
+                    .map(|(k, v)| (k.to_string(), format!("{v:?}")))
                     .collect();
                 props.sort();
                 (n.id.to_string(), props)

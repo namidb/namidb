@@ -1254,7 +1254,7 @@ impl Client {
         let mut prop_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for v in &views {
             for k in v.properties.keys() {
-                prop_keys.insert(k.clone());
+                prop_keys.insert(k.to_string());
             }
         }
         let prop_keys: Vec<String> = prop_keys.into_iter().collect();
@@ -1609,7 +1609,7 @@ impl Client {
                                 let (labels, base) = match stored.remove(&id) {
                                     Some(n) => (
                                         n.labels.iter().cloned().collect(),
-                                        std::sync::Arc::unwrap_or_clone(n.properties),
+                                        BTreeMap::from(n.properties),
                                     ),
                                     None => (Vec::new(), BTreeMap::new()),
                                 };
@@ -2974,7 +2974,7 @@ fn build_node_views_table(
     for (_, key) in &prop_columns {
         let pylist = PyList::empty_bound(py);
         for v in views {
-            let pyval = match v.properties.get(*key) {
+            let pyval = match v.properties.get(key) {
                 Some(val) => value_to_py(py, val)?,
                 None => py.None(),
             };

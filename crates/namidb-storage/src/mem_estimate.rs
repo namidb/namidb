@@ -19,7 +19,7 @@ const BTREE_MIN_LEN: usize = 5;
 const BTREE_NODE_HEADER: usize = 16;
 
 #[inline]
-fn alloc(size: usize) -> usize {
+pub(crate) fn alloc(size: usize) -> usize {
     if size == 0 {
         0
     } else {
@@ -72,6 +72,16 @@ pub fn map_heap_bytes(map: &BTreeMap<String, Value>) -> usize {
         })
 }
 
+/// Heap bytes a view's label set holds for it: nothing for a set in the
+/// process-wide table (3.8), else the set's B-tree and names.
+pub(crate) fn label_handle_bytes(labels: &crate::label_set::LabelSet) -> usize {
+    if labels.is_interned() {
+        0
+    } else {
+        label_set_bytes(labels)
+    }
+}
+
 fn label_set_bytes(labels: &BTreeSet<String>) -> usize {
     labels.iter().fold(
         btree(labels.len(), std::mem::size_of::<String>()),
@@ -84,8 +94,8 @@ impl NodeView {
     /// included.
     pub fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<NodeView>()
-            .saturating_add(label_set_bytes(&self.labels))
-            .saturating_add(map_heap_bytes(&self.properties))
+            .saturating_add(label_handle_bytes(&self.labels))
+            .saturating_add(self.properties.heap_bytes())
     }
 }
 

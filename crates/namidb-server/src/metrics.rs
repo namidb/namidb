@@ -2981,6 +2981,19 @@ fn render_cache_tiers(out: &mut String, tiers: &[namidb_storage::CacheTierStats]
             "namidb_cache_tier_part_resident_bytes{{tier=\"projected_reads\",part=\"{part}\"}} {bytes}"
         );
     }
+    // 3.8 (Q10): how many views the shared node-view tier keeps, so its
+    // resident bytes can be read per entry.
+    let _ = writeln!(
+        out,
+        "# HELP namidb_node_view_cache_entries Node views (and cached absences) the shared \
+         node-view cache keeps now."
+    );
+    let _ = writeln!(out, "# TYPE namidb_node_view_cache_entries gauge");
+    let _ = writeln!(
+        out,
+        "namidb_node_view_cache_entries {}",
+        namidb_storage::shared_node_cache().map_or(0, |cache| cache.entries())
+    );
 }
 
 /// 3.7: the sampled resident memory split into what the cache tiers charge
@@ -3134,6 +3147,7 @@ mod cache_tier_tests {
         assert!(text.contains(
             "namidb_cache_tier_resident_bytes{tier=\"node_views\",budget=\"cache_max\"} "
         ));
+        assert!(text.contains("\nnamidb_node_view_cache_entries "));
         let caches = sample(&text, "namidb_memory_resident_parts_bytes{part=\"caches\"}");
         let rendered: u64 = text
             .lines()

@@ -173,7 +173,7 @@ async fn check_ids(snap: &Snapshot<'_>, model: &Model, ids: &[u64], keep: &BTree
         for (i, view) in ids.iter().zip(&got) {
             let got = view.as_ref().map(|view| {
                 assert_eq!(view.id, nid(*i));
-                render(&view.properties)
+                render(&view.properties.to_btree_map())
             });
             assert_eq!(
                 got,
@@ -198,7 +198,8 @@ async fn check(snap: &Snapshot<'_>, model: &Model, rng: &mut Rng, what: &str) {
     let whole = snap.batch_lookup_nodes("", &node_ids).await.unwrap();
     for (i, view) in edges.iter().zip(&whole) {
         assert_eq!(
-            view.as_ref().map(|view| render(&view.properties)),
+            view.as_ref()
+                .map(|view| render(&view.properties.to_btree_map())),
             want(model, *i, &all),
             "node {i}: whole read"
         );

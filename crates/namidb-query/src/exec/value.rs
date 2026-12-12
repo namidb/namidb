@@ -368,16 +368,16 @@ impl NodeValue {
         let properties = match keep {
             None => {
                 let mut props = NodeProps::with_capacity(view.properties.len());
-                for (key, value) in view.properties.iter() {
-                    props.push_sorted(PropKey::new(key), RuntimeValue::from(value.clone()));
+                for (key, value) in view.properties.entries() {
+                    props.push_sorted(key.clone(), RuntimeValue::from(value.clone()));
                 }
                 props
             }
             Some(keep) => {
                 let mut props = NodeProps::with_capacity(keep.len().min(view.properties.len()));
                 for key in keep {
-                    if let Some(value) = view.properties.get(key) {
-                        props.push_sorted(PropKey::new(key), RuntimeValue::from(value.clone()));
+                    if let Some((key, value)) = view.properties.get_entry(key) {
+                        props.push_sorted(key.clone(), RuntimeValue::from(value.clone()));
                     }
                 }
                 props
@@ -419,20 +419,19 @@ impl NodeValue {
     /// the vector grows as entries are kept).
     fn from_owned_kept(view: NodeView, keep: impl Fn(&str) -> bool, room: Option<usize>) -> Self {
         let mut properties = NodeProps::with_capacity(room.unwrap_or(0));
-        match std::sync::Arc::try_unwrap(view.properties) {
+        match view.properties.try_unwrap() {
             Ok(owned) => {
-                for (key, value) in owned {
-                    if keep(&key) {
-                        properties
-                            .push_sorted(PropKey::from_string(key), RuntimeValue::from(value));
+                // 3.8: the view's keys are already interned; move them over.
+                for (key, value) in owned.into_entries() {
+                    if keep(key.as_str()) {
+                        properties.push_sorted(key, RuntimeValue::from(value));
                     }
                 }
             }
             Err(shared) => {
-                for (key, value) in shared.iter() {
-                    if keep(key) {
-                        properties
-                            .push_sorted(PropKey::new(key), RuntimeValue::from(value.clone()));
+                for (key, value) in shared.entries() {
+                    if keep(key.as_str()) {
+                        properties.push_sorted(key.clone(), RuntimeValue::from(value.clone()));
                     }
                 }
             }
