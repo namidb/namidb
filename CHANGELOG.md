@@ -203,6 +203,37 @@ crates.io release will establish and document that API explicitly.
   shared, busy machine, three interleaved rounds: the build (`finish`) took
   44-51 s on the 3.7.0 code. The new code took 24-25 s on one thread, 16-24 s
   on two and 11.8-13.6 s on four, with the same artifact bytes in every run.
+- **Key-range merges for node and relationship buckets (W5, opt-in).** With
+  `NAMIDB_COMPACTION_KEY_RANGE_PARTITIONS=1` a merge takes its L0s and only
+  the level SSTs whose key ranges overlap theirs, and writes one SST beside
+  the others at the bucket's deepest level. Neighbours coalesce up to
+  `NAMIDB_COMPACTION_PARTITION_BYTES` (default 256 MiB). The plan is used
+  only where it rewrites fewer level bytes than the leveled-lite plan; on a
+  tie the leveled-lite plan wins, so random keys are planned as before. Above
+  the L0 cap it is used only where it rewrites no more than the L0 run holds.
+  Node ids are UUIDv7, so under ingest new keys land past the stored ones and
+  a merge no longer rewrites them. Levels may now hold several SSTs with
+  disjoint key ranges. 3.7.0 already reads such levels, and its planner
+  merges them back into one SST per level, so the storage format version is
+  unchanged. Such a merge never rebuilds a search index from its winners
+  unless it took every SST of the bucket. New event `key_range_merge` in
+  `namidb_compaction_bounded_total`. Off by default until a longer soak.
+  Why: measured after W4, the quadratic term of the ingest-stall diagnosis
+  was still there. Setup: an S3-compatible store with 30 ms added latency,
+  4 engine CPUs, 16 MiB memtable, L0 trigger 3, stall 5/8, L0 cap 4, level
+  budgets scaled to 2 MiB and ratio 4, :Doc with an 8-d vector index, and a
+  :REF and a :SIM node per doc. With the defaults, the Nodes merge of each
+  pass read 6.2, 9.7, 16.9, 24.0 and then 31.2 MB, growing with the data:
+  each pass tiered the L0 run back into L0, together with the earlier tiered
+  output. With `NAMIDB_COMPACTION_TIERED_DRAIN=1`, each drain cascaded into
+  a fresh base holding the whole bucket, at 18.6, 33.1 and 44.3 MB. With
+  key-range merges (64 MiB partitions) the passes read 6.2, 12.1, 7.6, 8.3,
+  8.5, 39.9 (L0 bytes only) and 6.6 MB, with no trend. Edge merges read 98 MB
+  where the default run read 136 MB, though that run stored 15% fewer docs.
+  The same 2.85 GB store bound stopped the default run at 736,500 docs and
+  the key-range run at 865,000. Wall time to 700,000 docs did not change on
+  this shared machine (326 s default, 325 s key-range); the runs are too
+  short to show the divergence.
 
 ## [3.7.0] - 2026-12-08
 

@@ -31,11 +31,14 @@
 //!
 //! ## What's deliberately not here
 //!
-//! - Range-partitioned leveled compaction (multiple non-overlapping SSTs per
-//! level, rewriting only the overlapping key ranges). leveled-lite keeps one
-//! SST per `(bucket, level)`, so a cascade rewrites the whole next level, not
-//! just the overlapping range. That refinement is the remaining RFC-027 P4
-//! step.
+//! - Full range-partitioned leveled compaction. leveled-lite keeps one SST
+//! per `(bucket, level)`, so a cascade rewrites the whole next level. Since
+//! 3.8 (opt-in, `NAMIDB_COMPACTION_KEY_RANGE_PARTITIONS=1`) a merge may
+//! instead take only the level SSTs whose key ranges overlap its L0s and
+//! write its output beside them at the deepest level ([`key_range_plan`]),
+//! which keeps appending keys (UUIDv7 node ids) from rewriting stored
+//! ones. Splitting one merge's output into several SSTs, and per-partition
+//! cascades between levels, are not implemented.
 //! - Background scheduling beyond the periodic maintenance tick and the
 //! reactive L0-count trigger / write stall (RFC-027 P5).
 //!
@@ -1652,6 +1655,8 @@ fn plan_fwd_edge_bucket<'a>(
         target_level,
         is_deepest: true,
         covers_all_l0: true,
+        whole_bucket: true,
+        key_range: false,
     })
 }
 
@@ -1751,6 +1756,13 @@ struct BucketPlan<'a> {
     /// GC at the deepest level, but it is not the whole corpus, so no search
     /// index may be rebuilt from its winners.
     covers_all_l0: bool,
+    /// Whether every SST of the bucket is an input, so the merge's winners
+    /// are the bucket's whole corpus. Search indexes are rebuilt from a
+    /// merge's winners only then. A 3.8 W5 key-range merge takes only the
+    /// SSTs whose key ranges overlap its L0s, so it is not.
+    whole_bucket: bool,
+    /// 3.8 W5 (ingest-stall fix 10): planned by [`key_range_plan`].
+    key_range: bool,
 }
 
 /// Decide the leveled-lite merge for one bucket, or `None` when fewer than
@@ -1792,16 +1804,45 @@ fn plan_bucket_merge_capped<'a>(
     ratio: u64,
     cap: usize,
 ) -> Option<BucketPlan<'a>> {
-    plan_bucket_merge_capped_with(sources, base, ratio, cap, tiered_drain_enabled())
+    plan_bucket_merge_full(
+        sources,
+        base,
+        ratio,
+        cap,
+        tiered_drain_enabled(),
+        key_range_partition_bytes(),
+    )
 }
 
-/// [`plan_bucket_merge_capped`] with the tiered drain (3.8 W4) on or off.
+/// [`plan_bucket_merge_capped`] with the tiered drain (3.8 W4) on or off
+/// and no key-range merges.
+#[cfg(test)]
 fn plan_bucket_merge_capped_with<'a>(
     sources: &[&'a SstDescriptor],
     base: u64,
     ratio: u64,
     cap: usize,
     tiered_drain: bool,
+) -> Option<BucketPlan<'a>> {
+    plan_bucket_merge_full(sources, base, ratio, cap, tiered_drain, None)
+}
+
+/// [`plan_bucket_merge_capped_with`] with 3.8 W5's key-range merges when
+/// `partition_bytes` is set (see [`key_range_plan`]).
+///
+/// A key-range plan is taken only where it rewrites fewer level bytes than
+/// the leveled-lite plan it replaces, so a workload whose L0s span the
+/// whole key space (random keys) is planned exactly as before. Above the
+/// L0 cap, the oldest run of `cap` L0s goes down by key range when that
+/// rewrites no more level bytes than the run holds; otherwise the pass
+/// drains or tiers as before.
+fn plan_bucket_merge_full<'a>(
+    sources: &[&'a SstDescriptor],
+    base: u64,
+    ratio: u64,
+    cap: usize,
+    tiered_drain: bool,
+    partition_bytes: Option<u64>,
 ) -> Option<BucketPlan<'a>> {
     let mut l0: Vec<&SstDescriptor> = Vec::new();
     let mut leveled: BTreeMap<u32, Vec<&SstDescriptor>> = BTreeMap::new();
@@ -1814,6 +1855,18 @@ fn plan_bucket_merge_capped_with<'a>(
         }
     }
     if cap >= 2 && l0.len() > cap {
+        if let Some(partition_bytes) = partition_bytes {
+            if let Some(run) = oldest_l0_run(&l0, cap) {
+                let run_bytes: u64 = run.iter().map(|d| d.size_bytes).sum();
+                if let Some((plan, rewritten)) =
+                    key_range_plan(run, &leveled, partition_bytes, false)
+                {
+                    if rewritten <= run_bytes {
+                        return Some(plan);
+                    }
+                }
+            }
+        }
         // 3.8 W4 (ingest-stall fix 6, opt-in): once L0 holds an earlier
         // tiered output, the oldest run goes down into the levels instead of
         // tiering another run, so tiered outputs do not pile up in L0.
@@ -1828,10 +1881,245 @@ fn plan_bucket_merge_capped_with<'a>(
                 target_level: 0,
                 is_deepest: false,
                 covers_all_l0: false,
+                whole_bucket: false,
+                key_range: false,
             });
         }
     }
-    leveled_plan(l0, &leveled, base, ratio, true)
+    let Some(partition_bytes) = partition_bytes else {
+        return leveled_plan(l0, &leveled, base, ratio, true);
+    };
+    let ranged = key_range_plan(l0.clone(), &leveled, partition_bytes, true);
+    let plain = leveled_plan(l0, &leveled, base, ratio, true);
+    match (ranged, plain) {
+        (Some((ranged, rewritten)), Some(plain)) => {
+            let plain_rewritten = level_bytes(&plain.inputs);
+            // On a tie the leveled-lite plan wins: it keeps adding levels as
+            // the bucket grows, so whole-level rewrites stay geometric.
+            if rewritten < plain_rewritten {
+                Some(ranged)
+            } else {
+                Some(plain)
+            }
+        }
+        (Some((ranged, _)), None) => Some(ranged),
+        (None, plain) => plain,
+    }
+}
+
+/// Bytes of the inputs below L0: what a merge rewrites besides its L0s.
+fn level_bytes(inputs: &[&SstDescriptor]) -> u64 {
+    inputs
+        .iter()
+        .filter(|d| d.level.as_u32() > 0)
+        .map(|d| d.size_bytes)
+        .sum()
+}
+
+// ── 3.8 W5 (ingest-stall fix 10): key-range merges ─────────────────────
+//
+// Leveled-lite keeps one SST per level, so every merge that reaches a level
+// rewrites all of it. Under sustained ingest the L0s never drain (each pass
+// tiers a run back into L0, and the tiered output grows with the data), or,
+// with the W4 drain, each drain cascades into the base and rewrites the
+// whole bucket: either way a pass costs time in proportion to the data
+// stored, and the load's total time grows with its square. Node and edge
+// keys are node ids, UUIDv7 and so time-ordered: new rows land past every
+// stored key. A key-range merge takes the L0s and only the level SSTs whose
+// key ranges overlap theirs, and writes one SST beside the others. Levels
+// then hold several SSTs with disjoint key ranges, which every reader
+// already indexes per level (`DescriptorIndex`, also in 3.7), and which the
+// 3.7 planner merges back into one SST per level, so the change needs no
+// new storage format version.
+
+/// `NAMIDB_COMPACTION_KEY_RANGE_PARTITIONS` (default off; `1`, `true`, `on`
+/// or `yes` turn it on): key-range merges, with SSTs of at most
+/// `NAMIDB_COMPACTION_PARTITION_BYTES` (default 256 MiB) built by
+/// coalescing neighbours.
+fn key_range_partition_bytes() -> Option<u64> {
+    let on = matches!(
+        std::env::var("NAMIDB_COMPACTION_KEY_RANGE_PARTITIONS")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("1" | "true" | "on" | "yes")
+    );
+    if !on {
+        return None;
+    }
+    Some(
+        std::env::var("NAMIDB_COMPACTION_PARTITION_BYTES")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|bytes| *bytes > 0)
+            .unwrap_or(DEFAULT_PARTITION_BYTES),
+    )
+}
+
+/// SST size up to which a key-range merge coalesces neighbours.
+const DEFAULT_PARTITION_BYTES: u64 = 256 * 1024 * 1024;
+
+/// A key-range merge takes at most this many level SSTs; a wider overlap
+/// (L0s that span much of the key space) is left to the leveled-lite plan.
+const KEY_RANGE_MAX_LEVEL_INPUTS: usize = 64;
+
+static KEY_RANGE_MERGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 3.8 W5: key-range merges planned since start.
+pub fn key_range_merges() -> u64 {
+    KEY_RANGE_MERGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether two closed key ranges share a key.
+fn key_ranges_overlap(a: ([u8; 16], [u8; 16]), b: ([u8; 16], [u8; 16])) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+/// The oldest `cap` L0s, consecutive in LSN order (manifest order kept), or
+/// `None` when two L0 LSN ranges overlap. Merged into the levels, they leave
+/// only newer L0s behind, so last-writer-wins stays exact.
+fn oldest_l0_run<'a>(l0: &[&'a SstDescriptor], cap: usize) -> Option<Vec<&'a SstDescriptor>> {
+    if cap < 2 || l0.len() <= cap {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..l0.len()).collect();
+    order.sort_by_key(|&i| (l0[i].min_lsn, l0[i].max_lsn));
+    for pair in order.windows(2) {
+        if l0[pair[0]].max_lsn >= l0[pair[1]].min_lsn {
+            return None;
+        }
+    }
+    let mut chosen: Vec<usize> = order[..cap].to_vec();
+    chosen.sort_unstable();
+    Some(chosen.into_iter().map(|i| l0[i]).collect())
+}
+
+/// Plan a key-range merge of `l0` (every L0 of the bucket when
+/// `covers_all_l0`, else its oldest run), returning the plan and the level
+/// bytes it rewrites.
+///
+/// 1. Take every level SST whose key range overlaps the range the inputs
+///    span, widening that range with each SST taken, until no SST outside
+///    overlaps it. Every SST left out is then disjoint from the output, so
+///    the output may sit at any level: no key of it has a version anywhere
+///    else (except in newer L0s, which stay above it), and tombstones can
+///    be dropped (`is_deepest`).
+/// 2. Write it at the bucket's deepest level, so the shallow levels stay
+///    free for the leveled-lite plan of keys that do not append.
+/// 3. Coalesce neighbours at that level: take the nearest SST below (and
+///    above) the range when it holds at most the bytes merged so far, the
+///    result stays within `partition_bytes`, and the widened range still
+///    reaches no other SST. Sizes then grow by doubling, so a row is
+///    rewritten about log2(partition_bytes / flush size) times before its
+///    SST is full, and not again while later keys append past it.
+///
+/// `None` when fewer than two SSTs would merge, when an input's key range
+/// is inverted, or when more than [`KEY_RANGE_MAX_LEVEL_INPUTS`] level SSTs
+/// overlap.
+fn key_range_plan<'a>(
+    l0: Vec<&'a SstDescriptor>,
+    leveled: &BTreeMap<u32, Vec<&'a SstDescriptor>>,
+    partition_bytes: u64,
+    covers_all_l0: bool,
+) -> Option<(BucketPlan<'a>, u64)> {
+    if l0.iter().any(|d| d.min_key > d.max_key) {
+        return None;
+    }
+    let mut lo = l0.iter().map(|d| d.min_key).min()?;
+    let mut hi = l0.iter().map(|d| d.max_key).max()?;
+    let all: Vec<&SstDescriptor> = leveled.values().flatten().copied().collect();
+    let mut taken = vec![false; all.len()];
+    loop {
+        let mut grew = false;
+        for (i, d) in all.iter().enumerate() {
+            if !taken[i] && key_ranges_overlap((d.min_key, d.max_key), (lo, hi)) {
+                taken[i] = true;
+                grew = true;
+                lo = lo.min(d.min_key);
+                hi = hi.max(d.max_key);
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let target = leveled.keys().copied().max().unwrap_or(0).max(1);
+    let mut merged: u64 = l0.iter().map(|d| d.size_bytes).sum::<u64>()
+        + all
+            .iter()
+            .zip(&taken)
+            .filter(|(_, t)| **t)
+            .map(|(d, _)| d.size_bytes)
+            .sum::<u64>();
+    loop {
+        let mut grew = false;
+        for below in [true, false] {
+            let side = all.iter().enumerate().filter(|(i, d)| {
+                !taken[*i]
+                    && d.level.as_u32() == target
+                    && d.min_key <= d.max_key
+                    && if below {
+                        d.max_key < lo
+                    } else {
+                        d.min_key > hi
+                    }
+            });
+            let nearest = if below {
+                side.max_by_key(|(_, d)| d.max_key)
+            } else {
+                side.min_by_key(|(_, d)| d.min_key)
+            };
+            let Some((i, d)) = nearest else {
+                continue;
+            };
+            if d.size_bytes > merged || merged.saturating_add(d.size_bytes) > partition_bytes {
+                continue;
+            }
+            let (wide_lo, wide_hi) = (lo.min(d.min_key), hi.max(d.max_key));
+            let reaches_another = all.iter().enumerate().any(|(j, other)| {
+                j != i
+                    && !taken[j]
+                    && key_ranges_overlap((other.min_key, other.max_key), (wide_lo, wide_hi))
+            });
+            if reaches_another {
+                continue;
+            }
+            taken[i] = true;
+            lo = wide_lo;
+            hi = wide_hi;
+            merged += d.size_bytes;
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
+    }
+    let level_inputs: Vec<&SstDescriptor> = all
+        .iter()
+        .zip(&taken)
+        .filter(|(_, t)| **t)
+        .map(|(d, _)| *d)
+        .collect();
+    if level_inputs.len() > KEY_RANGE_MAX_LEVEL_INPUTS {
+        return None;
+    }
+    let rewritten = level_bytes(&level_inputs);
+    let whole_bucket = covers_all_l0 && level_inputs.len() == all.len();
+    let mut inputs = l0;
+    inputs.extend(level_inputs);
+    if inputs.len() < 2 {
+        return None;
+    }
+    Some((
+        BucketPlan {
+            inputs,
+            target_level: target,
+            is_deepest: true,
+            covers_all_l0,
+            whole_bucket,
+            key_range: true,
+        },
+        rewritten,
+    ))
 }
 
 /// The leveled-lite cascade of `l0` (every L0 of the bucket when
@@ -1882,6 +2170,10 @@ fn leveled_plan<'a>(
         target_level: target,
         is_deepest,
         covers_all_l0,
+        // Every level down to `target` is an input; at the deepest level
+        // with every L0, that is the whole bucket.
+        whole_bucket: covers_all_l0 && is_deepest,
+        key_range: false,
     })
 }
 
@@ -2028,7 +2320,15 @@ pub fn compaction_bound_stats() -> (u64, u64) {
 
 /// Count a planned merge that a pass is about to run.
 fn note_planned_merge(plan: &BucketPlan<'_>) {
-    if plan.target_level == 0 {
+    if plan.key_range {
+        KEY_RANGE_MERGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::debug!(
+            inputs = plan.inputs.len(),
+            target_level = plan.target_level,
+            whole_bucket = plan.whole_bucket,
+            "compaction: key-range merge"
+        );
+    } else if plan.target_level == 0 {
         TIERED_L0_MERGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::debug!(
             inputs = plan.inputs.len(),
@@ -2121,6 +2421,8 @@ fn plan_node_bucket<'a>(
         target_level,
         is_deepest: true,
         covers_all_l0: true,
+        whole_bucket: true,
+        key_range: false,
     })
 }
 
@@ -3177,7 +3479,9 @@ async fn prepare_leveled_scoped(
             // from an authoritative, full-corpus merge.
             // 3.8 W4: a drain of the oldest L0 run reaches the deepest level
             // without the newer L0s, so it is not the full corpus.
-            let rebuild_search_for_bucket = gc && rebuild_search && plan.covers_all_l0;
+            // 3.8 W5: a key-range merge reaches no SST outside its key range,
+            // so it is not the full corpus either (`whole_bucket`).
+            let rebuild_search_for_bucket = gc && rebuild_search && plan.whole_bucket;
             // Rebuild only the indexes that need it: replacing a healthy
             // generation too would retire it, and any flush appending to it while
             // this merge runs would abandon the whole compaction.
@@ -10182,6 +10486,311 @@ mod tests {
         let plan = plan_bucket_merge_capped_with(&refs, 1024, 10, 4, true).unwrap();
         assert_eq!(plan.inputs.len(), 10);
         assert!(plan.covers_all_l0);
+    }
+
+    /// A descriptor of `template`'s bucket at `level` over keys
+    /// `[lo, hi]` (as big-endian u128), `size` bytes, LSNs `[lsn, lsn + 4]`.
+    fn ranged(
+        template: &SstDescriptor,
+        level: u32,
+        lo: u128,
+        hi: u128,
+        size: u64,
+        lsn: u64,
+    ) -> SstDescriptor {
+        SstDescriptor {
+            id: Uuid::now_v7(),
+            level: SstLevel(level),
+            min_key: lo.to_be_bytes(),
+            max_key: hi.to_be_bytes(),
+            size_bytes: size,
+            min_lsn: lsn,
+            max_lsn: lsn + 4,
+            ..template.clone()
+        }
+    }
+
+    fn key_range_of(plan: &BucketPlan<'_>) -> Vec<(u32, u128, u128)> {
+        let mut out: Vec<(u32, u128, u128)> = plan
+            .inputs
+            .iter()
+            .map(|d| {
+                (
+                    d.level.as_u32(),
+                    u128::from_be_bytes(d.min_key),
+                    u128::from_be_bytes(d.max_key),
+                )
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// 3.8 W5 (ingest-stall fix 10): L0s past every stored key (UUIDv7
+    /// appends) merge with no level SST and land beside the others at the
+    /// deepest level; neighbours coalesce while they are no larger than
+    /// what is merged; the leveled-lite plan keeps every case where it
+    /// rewrites no more.
+    #[tokio::test]
+    async fn key_range_plan_takes_only_overlapping_ssts_and_coalesces_by_doubling() {
+        let template = l0_backlog(&[1]).await.remove(0);
+        let mib = 1u64 << 20;
+        // A bucket whose base (L3) holds four partitions over keys 0..4000,
+        // a shallow L1 over 5000..5100, and two L0 flushes over 6000..6200.
+        let ssts = [
+            ranged(&template, 3, 0, 999, 200 * mib, 1),
+            ranged(&template, 3, 1000, 1999, 200 * mib, 1),
+            ranged(&template, 3, 2000, 2999, 200 * mib, 1),
+            ranged(&template, 3, 3000, 3999, 30 * mib, 1),
+            ranged(&template, 1, 5000, 5100, 4 * mib, 50),
+            ranged(&template, 0, 6000, 6099, 16 * mib, 100),
+            ranged(&template, 0, 6100, 6199, 16 * mib, 110),
+        ];
+        let refs: Vec<&SstDescriptor> = ssts.iter().collect();
+        let plan = plan_bucket_merge_full(&refs, 8 * mib, 10, 32, false, Some(256 * mib)).unwrap();
+        assert!(plan.key_range);
+        assert_eq!(plan.target_level, 3, "the output joins the base level");
+        assert!(
+            plan.is_deepest,
+            "nothing outside overlaps: tombstones may go"
+        );
+        assert!(plan.covers_all_l0);
+        assert!(
+            !plan.whole_bucket,
+            "not the corpus: no search rebuild from it"
+        );
+        // Only SSTs at the target level coalesce. The base neighbour below
+        // (30 MiB, not more than the 32 MiB merged) would widen the range
+        // over the L1 SST, so it stays out too.
+        assert_eq!(
+            key_range_of(&plan),
+            vec![(0, 6000, 6099), (0, 6100, 6199)],
+            "only the L0s: the base neighbour's widened range reaches L1"
+        );
+
+        // Without the shallow SST, the 30 MiB neighbour coalesces (<= the
+        // 32 MiB merged), and the next one (200 MiB) does not.
+        let no_l1: Vec<&SstDescriptor> = ssts.iter().filter(|d| d.level.as_u32() != 1).collect();
+        #[allow(clippy::type_complexity)]
+        fn split<'a>(
+            refs: &[&'a SstDescriptor],
+        ) -> (
+            Vec<&'a SstDescriptor>,
+            BTreeMap<u32, Vec<&'a SstDescriptor>>,
+        ) {
+            let l0: Vec<&SstDescriptor> = refs
+                .iter()
+                .filter(|d| d.level.as_u32() == 0)
+                .copied()
+                .collect();
+            let mut leveled: BTreeMap<u32, Vec<&SstDescriptor>> = BTreeMap::new();
+            for d in refs.iter().filter(|d| d.level.as_u32() > 0) {
+                leveled.entry(d.level.as_u32()).or_default().push(*d);
+            }
+            (l0, leveled)
+        }
+        let (l0, leveled) = split(&no_l1);
+        let (plan, rewritten) = key_range_plan(l0.clone(), &leveled, 256 * mib, true).unwrap();
+        assert_eq!(
+            key_range_of(&plan),
+            vec![(0, 6000, 6099), (0, 6100, 6199), (3, 3000, 3999)]
+        );
+        assert_eq!(rewritten, 30 * mib);
+        // The leveled-lite plan writes the L0s into the empty L2 (32 MiB fit
+        // its 80 MiB budget) and rewrites nothing: it is cheaper now, so it
+        // is taken. Its later cascade into the base is where the key-range
+        // plan wins.
+        let chosen =
+            plan_bucket_merge_full(&no_l1, 8 * mib, 10, 32, false, Some(256 * mib)).unwrap();
+        assert!(!chosen.key_range);
+        assert_eq!(chosen.target_level, 2);
+        // A partition cap below the result stops the coalescing.
+        let (plan, _) = key_range_plan(l0, &leveled, 40 * mib, true).unwrap();
+        assert_eq!(plan.inputs.len(), 2, "62 MiB would pass the 40 MiB cap");
+
+        // An L0 that overlaps a base partition takes it, and the widened
+        // range takes what it then overlaps, at any level (fixpoint).
+        let chain = vec![
+            ranged(&template, 3, 0, 999, 200 * mib, 1),
+            ranged(&template, 3, 1000, 1999, 200 * mib, 1),
+            ranged(&template, 2, 1900, 2100, 8 * mib, 20),
+            ranged(&template, 3, 2050, 2999, 200 * mib, 1),
+            ranged(&template, 0, 1500, 1600, 16 * mib, 100),
+            ranged(&template, 0, 1550, 1700, 16 * mib, 110),
+        ];
+        let refs: Vec<&SstDescriptor> = chain.iter().collect();
+        let (l0, leveled) = split(&refs);
+        let (plan, rewritten) = key_range_plan(l0, &leveled, 256 * mib, true).unwrap();
+        assert_eq!(
+            key_range_of(&plan),
+            vec![
+                (0, 1500, 1600),
+                (0, 1550, 1700),
+                (2, 1900, 2100),
+                (3, 1000, 1999),
+                (3, 2050, 2999),
+            ],
+            "1000..1999 overlaps the L0s, then 1900..2100, then 2050..2999"
+        );
+        assert_eq!(rewritten, 408 * mib);
+        assert_eq!(plan.target_level, 3);
+        // Here the leveled-lite plan only rewrites the 8 MiB L2 SST (the
+        // L0s and it fit L2's budget), so it is the one taken.
+        let chosen =
+            plan_bucket_merge_full(&refs, 8 * mib, 10, 32, false, Some(256 * mib)).unwrap();
+        assert!(!chosen.key_range);
+        assert_eq!(chosen.target_level, 2);
+        // Once L2 is full, its cascade would rewrite the base (L0s + 80 MiB
+        // L2 + every base SST): the key-range plan, which rewrites only the
+        // overlapping 408 MiB, is taken.
+        let mut full = chain.clone();
+        full[2].size_bytes = 80 * mib;
+        let refs: Vec<&SstDescriptor> = full.iter().collect();
+        let chosen =
+            plan_bucket_merge_full(&refs, 8 * mib, 10, 32, false, Some(256 * mib)).unwrap();
+        assert!(chosen.key_range);
+        assert_eq!(chosen.target_level, 3);
+
+        // L0s that span the whole key space (random keys) take everything:
+        // the tie goes to the leveled-lite plan, exactly as without the
+        // setting.
+        let random = [
+            ranged(&template, 1, 10, 3990, 6 * mib, 50),
+            ranged(&template, 2, 0, 3999, 600 * mib, 1),
+            ranged(&template, 0, 5, 3995, mib, 100),
+        ];
+        let refs: Vec<&SstDescriptor> = random.iter().collect();
+        let with = plan_bucket_merge_full(&refs, 8 * mib, 10, 32, false, Some(256 * mib)).unwrap();
+        let without = plan_bucket_merge_full(&refs, 8 * mib, 10, 32, false, None).unwrap();
+        assert!(!with.key_range);
+        assert_eq!(key_range_of(&with), key_range_of(&without));
+        assert_eq!(with.target_level, without.target_level);
+        assert_eq!(
+            with.target_level, 1,
+            "L0 + L1 fit L1's budget: L2 is not rewritten"
+        );
+
+        // Above the L0 cap, the oldest run goes down by key range instead of
+        // tiering, when it rewrites no more level bytes than it holds.
+        let mut backlog = vec![ranged(&template, 2, 0, 999, 300 * mib, 1)];
+        for i in 0..10u64 {
+            let lo = 2000 + u128::from(i) * 100;
+            backlog.push(ranged(&template, 0, lo, lo + 99, 8 * mib, 100 + i * 10));
+        }
+        let refs: Vec<&SstDescriptor> = backlog.iter().collect();
+        let plan = plan_bucket_merge_full(&refs, 8 * mib, 10, 4, false, Some(256 * mib)).unwrap();
+        assert!(plan.key_range);
+        assert!(!plan.covers_all_l0);
+        assert_eq!(plan.target_level, 2);
+        let lsns: Vec<u64> = plan.inputs.iter().map(|d| d.min_lsn).collect();
+        assert_eq!(lsns, vec![100, 110, 120, 130], "the oldest run of the cap");
+        let tiered = plan_bucket_merge_full(&refs, 8 * mib, 10, 4, false, None).unwrap();
+        assert_eq!(tiered.target_level, 0, "without the setting: a tiered step");
+
+        // An oldest run that overlaps a big partition would rewrite more than
+        // it holds: the pass tiers as before.
+        let mut overlapping = backlog.clone();
+        overlapping[1].min_key = 500u128.to_be_bytes();
+        let refs: Vec<&SstDescriptor> = overlapping.iter().collect();
+        let plan = plan_bucket_merge_full(&refs, 8 * mib, 10, 4, false, Some(256 * mib)).unwrap();
+        assert!(!plan.key_range);
+        assert_eq!(plan.target_level, 0);
+    }
+
+    /// 3.8 W5: whatever the layout, a key-range plan leaves out only SSTs
+    /// disjoint from everything it merges, so its output can sit at the
+    /// deepest level without reordering any key's versions.
+    #[tokio::test]
+    async fn key_range_plan_never_leaves_an_overlapping_sst_behind() {
+        let template = l0_backlog(&[1]).await.remove(0);
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut planned = 0;
+        for _ in 0..2_000 {
+            let mut ssts = Vec::new();
+            let levels = 1 + next(4) as u32;
+            for level in 0..=levels {
+                for _ in 0..next(6) {
+                    let lo = u128::from(next(10_000));
+                    let wide = next(4) == 0;
+                    let hi = lo + u128::from(next(if wide { 5_000 } else { 300 }));
+                    ssts.push(ranged(&template, level, lo, hi, 1 + next(1 << 20), 1));
+                }
+            }
+            // Disjoint key ranges inside each level >= 1, as the planners
+            // keep them: drop any SST that overlaps an earlier one of its level.
+            let mut kept: Vec<SstDescriptor> = Vec::new();
+            for d in ssts {
+                let clash = d.level.as_u32() > 0
+                    && kept.iter().any(|k| {
+                        k.level == d.level
+                            && key_ranges_overlap((k.min_key, k.max_key), (d.min_key, d.max_key))
+                    });
+                if !clash {
+                    kept.push(d);
+                }
+            }
+            for (i, d) in kept
+                .iter_mut()
+                .filter(|d| d.level.as_u32() == 0)
+                .enumerate()
+            {
+                d.min_lsn = 100 + i as u64 * 10;
+                d.max_lsn = d.min_lsn + 4;
+            }
+            let refs: Vec<&SstDescriptor> = kept.iter().collect();
+            let cap = 2 + next(4) as usize;
+            let Some(plan) =
+                plan_bucket_merge_full(&refs, 1 << 20, 4, cap, false, Some(1 + next(4 << 20)))
+            else {
+                continue;
+            };
+            if !plan.key_range {
+                continue;
+            }
+            planned += 1;
+            let ids: std::collections::HashSet<Uuid> = plan.inputs.iter().map(|d| d.id).collect();
+            let lo = plan.inputs.iter().map(|d| d.min_key).min().unwrap();
+            let hi = plan.inputs.iter().map(|d| d.max_key).max().unwrap();
+            for d in &kept {
+                if ids.contains(&d.id) || d.level.as_u32() == 0 {
+                    continue;
+                }
+                assert!(
+                    !key_ranges_overlap((d.min_key, d.max_key), (lo, hi)),
+                    "a level SST overlapping the output was left behind"
+                );
+            }
+            // Every L0 left behind is newer than every L0 merged.
+            let merged_max = plan
+                .inputs
+                .iter()
+                .filter(|d| d.level.as_u32() == 0)
+                .map(|d| d.max_lsn)
+                .max()
+                .unwrap();
+            for d in kept
+                .iter()
+                .filter(|d| d.level.as_u32() == 0 && !ids.contains(&d.id))
+            {
+                assert!(
+                    d.min_lsn > merged_max,
+                    "an older L0 was left above the output"
+                );
+            }
+            let deepest = kept.iter().map(|d| d.level.as_u32()).max().unwrap().max(1);
+            assert_eq!(plan.target_level, deepest);
+            assert!(plan.is_deepest);
+        }
+        assert!(
+            planned > 100,
+            "the generator reached key-range plans: {planned}"
+        );
     }
 
     #[test]

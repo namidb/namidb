@@ -3490,9 +3490,10 @@ fn render_memory_bound_counters(out: &mut String) {
         out,
         "# HELP namidb_compaction_bounded_total Merges of a capped run of L0 SSTs written back \
          to L0 (tiered_l0_merge), merges of the oldest L0 run into the levels because L0 held \
-         a tiered output (tiered_l0_drain, opt-in), merge inputs released as soon as \
-         they were consumed (input_released), and node row groups closed by their byte bound \
-         (row_group_byte_bound)."
+         a tiered output (tiered_l0_drain, opt-in), merges of L0s with only the level SSTs \
+         whose key ranges overlap theirs (key_range_merge, opt-in), merge inputs released as \
+         soon as they were consumed (input_released), and node row groups closed by their \
+         byte bound (row_group_byte_bound)."
     );
     let _ = writeln!(out, "# TYPE namidb_compaction_bounded_total counter");
     for (event, value) in [
@@ -3500,6 +3501,10 @@ fn render_memory_bound_counters(out: &mut String) {
         (
             "tiered_l0_drain",
             namidb_storage::compact::tiered_l0_drains(),
+        ),
+        (
+            "key_range_merge",
+            namidb_storage::compact::key_range_merges(),
         ),
         ("input_released", released),
         (

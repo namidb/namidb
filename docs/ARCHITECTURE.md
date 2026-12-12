@@ -270,6 +270,28 @@ tombstone GC at the deepest level stay exact; such a plan has
 `covers_all_l0 = false` and is never used to rebuild a search index from its
 winners (it is not the whole corpus).
 
+Since 3.8, with `NAMIDB_COMPACTION_KEY_RANGE_PARTITIONS=1` (off by default),
+a merge may go by key range instead (`key_range_plan`). Node ids are UUIDv7,
+so under ingest new keys land past every stored key, and a whole-level
+rewrite mostly copies rows that did not change. The plan takes the L0s (all
+of them, or above the cap the oldest run) and every level SST whose key
+range overlaps theirs, widening the range with each SST it takes until no
+SST outside overlaps it. The output then shares no key with any SST left
+out, so it is written at the bucket's deepest level beside them and may drop
+tombstones (`is_deepest`). Neighbours at that level coalesce while they hold
+no more than what is merged and the result stays under
+`NAMIDB_COMPACTION_PARTITION_BYTES` (default 256 MiB), so SST sizes grow by
+doubling. Levels then hold several SSTs with disjoint key ranges, which
+`DescriptorIndex` already searches per level (3.7 too, and the 3.7 planner
+merges them back into one SST per level), so no storage format version
+changes. The key-range plan is taken only where it rewrites fewer level
+bytes than the leveled-lite plan (on a tie the leveled-lite plan wins, so
+random keys keep the geometric level growth), and above the L0 cap only
+where it rewrites no more level bytes than the run holds. It never covers the
+whole bucket unless it took every SST (`whole_bucket`), so no search index is
+rebuilt from its winners. Counted as `key_range_merge` in
+`namidb_compaction_bounded_total`.
+
 Writes stop at `NAMIDB_WRITE_HARD_STALL_L0` L0s in a bucket. When the
 published state is at the soft stall (`write_stall_l0`, or half the hard bound
 without one), the server's pass runs the Nodes and edge merges before the
