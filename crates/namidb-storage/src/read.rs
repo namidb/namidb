@@ -9017,7 +9017,18 @@ impl<'mt> Snapshot<'mt> {
                     }
                 }
             }
-            crate::cancel::check()?;
+            // 3.8 W6: a deadline that passes while the seed is really
+            // running is answered as a retryable `warming` refusal.
+            if cache.count_seed_running() {
+                crate::op_timing::note_if_timeout(
+                    crate::cancel::check(),
+                    crate::op_timing::StopKind::Warming,
+                    "count_seed",
+                    waiting_since,
+                )?;
+            } else {
+                crate::cancel::check()?;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }

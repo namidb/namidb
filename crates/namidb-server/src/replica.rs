@@ -371,51 +371,38 @@ impl Refusal {
     /// `replica_stale`, each with `X-NamiDB-Role: replica`.
     pub(crate) fn into_response(self) -> Response {
         self.count();
+        // 3.8 W6: built from the refusal contract (retryable, Retry-After
+        // only on the two retryable codes: 1 s behind, 2 s stale).
         let mut response = match self {
-            Refusal::NotPrimary => (
-                StatusCode::MISDIRECTED_REQUEST,
-                Json(serde_json::json!({
-                    "error": NOT_PRIMARY_MESSAGE,
-                    "code": "not_primary",
-                })),
-            )
-                .into_response(),
+            Refusal::NotPrimary => {
+                crate::refusal::Refusal::new("not_primary", NOT_PRIMARY_MESSAGE).into_response()
+            }
             Refusal::Behind { version, wanted } => {
-                let mut response = crate::with_retry_after(
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(serde_json::json!({
-                            "error": format!(
-                                "this read replica is at version {version}, below the requested \
-                                 minimum {wanted}; retry, or read from the primary"
-                            ),
-                            "code": "replica_behind",
-                            "version": version,
-                            "min_version": wanted,
-                        })),
-                    )
-                        .into_response(),
-                );
+                let mut response = crate::refusal::Refusal::new(
+                    "replica_behind",
+                    format!(
+                        "this read replica is at version {version}, below the requested \
+                         minimum {wanted}; retry, or read from the primary"
+                    ),
+                )
+                .field("version", version)
+                .field("min_version", wanted)
+                .into_response();
                 response.headers_mut().insert(
                     crate::version_token::VERSION_HEADER,
                     HeaderValue::from(version),
                 );
                 response
             }
-            Refusal::Stale { lag_ms } => crate::with_retry_after(
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({
-                        "error": format!(
-                            "this read replica could not confirm the latest version for \
-                             {lag_ms} ms; retry, or read from the primary"
-                        ),
-                        "code": "replica_stale",
-                        "lag_ms": lag_ms,
-                    })),
-                )
-                    .into_response(),
-            ),
+            Refusal::Stale { lag_ms } => crate::refusal::Refusal::new(
+                "replica_stale",
+                format!(
+                    "this read replica could not confirm the latest version for \
+                     {lag_ms} ms; retry, or read from the primary"
+                ),
+            )
+            .field("lag_ms", lag_ms)
+            .into_response(),
         };
         response
             .headers_mut()

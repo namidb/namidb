@@ -130,6 +130,31 @@ pub enum Error {
         limit_bytes: usize,
     },
 
+    /// A search whose cost, known before any posting is read, exceeds a
+    /// configured bound (3.8): too many distinct query terms
+    /// (`NAMIDB_SEARCH_TEXT_MAX_TERMS`), or more posting bytes than
+    /// `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` for a segment the window scorer
+    /// must walk in full (a phrase query, or more terms than MaxScore
+    /// takes). Deterministic: the same query fails the same way, so a
+    /// client must change the query rather than retry it. Nothing was read
+    /// or scored.
+    #[error(
+        "{index_kind} search is too expensive: {detail} ({measure} {value}, limit \
+         {limit} set by {setting}); shorten the query or remove common words \
+         (for example create the index with stopwords:true)"
+    )]
+    SearchQueryTooExpensive {
+        index_kind: &'static str,
+        /// What was measured: `"terms"` or `"posting_bytes"`.
+        measure: &'static str,
+        value: u64,
+        limit: u64,
+        /// The setting that holds `limit`.
+        setting: &'static str,
+        /// A human-readable reason.
+        detail: String,
+    },
+
     /// A `CREATE` would add one more relationship of `rel_type` to a pair of
     /// nodes that already has `cap` of them
     /// (`NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR`). Deterministic: the statement is

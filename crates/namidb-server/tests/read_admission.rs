@@ -82,11 +82,15 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
             && body.contains("\"code\":\"overloaded\""),
         "rejection must be actionable: {body}"
     );
-    assert_eq!(
-        retry_after.as_deref(),
-        Some("2"),
-        "refusals carry Retry-After"
-    );
+    // 3.8 W6: Retry-After is sized from the queue's drain rate, 1-30 s
+    // plus up to 20% jitter (it was a constant 2 s).
+    let retry_after: u64 = retry_after
+        .as_deref()
+        .expect("refusals carry Retry-After")
+        .parse()
+        .unwrap();
+    assert!((1..=36).contains(&retry_after), "{retry_after}");
+    assert!(body.contains("\"retryable\":true"), "{body}");
 
     // A storage-free read does not queue behind the full gate (3.6).
     let bypassed = namidb_server::statement::trivial_reads_bypassed();

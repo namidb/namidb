@@ -507,8 +507,13 @@ pub(crate) async fn http_failure(
     match stop {
         Stop::Failed(response) => {
             progress["failed_batch"] = serde_json::json!(totals.batches);
+            let committed = totals.batches > 0;
             crate::multi_statement::with_json_fields(response, |body| {
                 body.insert("transactions".into(), progress);
+                // 3.8 W6: the committed batches would run again.
+                if committed {
+                    body.insert("retryable".into(), serde_json::Value::Bool(false));
+                }
             })
             .await
         }
@@ -520,6 +525,8 @@ pub(crate) async fn http_failure(
                      committed before it",
                     totals.batches, totals.rows
                 ),
+                // 3.8 W6: the committed batches would run again.
+                "retryable": totals.batches == 0,
                 "transactions": progress,
             })),
         )

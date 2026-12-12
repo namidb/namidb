@@ -43,6 +43,7 @@ pub mod metrics;
 pub mod panic_log;
 mod read_body; // 3.6 gate r4 (T03.B)
 pub mod recovery;
+pub(crate) mod refusal; // 3.8 W6
 pub mod registry;
 pub mod replica; // 3.6 c-replica
 mod replica_answer; // 3.6 gate r3 (v3-F2, F4)
@@ -949,13 +950,15 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state.clone());
 
-    limit_router(
-        Router::new()
-            .merge(timeout_router(Router::new().merge(public).merge(admitted)))
-            .merge(maintenance)
-            .with_state(state),
+    normalize_router(
+        limit_router(
+            Router::new()
+                .merge(timeout_router(Router::new().merge(public).merge(admitted)))
+                .merge(maintenance)
+                .with_state(state),
+        )
+        .merge(replication),
     )
-    .merge(replication)
 }
 
 /// Default request-processing deadline and global in-flight cap for the HTTP
@@ -1070,6 +1073,14 @@ where
         axum::http::StatusCode::REQUEST_TIMEOUT,
         timeout,
     ))
+}
+
+/// 3.8 W6: every HTTP error answer follows the refusal contract
+/// ([`refusal::normalize`]): a `retryable` field, a code on every 5xx, a
+/// JSON body on the request-timeout 408, and `Retry-After` exactly when
+/// retryable. Outermost, so it also sees the 408 of [`timeout_router`].
+fn normalize_router(router: Router) -> Router {
+    router.layer(middleware::from_fn(refusal::normalize))
 }
 
 /// Keep one process-wide in-flight request cap, including maintenance.
@@ -1188,18 +1199,20 @@ pub fn build_multi_tenant_router(shared: SharedAppState) -> Router {
         ))
         .with_state(shared.clone());
 
-    limit_router(
-        Router::new()
-            .merge(timeout_router(
-                Router::new()
-                    .merge(public)
-                    .merge(namespace_public)
-                    .merge(namespace_admitted),
-            ))
-            .merge(namespace_maintenance)
-            .with_state(shared),
+    normalize_router(
+        limit_router(
+            Router::new()
+                .merge(timeout_router(
+                    Router::new()
+                        .merge(public)
+                        .merge(namespace_public)
+                        .merge(namespace_admitted),
+                ))
+                .merge(namespace_maintenance)
+                .with_state(shared),
+        )
+        .merge(namespace_replication),
     )
-    .merge(namespace_replication)
 }
 
 /// Resolve the namespace for an unprefixed request: the `X-NamiDB-Namespace`
@@ -2739,90 +2752,24 @@ fn namespace_open_error(e: crate::registry::RegistryError) -> Response {
     ) {
         return e.into_response();
     }
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorBody {
-            error: e.to_string(),
-        }),
-    )
+    // 3.8 W6: a machine code, retryable (the open is attempted again).
+    refusal::Refusal::new("namespace_unavailable", e.to_string())
+        .detail("reason", "open_failed")
         .into_response()
 }
 
 /// Classify an executor error for the HTTP response: the status code and the
-/// machine-readable `code`. A deliberately-unsupported feature is a 400 with
+/// machine-readable `code` ([`refusal::exec_refusal`] without statement
+/// context; 3.8 W6 keeps this shape for the callers and tests that only need
+/// the two). A deliberately-unsupported feature is a 400 with
 /// `code: "unsupported"` (not a 500), so clients can tell "not implemented"
 /// from a genuine server bug.
+#[cfg(test)]
 fn exec_error_classification(
     e: &namidb_query::exec::ExecError,
 ) -> (StatusCode, Option<&'static str>) {
-    use namidb_query::exec::ExecError;
-    match e {
-        // A storage read that hit the query's deadline is the same timeout,
-        // however the error reached here.
-        ExecError::Timeout | ExecError::Storage(namidb_storage::Error::Timeout) => {
-            (StatusCode::GATEWAY_TIMEOUT, Some("timeout"))
-        }
-        // Retry once the index is online (SHOW INDEXES reports its progress).
-        ExecError::IndexBuilding(_) => (StatusCode::SERVICE_UNAVAILABLE, Some("index_building")),
-        ExecError::Cancelled | ExecError::Storage(namidb_storage::Error::Cancelled) => {
-            (StatusCode::CONFLICT, Some("cancelled"))
-        }
-        ExecError::RowCap(_) => (StatusCode::PAYLOAD_TOO_LARGE, Some("row_cap")),
-        // 3.6 S1: a commit whose outcome the store left ambiguous (it may
-        // already be durable), and a group ACK that timed out with its
-        // commit still in flight: unknown, not failed and not retry-safe.
-        e if is_commit_outcome_unknown(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Some(COMMIT_OUTCOME_UNKNOWN_CODE),
-        ),
-        // A grouped write whose staged rows the writer dropped before any
-        // commit: definitely not applied, so retrying it is safe (503).
-        ExecError::Runtime(m) if m == GROUP_ROWS_DROPPED => {
-            (StatusCode::SERVICE_UNAVAILABLE, Some("write_rolled_back"))
-        }
-        // Working-memory budget (#203). The query's own budget is
-        // deterministic, like the row cap: 413, do not retry unchanged. A
-        // full shared pool or the process ceiling is the same transient
-        // condition as admission's memory pressure: 503, retry later.
-        ExecError::MemoryLimit(exceeded) if exceeded.is_transient() => {
-            (StatusCode::SERVICE_UNAVAILABLE, Some("memory_pressure"))
-        }
-        ExecError::MemoryLimit(_) => (StatusCode::PAYLOAD_TOO_LARGE, Some("query_memory_limit")),
-        // A unique-constraint violation is a client error (duplicate value), not
-        // a server fault — surface it as 409 Conflict.
-        ExecError::Constraint(_) => (StatusCode::CONFLICT, Some("constraint")),
-        ExecError::Storage(namidb_storage::Error::CacheCapacity { .. }) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("search_index_cache_capacity"),
-        ),
-        // 3.6 c-write (CP-6): staged behind a commit whose I/O is slow;
-        // nothing was applied, retry (transient, like the taxonomy says).
-        ExecError::Storage(namidb_storage::Error::StagingBacklog { .. }) => {
-            (StatusCode::SERVICE_UNAVAILABLE, Some("write_backlog"))
-        }
-        ExecError::Storage(namidb_storage::Error::QueryWorkspaceExceeded { .. }) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("search_workspace_capacity"),
-        ),
-        ExecError::Storage(namidb_storage::Error::SearchResultLimitExceeded { .. }) => {
-            (StatusCode::PAYLOAD_TOO_LARGE, Some("search_result_limit"))
-        }
-        ExecError::Storage(namidb_storage::Error::SearchDocumentLimitExceeded { .. }) => {
-            (StatusCode::PAYLOAD_TOO_LARGE, Some("search_document_limit"))
-        }
-        // 3.6.1: a pair already at NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR. The
-        // statement was rolled back and fails the same way again: a client
-        // error with its own code (3.6.0: a 500 without one).
-        ExecError::Storage(namidb_storage::Error::RelationshipLimit { .. }) => {
-            (StatusCode::CONFLICT, Some("relationship_limit"))
-        }
-        other if other.is_unsupported() => (StatusCode::BAD_REQUEST, Some("unsupported")),
-        // A runtime evaluation error (division by zero, missing $parameter,
-        // type mismatch) is the caller's program being wrong, not a server
-        // fault — a 400, not a 500.
-        ExecError::Eval(_) => (StatusCode::BAD_REQUEST, Some("eval_error")),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, None),
-    }
+    let refusal = refusal::exec_refusal(e, &refusal::ExecContext::default());
+    (refusal.status(), Some(refusal.code()))
 }
 
 /// Wire-stable error taxonomy for HTTP bodies, mirroring the Bolt FAILURE
@@ -2833,41 +2780,12 @@ fn exec_error_classification(
 /// 57014 timeout, 54000 result-limit, 53000 insufficient resources, 50N42
 /// unclassified). Bolt <= 5.4 cannot carry GQLSTATUS on the wire — GQL-aware
 /// drivers polyfill every FAILURE with 50N42 — so the HTTP body is where a
-/// client reads the per-family status today.
+/// client reads the per-family status today. 3.8 W6: read from the code's
+/// row of [`refusal::CONTRACT`].
 fn exec_error_taxonomy(e: &namidb_query::exec::ExecError) -> (&'static str, &'static str) {
-    use namidb_query::exec::ExecError;
-    match e {
-        ExecError::Timeout | ExecError::Storage(namidb_storage::Error::Timeout) => {
-            ("Neo.ClientError.Transaction.TransactionTimedOut", "57014")
-        }
-        ExecError::IndexBuilding(_) => ("Neo.TransientError.General.DatabaseUnavailable", "53000"),
-        ExecError::Cancelled | ExecError::Storage(namidb_storage::Error::Cancelled) => {
-            ("Neo.TransientError.Transaction.Terminated", "57014")
-        }
-        ExecError::RowCap(_) => ("Neo.ClientError.Statement.ResourceLimitExceeded", "54000"),
-        // 3.6 S1: an unknown commit outcome is never a TransientError (which
-        // drivers retry automatically, applying the write twice).
-        e if is_commit_outcome_unknown(e) => ("Neo.DatabaseError.General.UnknownError", "50N42"),
-        // Same class as the shared commit failure it stands next to: a
-        // transient error drivers may retry, since nothing was applied.
-        ExecError::Runtime(m) if m == GROUP_ROWS_DROPPED => {
-            ("Neo.TransientError.General.DatabaseUnavailable", "53000")
-        }
-        ExecError::MemoryLimit(exceeded) if exceeded.is_transient() => {
-            ("Neo.TransientError.General.DatabaseUnavailable", "53000")
-        }
-        ExecError::MemoryLimit(_) => ("Neo.ClientError.Statement.ResourceLimitExceeded", "54000"),
-        ExecError::Constraint(_) => ("Neo.ClientError.Schema.ConstraintValidationFailed", "23000"),
-        ExecError::Storage(
-            namidb_storage::Error::SearchResultLimitExceeded { .. }
-            | namidb_storage::Error::SearchDocumentLimitExceeded { .. }
-            | namidb_storage::Error::RelationshipLimit { .. },
-        ) => ("Neo.ClientError.Statement.ResourceLimitExceeded", "54000"),
-        ExecError::Storage(_) => ("Neo.TransientError.General.DatabaseUnavailable", "53000"),
-        other if other.is_unsupported() => ("Neo.ClientError.Statement.NotSupported", "0A000"),
-        ExecError::Eval(_) => ("Neo.ClientError.Statement.ArgumentError", "22000"),
-        ExecError::Runtime(_) => ("Neo.DatabaseError.General.UnknownError", "50N42"),
-    }
+    let refusal = refusal::exec_refusal(e, &refusal::ExecContext::default());
+    let row = refusal::lookup(refusal.code()).expect("exec refusals use table codes");
+    (row.neo4j_code, row.gql_status)
 }
 
 /// 400 response for a statement rejected before execution (parse or plan),
@@ -2942,7 +2860,7 @@ fn plan_error_response(e: &namidb_query::LowerError) -> Response {
 fn scan_gate() -> Option<&'static tokio::sync::Semaphore> {
     static GATE: std::sync::OnceLock<Option<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     GATE.get_or_init(|| {
-        let permits = std::env::var("NAMIDB_MAX_CONCURRENT_SCANS")
+        let permits = std::env::var(SCAN_GATE_ENV)
             .ok()
             .and_then(|raw| raw.parse::<usize>().ok())
             .unwrap_or(4);
@@ -3222,20 +3140,12 @@ tokio::task_local! {
     static REQUEST_ADMISSION: RequestAdmission;
 }
 
-/// `Retry-After` (seconds) sent with every overload refusal: the admission
-/// queue's deadline, memory pressure, a full working-memory pool. Short on
-/// purpose: by the time a refusal is sent the queue has already absorbed
-/// the burst for the whole admission window.
+/// `Retry-After` (seconds) of an overload refusal with no better estimate.
+/// 3.8 W6: the admission queue's refusal sizes it from the queue's drain
+/// rate ([`refusal::queue_estimate`]) and memory pressure from the average
+/// statement time; this stays the default before a first measurement and
+/// for the L0 write stall without a timed compaction pass.
 pub const OVERLOAD_RETRY_AFTER_SECS: u64 = 2;
-
-/// Add `Retry-After` to an overload refusal.
-pub(crate) fn with_retry_after(mut response: Response) -> Response {
-    response.headers_mut().insert(
-        axum::http::header::RETRY_AFTER,
-        axum::http::HeaderValue::from(OVERLOAD_RETRY_AFTER_SECS),
-    );
-    response
-}
 
 /// Guards a read holds for its whole execution: the admission permit and,
 /// when the plan scans, the nested scan permit.
@@ -3253,6 +3163,9 @@ pub struct ReadAdmission {
     /// read held its slot when the admission is dropped. Declared after the
     /// permits so it is dropped after them; it only measures.
     _short: Option<short_reads::Ticket>,
+    /// 3.8 W6: counts the read as drained from the queue when it ends (the
+    /// `overloaded` Retry-After is sized from that rate).
+    _drain: Option<refusal::DrainTick>,
 }
 
 impl ReadAdmission {
@@ -3357,6 +3270,65 @@ pub async fn acquire_read_admission_for_statement(
     Ok(admission)
 }
 
+/// 3.8 W6: admit one read of a statement whose time limit is `timeout`.
+/// The admission deadline is the request's, but never later than half that
+/// limit after arrival (the request's window was sized from the server's
+/// limit before the body, and with it a smaller `timeout_ms`, was read), so
+/// an admitted read always has time to run. A read whose wait left it less
+/// than [`MIN_EXECUTION_LEFT`] is refused as `overloaded`
+/// (`reason: deadline_in_queue`) instead of running into a 504; one whose
+/// own limit was shorter than that before any wait runs and times out as
+/// before. Returns when it was admitted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn admit_read(
+    plan: &namidb_query::LogicalPlan,
+    statement_key: Option<u64>,
+    namespace_gate: Option<&Arc<tokio::sync::Semaphore>>,
+    memory: Option<&Arc<memory::MemoryGovernor>>,
+    request: &RequestAdmission,
+    timeout: Duration,
+    catalog: Option<&StatsCatalog>,
+) -> Result<(ReadAdmission, std::time::Instant), AdmissionRefused> {
+    let deadline = read_admission_deadline(request, timeout);
+    let query_deadline = request.query_deadline(timeout);
+    // A statement whose own limit leaves less than MIN_EXECUTION_LEFT before
+    // any wait (a tiny `timeout_ms`) runs into its own 504 as before: only
+    // time lost in the queue makes it `overloaded`.
+    let enough_before_wait = query_deadline.is_some_and(|deadline| {
+        deadline.saturating_duration_since(std::time::Instant::now()) >= MIN_EXECUTION_LEFT
+    });
+    let admission = acquire_read_admission_for_statement(
+        plan,
+        statement_key,
+        namespace_gate,
+        memory,
+        deadline,
+        catalog,
+    )
+    .await?;
+    let admitted_at = std::time::Instant::now();
+    if let Some(query_deadline) = query_deadline {
+        if enough_before_wait
+            && query_deadline.saturating_duration_since(admitted_at) < MIN_EXECUTION_LEFT
+        {
+            return Err(AdmissionRefused::Queue(DEADLINE_IN_QUEUE));
+        }
+    }
+    Ok((admission, admitted_at))
+}
+
+/// See [`admit_read`].
+pub(crate) fn read_admission_deadline(
+    request: &RequestAdmission,
+    timeout: Duration,
+) -> tokio::time::Instant {
+    if timeout.is_zero() {
+        return request.deadline;
+    }
+    let half = tokio::time::Instant::from_std(request.arrived) + timeout / 2;
+    request.deadline.min(half)
+}
+
 async fn acquire_read_slots(
     plan: &namidb_query::LogicalPlan,
     statement_key: Option<u64>,
@@ -3373,6 +3345,7 @@ async fn acquire_read_slots(
             _scan: None,
             _load: namidb_storage::load::AdmittedRead::enter(),
             _short: None,
+            _drain: None,
         });
     }
     let mut short = short_reads::Ticket::for_plan(plan, statement_key);
@@ -3384,7 +3357,7 @@ async fn acquire_read_slots(
         Some(gate) => match gate.clone().try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => {
-                let _queued = namidb_storage::load::QueuedRead::enter();
+                let _queued = queued_read();
                 match tokio::time::timeout_at(deadline, gate.clone().acquire_owned()).await {
                     Ok(permit) => Some(permit.expect("namespace query gate is never closed")),
                     Err(_) => return Err(PER_NAMESPACE_QUERIES_ENV),
@@ -3406,7 +3379,7 @@ async fn acquire_read_slots(
                         Some(permit)
                     }
                     Err(_) => {
-                        let _queued = namidb_storage::load::QueuedRead::enter();
+                        let _queued = queued_read();
                         let either = async {
                             tokio::select! {
                                 permit = gate.acquire() => permit,
@@ -3435,7 +3408,7 @@ async fn acquire_read_slots(
                             Some(permit)
                         }
                         Err(_) => {
-                            let _queued = namidb_storage::load::QueuedRead::enter();
+                            let _queued = queued_read();
                             let either = async {
                                 tokio::select! {
                                     permit = gate.acquire() => (permit, false),
@@ -3452,7 +3425,7 @@ async fn acquire_read_slots(
                         }
                     },
                     None => {
-                        let _queued = namidb_storage::load::QueuedRead::enter();
+                        let _queued = queued_read();
                         match tokio::time::timeout_at(deadline, gate.acquire()).await {
                             Ok(permit) => {
                                 Some(permit.expect("read admission gate is never closed"))
@@ -3464,7 +3437,12 @@ async fn acquire_read_slots(
             },
         },
     };
-    let scan = acquire_scan_permit(plan, catalog).await;
+    // 3.8 W6: the scan permit's wait shares the admission deadline (it had
+    // none: a scan waited behind the gate's permits for as long as they were
+    // held, holding its read slot, bounded only by the HTTP request ceiling).
+    let scan = acquire_scan_permit_until(plan, catalog, Some(deadline))
+        .await
+        .map_err(|()| SCAN_GATE_ENV)?;
     if let Some(short) = short.as_mut() {
         short.admitted(on_short_lane);
     }
@@ -3475,7 +3453,15 @@ async fn acquire_read_slots(
         _scan: scan,
         _load: namidb_storage::load::AdmittedRead::enter(),
         _short: short,
+        _drain: Some(refusal::DrainTick::new()),
     })
+}
+
+/// A read starts waiting for admission: counted as queued, and the moment
+/// the drain-rate estimate behind an `overloaded` Retry-After is refreshed.
+fn queued_read() -> namidb_storage::load::QueuedRead {
+    refusal::sample_drain();
+    namidb_storage::load::QueuedRead::enter()
 }
 
 /// Message for a read turned away by the gate whose knob is `gate`.
@@ -3508,38 +3494,86 @@ pub(crate) fn admission_exhausted_observation(
         kind: Some(QueryKind::Read),
         ok: false,
         elapsed: started.elapsed(),
-        response: with_retry_after(
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": admission_exhausted_message(gate),
-                    "code": "overloaded",
-                    "neo4j_code": "Neo.TransientError.General.DatabaseUnavailable",
-                    "gql_status": "53000",
-                })),
-            )
-                .into_response(),
-        ),
+        response: admission_exhausted_refusal(gate).into_response(),
     }
 }
+
+/// 3.8 W6: the gate a knob of [`AdmissionRefused::Queue`] names, for the
+/// refusal's `details.gate`.
+fn admission_gate_name(knob: &str) -> &'static str {
+    match knob {
+        PER_NAMESPACE_QUERIES_ENV => "namespace",
+        SCAN_GATE_ENV => "scan",
+        _ => "read_slots",
+    }
+}
+
+/// 3.8 W6: the `overloaded` refusal of a read that left the admission queue
+/// without a slot, with its queue time and a `Retry-After` from the queue's
+/// drain rate (both protocols).
+pub(crate) fn admission_exhausted_refusal(gate: &str) -> refusal::Refusal {
+    let queued = RequestAdmission::current_or_now(Duration::ZERO)
+        .arrived
+        .elapsed();
+    let reason = if gate == DEADLINE_IN_QUEUE {
+        "deadline_in_queue"
+    } else {
+        "window"
+    };
+    let message = if gate == DEADLINE_IN_QUEUE {
+        "the statement's time limit was nearly spent when a read slot freed up; retry".to_string()
+    } else {
+        admission_exhausted_message(gate)
+    };
+    refusal::Refusal::new("overloaded", message)
+        .detail("reason", reason)
+        .detail("gate", admission_gate_name(gate))
+        .detail(
+            "queued_ms",
+            u64::try_from(queued.as_millis()).unwrap_or(u64::MAX),
+        )
+        .with_queue(refusal::queue_estimate())
+}
+
+/// 3.8 W6: the pseudo-knob of a read admitted with less than
+/// [`MIN_EXECUTION_LEFT`] of its time limit left: refused as
+/// `overloaded` (`reason: deadline_in_queue`), never run into a 504.
+pub(crate) const DEADLINE_IN_QUEUE: &str = "deadline_in_queue";
+
+/// 3.8 W6: the least time a read must have left when it is admitted.
+pub(crate) const MIN_EXECUTION_LEFT: Duration = Duration::from_millis(20);
+
+/// 3.8 W6: the env knob of the scan gate.
+pub(crate) const SCAN_GATE_ENV: &str = "NAMIDB_MAX_CONCURRENT_SCANS";
 
 /// Acquire a scan permit when the plan needs one ([`scan_needs_permit`]).
 /// Holding the returned guard for the duration of execution is the whole
 /// contract.
-pub(crate) async fn acquire_scan_permit(
+/// 3.8 W6: the wait ends at `deadline` when one is given; `Err` when it
+/// passed first.
+pub(crate) async fn acquire_scan_permit_until(
     plan: &namidb_query::LogicalPlan,
     catalog: Option<&StatsCatalog>,
-) -> Option<tokio::sync::SemaphorePermit<'static>> {
-    let gate = scan_gate()?;
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Option<tokio::sync::SemaphorePermit<'static>>, ()> {
+    let Some(gate) = scan_gate() else {
+        return Ok(None);
+    };
     if !scan_needs_permit(plan, catalog, scan_gate_min_rows()) {
-        return None;
+        return Ok(None);
     }
     // The semaphore is never closed, so acquire cannot fail.
     match gate.try_acquire() {
-        Ok(permit) => Some(permit),
+        Ok(permit) => Ok(Some(permit)),
         Err(_) => {
-            let _queued = namidb_storage::load::QueuedRead::enter();
-            gate.acquire().await.ok()
+            let _queued = queued_read();
+            match deadline {
+                None => Ok(gate.acquire().await.ok()),
+                Some(deadline) => match tokio::time::timeout_at(deadline, gate.acquire()).await {
+                    Ok(permit) => Ok(permit.ok()),
+                    Err(_) => Err(()),
+                },
+            }
         }
     }
 }
@@ -3598,42 +3632,21 @@ pub(crate) fn explain_plan_lines(
 }
 
 fn exec_failure_response(prefix: &str, e: &namidb_query::exec::ExecError) -> Response {
-    let (status, code) = exec_error_classification(e);
-    let (neo4j_code, gql_status) = exec_error_taxonomy(e);
-    let error = format!("{prefix}: {e}");
-    // `code` stays absent on unclassified 500s (loose clients see no new
-    // requirement there); the taxonomy fields are additive everywhere.
-    let body = match code {
-        // 3.6 S1: say outright that the write may have been applied.
-        Some(c @ COMMIT_OUTCOME_UNKNOWN_CODE) => Json(serde_json::json!({
-            "error": error,
-            "code": c,
-            "neo4j_code": neo4j_code,
-            "gql_status": gql_status,
-            "committed": "unknown",
-        })),
-        Some(c) => Json(serde_json::json!({
-            "error": error,
-            "code": c,
-            "neo4j_code": neo4j_code,
-            "gql_status": gql_status,
-        })),
-        None => Json(serde_json::json!({
-            "error": error,
-            "neo4j_code": neo4j_code,
-            "gql_status": gql_status,
-        })),
-    };
-    let response = (status, body).into_response();
-    // A full working-memory pool / process ceiling or a full search
-    // workspace is load, not a fault of the statement: tell the client when
-    // to come back.
-    match code {
-        Some("memory_pressure" | "search_workspace_capacity" | "search_index_cache_capacity") => {
-            with_retry_after(response)
-        }
-        _ => response,
-    }
+    exec_failure_response_in(prefix, e, refusal::ExecContext::current())
+}
+
+/// [`exec_failure_response`] with what the server knows of the statement
+/// (3.8 W6): a read's admission timing for the 504's details, and whether its
+/// deadline passed while it waited (then a retryable `overloaded` or
+/// `warming`, not a 504).
+fn exec_failure_response_in(
+    prefix: &str,
+    e: &namidb_query::exec::ExecError,
+    ctx: refusal::ExecContext,
+) -> Response {
+    refusal::exec_refusal(e, &ctx)
+        .prefixed(prefix)
+        .into_response()
 }
 
 /// Bounded writer-mutex acquisition for foreground request paths. A zero
@@ -4513,12 +4526,10 @@ pub(crate) fn persistence_degraded_reason(e: &namidb_storage::Error) -> String {
 /// balancers can tell "stop sending writes, the disk is the problem" apart
 /// from the transient 503 "writer is busy; retry".
 fn persistence_degraded_response(reason: &str) -> Response {
-    (
-        StatusCode::INSUFFICIENT_STORAGE,
-        Json(ErrorBody {
-            error: format!("namespace degraded: {reason}"),
-        }),
-    )
+    // 3.8 W6: `storage_degraded`, not retryable: the same write fails until
+    // an operator frees the disk.
+    refusal::Refusal::new("storage_degraded", format!("namespace degraded: {reason}"))
+        .field("applied", false)
         .into_response()
 }
 
@@ -4540,17 +4551,16 @@ fn write_intake_rejection(health: &recovery::WriterHealth) -> Option<Response> {
 
 /// The uniform 503 body for a foreground writer-lock timeout.
 fn writer_busy_response() -> Response {
-    with_retry_after(
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorBody {
-                error: "writer is busy: could not acquire the write lock within the \
-                        configured bound; retry"
-                    .into(),
-            }),
-        )
-            .into_response(),
+    writer_busy_refusal().into_response()
+}
+
+/// 3.8 W6: the `writer_busy` refusal (both protocols): nothing was applied.
+pub(crate) fn writer_busy_refusal() -> refusal::Refusal {
+    refusal::Refusal::new(
+        "writer_busy",
+        "writer is busy: could not acquire the write lock within the configured bound; retry",
     )
+    .field("applied", false)
 }
 
 /// The refusal of a data write that did not get the writer with memtable and
@@ -4575,37 +4585,31 @@ pub(crate) fn write_refusal_response(
 /// The 503 of a data write held back by L0 debt (see
 /// [`write_refusal_response`]).
 fn l0_stall_response(l0: usize, hard_l0: usize, retry_after_secs: u64) -> Response {
-    let mut response = (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({
-            "error": format!(
-                "writes are paused while compaction catches up: an L0 bucket holds {l0} \
-                 files (hard bound {hard_l0}); retry after {retry_after_secs} s"
-            ),
-            "code": "write_stall_l0",
-            "l0_files": l0,
-            "l0_hard_bound": hard_l0,
-        })),
+    refusal::Refusal::new(
+        "write_stall_l0",
+        format!(
+            "writes are paused while compaction catches up: an L0 bucket holds {l0} \
+             files (hard bound {hard_l0}); retry after {retry_after_secs} s"
+        ),
     )
-        .into_response();
-    response.headers_mut().insert(
-        axum::http::header::RETRY_AFTER,
-        axum::http::HeaderValue::from(retry_after_secs),
-    );
-    response
+    .field("l0_files", l0)
+    .field("l0_hard_bound", hard_l0)
+    .field("applied", false)
+    .retry_after(Duration::from_secs(retry_after_secs))
+    .into_response()
 }
 
 /// The uniform 503 body returned when a multi-tenant request waited on a
 /// namespace incarnation that was retired by eviction. Clients may safely
 /// retry: the registry will route the next attempt to the live incarnation.
 fn namespace_retired_response() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorBody {
-            error: "namespace was evicted while waiting for its writer; retry".into(),
-        }),
+    refusal::Refusal::new(
+        "namespace_unavailable",
+        "namespace was evicted while waiting for its writer; retry",
     )
-        .into_response()
+    .detail("reason", "evicted")
+    .field("applied", false)
+    .into_response()
 }
 
 #[derive(Serialize)]
@@ -4894,6 +4898,24 @@ fn memory_pressure_observation(
     started: std::time::Instant,
     pressure: memory::MemoryPressure,
 ) -> ObservedQuery {
+    ObservedQuery {
+        kind: None,
+        ok: false,
+        elapsed: started.elapsed(),
+        // Same machine-readable fields as a running query stopped by the
+        // memory budget's pressure scopes (#203), so clients handle both
+        // with one rule.
+        response: memory_pressure_refusal(pressure).into_response(),
+    }
+}
+
+/// 3.8 W6: below this much projected headroom, "split the request" is no
+/// advice (the request is not what is large).
+const SPLIT_ADVICE_MIN_HEADROOM: u64 = 1024 * 1024;
+
+/// The `memory_pressure` refusal of a statement refused at admission (both
+/// protocols), with a `Retry-After` from the average statement time.
+pub(crate) fn memory_pressure_refusal(pressure: memory::MemoryPressure) -> refusal::Refusal {
     let projected = pressure
         .resident_bytes
         .saturating_add(pressure.requested_headroom_bytes);
@@ -4904,36 +4926,29 @@ fn memory_pressure_observation(
             pressure.resident_bytes, pressure.max_bytes
         )
     } else {
+        let advice = if (pressure.requested_headroom_bytes as u64) >= SPLIT_ADVICE_MIN_HEADROOM {
+            "split the request or retry after memory falls"
+        } else {
+            "retry after memory falls"
+        };
         format!(
             "process memory pressure: resident {} bytes plus {} bytes of projected request \
-             headroom would reach {} bytes, at or above configured maximum {} bytes; split the \
-             request or retry after memory falls",
+             headroom would reach {} bytes, at or above configured maximum {} bytes; {advice}",
             pressure.resident_bytes,
             pressure.requested_headroom_bytes,
             projected,
             pressure.max_bytes
         )
     };
-    ObservedQuery {
-        kind: None,
-        ok: false,
-        elapsed: started.elapsed(),
-        // Same machine-readable fields as a running query stopped by the
-        // memory budget's pressure scopes (#203), so clients handle both
-        // with one rule.
-        response: with_retry_after(
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": error,
-                    "code": "memory_pressure",
-                    "neo4j_code": "Neo.TransientError.General.DatabaseUnavailable",
-                    "gql_status": "53000",
-                })),
-            )
-                .into_response(),
-        ),
-    }
+    refusal::Refusal::new("memory_pressure", error)
+        .detail("reason", "process_ceiling")
+        .detail("resident_bytes", pressure.resident_bytes as u64)
+        .detail("max_bytes", pressure.max_bytes as u64)
+        .detail(
+            "requested_headroom_bytes",
+            pressure.requested_headroom_bytes as u64,
+        )
+        .retry_after(refusal::memory_retry_after())
 }
 
 fn namespace_retired_observation(started: std::time::Instant) -> ObservedQuery {
@@ -6906,21 +6921,26 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         // the admission gates allow.
         let request = RequestAdmission::current_or_now(admission_window(state.query_timeout));
         let statement_key = short_reads::statement_key(&req.query);
-        let admission = Arc::new(
-            match acquire_read_admission_for_statement(
-                &plan,
-                Some(statement_key),
-                state.query_gate.as_ref(),
-                Some(&state.memory),
-                request.deadline,
-                Some(&catalog),
-            )
-            .await
-            {
-                Ok(admission) => admission,
-                Err(refusal) => return admission_refused_observation(started, refusal),
-            },
+        let read_timeout = statement::effective_timeout(
+            req.timeout_ms,
+            state.query_timeout,
+            statement::query_timeout_max(),
         );
+        let (admission, admitted_at) = match admit_read(
+            &plan,
+            Some(statement_key),
+            state.query_gate.as_ref(),
+            Some(&state.memory),
+            &request,
+            read_timeout,
+            Some(&catalog),
+        )
+        .await
+        {
+            Ok(admitted) => admitted,
+            Err(refusal) => return admission_refused_observation(started, refusal),
+        };
+        let admission = Arc::new(admission);
         // 3.7 o-replica: a replica read that waited for its slot moves to
         // the snapshot published now (`replica_answer::newer_snapshot`).
         let (owned, plan) = match replica_answer::newer_snapshot(
@@ -6968,11 +6988,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             let plan = Arc::clone(&plan);
             let budget = budget.clone();
             // Counted from arrival: queueing is part of the read budget.
-            let deadline = request.query_deadline(statement::effective_timeout(
-                req.timeout_ms,
-                state.query_timeout,
-                statement::query_timeout_max(),
-            ));
+            let deadline = request.query_deadline(read_timeout);
             let row_cap = state.query_row_cap();
             let admission = Arc::clone(&admission);
             let hints = hints.clone();
@@ -7020,7 +7036,15 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 kind: Some(QueryKind::Read),
                 ok: false,
                 elapsed,
-                response: exec_failure_response("read execution failed", &e),
+                response: exec_failure_response_in(
+                    "read execution failed",
+                    &e,
+                    refusal::ExecContext::current().with_timing(refusal::ReadTiming::since(
+                        request.arrived,
+                        admitted_at,
+                        read_timeout,
+                    )),
+                ),
             },
         }
     }
@@ -7462,13 +7486,14 @@ async fn await_writer_claim(target: &AdminSweepTarget<'_>) -> Result<(), Respons
         namespace = %target.namespace,
         "admin sweep refused: this engine does not hold the writer claim"
     );
-    Err((
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorBody {
-            error: "writer_not_claimed".into(),
-        }),
+    // 3.8 W6: `code: "writer_unavailable"`; the `error` text stays the
+    // 3.7 marker operators match on.
+    Err(
+        refusal::Refusal::new("writer_unavailable", "writer_not_claimed")
+            .detail("reason", "not_claimed")
+            .field("applied", false)
+            .into_response(),
     )
-        .into_response())
 }
 
 /// Run one sweep for a namespace on behalf of `POST /v0/admin/sweep`: wait
@@ -9493,21 +9518,26 @@ async fn run_cypher_multi(
         // actually stopped, so disconnect churn cannot run more reads than
         // the admission gates allow.
         let request = RequestAdmission::current_or_now(admission_window(shared.query_timeout));
-        let admission = Arc::new(
-            match acquire_read_admission_for_statement(
-                &plan,
-                Some(short_reads::statement_key(&req.query)),
-                ns_state.query_gate.as_ref(),
-                Some(&shared.memory),
-                request.deadline,
-                Some(&catalog),
-            )
-            .await
-            {
-                Ok(admission) => admission,
-                Err(refusal) => return admission_refused_observation(started, refusal),
-            },
+        let read_timeout = statement::effective_timeout(
+            req.timeout_ms,
+            shared.query_timeout,
+            statement::query_timeout_max(),
         );
+        let (admission, admitted_at) = match admit_read(
+            &plan,
+            Some(short_reads::statement_key(&req.query)),
+            ns_state.query_gate.as_ref(),
+            Some(&shared.memory),
+            &request,
+            read_timeout,
+            Some(&catalog),
+        )
+        .await
+        {
+            Ok(admitted) => admitted,
+            Err(refusal) => return admission_refused_observation(started, refusal),
+        };
+        let admission = Arc::new(admission);
         // 3.7 o-replica: a replica read that waited for its slot moves to
         // the snapshot published now (`replica_answer::newer_snapshot`).
         let (owned, plan) = match replica_answer::newer_snapshot(
@@ -9551,11 +9581,7 @@ async fn run_cypher_multi(
             let plan = Arc::clone(&plan);
             let budget = budget.clone();
             // Counted from arrival: queueing is part of the read budget.
-            let deadline = request.query_deadline(statement::effective_timeout(
-                req.timeout_ms,
-                shared.query_timeout,
-                statement::query_timeout_max(),
-            ));
+            let deadline = request.query_deadline(read_timeout);
             let row_cap = shared.query_row_cap();
             let admission = Arc::clone(&admission);
             let hints = hints.clone();
@@ -9606,7 +9632,15 @@ async fn run_cypher_multi(
                 kind: Some(QueryKind::Read),
                 ok: false,
                 elapsed,
-                response: exec_failure_response("read execution failed", &e),
+                response: exec_failure_response_in(
+                    "read execution failed",
+                    &e,
+                    refusal::ExecContext::current().with_timing(refusal::ReadTiming::since(
+                        request.arrived,
+                        admitted_at,
+                        read_timeout,
+                    )),
+                ),
             },
         }
     }
@@ -11746,8 +11780,10 @@ mod tests {
         }
     }
 
+    /// 3.8 W6: a configuration problem, not load: 500, not retryable (3.7:
+    /// a retryable 503).
     #[test]
-    fn search_index_capacity_is_retryable_http_503() {
+    fn search_index_capacity_is_a_non_retryable_http_500() {
         let error = namidb_query::exec::ExecError::Storage(namidb_storage::Error::CacheCapacity {
             index_kind: "vector",
             path: "tenants/test/sst/search.vg".into(),
@@ -11757,14 +11793,16 @@ mod tests {
         assert_eq!(
             exec_error_classification(&error),
             (
-                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 Some("search_index_cache_capacity")
             )
         );
     }
 
+    /// 3.8 W6: one search needs more than the whole pool: 413, not
+    /// retryable (3.7: a retryable 503).
     #[test]
-    fn search_workspace_capacity_is_retryable_http_503() {
+    fn search_workspace_capacity_is_a_non_retryable_http_413() {
         let error =
             namidb_query::exec::ExecError::Storage(namidb_storage::Error::QueryWorkspaceExceeded {
                 operation: "exact full-text fallback",
@@ -11774,7 +11812,7 @@ mod tests {
         assert_eq!(
             exec_error_classification(&error),
             (
-                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::PAYLOAD_TOO_LARGE,
                 Some("search_workspace_capacity")
             )
         );

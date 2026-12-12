@@ -38,40 +38,27 @@ use crate::AppState;
 /// persistence is degraded (spool disk full/unwritable — the flush cannot
 /// drain the memtable). Distinct from `writer_busy_error`: this one is not
 /// resolved by retrying, so it carries the operator-facing reason. Mirrors
-/// HTTP's 507.
+/// HTTP's 507. 3.8 W6: `[storage_degraded]`, a DatabaseError (it was a
+/// TransientError, which drivers retry on their own).
 fn persistence_degraded_error(reason: &str) -> BackendError {
-    BackendError::Storage(format!("namespace degraded: {reason}"))
+    crate::refusal::Refusal::new("storage_degraded", format!("namespace degraded: {reason}"))
+        .into_bolt()
 }
 
-/// The uniform transient failure for a foreground writer-lock timeout.
+/// The uniform transient failure for a foreground writer-lock timeout
+/// (`[writer_busy] ...; retry after N ms`).
 fn writer_busy_error() -> BackendError {
-    BackendError::Storage(
-        "writer is busy: could not acquire the write lock within the configured bound; retry"
-            .into(),
-    )
+    crate::writer_busy_refusal().into_bolt()
 }
 
 fn memory_pressure_error(pressure: crate::memory::MemoryPressure) -> BackendError {
-    let projected = pressure
-        .resident_bytes
-        .saturating_add(pressure.requested_headroom_bytes);
-    BackendError::Storage(if pressure.requested_headroom_bytes == 0 {
-        format!(
-            "process memory pressure: resident {} bytes reached configured maximum {} bytes; \
-             reconstructible caches were reclaimed, retry after memory falls",
-            pressure.resident_bytes, pressure.max_bytes
-        )
-    } else {
-        format!(
-            "process memory pressure: resident {} bytes plus {} bytes of projected request \
-             headroom would reach {} bytes, at or above configured maximum {} bytes; split the \
-             request or retry after memory falls",
-            pressure.resident_bytes,
-            pressure.requested_headroom_bytes,
-            projected,
-            pressure.max_bytes
-        )
-    })
+    crate::memory_pressure_refusal(pressure).into_bolt()
+}
+
+/// 3.8 W6: the `[overloaded]` failure of a read the admission queue turned
+/// away, with a `retry after N ms` from the queue's drain rate.
+fn admission_exhausted_error(gate: &str) -> BackendError {
+    crate::admission_exhausted_refusal(gate).into_bolt()
 }
 
 struct RunObservation {
@@ -1508,13 +1495,17 @@ impl ServerBackend {
             // the slot and the execution headroom share it, and the read
             // timeout counts from the RUN's arrival.
             let request = crate::RequestAdmission::current_or_now(self.admission_window());
+            // 3.8 W6: the window never outlasts half the RUN's own limit,
+            // and a read admitted with almost nothing left is refused as
+            // `[overloaded]` rather than timed out (`admit_read`).
             let admission = tokio::select! {
-                admission = crate::acquire_read_admission_for_statement(
+                admission = crate::admit_read(
                     &plan,
                     Some(crate::short_reads::statement_key(cypher)),
                     self.state.query_gate.as_ref(),
                     Some(&self.state.memory),
-                    request.deadline,
+                    &request,
+                    timeouts.query,
                     Some(&catalog),
                 ) => admission,
                 _ = cancellation.cancelled() => {
@@ -1524,14 +1515,12 @@ impl ServerBackend {
             // Shared with the isolated thread, so a RESET or a disconnect
             // releases the gates only once the query has really stopped.
             let admission = std::sync::Arc::new(match admission {
-                Ok(admission) => admission,
+                Ok((admission, _admitted_at)) => admission,
                 Err(crate::AdmissionRefused::Queue(gate)) => {
                     return RunObservation {
                         kind: Some(QueryKind::Read),
                         elapsed: started.elapsed(),
-                        result: Err(BackendError::Storage(crate::admission_exhausted_message(
-                            gate,
-                        ))),
+                        result: Err(admission_exhausted_error(gate)),
                     };
                 }
                 Err(crate::AdmissionRefused::Memory(pressure)) => {
@@ -1692,10 +1681,7 @@ impl ServerBackend {
                 match result {
                     Ok(read) => read,
                     Err(itx::OuterError::Refused(crate::AdmissionRefused::Queue(gate))) => {
-                        return fail(
-                            write,
-                            BackendError::Storage(crate::admission_exhausted_message(gate)),
-                        )
+                        return fail(write, admission_exhausted_error(gate))
                     }
                     Err(itx::OuterError::Refused(crate::AdmissionRefused::Memory(pressure))) => {
                         return fail(write, memory_pressure_error(pressure))
@@ -2103,9 +2089,7 @@ impl ServerBackend {
                     return RunObservation {
                         kind: Some(QueryKind::Read),
                         elapsed: started.elapsed(),
-                        result: Err(BackendError::Storage(crate::admission_exhausted_message(
-                            gate,
-                        ))),
+                        result: Err(admission_exhausted_error(gate)),
                     };
                 }
             };
@@ -2880,55 +2864,21 @@ pub(crate) fn map_exec_err_ref(e: &ExecError) -> BackendError {
         // A constraint violation has its own Neo4j error class so drivers
         // can distinguish it from an ordinary evaluation error.
         ExecError::Constraint(m) => BackendError::Constraint(m.clone()),
-        // Deterministic budgets get their own ClientError classes: a driver
-        // must be able to tell "this query is too expensive" from "this
-        // query is malformed" without string-matching the message, and must
-        // NOT auto-retry either (a re-run exceeds the same budget again).
-        // A deadline that fired inside a storage read is the same timeout:
-        // not the transient storage class, which drivers would retry.
-        ExecError::Timeout | ExecError::Storage(namidb_storage::Error::Timeout) => {
-            BackendError::Timeout("query exceeded the configured timeout".into())
+        // A structural runtime mismatch stays an argument error on Bolt.
+        ExecError::Runtime(m) if m != crate::GROUP_ROWS_DROPPED => {
+            BackendError::Eval(format!("runtime: {m}"))
         }
-        // Transient: drivers retry, and the index serves once online.
-        ExecError::IndexBuilding(message) => BackendError::Storage(message.clone()),
-        ExecError::Cancelled | ExecError::Storage(namidb_storage::Error::Cancelled) => {
-            BackendError::Cancelled("query cancelled by administrator".into())
-        }
-        ExecError::RowCap(cap) => {
-            BackendError::ResourceLimit(format!("query exceeded the configured row cap of {cap}"))
-        }
-        // Working-memory budget (#203): the query's own budget is a
-        // deterministic ClientError like the row cap; a full shared pool or
-        // the process ceiling stays TransientError, exactly like admission's
-        // memory pressure, so drivers retry it.
-        ExecError::MemoryLimit(exceeded) if exceeded.is_transient() => {
-            BackendError::Storage(exceeded.to_string())
-        }
-        ExecError::MemoryLimit(exceeded) => BackendError::ResourceLimit(exceeded.to_string()),
-        // 3.6 S1: a commit whose outcome is unknown (it may already be
-        // durable) is never the auto-retried TransientError class.
-        ExecError::Storage(err) if err.is_commit_outcome_unknown() => {
-            BackendError::Other(format!("storage: {err}"))
-        }
-        ExecError::Storage(err) => match err {
-            // Deterministic search result caps: same query, same outcome —
-            // ClientError, not the auto-retried TransientError bucket.
-            namidb_storage::Error::SearchResultLimitExceeded { .. }
-            | namidb_storage::Error::SearchDocumentLimitExceeded { .. }
-            | namidb_storage::Error::RelationshipLimit { .. } => {
-                BackendError::ResourceLimit(format!("storage: {err}"))
-            }
-            // Genuinely transient conditions (cache/workspace pressure,
-            // backend unavailability) stay TransientError so official
-            // drivers auto-retry them.
-            other => BackendError::Storage(format!("storage: {other}")),
-        },
-        ExecError::Eval(err) => BackendError::Eval(err.to_string()),
-        // Rows the writer dropped before any commit were not applied: a
-        // TransientError, so drivers retry the write instead of treating it
-        // as a client bug.
-        ExecError::Runtime(m) if m == crate::GROUP_ROWS_DROPPED => BackendError::Storage(m.clone()),
-        ExecError::Runtime(m) => BackendError::Eval(format!("runtime: {m}")),
+        // 3.8 W6: everything else follows the refusal contract, the same
+        // codes as HTTP (`crate::refusal::CONTRACT`): deterministic budgets
+        // are ClientError classes drivers do not retry (row cap, memory
+        // budget, search caps, `[query_too_expensive]`,
+        // `[search_workspace_capacity]`); a deadline is TransactionTimedOut,
+        // unless it passed in a queue (`[overloaded]`) or on a running
+        // warm-up build (`[warming]`); only conditions a retry can outlast
+        // keep the TransientError class, with `retry after N ms`; a commit
+        // whose outcome is unknown, corruption, an invariant or an index
+        // larger than its cache are DatabaseError.
+        _ => crate::refusal::exec_refusal(e, &crate::refusal::ExecContext::current()).into_bolt(),
     }
 }
 
@@ -3983,7 +3933,14 @@ mod tests {
     fn dropped_group_rows_map_to_a_transient_bolt_error() {
         let err = map_exec_err_ref(&ExecError::Runtime(crate::GROUP_ROWS_DROPPED.into()));
         assert_eq!(err.code(), "Neo.TransientError.General.DatabaseUnavailable");
-        assert_eq!(err.message(), crate::GROUP_ROWS_DROPPED);
+        // 3.8 W6: tagged with its code and the retry advice.
+        assert_eq!(
+            err.message(),
+            format!(
+                "[write_rolled_back] {}; retry after 1000 ms",
+                crate::GROUP_ROWS_DROPPED
+            )
+        );
     }
 
     /// A Bolt state under group commit with a 10 s write deadline and its

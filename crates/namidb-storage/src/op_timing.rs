@@ -322,9 +322,42 @@ pub struct StatementTrace {
     /// Bit `phase` set once the phase was recorded at least once.
     phases_seen: AtomicU64,
     search_rounds: AtomicU64,
+    /// 3.8 W6: why the statement's deadline passed, when it passed while the
+    /// statement waited rather than worked (first note wins).
+    stop: OnceLock<StopNote>,
+}
+
+/// 3.8 W6: what a statement was waiting for when its deadline passed. The
+/// server turns a timeout with one of these into a retryable refusal
+/// (`overloaded` or `warming`) instead of the 504 of a statement that ran
+/// out of time doing its own work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopNote {
+    pub kind: StopKind,
+    /// The queue or shared build waited on (`"search_workspace"`,
+    /// `"count_seed"`).
+    pub what: &'static str,
+    /// How long the statement had waited there.
+    pub waited: Duration,
+}
+
+/// See [`StopNote`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopKind {
+    /// The deadline passed in a queue for a shared resource that other
+    /// statements held (the search workspace).
+    QueueDeadline,
+    /// The deadline passed while waiting on a shared warm-up build that was
+    /// really running (a label count seed).
+    Warming,
 }
 
 impl StatementTrace {
+    /// 3.8 W6: the note left by the wait the deadline passed in, if any.
+    pub fn stop(&self) -> Option<StopNote> {
+        self.stop.get().copied()
+    }
+
     pub fn add_phase(&self, phase: WritePhase, elapsed: Duration) {
         self.phase_nanos[phase as usize].fetch_add(
             u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
@@ -446,6 +479,28 @@ pub fn current_trace() -> Option<Arc<StatementTrace>> {
         .unwrap_or_else(|poison| poison.into_inner())
         .get(&key)
         .cloned()
+}
+
+/// 3.8 W6: record why the deadline of the statement in scope passed (see
+/// [`StopNote`]). No-op without a registered statement; the first note wins.
+pub fn note_stop(kind: StopKind, what: &'static str, waited: Duration) {
+    if let Some(trace) = current_trace() {
+        let _ = trace.stop.set(StopNote { kind, what, waited });
+    }
+}
+
+/// 3.8 W6: `result` unchanged, after noting `what` when it is the
+/// deadline's [`crate::Error::Timeout`] (see [`note_stop`]).
+pub fn note_if_timeout<T>(
+    result: crate::error::Result<T>,
+    kind: StopKind,
+    what: &'static str,
+    since: Instant,
+) -> crate::error::Result<T> {
+    if matches!(result, Err(crate::error::Error::Timeout)) {
+        note_stop(kind, what, since.elapsed());
+    }
+    result
 }
 
 /// Add `elapsed` to `phase` of the statement in scope (no-op without one).
