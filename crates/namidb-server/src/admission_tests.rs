@@ -20,7 +20,7 @@ fn defaults_follow_the_cpus_and_an_explicit_slot_count_turns_adaptation_off() {
     let s = Settings::resolve(32, 64, false, env_of(&[]));
     assert!(s.adaptive);
     assert!(s.early_refuse);
-    assert_eq!(s.max_slots, 256);
+    assert_eq!(s.max_slots, 512);
     assert_eq!(s.long_slots, 24, "three quarters of the CPUs");
     assert_eq!(s.queue_max, 0, "no fixed queue bound by default");
     assert_eq!(s.cold_queue_max, 1024);
@@ -29,7 +29,7 @@ fn defaults_follow_the_cpus_and_an_explicit_slot_count_turns_adaptation_off() {
 
     // A 2-CPU engine: 4 slots, 2 of them for long statements, up to 16.
     let small = Settings::resolve(2, 4, false, env_of(&[]));
-    assert_eq!((small.max_slots, small.long_slots), (16, 2));
+    assert_eq!((small.max_slots, small.long_slots), (32, 2));
     assert_eq!(small.cold_queue_max, 64);
 
     // The operator set NAMIDB_MAX_CONCURRENT_QUERIES: it is the limit.

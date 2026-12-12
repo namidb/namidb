@@ -301,7 +301,7 @@ crates.io release will establish and document that API explicitly.
   two-per-CPU slots with the CPUs idle), keeps a step only while it raises
   the drain rate, and shrinks when the CPUs pass 85%, after 10 s without a
   queue, or at once when live memory reaches its bound. It stays between two
-  slots per CPU and `NAMIDB_ADAPTIVE_READ_SLOTS_MAX` (4 x that, at least 16);
+  slots per CPU and `NAMIDB_ADAPTIVE_READ_SLOTS_MAX` (8 x that, at least 32);
   `NAMIDB_ADAPTIVE_READ_SLOTS=0|1` forces it off or on.
 - **A reserve of read slots for short statements (W7).** A statement whose
   recent executions held their slot longer than `NAMIDB_LONG_READ_MS`

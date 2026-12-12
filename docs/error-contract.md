@@ -128,7 +128,7 @@ could use. Every wait ends at the same admission deadline.
   drain rate rises with them, and gives them back when the CPUs pass 85%,
   after 10 s without a queue, or at once when live memory reaches its bound.
   It never goes below two slots per CPU (at least 4) or above
-  `NAMIDB_ADAPTIVE_READ_SLOTS_MAX` (default 4 x that, at least 16).
+  `NAMIDB_ADAPTIVE_READ_SLOTS_MAX` (default 8 x that, at least 32).
 - **Long-read class.** Long statements hold at most `NAMIDB_LONG_READ_SLOTS`
   slots (default three quarters of the CPUs, plus the adaptive extra; off
   when `NAMIDB_MAX_CONCURRENT_QUERIES` is set), so short statements keep a

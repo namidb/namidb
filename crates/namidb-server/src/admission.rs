@@ -125,8 +125,11 @@ impl Settings {
         };
         let cpus = cpus.max(1);
         let adaptive = base_slots > 0 && flag(ADAPTIVE_ENV).unwrap_or(!explicit_slots);
+        // 8 x the base, at least 32: on 2 CPUs with a 20 ms store, one-hop
+        // reads at 64 connections ran 202 q/s capped at 16 slots and 560 q/s
+        // at 64 slots with the CPUs still idle (wp/W7 scenario B).
         let max_slots = num(ADAPTIVE_MAX_ENV)
-            .unwrap_or_else(|| base_slots.saturating_mul(4).max(16))
+            .unwrap_or_else(|| base_slots.saturating_mul(8).max(32))
             .max(base_slots);
         let default_long = if explicit_slots || base_slots < 2 {
             0
