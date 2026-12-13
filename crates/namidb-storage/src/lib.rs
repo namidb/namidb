@@ -238,7 +238,7 @@ pub use read::{
 };
 pub use read::{
     equality_label_prefilter_stats, set_equality_label_prefilter_for_tests,
-    EqualityLabelPrefilterStats,
+    snapshot_bloom_memo_stats, EqualityLabelPrefilterStats,
 };
 pub use read::{
     equality_sidecar_probe_stats, property_index_population, EdgeListView, EdgeScanCursor,

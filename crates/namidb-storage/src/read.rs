@@ -169,6 +169,10 @@ const SNAPSHOT_ROW_GROUP_CACHE_MAX_ENTRIES: usize = 2;
 const SNAPSHOT_EDGE_READER_CACHE_MAX_ENTRIES: usize = 32;
 const SNAPSHOT_NODE_PROPERTY_READER_CACHE_MAX_ENTRIES: usize = 32;
 const SNAPSHOT_CACHE_ENTRY_OVERHEAD_BYTES: usize = 256;
+/// 3.8 W11: blooms one snapshot fetched that the shared [`SstCache`] did not
+/// keep (see [`Snapshot::bloom_filter`]). A bloom of a 3.7 SST is tens of KiB.
+const SNAPSHOT_BLOOM_MEMO_MAX_BYTES: usize = 4 * 1024 * 1024;
+const SNAPSHOT_BLOOM_MEMO_MAX_ENTRIES: usize = 128;
 /// Largest LIMIT that the overlap routes treat as bounded. ponytail: fixed
 /// cut; the row cap's guard (cap + 1, a million by default) is far past it,
 /// so a capped scan of a dense label is not mistaken for a LIMIT.
@@ -541,6 +545,25 @@ static EQUALITY_LABEL_PREFILTER_SKIPPED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static EQUALITY_LABEL_PREFILTER_DROPPED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+// 3.8 W11: blooms served from, and kept in, a snapshot's own memo.
+static SNAPSHOT_BLOOM_MEMO_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static SNAPSHOT_BLOOM_MEMO_KEPT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 3.8 W11: process-wide counters of the snapshot bloom memo: `(hits,
+/// kept)`. `kept` counts blooms a snapshot fetched and kept itself because
+/// the shared cache would not (no cache attached, or a path the cache no
+/// longer admits: an input of a compaction installed after the snapshot was
+/// taken); `hits` counts lookups that memo answered without a GET.
+pub fn snapshot_bloom_memo_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        SNAPSHOT_BLOOM_MEMO_HITS.load(Relaxed),
+        SNAPSHOT_BLOOM_MEMO_KEPT.load(Relaxed),
+    )
+}
 
 /// 3.8 W2: how the label prefilter of equality candidates answered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1448,6 +1471,16 @@ pub struct Snapshot<'mt> {
     /// holds only the tiny pinned handles.
     pinned_sidecar_sources:
         Mutex<SnapshotByteCache<String, crate::range_cache::PinnedObjectRangeSource>>,
+    /// 3.8 W11: bloom side-cars this snapshot fetched that the shared cache
+    /// did not keep. Installing a compaction prunes its inputs from the
+    /// shared cache and stops it admitting them again (so a decode that
+    /// finishes late cannot resurrect a dead path), but a statement that
+    /// took its snapshot before the install still reads those inputs: it
+    /// used to GET the same bloom again for every key it looked up (a 500-row
+    /// relationship batch spanning an install made about 1,000 GETs, one
+    /// store round trip each). Bounded by bytes and entries, and dropped
+    /// with the snapshot.
+    refused_blooms: Mutex<SnapshotByteCache<String, Arc<BloomFilter>>>,
     /// Read-your-own-writes overlay (RFC-026). A writer's staged-but-
     /// uncommitted batch, materialised as a second memtable and consulted
     /// alongside the committed `memtable`. The staged ops carry LSNs
@@ -1548,6 +1581,10 @@ impl<'mt> Snapshot<'mt> {
                 SNAPSHOT_NODE_PROPERTY_READER_CACHE_MAX_ENTRIES,
             )),
             pinned_sidecar_sources: Mutex::new(SnapshotByteCache::new(64 * 1024, 64)),
+            refused_blooms: Mutex::new(SnapshotByteCache::new(
+                SNAPSHOT_BLOOM_MEMO_MAX_BYTES,
+                SNAPSHOT_BLOOM_MEMO_MAX_ENTRIES,
+            )),
             overlay: None,
         }
     }
@@ -15621,6 +15658,18 @@ impl<'mt> Snapshot<'mt> {
             self.paths.namespace_prefix().as_ref(),
             bloom_desc.path
         );
+        // The memo holds only blooms the shared cache refused, so it is
+        // asked first: a refused path would miss the shared cache on every
+        // key.
+        if let Some(filter) = self
+            .refused_blooms
+            .lock()
+            .expect("snapshot bloom memo mutex poisoned")
+            .get(&absolute)
+        {
+            SNAPSHOT_BLOOM_MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Some(filter));
+        }
         if let Some(cache) = self.cache.as_ref() {
             if let Some(filter) = cache.get_bloom_filter(&absolute) {
                 return Ok(Some(filter));
@@ -15628,8 +15677,20 @@ impl<'mt> Snapshot<'mt> {
         }
         let body = self.fetch_bytes(&absolute).await?;
         let filter = Arc::new(BloomFilter::from_bytes(&bloom_desc.path, &body)?);
-        if let Some(cache) = self.cache.as_ref() {
-            cache.insert_bloom_filter(absolute, filter.clone());
+        let shared = self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.insert_bloom_filter(absolute.clone(), filter.clone()));
+        if !shared {
+            let weight = body
+                .len()
+                .saturating_add(absolute.len())
+                .saturating_add(SNAPSHOT_CACHE_ENTRY_OVERHEAD_BYTES);
+            self.refused_blooms
+                .lock()
+                .expect("snapshot bloom memo mutex poisoned")
+                .insert(absolute, filter.clone(), weight);
+            SNAPSHOT_BLOOM_MEMO_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(Some(filter))
     }
@@ -22369,6 +22430,117 @@ pub(crate) mod tests {
             .bloom_admits(&no_bloom, sorted_node_id(99).as_bytes())
             .await
             .unwrap());
+    }
+
+    /// 3.8 W11: a statement whose snapshot predates a compaction install
+    /// still reads the compaction's inputs, whose blooms the shared cache
+    /// no longer admits. The snapshot keeps such a bloom itself: one GET for
+    /// the whole statement, not one per key looked up.
+    #[tokio::test]
+    async fn a_bloom_the_shared_cache_refuses_is_fetched_once_per_snapshot() {
+        use crate::manifest::{KindSpecificStats, SstKind, SstLevel};
+        use crate::sst::bloom::{BloomFilter, DEFAULT_BITS_PER_KEY};
+        use chrono::Utc;
+        use object_store::PutPayload;
+
+        let counting = Arc::new(FetchCountingStore {
+            inner: make_store(),
+            bytes: std::sync::atomic::AtomicU64::new(0),
+        });
+        let store: Arc<dyn ObjectStore> = counting.clone();
+        let paths = make_paths("read-bloom-refused");
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
+
+        let mut filter = BloomFilter::with_capacity(16, DEFAULT_BITS_PER_KEY);
+        for i in 1u8..=10 {
+            filter.insert(sorted_node_id(i).as_bytes());
+        }
+        let bloom_bytes = filter.to_bytes();
+        let relative = "sst/level0/bloom-refused.bloom".to_string();
+        let absolute = paths.sst_object(0, "bloom-refused.bloom");
+        store
+            .put(&absolute, PutPayload::from(bloom_bytes.clone()))
+            .await
+            .unwrap();
+        let bloom_desc =
+            crate::sst::bloom::BloomDescriptor::from_body(relative, &bloom_bytes).unwrap();
+        let descriptor = SstDescriptor {
+            id: Uuid::now_v7(),
+            kind: SstKind::Nodes,
+            scope: "Person".into(),
+            level: SstLevel::L0,
+            path: "sst/level0/bloom-refused.parquet".into(),
+            size_bytes: 1,
+            row_count: 10,
+            created_at: Utc::now(),
+            min_key: *sorted_node_id(1).as_bytes(),
+            max_key: *sorted_node_id(10).as_bytes(),
+            min_lsn: 1,
+            max_lsn: 10,
+            schema_version_min: 0,
+            schema_version_max: 0,
+            property_stats: vec![],
+            kind_specific: KindSpecificStats::Nodes { tombstone_count: 0 },
+            bloom: Some(bloom_desc),
+            unique_property_indices: Vec::new(),
+            equality_property_indices: Vec::new(),
+            composite_equality_indices: Vec::new(),
+            label_index: None,
+            node_locator: None,
+            per_label_property_stats: Vec::new(),
+            property_keys: None,
+        };
+
+        // The install of a compaction that consumed this SST: the shared
+        // cache's live set for the namespace no longer holds its paths.
+        let cache = SstCache::new(1 << 20);
+        cache.retain_paths(
+            paths.namespace_prefix().as_ref(),
+            &std::collections::HashSet::from([format!(
+                "{}/sst/level1/output.parquet",
+                paths.namespace_prefix().as_ref()
+            )]),
+        );
+        let empty = Memtable::new();
+        let empty_view = empty.snapshot_view();
+        let snap = Snapshot::new(base, &empty_view, store.clone(), paths.clone())
+            .with_cache(cache.clone());
+        let (hits_before, kept_before) = snapshot_bloom_memo_stats();
+        let read = || counting.bytes.load(std::sync::atomic::Ordering::SeqCst);
+        let before = read();
+        for i in 1u8..=10 {
+            assert!(snap
+                .bloom_admits(&descriptor, sorted_node_id(i).as_bytes())
+                .await
+                .unwrap());
+        }
+        assert!(!snap
+            .bloom_admits(&descriptor, sorted_node_id(99).as_bytes())
+            .await
+            .unwrap());
+        assert_eq!(
+            read() - before,
+            bloom_bytes.len() as u64,
+            "the refused bloom is read from the store once for the snapshot"
+        );
+        assert!(
+            cache.get_bloom_filter(&absolute.to_string()).is_none(),
+            "the shared cache still does not hold a path it no longer admits"
+        );
+        let (hits_after, kept_after) = snapshot_bloom_memo_stats();
+        assert!(kept_after > kept_before);
+        assert!(hits_after >= hits_before + 10);
+
+        // A new snapshot (a statement that starts after the install) does not
+        // inherit the memo: the memo dies with its snapshot.
+        let current = ms.load_current().await.unwrap();
+        let next = Snapshot::new(current, &empty_view, store.clone(), paths).with_cache(cache);
+        let before = read();
+        next.bloom_admits(&descriptor, sorted_node_id(1).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read() - before, bloom_bytes.len() as u64);
     }
 
     #[tokio::test]

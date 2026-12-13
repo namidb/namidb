@@ -4955,6 +4955,22 @@ fn render_w1_timing(out: &mut String) {
             "namidb_equality_label_prefilter_total{{answer=\"{answer}\"}} {value}"
         );
     }
+    let (memo_hits, memo_kept) = namidb_storage::snapshot_bloom_memo_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_snapshot_bloom_memo_total Bloom side-cars a statement's snapshot kept \
+         itself because the shared cache would not (kept: an input of a compaction installed \
+         after the snapshot was taken, or no cache), and lookups that memo answered (hit)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_snapshot_bloom_memo_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_snapshot_bloom_memo_total{{outcome=\"hit\"}} {memo_hits}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_snapshot_bloom_memo_total{{outcome=\"kept\"}} {memo_kept}"
+    );
 }
 
 fn render_commit_path(out: &mut String) {
