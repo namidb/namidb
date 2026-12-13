@@ -410,6 +410,16 @@ pub(crate) fn request_background_load(
     key: MembersKey,
     binding: LoadBinding,
 ) {
+    request_background_load_with(async move { Ok(source) }, key, binding);
+}
+
+/// [`request_background_load`] that also opens the sidecar (its HEAD) in
+/// the background task, so the lookup that asks for the load makes no read
+/// for it (rW12-1).
+pub(crate) fn request_background_load_with<F>(open: F, key: MembersKey, binding: LoadBinding)
+where
+    F: std::future::Future<Output = Result<PinnedObjectRangeSource>> + Send + 'static,
+{
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -437,6 +447,16 @@ pub(crate) fn request_background_load(
             }
         }
         let _loading = Loading(Some(key.clone()));
+        let source = match open.await {
+            Ok(source) => source,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "background label-membership load could not open the sidecar"
+                );
+                return;
+            }
+        };
         match load_inline(&source, key, &binding).await {
             Ok(_) => {}
             Err(error) => {

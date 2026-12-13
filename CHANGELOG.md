@@ -277,11 +277,28 @@ crates.io release will establish and document that API explicitly.
 - **Relationship endpoint lookups read less (W2).** An equality lookup of
   one label (a write statement's `MATCH (a:Person {id: row.s})`, `MERGE`,
   correlated `MATCH`) no longer confirms the nodes of other labels that hold
-  the same value by reading their records: the per-SST label sidecars drop
-  them first (`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns this off). The
-  remaining candidates are confirmed in one batched read instead of 256 at a
-  time, one batch after the other (`NAMIDB_EQUALITY_CONFIRM_BATCH=256` gives
-  the 3.7 behaviour); a lookup of 64 nodes or fewer probes the record
+  the same value by reading their records once that label's ids are in
+  memory: the per-SST label sidecars drop them first
+  (`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns this off). A lookup never waits
+  for a label sidecar read to do so: an SST whose label ids are not in memory
+  yet keeps its candidates and has the label loaded in the background, so
+  the next lookups are filtered without any read.
+  `NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED=1` reads the sidecar before the
+  confirm instead (the first 3.8 build did this by default). Measured with a
+  10 ms delay per GET on a cold store (`rw12_prefilter_cost.rs`, a 400-pair
+  batch over 40,000 nodes per label, RAM page cache on), reading it first
+  cost 55 GETs / 22 dependent round trips against 15 / 15 without the
+  prefilter, both when no candidate had another label and when every key
+  had an other-label twin; the background load costs no round trip of the
+  lookup (15 rounds either way) and the next batch is filtered from memory.
+  The remaining candidates are confirmed in one batched read instead of 256
+  at a time, one batch after the other (`NAMIDB_EQUALITY_CONFIRM_BATCH=256`
+  gives the 3.7 behaviour). Without a RAM page cache
+  (`NAMIDB_RAM_PAGE_CACHE_MAX_BYTES=0`) a dense batch of records is now
+  read as coalesced block requests instead of one GET per record: the
+  400-pair batch of 2,000 nodes per label took 776 GETs / 58 rounds in one
+  batch and 70 / 22 in 256-id batches, and now takes 11 / 11 and 53 / 21. A
+  lookup of 64 nodes or fewer probes the record
   locators of up to 32 SSTs at once instead of 8
   (`NAMIDB_BATCH_LOOKUP_SMALL_FAN_OUT`); the two endpoint `MATCH`es of
   `UNWIND $rows AS r MATCH (a:L {k: r.s}) MATCH (b:L {k: r.d}) CREATE ...`

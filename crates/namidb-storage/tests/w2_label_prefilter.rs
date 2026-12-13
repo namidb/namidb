@@ -98,6 +98,10 @@ async fn label_prefilter_keeps_the_answer_and_drops_other_label_twins() {
         .collect();
     let keep = |_: &namidb_storage::read::NodeView| true;
     let snapshot = w.snapshot();
+    // rW12-1: request-path label reads are off by default; this test checks
+    // the drop rule itself, so it has the first lookup read the sidecars
+    // (rw12_label_prefilter_gate.rs covers the default route).
+    namidb_storage::set_equality_label_prefilter_paged_for_tests(Some(true));
     let mut answers = Vec::new();
     for prefilter in [false, true] {
         set_equality_label_prefilter_for_tests(Some(prefilter));
@@ -152,6 +156,7 @@ async fn label_prefilter_keeps_the_answer_and_drops_other_label_twins() {
     // 200 Person keys - 20 deleted - 22 unlabelled + Event 10 and 30, with
     // 21 now the fresh node and persons[21] answering 5021.
     assert_eq!(ids.len(), 200 - 2 + 2 + 1);
+    namidb_storage::set_equality_label_prefilter_paged_for_tests(None);
 
     // One key at a time takes the single-value route.
     for prefilter in [false, true] {

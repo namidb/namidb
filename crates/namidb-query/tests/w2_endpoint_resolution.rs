@@ -407,14 +407,26 @@ async fn unique_endpoints_match_the_per_row_route_with_fewer_round_trips() {
     let (truth, per_row, _) = run(&f, &query, &params, PER_ROW).await;
     let (old_rows, old, _) = run(&f, &query, &params, BATCHED_37).await;
     let (new_rows, new, filtered) = run(&f, &query, &params, W2).await;
-    eprintln!("per-row {per_row:?}\n3.7     {old:?}\nw2      {new:?} label_filtered {filtered}");
+    // rW12-1: the cold run reads no label sidecar (the prefilter uses only
+    // resident label ids and asks for the labels in the background); once
+    // they are resident, the twins are dropped before any record is read.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (warm_rows, warm, warm_filtered) = run(&f, &query, &params, W2).await;
+    eprintln!(
+        "per-row {per_row:?}\n3.7     {old:?}\nw2      {new:?} label_filtered {filtered}\nw2 warm {warm:?} label_filtered {warm_filtered}"
+    );
     assert!(truth.len() > 300, "{}", truth.len());
     assert_eq!(truth, old_rows);
     assert_eq!(truth, new_rows);
+    assert_eq!(truth, warm_rows);
     // Each of the ~300 looked-up keys below 300 has an `Event` twin.
-    assert!(filtered >= 250, "label prefilter dropped {filtered}");
+    assert!(
+        warm_filtered >= 250,
+        "label prefilter dropped {warm_filtered}"
+    );
     assert!(new.gets < old.gets, "{new:?} vs {old:?}");
     assert!(new.rounds < old.rounds, "{new:?} vs {old:?}");
+    assert!(warm.rounds <= new.rounds, "{warm:?} vs {new:?}");
     // Each part alone keeps the rows.
     for config in [
         Config {
@@ -449,11 +461,21 @@ async fn indexed_endpoints_match_the_per_row_route() {
     let (truth, per_row, _) = run(&f, &query, &params, PER_ROW).await;
     let (old_rows, old, _) = run(&f, &query, &params, BATCHED_37).await;
     let (new_rows, new, filtered) = run(&f, &query, &params, W2).await;
-    eprintln!("per-row {per_row:?}\n3.7     {old:?}\nw2      {new:?} label_filtered {filtered}");
+    // rW12-1: dropped from resident label ids once the background loads
+    // landed (see the unique test).
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (warm_rows, warm, warm_filtered) = run(&f, &query, &params, W2).await;
+    eprintln!(
+        "per-row {per_row:?}\n3.7     {old:?}\nw2      {new:?} label_filtered {filtered}\nw2 warm {warm:?} label_filtered {warm_filtered}"
+    );
     assert!(truth.len() > 300, "{}", truth.len());
     assert_eq!(truth, old_rows);
     assert_eq!(truth, new_rows);
-    assert!(filtered >= 200, "label prefilter dropped {filtered}");
+    assert_eq!(truth, warm_rows);
+    assert!(
+        warm_filtered >= 200,
+        "label prefilter dropped {warm_filtered}"
+    );
     assert!(new.rounds < old.rounds, "{new:?} vs {old:?}");
 }
 

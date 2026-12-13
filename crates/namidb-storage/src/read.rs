@@ -621,8 +621,59 @@ fn equality_label_prefilter_enabled() -> bool {
 }
 
 /// Candidates at or above which a labelled equality lookup reads label
-/// sidecar pages to filter them (below, only resident label ids filter).
+/// sidecar pages to filter them when [`equality_label_prefilter_paged`] is
+/// on (otherwise, and below, only resident label ids filter).
 const EQUALITY_LABEL_PREFILTER_PAGED_MIN: usize = 16;
+
+/// Test override of [`equality_label_prefilter_paged`]: 0 none, 1 on, 2 off.
+static EQUALITY_LABEL_PREFILTER_PAGED_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Test hook: force request-path label page reads on or off (`None`
+/// restores `NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED`). Process-wide.
+#[doc(hidden)]
+pub fn set_equality_label_prefilter_paged_for_tests(enabled: Option<bool>) {
+    EQUALITY_LABEL_PREFILTER_PAGED_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// `NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED` (default off, rW12-1): whether a
+/// labelled equality lookup of at least [`EQUALITY_LABEL_PREFILTER_PAGED_MIN`]
+/// candidates reads the label sidecar of an SST whose label ids are not
+/// resident before it confirms the candidates (3.8 W2 as first written).
+///
+/// Off, the label prefilter only uses label ids already in memory, and an
+/// SST whose ids are not resident keeps its candidates and has its label
+/// loaded in the background, so the next lookups are filtered with no read.
+/// Reading the sidecar in the request path costs a chain of dependent reads
+/// before the confirm: measured on a cold store with 10 ms per GET
+/// (rw12_prefilter_cost.rs, 400-pair relationship batch, 40,000 nodes per
+/// label), 15 GETs / 15 rounds without it against 55 / 22 with it when no
+/// candidate had another label, and still 15 / 15 against 55 / 22 when
+/// every key had an other-label twin: confirming the twins' records shares
+/// the record pages the batch reads anyway.
+fn equality_label_prefilter_paged() -> bool {
+    match EQUALITY_LABEL_PREFILTER_PAGED_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED")
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("1" | "true" | "on" | "yes")
+        )
+    })
+}
 
 /// `NAMIDB_EQUALITY_CONFIRM_BATCH`: candidates an unlimited equality lookup
 /// confirms per batched record read. Default 0: all of them in one batched
@@ -643,6 +694,29 @@ fn equality_confirm_batch() -> usize {
             Some(n) => n,
         }
     })
+}
+
+/// Open the pinned range source of the immutable sidecar at `absolute` with
+/// the manifest's `expected_size`, outside any snapshot (rW12-1: a
+/// background label load opens its sidecar itself). The same checks as
+/// `Snapshot::pinned_sidecar_source`.
+async fn open_sidecar_detached(
+    store: Arc<dyn ObjectStore>,
+    absolute: String,
+    expected_size: u64,
+) -> Result<crate::range_cache::PinnedObjectRangeSource> {
+    let path = Path::from(absolute.as_str());
+    let meta = crate::range_cache::head_create_only(&store, &path).await?;
+    if meta.location != path || meta.size != expected_size {
+        return Err(Error::Corrupted {
+            path: absolute,
+            detail: format!(
+                "sidecar HEAD returned {} ({} bytes), manifest expects {expected_size} bytes",
+                meta.location, meta.size
+            ),
+        });
+    }
+    crate::range_cache::PinnedObjectRangeSource::from_create_only_meta(store, meta).await
 }
 
 /// What a process knows, without I/O, about the posting set an equality
@@ -2898,14 +2972,15 @@ impl<'mt> Snapshot<'mt> {
                 .any(|(_, value)| crate::cache::cypher_scalar_equal(current, value))
         };
         // 3.8 W2 (A'): candidates of other labels are dropped from the label
-        // sidecars of the SSTs that posted them, before any record is read.
-        // A batch reads label pages when needed; a small lookup uses only
-        // label ids already in memory.
+        // sidecars of the SSTs that posted them, before any record is read:
+        // from label ids already in memory (rW12-1: a batch reads label
+        // pages only with NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED=1).
         let mut dropped = self
             .equality_label_prefilter(
                 label,
                 posted,
-                advertised >= EQUALITY_LABEL_PREFILTER_PAGED_MIN,
+                equality_label_prefilter_paged()
+                    && advertised >= EQUALITY_LABEL_PREFILTER_PAGED_MIN,
             )
             .await?;
         for id in &memtable_ids {
@@ -3987,7 +4062,8 @@ impl<'mt> Snapshot<'mt> {
             .equality_label_prefilter(
                 label,
                 posted,
-                source_entries >= EQUALITY_LABEL_PREFILTER_PAGED_MIN,
+                equality_label_prefilter_paged()
+                    && source_entries >= EQUALITY_LABEL_PREFILTER_PAGED_MIN,
             )
             .await?;
         for id in &memtable_ids {
@@ -6699,10 +6775,13 @@ impl<'mt> Snapshot<'mt> {
     /// still confirms every kept id against its current view.
     ///
     /// `allow_paged`: when a label's ids in an SST are not resident in memory
-    /// ([`crate::label_members`]), read its label sidecar pages (one more
-    /// dependent read on cold data, worth it for a batch); otherwise that
-    /// SST keeps its ids and a background load of the label is requested, so
-    /// a point lookup never waits for the filter.
+    /// ([`crate::label_members`]), read its label sidecar now (the whole label
+    /// up to [`crate::label_members::INLINE_LOAD_MAX`] ids, else a paged probe
+    /// of the candidates): on cold data a chain of several dependent reads
+    /// before the confirm, so only with [`equality_label_prefilter_paged`].
+    /// Otherwise that SST keeps its ids and a background load of the label is
+    /// requested, opened in the background too, so the lookup makes no read
+    /// for the filter and later lookups are filtered from memory.
     pub(crate) async fn equality_label_prefilter(
         &self,
         label: &str,
@@ -6787,17 +6866,22 @@ impl<'mt> Snapshot<'mt> {
                     .find(|(id, _)| *id == label_id)
                     .map_or(0, |(_, count)| *count);
                 if members::label_members_enabled() && !members::rejected(&key, expected) {
-                    if let Ok(Some(source)) = self.label_membership_source(desc).await {
-                        members::request_background_load(
-                            source,
-                            key,
-                            members::LoadBinding {
-                                per_label_counts: index.per_label_counts.clone(),
-                                posting_count: index.posting_count,
-                                expected,
-                            },
-                        );
-                    }
+                    // rW12-1: the sidecar's HEAD is made by the background
+                    // task, not by this lookup.
+                    let open = open_sidecar_detached(
+                        self.store.clone(),
+                        key.sidecar.to_string(),
+                        index.size_bytes,
+                    );
+                    members::request_background_load_with(
+                        open,
+                        key,
+                        members::LoadBinding {
+                            per_label_counts: index.per_label_counts.clone(),
+                            posting_count: index.posting_count,
+                            expected,
+                        },
+                    );
                 }
                 EQUALITY_LABEL_PREFILTER_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Ok((ids, None));
