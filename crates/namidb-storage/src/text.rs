@@ -503,10 +503,15 @@ impl TextQuery {
     }
 }
 
-/// `NAMIDB_SEARCH_TEXT_MAX_TERMS`: the most distinct analysed terms (phrase
-/// words and prefix expansions included) one full-text search may score;
-/// `0` removes the limit. Above it the search fails with
-/// [`crate::Error::SearchQueryTooExpensive`] before any posting is read.
+/// `NAMIDB_SEARCH_TEXT_MAX_TERMS`: the most distinct analysed terms one
+/// full-text search may name: plain terms, phrase words, and each distinct
+/// prefix pattern (`foo*`) once, as typed, not its expansions (each prefix
+/// expands to at most [`PREFIX_EXPANSION_LIMIT`] terms); `0` removes the
+/// limit. Above it the search fails with
+/// [`crate::Error::SearchQueryTooExpensive`] before any posting is read, on
+/// every route (exact scan or index), so a statement either answers or fails
+/// the same way whether the full-text index is active or not (review rS34-1:
+/// the index routes counted the expansions, the scan did not).
 pub const SEARCH_TEXT_MAX_TERMS_ENV: &str = "NAMIDB_SEARCH_TEXT_MAX_TERMS";
 /// Default of [`SEARCH_TEXT_MAX_TERMS_ENV`].
 pub const SEARCH_TEXT_MAX_TERMS_DEFAULT: u64 = 1024;
@@ -578,10 +583,12 @@ pub fn check_text_query_term_count(terms: usize) -> crate::Result<()> {
     })
 }
 
-/// [`check_text_query_term_count`] of a parsed query's distinct terms and
-/// phrase words (prefix expansions are counted once they are expanded).
+/// [`check_text_query_term_count`] of a parsed query's distinct terms,
+/// phrase words and prefix patterns (each prefix once, however many terms it
+/// expands to): the one counting rule of [`SEARCH_TEXT_MAX_TERMS_ENV`].
 pub fn check_text_query_cost(query: &TextQuery) -> crate::Result<()> {
-    check_text_query_term_count(query.base_terms().len())
+    let prefixes = query.prefixes.iter().collect::<BTreeSet<_>>().len();
+    check_text_query_term_count(query.base_terms().len().saturating_add(prefixes))
 }
 
 /// Parse a raw query string into [`TextQuery`] syntax:
