@@ -706,7 +706,9 @@ crates.io release will establish and document that API explicitly.
   (deterministic; change the query, do not retry), raised before any posting
   is read when a query has more distinct analysed terms than
   `NAMIDB_SEARCH_TEXT_MAX_TERMS` (default 1024; `0` = no limit; phrase words
-  and prefix expansions count), when a multi-term window-scorer search would
+  count, and each prefix `foo*` counts once, not its up to 64 expansions,
+  so a statement answers or fails the same way with or without the
+  full-text index), when a multi-term window-scorer search would
   walk more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB; `0` = no limit)
   of one segment's postings, or when the query's term statistics do not fit
   the search workspace (3.7 sent that last case to the exact flat scan of the
