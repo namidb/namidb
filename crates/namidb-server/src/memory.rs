@@ -884,7 +884,10 @@ impl MemoryGovernor {
         let Some(me) = me.get().and_then(std::sync::Weak::upgrade) else {
             return true;
         };
-        let mine = me.used_bytes();
+        // 3.8 Q2: `used_bytes` is only the rows and operator state; the
+        // node values a statement holds are charged on top of it. The
+        // largest holder is judged by everything charged.
+        let mine = me.charged_bytes();
         let holders = self
             .holders
             .lock()
@@ -892,7 +895,7 @@ impl MemoryGovernor {
         !holders.iter().any(|holder| {
             holder
                 .upgrade()
-                .is_some_and(|other| !Arc::ptr_eq(&other, &me) && other.used_bytes() > mine)
+                .is_some_and(|other| !Arc::ptr_eq(&other, &me) && other.charged_bytes() > mine)
         })
     }
 
