@@ -1069,8 +1069,14 @@ crates.io release will establish and document that API explicitly.
   (recall@50 0.975 to 0.953), `k = 100` 4.09 to 2.85 ms. End to end the
   default used 11-15 % less CPU per vector statement than the same build
   with `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages NAMIDB_VECTOR_RERANK_FIRST=legacy`
-  (both restore 3.7). An int8-only base and `NAMIDB_VECTOR_MIN_NPROBE` keep
-  the page floor.
+  (3.7's probe floor and first re-rank wave). Those two alone are not a
+  byte-for-byte 3.7 vector path: to compare or bisect answers against 3.7
+  also set `NAMIDB_VECTOR_FASTSCAN=0`, since the rotated-once FastScan
+  estimates match 3.7's per-page table only up to float rounding (a rare
+  query re-ranks a slightly different candidate set; returned scores stay
+  exact). The narrower probe of `ef` below 64 has no setting that restores
+  3.7. An int8-only base and `NAMIDB_VECTOR_MIN_NPROBE` keep the page
+  floor.
 - Vector search (S10): the leaf centroids every probe ranks are scored from a
   table built at open with each leaf's code norm stored, so a cosine ranking
   computes one dot product per leaf instead of a dot product and a norm (same
