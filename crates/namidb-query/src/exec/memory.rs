@@ -83,13 +83,69 @@ const PROBE_INTERVAL_BYTES: usize = 16 * 1024 * 1024;
 /// they also catch growth the estimates do not see.
 const PROBE_INTERVAL_NANOS: u64 = 10_000_000;
 
-/// 3.8 (Q11): cooperative checks between two reads of the clock in
-/// [`QueryMemoryBudget::probe_now`]. The checks run once per row or edge in
-/// the hot loops (LDBC ic11 made about 10,000 of them per statement), and a
-/// clock read each time was 3% of the statement; the first check always
-/// reads it, so a probe still happens at most `PROBE_CLOCK_EVERY` checks
-/// after the interval has passed.
+/// 3.8 (Q11): the checks run once per row or edge in the hot loops (LDBC
+/// ic11 made about 10,000 of them per statement), and a read of the precise
+/// clock each time was 3% of the statement. [`QueryMemoryBudget::probe_now`]
+/// therefore reads the coarse monotonic clock (one kernel tick of
+/// resolution, about a quarter of the precise read's cost) on every check,
+/// so a due probe still runs at the first check after the interval whatever
+/// the number of checks (rQ911-2: counting checks instead left a statement
+/// with fewer than 65 checks never probed), and the precise clock on every
+/// `PROBE_CLOCK_EVERY`th check, so a coarse clock that stopped ticking cannot
+/// keep the probe from ever running.
 const PROBE_CLOCK_EVERY: u32 = 64;
+
+/// The clocks of [`QueryMemoryBudget::probe_now`]: nanoseconds of
+/// `CLOCK_MONOTONIC` (the clock `Instant` reads on Linux), precise or from
+/// `CLOCK_MONOTONIC_COARSE`, which is the same timeline, never ahead of it
+/// and at most one tick behind. `None` where unavailable (then the budget
+/// reads `Instant`, as before).
+mod probe_clock {
+    #[cfg(target_os = "linux")]
+    fn read(clock: libc::clockid_t) -> Option<u64> {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec.
+        if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+            return None;
+        }
+        let sec = u64::try_from(ts.tv_sec).ok()?;
+        let nsec = u64::try_from(ts.tv_nsec).ok()?;
+        sec.checked_mul(1_000_000_000)?.checked_add(nsec)
+    }
+
+    /// Whether the coarse clock ticks at least every 5 ms (a slower tick
+    /// would delay a due probe by more than half its interval).
+    #[cfg(target_os = "linux")]
+    fn coarse_usable() -> bool {
+        static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *USABLE.get_or_init(|| {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid, writable timespec.
+            let rc = unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
+            rc == 0 && ts.tv_sec == 0 && ts.tv_nsec > 0 && ts.tv_nsec <= 5_000_000
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn now_ns(precise: bool) -> Option<u64> {
+        if precise || !coarse_usable() {
+            read(libc::CLOCK_MONOTONIC)
+        } else {
+            read(libc::CLOCK_MONOTONIC_COARSE)
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn now_ns(_precise: bool) -> Option<u64> {
+        None
+    }
+}
 
 /// Which limit a query ran into. See the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,9 +361,12 @@ pub struct QueryMemoryBudget {
     /// query.
     tripped: AtomicBool,
     created: Instant,
+    /// `created` on [`probe_clock`]'s timeline; `0` when that clock is
+    /// unavailable.
+    created_ns: u64,
     /// Nanoseconds since `created` of the last time-based probe.
     last_timed_probe: AtomicU64,
-    /// Cooperative checks so far; the clock is read on every
+    /// Cooperative checks so far; the precise clock is read on every
     /// [`PROBE_CLOCK_EVERY`]th one.
     probe_calls: AtomicU32,
     /// 3.8 (Q2): the node values this statement built, each charged once
@@ -346,6 +405,7 @@ impl QueryMemoryBudget {
             exceeded: Mutex::new(None),
             tripped: AtomicBool::new(false),
             created: Instant::now(),
+            created_ns: probe_clock::now_ns(true).unwrap_or(0),
             last_timed_probe: AtomicU64::new(0),
             probe_calls: AtomicU32::new(0),
             nodes: Arc::new(NodeLedger::default()),
@@ -486,14 +546,14 @@ impl QueryMemoryBudget {
         let Some(probe) = &self.probe else {
             return true;
         };
-        if !self
+        let precise = self
             .probe_calls
             .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(PROBE_CLOCK_EVERY)
-        {
-            return true;
-        }
-        let now = u64::try_from(self.created.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            .is_multiple_of(PROBE_CLOCK_EVERY);
+        let now = match probe_clock::now_ns(precise) {
+            Some(ns) if self.created_ns != 0 => ns.saturating_sub(self.created_ns),
+            _ => u64::try_from(self.created.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        };
         let last = self.last_timed_probe.load(Ordering::Acquire);
         if now.saturating_sub(last) < PROBE_INTERVAL_NANOS
             || self
@@ -2694,8 +2754,8 @@ mod tests {
 
     #[test]
     fn cooperative_probe_reads_the_clock_every_few_checks() {
-        // 3.8 (Q11): the clock is read on every PROBE_CLOCK_EVERY-th check,
-        // so a probe that is due still trips within that many checks.
+        // A probe that is due trips at the next check (rQ911-2; before, it
+        // could wait up to PROBE_CLOCK_EVERY checks).
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&calls);
         let budget = QueryMemoryBudget::new(usize::MAX).with_probe(Arc::new(move || {
@@ -2716,10 +2776,107 @@ mod tests {
                 "a due probe waited {checks} checks"
             );
         }
+        assert_eq!(checks, 0, "a due probe trips at the next check");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         // The refusal is sticky.
         assert!(!budget.probe_now());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    // rQ911-2 (the reviewer's test, kept as written): one early check, then
+    // checks 50 ms apart; the first check after the interval must probe.
+    #[test]
+    fn rq911_due_process_probe_trips_on_the_next_check_after_the_interval() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        // The process is over its ceiling for the whole statement.
+        let budget = QueryMemoryBudget::new(usize::MAX).with_probe(Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Some((900, 800))
+        }));
+        // The statement's first cooperative check, right after it starts.
+        assert!(budget.probe_now());
+        // 50 ms of work (5 probe intervals) between checks, 40 checks: like a
+        // scan that checks every 4096 rows and allocates in between.
+        let mut stopped_at = None;
+        for check in 1..=40 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if !budget.probe_now() {
+                stopped_at = Some(check);
+                break;
+            }
+        }
+        assert_eq!(
+            stopped_at,
+            Some(1),
+            "a due process probe must stop the statement at the first check after the interval \
+             (probe calls: {}); it ran {} checks / ~2 s past the ceiling",
+            calls.load(Ordering::Relaxed),
+            40
+        );
+    }
+
+    // rQ911-2: a statement with very few checks in all (fewer than
+    // PROBE_CLOCK_EVERY) is still probed once the interval has passed, and
+    // a probe that is not yet due is not run.
+    #[test]
+    fn a_statement_with_few_checks_is_still_probed() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let budget = QueryMemoryBudget::new(usize::MAX).with_probe(Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            None
+        }));
+        for _ in 0..3 {
+            assert!(budget.probe_now());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "not due yet");
+        for round in 1..=5usize {
+            std::thread::sleep(std::time::Duration::from_nanos(2 * PROBE_INTERVAL_NANOS));
+            assert!(budget.probe_now());
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                round,
+                "one probe per interval"
+            );
+            // Within the same interval: no second probe.
+            assert!(budget.probe_now());
+            assert_eq!(calls.load(Ordering::Relaxed), round);
+        }
+    }
+
+    // rQ911-2: parallel workers checking together probe once per interval.
+    #[test]
+    fn concurrent_checks_probe_once_per_interval() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let budget = Arc::new(
+            QueryMemoryBudget::new(usize::MAX).with_probe(Arc::new(move || {
+                seen.fetch_add(1, Ordering::Relaxed);
+                None
+            })),
+        );
+        std::thread::sleep(std::time::Duration::from_nanos(2 * PROBE_INTERVAL_NANOS));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let budget = Arc::clone(&budget);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..100 {
+                        assert!(budget.probe_now());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        // The 800 checks take far less than an interval (allow a second one
+        // for a slow host crossing a boundary).
+        let n = calls.load(Ordering::Relaxed);
+        assert!((1..=2).contains(&n), "{n} probes");
     }
 
     #[tokio::test]
