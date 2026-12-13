@@ -111,26 +111,33 @@ impl StatementWaits {
 }
 
 tokio::task_local! {
-    static CURRENT: Arc<StatementWaits>;
+    // `None` inside a scope is the same as no scope: a carried account that
+    // was absent. One scope future type for both keeps the wrapper the
+    // size of the future it wraps (a hybrid leg's debug-build future is
+    // polled on a fixed stack).
+    static CURRENT: Option<Arc<StatementWaits>>;
 }
 
 /// Run `fut` with `waits` as its statement's wait account.
-pub async fn with_statement_waits<F: Future>(waits: Arc<StatementWaits>, fut: F) -> F::Output {
-    CURRENT.scope(waits, fut).await
+pub fn with_statement_waits<F: Future>(
+    waits: Arc<StatementWaits>,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    CURRENT.scope(Some(waits), fut)
 }
 
 /// The wait account in scope on this task, to carry into work the
 /// statement hands to another task (see [`scoped`]).
 pub fn current() -> Option<Arc<StatementWaits>> {
-    CURRENT.try_with(Arc::clone).ok()
+    CURRENT.try_with(Option::clone).ok().flatten()
 }
 
 /// Run `fut` under `waits` when there is one (a carried [`current`]).
-pub async fn scoped<F: Future>(waits: Option<Arc<StatementWaits>>, fut: F) -> F::Output {
-    match waits {
-        Some(waits) => CURRENT.scope(waits, fut).await,
-        None => fut.await,
-    }
+pub fn scoped<F: Future>(
+    waits: Option<Arc<StatementWaits>>,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    CURRENT.scope(waits, fut)
 }
 
 static OBJECT_GATE_WAIT: [SecondsHistogram; 2] = [SecondsHistogram::new(), SecondsHistogram::new()];
@@ -145,7 +152,11 @@ pub fn record(kind: WaitKind, waited: Duration) {
         WaitKind::ObjectSmallGate => OBJECT_GATE_WAIT[1].observe(waited),
         WaitKind::Workspace | WaitKind::StorePermit => {}
     }
-    let _ = CURRENT.try_with(|waits| waits.add(kind, waited));
+    let _ = CURRENT.try_with(|waits| {
+        if let Some(waits) = waits {
+            waits.add(kind, waited);
+        }
+    });
 }
 
 /// Waits for a pinned object's per-object read gates (`range`, `small`):

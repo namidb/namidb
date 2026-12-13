@@ -193,6 +193,10 @@ impl StatementScope {
     }
 
     async fn run<F: Future>(self, fut: F) -> F::Output {
+        // The leg's future lives on the heap: the scopes below wrap a
+        // pointer, so their (debug-build) frames on the leg thread's fixed
+        // stack do not grow with the leg.
+        let fut = Box::pin(fut);
         let fut = namidb_storage::statement_waits::scoped(self.waits, fut);
         let fut = namidb_storage::search_workspace::with_given_statement_search_share(
             self.search_share,
