@@ -14,7 +14,9 @@
 //! readers), the vector codes and the full-text metadata and posting heads
 //! (each bounded by its share of the range cache's RAM budget, as before),
 //! and the label count seeds (bounded by rows, bytes and time, see
-//! [`CountSeedBudget`]). The sidecar leaves stay a background phase: no
+//! [`CountSeedBudget`]), then the filter membership partitions of the
+//! vector-index filter properties ([`PHASE_FILTER_SETS`], bounded by
+//! [`filter_sets_max_wait`]). The sidecar leaves stay a background phase: no
 //! statement waits on them the way searches wait on codes and text
 //! metadata. Shared builds that other code registers with
 //! [`begin_shared_build`] (`before_ready = true`) also hold readiness while
@@ -50,6 +52,21 @@ pub const PHASE_TEXT_METADATA: &str = "text_metadata";
 pub const PHASE_COUNT_SEEDS: &str = "count_seeds";
 /// Paged node sidecar navigation and leaves (background: not waited for).
 pub const PHASE_SIDECAR_LEAVES: &str = "sidecar_leaves";
+/// 3.8 (S8): the filter membership partitions of every vector-index filter
+/// property, built after the metadata and the count seeds (run by the
+/// server: `namidb_query::filter_partition_warm`). Holds readiness for at
+/// most [`filter_sets_max_wait`], then goes on in the background.
+pub const PHASE_FILTER_SETS: &str = "filter_sets";
+
+/// Env: the longest the filter-set warm-up holds readiness (`20s`, `1500ms`
+/// or a number of seconds; default 20 s). Past it the partitions go on
+/// building in the background; `0` never holds readiness for them.
+pub const FILTER_SETS_MAX_WAIT_ENV: &str = "NAMIDB_WARM_FILTER_SETS_MAX_WAIT";
+
+/// See [`FILTER_SETS_MAX_WAIT_ENV`].
+pub fn filter_sets_max_wait() -> Duration {
+    env_duration(FILTER_SETS_MAX_WAIT_ENV, Duration::from_secs(20))
+}
 
 /// The phases of [`prefetch_read_metadata_with`](crate::read::Snapshot::prefetch_read_metadata_with).
 pub const PREFETCH_PHASES: &[&str] = &[
@@ -198,6 +215,7 @@ impl WarmStatus {
                 phase(PHASE_VECTOR_CODES, true),
                 phase(PHASE_TEXT_METADATA, true),
                 phase(PHASE_COUNT_SEEDS, true),
+                phase(PHASE_FILTER_SETS, true),
                 phase(PHASE_SIDECAR_LEAVES, false),
             ]
         } else {
@@ -863,6 +881,12 @@ mod tests {
         status.begin(PHASE_SIDECAR_LEAVES);
         assert!(!status.readiness().ready);
         status.finish(PHASE_COUNT_SEEDS, 0, 2);
+        // The filter-set partitions come after the count seeds and hold
+        // readiness too.
+        assert!(!status.readiness().ready);
+        status.begin(PHASE_FILTER_SETS);
+        assert!(!status.readiness().ready);
+        status.finish(PHASE_FILTER_SETS, 0, 2);
         // The sidecar leaves are a background phase.
         let verdict = status.readiness();
         assert!(verdict.ready, "{verdict:?}");
@@ -887,9 +911,11 @@ mod tests {
         let status = WarmStatus::started(Duration::from_secs(60));
         status.begin(PHASE_METADATA);
         status.fail_unfinished(PREFETCH_PHASES, "memory limit");
-        // The count seeds still run and hold readiness.
+        // The count seeds and the filter sets still run and hold readiness.
         assert!(!status.readiness().ready);
         status.finish(PHASE_COUNT_SEEDS, 0, 0);
+        assert!(!status.readiness().ready);
+        status.skip(PHASE_FILTER_SETS, "nothing to warm");
         let verdict = status.readiness();
         assert!(verdict.ready);
         assert_eq!(verdict.state, "failed");
@@ -915,8 +941,11 @@ mod tests {
             status.finish(phase, 0, 0);
         }
         status.begin(PHASE_COUNT_SEEDS);
+        status.begin(PHASE_FILTER_SETS);
         assert!(!status.readiness().ready);
         status.release(PHASE_COUNT_SEEDS);
+        assert!(!status.readiness().ready, "the filter sets still hold it");
+        status.release(PHASE_FILTER_SETS);
         assert!(status.readiness().ready);
         assert_eq!(status.report().background, "running");
     }
@@ -929,6 +958,7 @@ mod tests {
         for phase in PREFETCH_PHASES {
             status.finish(phase, 0, 0);
         }
+        status.finish(PHASE_FILTER_SETS, 0, 0);
         let build = begin_shared_build(key, "filter_sets", true);
         let other = begin_shared_build("w8-test/other", "filter_sets", true);
         status.finish(PHASE_COUNT_SEEDS, 0, 0);

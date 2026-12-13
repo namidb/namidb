@@ -1816,15 +1816,24 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
         // property (`NAMIDB_WARM_FILTER_SETS`), on a task of their own that
         // eviction stops (its builds are cancelled with the namespace too).
         // Over the flushed corpus only: it pins no memtable.
-        let partitions = (!*cancel.borrow())
-            .then(|| namidb_query::filter_partition_warm(&owned.borrow()))
-            .flatten();
-        if let Some(partitions) = partitions {
+        // 3.8 (S8 with W8): it is the warm-up's `filter_sets` phase, which
+        // holds readiness (bounded); never left pending.
+        if *cancel.borrow() {
+            status.skip(
+                namidb_storage::warm_status::PHASE_FILTER_SETS,
+                "namespace closed",
+            );
+        } else {
+            let partitions = namidb_query::filter_partition_warm(&owned.borrow());
+            let status = Arc::clone(&status);
             tokio::spawn(async move {
                 tokio::select! {
                     biased;
-                    _ = partitions_cancel.changed() => {}
-                    _ = partitions.run() => {}
+                    _ = partitions_cancel.changed() => status.skip(
+                        namidb_storage::warm_status::PHASE_FILTER_SETS,
+                        "namespace closed",
+                    ),
+                    () = crate::single_tenant_warm::warm_filter_sets(partitions, &status) => {}
                 }
             });
         }
