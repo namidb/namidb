@@ -49,8 +49,8 @@ fn edge(version: u64) -> EdgeWriteRecord {
     }
 }
 
-fn version(properties: &BTreeMap<String, Value>) -> Option<u64> {
-    match properties.get("version") {
+fn version<P: namidb_core::prop_map::PropLookup<Value> + ?Sized>(properties: &P) -> Option<u64> {
+    match properties.lookup("version") {
         Some(Value::I64(v)) => Some(*v as u64),
         _ => None,
     }
@@ -83,7 +83,7 @@ async fn check(writer: &WriterSession, model: &Model, phase: &str) {
             .lookup_node("Doc", *id)
             .await
             .unwrap()
-            .and_then(|view| version(&view.properties));
+            .and_then(|view| version(&*view.properties));
         assert_eq!(
             got,
             model.nodes.get(&ordinal).copied().flatten(),
@@ -107,7 +107,7 @@ async fn check(writer: &WriterSession, model: &Model, phase: &str) {
     for view in &scanned {
         let ordinal = index[&view.id];
         assert_eq!(
-            version(&view.properties),
+            version(&*view.properties),
             model.nodes.get(&ordinal).copied().flatten(),
             "{phase}: scanned node {ordinal}"
         );
