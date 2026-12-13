@@ -43,6 +43,7 @@ mod maintenance;
 pub mod memory;
 pub mod metrics;
 pub mod panic_log;
+pub mod prepare_rollback; // xCompat-1
 mod read_body; // 3.6 gate r4 (T03.B)
 pub mod recovery;
 pub(crate) mod refusal; // 3.8 W6
