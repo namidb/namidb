@@ -2770,7 +2770,30 @@ fn lower_projection(
         BTreeSet::new()
     };
 
-    let order_keys: Vec<OrderKey> = order_by
+    // xCompat-3: once a projection aggregates (or dedupes before a SKIP /
+    // LIMIT), ORDER BY sees only its columns. A key that names a projected
+    // expression (`RETURN b.id, count(r) ORDER BY b.id`, also when the item
+    // has an alias) reads that column, as in Cypher; it used to be
+    // evaluated against the row that no longer binds `b`.
+    let projected: Vec<(String, String)> = items
+        .iter()
+        .zip(aliases.iter())
+        .map(|(item, alias)| (item.expression.to_string(), alias.clone()))
+        .collect();
+    let alias_names: BTreeSet<String> = aliases.iter().cloned().collect();
+    let order_by_columns: Vec<ast::OrderItem> = order_by
+        .iter()
+        .map(|k| ast::OrderItem {
+            expression: resolve_projected(&k.expression, &projected, &alias_names),
+            ..k.clone()
+        })
+        .collect();
+    let order_by_for_topn: &[ast::OrderItem] = if has_aggs {
+        &order_by_columns
+    } else {
+        order_by
+    };
+    let order_keys: Vec<OrderKey> = order_by_for_topn
         .iter()
         .map(|k| OrderKey {
             expression: substitute_aliases(&k.expression, &alias_map, &keep_as_var),
@@ -2838,7 +2861,7 @@ fn lower_projection(
         // as variables on the deduped row rather than substituting them back to
         // their (now absent) free variables.
         let all_aliases: BTreeSet<String> = aliases.iter().cloned().collect();
-        let order_keys_over_output: Vec<OrderKey> = order_by
+        let order_keys_over_output: Vec<OrderKey> = order_by_columns
             .iter()
             .map(|k| OrderKey {
                 expression: substitute_aliases(&k.expression, &alias_map, &all_aliases),
@@ -2888,6 +2911,108 @@ fn lower_projection(
     }
 
     Ok(plan)
+}
+
+/// xCompat-3: replaces every sub-expression of `expr` that is a projected
+/// item's expression (`projected`: its canonical text, fully parenthesised,
+/// and its alias) by that item's column. A bare variable that is itself a
+/// column name is the column already and stays. The bodies of
+/// comprehensions, quantifiers and `reduce` bind their own variable, so
+/// only their list (evaluated in the projection's scope) is resolved.
+fn resolve_projected(
+    expr: &Expression,
+    projected: &[(String, String)],
+    aliases: &BTreeSet<String>,
+) -> Expression {
+    use ExpressionKind::*;
+    let span = expr.span;
+    if let Variable(id) = &expr.kind {
+        if aliases.contains(&id.name) {
+            return expr.clone();
+        }
+    }
+    if !matches!(expr.kind, Literal(_) | Parameter(_)) {
+        let text = expr.to_string();
+        if let Some((_, alias)) = projected.iter().find(|(t, _)| *t == text) {
+            return Expression {
+                kind: Variable(ast::Identifier::new(alias.clone(), span)),
+                span,
+            };
+        }
+    }
+    let r = |e: &Expression| resolve_projected(e, projected, aliases);
+    let rb = |e: &Expression| Box::new(resolve_projected(e, projected, aliases));
+    let new_kind = match &expr.kind {
+        Property(p) => Property(Box::new(ast::PropertyAccess {
+            target: r(&p.target),
+            key: p.key.clone(),
+            span: p.span,
+        })),
+        Index { target, index } => Index {
+            target: rb(target),
+            index: rb(index),
+        },
+        Unary { op, expr: inner } => Unary {
+            op: *op,
+            expr: rb(inner),
+        },
+        Binary { op, left, right } => Binary {
+            op: *op,
+            left: rb(left),
+            right: rb(right),
+        },
+        In { item, list } => In {
+            item: rb(item),
+            list: rb(list),
+        },
+        StringTest {
+            op,
+            target,
+            pattern,
+        } => StringTest {
+            op: *op,
+            target: rb(target),
+            pattern: rb(pattern),
+        },
+        IsNull {
+            expr: inner,
+            negated,
+        } => IsNull {
+            expr: rb(inner),
+            negated: *negated,
+        },
+        FunctionCall {
+            name,
+            args,
+            distinct,
+        } => FunctionCall {
+            name: name.clone(),
+            args: args.iter().map(r).collect(),
+            distinct: *distinct,
+        },
+        Case {
+            scrutinee,
+            branches,
+            otherwise,
+        } => Case {
+            scrutinee: scrutinee.as_deref().map(rb),
+            branches: branches
+                .iter()
+                .map(|b| ast::CaseBranch {
+                    when: r(&b.when),
+                    then: r(&b.then),
+                    span: b.span,
+                })
+                .collect(),
+            otherwise: otherwise.as_deref().map(rb),
+        },
+        List(items) => List(items.iter().map(r).collect()),
+        _ => return expr.clone(),
+    };
+    Expression {
+        kind: new_kind,
+        span,
+    }
 }
 
 /// Substitute references to projection aliases for the original (or
