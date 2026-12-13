@@ -382,7 +382,13 @@ where
             }
         }
         STATEMENTS.fetch_add(1, Ordering::Relaxed);
-        let response = run_one(request).await;
+        // rQ911-3: a later statement's intake starts here, not at the
+        // request's arrival (which would count every statement before it).
+        let response = if index == 0 {
+            run_one(request).await
+        } else {
+            crate::statement_overhead::with_intake_from(Instant::now(), run_one(request)).await
+        };
         let status = response.status();
         if !status.is_success() {
             FAILED.fetch_add(1, Ordering::Relaxed);
@@ -458,6 +464,45 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).expect("combined body is JSON")
+    }
+
+    /// rQ911-3: the first statement's intake counts from the request's
+    /// arrival, every later one's from where the list hands it over.
+    #[tokio::test]
+    async fn later_statements_count_their_intake_from_the_hand_over() {
+        let arrived = Instant::now() - Duration::from_secs(60);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let response = run(
+            vec![request_with(0), request_with(1), request_with(2)],
+            |_req| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let from = crate::statement_overhead::intake_from(arrived);
+                    seen.lock().unwrap().push((from, Instant::now()));
+                    // Each statement takes a while, as a real one would.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Json(serde_json::json!({"columns": [], "rows": []})).into_response()
+                }
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(
+            seen[0].0, arrived,
+            "the first statement: the request's arrival"
+        );
+        for i in 1..3 {
+            let (from, started) = seen[i];
+            // The statement before it took at least 20 ms: none of that is
+            // this statement's intake.
+            assert!(
+                from >= seen[i - 1].1 + Duration::from_millis(20),
+                "statement {i} counts from after the one before"
+            );
+            assert!(started >= from);
+        }
     }
 
     /// SRV-1: the top-level params are parsed once and shared by every

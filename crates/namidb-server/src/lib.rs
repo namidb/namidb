@@ -7293,10 +7293,11 @@ async fn run_write_section(
 /// parse/plan/execute logic is intentionally parallel.
 async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal) -> ObservedQuery {
     let started = std::time::Instant::now();
-    // 3.8 (Q9): the read's phases, from the request's arrival.
-    let mut clock = statement_overhead::Clock::since(
+    // 3.8 (Q9): the read's phases, from the request's arrival (rQ911-3: a
+    // later statement of a list, from the end of the one before it).
+    let mut clock = statement_overhead::Clock::since(statement_overhead::intake_from(
         RequestAdmission::current_or_now(admission_window(state.query_timeout)).arrived,
-    );
+    ));
     clock.lap(statement_overhead::Phase::Intake);
     let parsed = match state.statement_cache.parse(&req.query) {
         Ok(p) => p,

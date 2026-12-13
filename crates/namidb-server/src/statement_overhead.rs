@@ -138,6 +138,26 @@ fn enabled() -> bool {
     })
 }
 
+tokio::task_local! {
+    /// rQ911-3: where the `intake` lap of a statement after the first of a
+    /// statement list starts (the end of the statement before it), instead
+    /// of the request's arrival.
+    static INTAKE_FROM: Instant;
+}
+
+/// Run `fut` (one statement of a list, not the first) with its intake
+/// counted from `from`.
+pub(crate) async fn with_intake_from<F: std::future::Future>(from: Instant, fut: F) -> F::Output {
+    INTAKE_FROM.scope(from, fut).await
+}
+
+/// Where the current statement's intake starts: `arrived` (the request's
+/// arrival), or the start [`with_intake_from`] set for a later statement
+/// of a list.
+pub(crate) fn intake_from(arrived: Instant) -> Instant {
+    INTAKE_FROM.try_with(|from| *from).unwrap_or(arrived)
+}
+
 /// The phase clock of one read: each [`Self::lap`] notes the time since
 /// the previous lap (or the start) under a phase, and [`Self::commit`]
 /// records the noted phases (a statement that turns out not to be a read
@@ -296,6 +316,18 @@ pub(crate) fn render(out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rQ911-3: a later statement of a list counts its intake from where
+    /// the list handed it over, the first from the request's arrival.
+    #[tokio::test]
+    async fn intake_counts_from_the_hand_over_of_a_later_statement() {
+        let arrived = Instant::now() - Duration::from_secs(5);
+        assert_eq!(intake_from(arrived), arrived);
+        let handed = Instant::now();
+        let seen = with_intake_from(handed, async { intake_from(arrived) }).await;
+        assert_eq!(seen, handed);
+        assert_eq!(intake_from(arrived), arrived, "only inside the scope");
+    }
 
     #[test]
     fn bounds_agree() {
