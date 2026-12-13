@@ -113,6 +113,86 @@ fn table() -> std::sync::MutexGuard<'static, HashMap<u64, u32>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Short runs (on the blocking pool) a trivial statement needs before it
+/// runs inline. rQ911-1: from the first run, any client could hold half the
+/// runtime workers with reads whose cost the parameter bound does not
+/// bound (`split($s, '')` over a 60 KB `$s`, the same parameter many times),
+/// and with a new statement text each time no per-statement memory helps.
+const TRIVIAL_FIRST_STREAK: u32 = 1;
+
+/// Slots of the trivial-read table: one atomic word per slot, indexed by
+/// the statement key, so the hot path (a statement that has earned its
+/// inline runs and keeps running short) only reads it. Two statements that
+/// share a slot overwrite each other's state; the one that lost it starts
+/// over (one short run on the blocking pool).
+const TRIVIAL_SLOTS: usize = 4096;
+
+static TRIVIAL: [AtomicU64; TRIVIAL_SLOTS] = [const { AtomicU64::new(0) }; TRIVIAL_SLOTS];
+
+/// What the table remembers of a trivial statement's runs: consecutive runs
+/// within the budget, and whether a run ever went over it (then [`STREAK`]
+/// short runs are needed again, as for an anchored read).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TrivialRuns {
+    streak: u32,
+    demoted: bool,
+}
+
+impl TrivialRuns {
+    fn required(self) -> u32 {
+        if self.demoted {
+            STREAK
+        } else {
+            TRIVIAL_FIRST_STREAK
+        }
+    }
+
+    fn earned(self) -> bool {
+        self.streak >= self.required()
+    }
+}
+
+/// The word of `key`: the key's upper 48 bits as a tag, `demoted`, and the
+/// streak (saturated at 255).
+fn trivial_word(key: u64, runs: TrivialRuns) -> u64 {
+    (key & !0xFFFF) | (u64::from(runs.demoted) << 8) | u64::from(runs.streak.min(255))
+}
+
+fn trivial_runs(key: u64) -> TrivialRuns {
+    let word = TRIVIAL[(key as usize) % TRIVIAL_SLOTS].load(Ordering::Relaxed);
+    if word == 0 || (word & !0xFFFF) != (key & !0xFFFF) {
+        return TrivialRuns::default();
+    }
+    TrivialRuns {
+        streak: (word & 0xFF) as u32,
+        demoted: word & 0x100 != 0,
+    }
+}
+
+fn record_trivial(key: u64, short: bool) {
+    let runs = trivial_runs(key);
+    let next = if short {
+        if runs.earned() {
+            // Still earned: nothing to write (the hot path only reads).
+            return;
+        }
+        TrivialRuns {
+            streak: runs.streak + 1,
+            ..runs
+        }
+    } else {
+        TrivialRuns {
+            streak: 0,
+            demoted: true,
+        }
+    };
+    TRIVIAL[(key as usize) % TRIVIAL_SLOTS].store(trivial_word(key, next), Ordering::Relaxed);
+}
+
+fn trivial_earned(key: u64) -> bool {
+    trivial_runs(key).earned()
+}
+
 fn record(key: u64, short: bool) {
     let mut table = table();
     if !short {
@@ -135,14 +215,17 @@ pub(crate) struct Timing {
     budget: Duration,
     started: Instant,
     finished: bool,
+    /// A trivial read (rQ911-1): learned in its own table.
+    trivial: bool,
 }
 
 impl Timing {
     /// A timing for `plan` under `key`, `None` when inline reads are off or
-    /// the read is not a candidate.
-    pub(crate) fn start(plan: &LogicalPlan, key: u64) -> Option<Self> {
+    /// the read is not a candidate (an anchored read, or a `trivial` one:
+    /// admitted as storage-free, [`crate::statement::plan_is_trivial`]).
+    pub(crate) fn start(plan: &LogicalPlan, key: u64, trivial: bool) -> Option<Self> {
         let budget = budget()?;
-        if !crate::short_reads::plan_is_anchored_read(plan) {
+        if !trivial && !crate::short_reads::plan_is_anchored_read(plan) {
             return None;
         }
         Some(Self {
@@ -150,21 +233,44 @@ impl Timing {
             budget,
             started: Instant::now(),
             finished: false,
+            trivial,
         })
     }
 
     /// The read completed (its response body is built).
-    pub(crate) fn finish(mut self) {
+    pub(crate) fn finish(self) {
+        let took = self.started.elapsed();
+        self.finish_after(took);
+    }
+
+    /// [`Self::finish`] for a run that took `took`.
+    fn finish_after(mut self, took: Duration) {
         self.finished = true;
-        record(self.key, self.started.elapsed() <= self.budget);
+        self.learn(took <= self.budget);
+    }
+
+    /// A run abandoned after `took` (dropped before it finished): learned
+    /// as long when it outlived the budget, not at all otherwise.
+    fn abandon_after(&mut self, took: Duration) {
+        if !self.finished && took > self.budget {
+            self.learn(false);
+        }
+        self.finished = true;
+    }
+
+    fn learn(&self, short: bool) {
+        if self.trivial {
+            record_trivial(self.key, short);
+        } else {
+            record(self.key, short);
+        }
     }
 }
 
 impl Drop for Timing {
     fn drop(&mut self) {
-        if !self.finished && self.started.elapsed() > self.budget {
-            record(self.key, false);
-        }
+        let took = self.started.elapsed();
+        self.abandon_after(took);
     }
 }
 
@@ -181,17 +287,27 @@ impl Drop for Slot {
 /// has earned it and a slot is free.
 pub(crate) fn try_inline(plan: &LogicalPlan, key: u64) -> Option<Slot> {
     budget()?;
-    if table().get(&key).copied().unwrap_or(0) < STREAK {
+    if !earned(plan, key) {
         return None;
     }
-    if !crate::short_reads::plan_is_anchored_read(plan) {
-        return None;
-    }
+    let slot = take_slot()?;
+    INLINE_READS.fetch_add(1, Ordering::Relaxed);
+    Some(slot)
+}
+
+/// Whether the anchored read of `plan` under `key` has earned inline runs
+/// (the decision alone: no slot, no switch).
+fn earned(plan: &LogicalPlan, key: u64) -> bool {
+    table().get(&key).copied().unwrap_or(0) >= STREAK
+        && crate::short_reads::plan_is_anchored_read(plan)
+}
+
+/// One of the [`max_inline`] slots, when one is free.
+fn take_slot() -> Option<Slot> {
     if RUNNING.fetch_add(1, Ordering::AcqRel) >= max_inline() {
         RUNNING.fetch_sub(1, Ordering::AcqRel);
         return None;
     }
-    INLINE_READS.fetch_add(1, Ordering::Relaxed);
     Some(Slot(()))
 }
 
@@ -208,17 +324,24 @@ pub fn trivial_inline_reads() -> u64 {
     TRIVIAL_INLINE_READS.load(Ordering::Relaxed)
 }
 
-/// 3.8 (Q9): a slot to run a trivial read inline, from its first run.
+/// 3.8 (Q9): a slot to run a trivial read inline.
 ///
 /// A trivial read ([`crate::statement::plan_is_trivial`]) reads nothing from
 /// storage and holds at most a few operators and a bounded number of
-/// expression nodes, none of which loop or amplify their input, so the
-/// streak that guards anchored reads is not needed: its cost is bounded by
-/// its parameters, which must stay under [`TRIVIAL_INLINE_PARAM_BYTES`]. It
-/// still takes one of the inline slots, and `NAMIDB_HTTP_INLINE_READ_US=0`
-/// turns it off with every other inline read.
-pub(crate) fn try_inline_trivial(params: &namidb_query::Params) -> Option<Slot> {
+/// expression nodes, with parameters under [`TRIVIAL_INLINE_PARAM_BYTES`].
+/// rQ911-1: that does not bound its cost (a string function can turn one
+/// parameter into tens of thousands of values, and a parameter can be
+/// referenced many times), so it is measured like an anchored read: it
+/// runs inline once its statement under `key` finished
+/// [`TRIVIAL_FIRST_STREAK`] run within the inline budget, and after any run
+/// over the budget only after [`STREAK`] consecutive short runs again. It
+/// takes one of the inline slots, and `NAMIDB_HTTP_INLINE_READ_US=0` turns
+/// it off with every other inline read.
+pub(crate) fn try_inline_trivial(params: &namidb_query::Params, key: u64) -> Option<Slot> {
     budget()?;
+    if !trivial_earned(key) {
+        return None;
+    }
     let mut bytes = 0usize;
     for (name, value) in params {
         bytes = bytes
@@ -228,13 +351,10 @@ pub(crate) fn try_inline_trivial(params: &namidb_query::Params) -> Option<Slot> 
             return None;
         }
     }
-    if RUNNING.fetch_add(1, Ordering::AcqRel) >= max_inline() {
-        RUNNING.fetch_sub(1, Ordering::AcqRel);
-        return None;
-    }
+    let slot = take_slot()?;
     INLINE_READS.fetch_add(1, Ordering::Relaxed);
     TRIVIAL_INLINE_READS.fetch_add(1, Ordering::Relaxed);
-    Some(Slot(()))
+    Some(slot)
 }
 
 #[cfg(test)]
@@ -254,43 +374,103 @@ mod tests {
         assert_eq!(parse_budget(Some("x")), Some(Duration::from_micros(1_000)));
     }
 
+    /// Serializes the tests of this module that change or depend on the
+    /// process-wide switch override and the inline slots.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A timing whose run duration the test states, so the decision does
+    /// not depend on how fast this thread runs (the 1 ms budget measured on
+    /// the wall clock failed under load: integration failure 4).
+    fn timing(key: u64, trivial: bool) -> Timing {
+        Timing {
+            key,
+            budget: Duration::from_micros(DEFAULT_BUDGET_US),
+            started: Instant::now(),
+            finished: false,
+            trivial,
+        }
+    }
+
     #[test]
     fn a_statement_earns_inline_runs_and_loses_them_on_one_slow_run() {
         let anchored = plan("MATCH (n) WHERE id(n) = $id RETURN n.name AS name");
         let key = crate::short_reads::statement_key("inline-reads-test-statement-1");
-        let budget = budget().expect("on by default");
-        let ran = |took: Duration| Timing {
-            key,
-            budget,
-            started: Instant::now() - took,
-            finished: false,
-        };
+        let budget = Duration::from_micros(DEFAULT_BUDGET_US);
+        let short = Duration::ZERO;
+        let slow = budget + Duration::from_millis(1);
         for _ in 0..STREAK {
-            assert!(try_inline(&anchored, key).is_none());
-            ran(Duration::ZERO).finish();
+            assert!(!earned(&anchored, key));
+            timing(key, false).finish_after(short);
         }
-        let slot = try_inline(&anchored, key).expect("earned");
-        drop(slot);
+        assert!(earned(&anchored, key), "earned");
         // One completed run over the budget resets the streak.
-        ran(budget + Duration::from_millis(1)).finish();
-        assert!(try_inline(&anchored, key).is_none());
+        timing(key, false).finish_after(slow);
+        assert!(!earned(&anchored, key));
         for _ in 0..STREAK {
-            ran(Duration::ZERO).finish();
+            timing(key, false).finish_after(short);
         }
-        assert!(try_inline(&anchored, key).is_some());
+        assert!(earned(&anchored, key));
+        // A run exactly at the budget is short.
+        timing(key, false).finish_after(budget);
+        assert!(earned(&anchored, key));
         // An abandoned run past the budget resets it too; one within it
         // records nothing.
-        drop(ran(Duration::ZERO));
-        assert!(try_inline(&anchored, key).is_some());
-        drop(ran(budget + Duration::from_millis(1)));
-        assert!(try_inline(&anchored, key).is_none());
+        timing(key, false).abandon_after(short);
+        assert!(earned(&anchored, key));
+        timing(key, false).abandon_after(slow);
+        assert!(!earned(&anchored, key));
+        // A finished run is not learned again when the timing is dropped.
+        for _ in 0..STREAK {
+            timing(key, false).finish_after(short);
+        }
+        let mut finished = timing(key, false);
+        finished.finished = true;
+        finished.started = Instant::now() - slow;
+        drop(finished);
+        assert!(earned(&anchored, key));
+    }
+
+    /// rQ911-1: a trivial statement runs inline only after a short run, and
+    /// after a slow one only after a streak of short runs again.
+    #[test]
+    fn a_trivial_statement_is_measured_before_it_runs_inline() {
+        let key = crate::short_reads::statement_key("inline-reads-test-trivial-1");
+        let budget = Duration::from_micros(DEFAULT_BUDGET_US);
+        let slow = budget + Duration::from_millis(1);
+        assert!(!trivial_earned(key), "never inline on its first run");
+        timing(key, true).finish_after(Duration::ZERO);
+        assert!(trivial_earned(key), "one short run");
+        timing(key, true).finish_after(slow);
+        assert!(!trivial_earned(key), "isolated after a slow run");
+        for _ in 0..STREAK - 1 {
+            timing(key, true).finish_after(Duration::ZERO);
+            assert!(!trivial_earned(key));
+        }
+        timing(key, true).finish_after(Duration::ZERO);
+        assert!(trivial_earned(key), "a full streak again");
+        timing(key, true).abandon_after(slow);
+        assert!(!trivial_earned(key), "an abandoned slow run counts");
+        // The anchored table is not touched by trivial runs.
+        let anchored = plan("MATCH (n) WHERE id(n) = $id RETURN n.name AS name");
+        assert!(!earned(&anchored, key));
+        // A trivial timing starts for any plan when the read was admitted
+        // as trivial (the switch permitting).
+        let _serial = serial();
+        set_inline_reads_for_tests(Some(true));
+        let scan = plan("RETURN 1 AS one");
+        assert!(Timing::start(&scan, key, true).is_some());
+        assert!(Timing::start(&scan, key, false).is_none());
+        set_inline_reads_for_tests(None);
     }
 
     #[test]
     fn scans_never_run_inline() {
         let scan = plan("MATCH (n) RETURN n");
         let key = crate::short_reads::statement_key("inline-reads-test-statement-2");
-        assert!(Timing::start(&scan, key).is_none());
+        assert!(Timing::start(&scan, key, false).is_none());
         for _ in 0..STREAK {
             record(key, true);
         }
@@ -335,6 +515,7 @@ mod tests {
     /// blocking-pool path writes; a scan never runs inline.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inline_reads_answer_byte_for_byte_as_isolated_ones() {
+        let _serial = serial();
         let (store, paths) = namidb_storage::parse_uri("memory://inline-reads").unwrap();
         let writer = namidb_storage::WriterSession::open(store, paths)
             .await
@@ -382,7 +563,7 @@ mod tests {
             let (_, body) = post(&app, "RETURN 1 AS x").await;
             assert_eq!(body, isolated_one);
         }
-        // A trivial read runs inline from its first run while its
+        // A trivial read runs inline once a run of it was short, while its
         // parameters are small, and on its own thread past the bound.
         assert!(
             trivial_inline_reads() - trivial_before >= 1,
@@ -393,7 +574,10 @@ mod tests {
             "l".into(),
             namidb_query::RuntimeValue::List(vec![namidb_query::RuntimeValue::Integer(1); 16]),
         );
-        assert!(try_inline_trivial(&small).is_some());
+        let earned_key = crate::short_reads::statement_key(trivial);
+        assert!(try_inline_trivial(&small, earned_key).is_some());
+        let unknown_key = crate::short_reads::statement_key("RETURN 'never ran' AS x");
+        assert!(try_inline_trivial(&small, unknown_key).is_none());
         let mut big = namidb_query::Params::new();
         big.insert(
             "l".into(),
@@ -402,7 +586,7 @@ mod tests {
                 TRIVIAL_INLINE_PARAM_BYTES
             ]),
         );
-        assert!(try_inline_trivial(&big).is_none());
+        assert!(try_inline_trivial(&big, earned_key).is_none());
         set_inline_reads_for_tests(None);
         // Every read of the test recorded its phases (hop included: zero
         // for an inline run).
@@ -421,6 +605,7 @@ mod tests {
 
     #[test]
     fn at_most_half_the_workers_run_inline() {
+        let _serial = serial();
         let anchored = plan("MATCH (n) WHERE id(n) = $id RETURN n.name AS name");
         let key = crate::short_reads::statement_key("inline-reads-test-statement-3");
         for _ in 0..STREAK {
@@ -434,5 +619,113 @@ mod tests {
         assert!(!slots.is_empty());
         drop(slots);
         assert!(try_inline(&anchored, key).is_some());
+    }
+
+    /// rQ911-1 (the review repro, adapted to the fix): a trivial statement
+    /// whose cost its parameters do not bound (18 x `split($s, '')` over a
+    /// 60 KB `$s`) must not stall the runtime. Before the fix it ran inline
+    /// from its first run and a 1 ms ticker on the same runtime stalled for
+    /// about 290 ms; now its first run is isolated, it is measured over the
+    /// real 1 ms budget, and it never earns inline runs. A cheap trivial
+    /// statement still does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rq911_trivial_inline_read_cost_is_not_bounded_by_its_params() {
+        let _serial = serial();
+        set_inline_reads_for_tests(None);
+        if budget().is_none() {
+            eprintln!("rq911: inline reads are off in this environment; nothing to check");
+            return;
+        }
+        let (store, paths) = namidb_storage::parse_uri("memory://rq911-trivial").unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        let app = crate::build_router(crate::AppState::new(writer, None, "rq911-trivial".into()));
+        let items: Vec<String> = (0..18).map(|i| format!("split($s, '') AS c{i}")).collect();
+        let query = format!("RETURN {}", items.join(", "));
+        let params = serde_json::json!({ "s": "x".repeat(60_000) });
+        let plan = {
+            let parsed = namidb_query::parse(&query).unwrap();
+            namidb_query::plan(&parsed, &namidb_query::StatsCatalog::empty()).unwrap()
+        };
+        assert!(
+            crate::statement::plan_is_trivial(&plan),
+            "the statement is in the trivial class"
+        );
+        let key = crate::short_reads::statement_key(&query);
+
+        // Runtime stall: a 1 ms ticker on the same runtime while 4 of them
+        // run, 3 times over.
+        async fn stall(app: &axum::Router, query: &str, params: &serde_json::Value) -> Duration {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ticker = {
+                let stop = std::sync::Arc::clone(&stop);
+                tokio::spawn(async move {
+                    let mut worst = Duration::ZERO;
+                    let mut last = Instant::now();
+                    while !stop.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        let now = Instant::now();
+                        worst = worst.max(now - last);
+                        last = now;
+                    }
+                    worst
+                })
+            };
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut reads = Vec::new();
+            for _ in 0..4 {
+                let app = app.clone();
+                let query = query.to_string();
+                let params = params.clone();
+                reads.push(tokio::spawn(async move {
+                    post_with(&app, &query, params).await.0
+                }));
+            }
+            for read in reads {
+                assert_eq!(read.await.unwrap(), axum::http::StatusCode::OK);
+            }
+            stop.store(true, Ordering::Relaxed);
+            ticker.await.unwrap()
+        }
+        let trivial_before = trivial_inline_reads();
+        let started = Instant::now();
+        let (status, body) = post_with(&app, &query, params.clone()).await;
+        let one = started.elapsed();
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let mut worst = Duration::ZERO;
+        for _ in 0..3 {
+            worst = worst.max(stall(&app, &query, &params).await);
+        }
+        let ran_inline = trivial_inline_reads() - trivial_before;
+        eprintln!(
+            "rq911: one read took {one:?}, body {} bytes; worst 1 ms-ticker gap {worst:?}; \
+             trivial inline runs of the crate meanwhile {ran_inline}",
+            body.len()
+        );
+        assert!(
+            !trivial_earned(key),
+            "a statement whose runs take {one:?} never earns inline runs"
+        );
+        assert!(
+            worst < Duration::from_millis(50),
+            "the runtime stalled for {worst:?} (one read takes {one:?})"
+        );
+        // A cheap trivial statement still runs inline after one short run.
+        let cheap = "RETURN $x AS x";
+        let cheap_key = crate::short_reads::statement_key(cheap);
+        let mut short_seen = false;
+        for _ in 0..20 {
+            let (status, _) = post_with(&app, cheap, serde_json::json!({ "x": 1 })).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            if trivial_earned(cheap_key) {
+                short_seen = true;
+                break;
+            }
+        }
+        assert!(
+            short_seen,
+            "RETURN $x never finished within the 1 ms budget in 20 runs"
+        );
     }
 }
