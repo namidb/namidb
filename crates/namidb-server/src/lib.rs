@@ -17042,7 +17042,17 @@ mod tests {
         };
         assert_eq!(health["warm"]["ready"], true, "{health}");
         assert_eq!(health["warm"]["state"], "warm", "{health}");
-        assert_eq!(health["warm"]["phases"].as_array().unwrap().len(), 5);
+        // 3.8 (review rW89-3): the open-time filter partitions are a phase
+        // `?ready=warm` waits for (`filter_sets`, skipped here: no vector
+        // index).
+        let phases = health["warm"]["phases"].as_array().unwrap();
+        assert_eq!(phases.len(), 6, "{health}");
+        assert!(
+            phases
+                .iter()
+                .any(|phase| phase["name"] == "filter_sets" && phase["before_ready"] == true),
+            "{health}"
+        );
         // The unprefixed probe resolves the namespace from the header.
         let resp = app
             .clone()
