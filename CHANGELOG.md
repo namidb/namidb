@@ -970,7 +970,8 @@ crates.io release will establish and document that API explicitly.
   planned share, and a lender that fills up and misses takes its share back,
   so the targets settle instead of oscillating. The sum never exceeds the
   plan. The SST, search-index, index-page, label-member and projected-read
-  tiers keep their fixed shares. `NAMIDB_CACHE_ELASTIC=off` restores 3.7.
+  tiers keep their fixed shares. `NAMIDB_CACHE_ELASTIC=off` restores the
+  fixed 3.7 tier shares, not the 3.7 replica node-view sizing (below).
   Also new:
   - Idle ageing (`NAMIDB_CACHE_IDLE_SECS`, default 900, `0` off): node views,
     decoded text blocks and CSRs unused for the period are evicted while the
@@ -987,7 +988,13 @@ crates.io release will establish and document that API explicitly.
   - A replica process no longer creates the process-wide node-view cache. Its
     followers' private caches divide the node-view share inside the maximum
     (`replica_node_views` now reports `budget="cache_max"`). In 3.7 each
-    follower took a share on top of the maximum.
+    follower took a share on top of the maximum. No switch restores that
+    per-follower sizing (`NAMIDB_CACHE_ELASTIC=off` does not); only the 3.7.0
+    image does. A replica process always runs the governor thread, and a
+    follower sizes the private caches again right after it replaces its own
+    (a cache shed, an identity reset), so a replaced or closed follower's
+    part goes back to the others at once or within a tick once nothing holds
+    it.
   - `NAMIDB_SEARCH_HYDRATE_PROJECTED=1` (opt-in) makes id-only search
     (`RETURN node.id`) try the projected property route before whole
     records. It stays off: on the set below the route declined every top-k

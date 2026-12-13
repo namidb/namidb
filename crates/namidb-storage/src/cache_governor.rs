@@ -49,8 +49,12 @@
 //! first; the server's memory guard calls it before it clears every cache.
 //!
 //! `NAMIDB_CACHE_ELASTIC=off` turns lending, borrowing and the range decay
-//! off (the 3.7 fixed shares); `NAMIDB_CACHE_RECLAIM_SHED=0` restores the
-//! clear-all reclaim.
+//! off (the 3.7 fixed tier shares); `NAMIDB_CACHE_RECLAIM_SHED=0` restores
+//! the clear-all reclaim. Neither restores the 3.7 replica node-view sizing
+//! (a share per follower, outside the cache maximum): a replica process
+//! divides one share between its followers' private caches whatever the
+//! switches, and always runs this thread to size them again when one is
+//! released. Only the 3.7.0 image sizes them as 3.7 did.
 
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -808,7 +812,14 @@ pub fn start() {
             .then(|| Duration::from_millis((idle_secs * 1_000 / SWEEPS_PER_IDLE_PERIOD).max(1)));
         let dead_secs = env_u64(NODE_CACHE_DEAD_SWEEP_SECS_ENV, DEFAULT_DEAD_SWEEP_SECS);
         let dead_every = (dead_secs > 0).then(|| Duration::from_secs(dead_secs));
-        if !elastic && idle_every.is_none() && dead_every.is_none() {
+        // A replica process always runs the thread (review rS89-5): its
+        // tick sizes the followers' private node-view caches again once a
+        // replaced or closed one is released, whatever the switches.
+        if !elastic
+            && idle_every.is_none()
+            && dead_every.is_none()
+            && !crate::cache_budget::replica_process()
+        {
             return;
         }
         tracing::info!(
