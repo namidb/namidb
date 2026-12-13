@@ -5400,6 +5400,9 @@ pub fn clear_shared_caches() {
     crate::fresh_objects::clear(); // 3.6 r4-uniq
     #[cfg(feature = "vector-index")]
     crate::sst::vector::v6::clear_resident_codes();
+    // 3.8: decoded RaBitQ scan pages.
+    #[cfg(feature = "vector-index")]
+    crate::sst::vector::v5::clear_scan_page_cache();
     writer_local_cache_registry().clear();
     // 3.6 cf-replica (REP-7): followers drop theirs at their next refresh.
     crate::follower::request_cache_shed();

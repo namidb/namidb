@@ -1916,6 +1916,11 @@ async fn known_posting_lengths_decide_without_speculating() {
     let _serial = SERIAL.lock().await;
     let _hooks = LoadHooks::new(64, 0);
     set_filter_membership_seek_population_divisor(Some(4));
+    // Without partitions (3.8): the speculative column read of the first
+    // sighting would leave a partition of `parentId` that answers every
+    // later value without a seek; this test pins down the seek's own
+    // decisions.
+    namidb_query::set_filter_membership_builds_for_tests(None, Some(0), 0);
     for mode in [
         FilterMembershipSpeculation::Auto,
         FilterMembershipSpeculation::On,
@@ -2023,6 +2028,7 @@ async fn known_posting_lengths_decide_without_speculating() {
     }
     set_filter_membership_speculation_for_tests(None);
     set_filter_membership_seek_population_divisor(None);
+    namidb_query::set_filter_membership_builds_for_tests(None, None, 0);
 }
 
 /// A capped lookup whose first posting alone exceeds the cap declines on

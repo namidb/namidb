@@ -92,6 +92,10 @@ pub(crate) struct CypherEnvelope {
     /// of every statement that does not carry its own.
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// 3.8 S10: ask for the statement's CPU and waits in a response header
+    /// (single statements; ignored in a list).
+    #[serde(default)]
+    stats: bool,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +139,7 @@ impl CypherEnvelope {
                 query,
                 params: defaults,
                 timeout_ms: self.timeout_ms,
+                stats: self.stats,
             })),
             (None, Some(list)) => {
                 if !enabled() {
@@ -167,6 +172,7 @@ impl CypherEnvelope {
                                 query,
                                 params: Arc::clone(&defaults),
                                 timeout_ms: self.timeout_ms,
+                                stats: false,
                             },
                             StatementItem::Full {
                                 query,
@@ -176,6 +182,7 @@ impl CypherEnvelope {
                                 query,
                                 params: params.map_or_else(|| Arc::clone(&defaults), Arc::new),
                                 timeout_ms: timeout_ms.or(self.timeout_ms),
+                                stats: false,
                             },
                         })
                         .collect(),
@@ -419,6 +426,7 @@ mod tests {
             query: format!("RETURN {id}"),
             params: Arc::new(crate::json_params::ParamMap::default()),
             timeout_ms: None,
+            stats: false,
         }
     }
 

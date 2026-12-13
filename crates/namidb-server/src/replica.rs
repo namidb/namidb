@@ -259,6 +259,12 @@ static BOOT: OnceLock<Option<ReplicaSettings>> = OnceLock::new();
 /// Set this process's role before [`crate::run`] (the binary calls it from
 /// its `--role` flag). Without a call, `NAMIDB_ROLE` decides.
 pub fn configure(role: Role, settings: ReplicaSettings) {
+    // 3.8: a replica process hosts follower namespaces only, so its
+    // followers' private node-view caches take the node-view tier's place
+    // inside the cache maximum (`namidb_storage::set_replica_process`). Set
+    // here, by the binary at boot, before storage opens; in-process tests
+    // that run a primary next to followers never call this.
+    namidb_storage::set_replica_process(role == Role::Replica);
     let _ = BOOT.set((role == Role::Replica).then_some(settings));
 }
 

@@ -1746,6 +1746,28 @@ pub(super) async fn vector_search_where(
     members: Option<&VectorMemberFilter<'_>>,
     exhaustive: bool,
 ) -> Result<ActiveSearch<CoordinatedVectorFilterResult>> {
+    // 3.8: the segments searched at once share one statement's read-ahead
+    // share (see `StatementSearchShare`).
+    // Boxed: the search's state machine is large, and a hybrid leg polls it
+    // on a thread with a bounded stack.
+    crate::search_workspace::with_statement_search_share(Box::pin(vector_search_where_in_share(
+        snapshot, index_name, query, k, ef, groups, members, exhaustive,
+    )))
+    .await
+}
+
+#[cfg(feature = "vector-index")]
+#[allow(clippy::too_many_arguments)]
+async fn vector_search_where_in_share(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    query: &[f32],
+    k: usize,
+    ef: usize,
+    groups: &[(String, Vec<Value>)],
+    members: Option<&VectorMemberFilter<'_>>,
+    exhaustive: bool,
+) -> Result<ActiveSearch<CoordinatedVectorFilterResult>> {
     let generation = match open_vector_generation(snapshot, index_name).await? {
         ActiveSearch::NotActive => return Ok(ActiveSearch::NotActive),
         ActiveSearch::Unavailable => return Ok(ActiveSearch::Unavailable),
@@ -2101,10 +2123,33 @@ async fn globally_expanded_text_query(
     generation: &OpenedTextGeneration,
     query: &crate::text::TextQuery,
 ) -> Result<Option<crate::text::TextQuery>> {
+    // 3.8: a query over either limit fails before any posting is read; 3.7
+    // answered the workspace cap with `None`, which sent it to the exact
+    // flat scan of the whole label, a far costlier route.
     let term_cap = crate::search_workspace::shared_search_workspace()
         .capacity_bytes()
         .checked_div(COORDINATOR_TEXT_TERM_BYTES)
         .unwrap_or(0);
+    let within_workspace = |terms: usize| -> Result<()> {
+        if terms > term_cap {
+            return Err(Error::SearchQueryTooExpensive {
+                index_kind: "full-text",
+                measure: "terms",
+                value: u64::try_from(terms).unwrap_or(u64::MAX),
+                limit: u64::try_from(term_cap).unwrap_or(u64::MAX),
+                setting: "NAMIDB_SEARCH_WORKSPACE_MAX_BYTES",
+                detail: format!(
+                    "the statistics of {terms} terms do not fit the search workspace \
+                     ({COORDINATOR_TEXT_TERM_BYTES} bytes per term)"
+                ),
+            });
+        }
+        Ok(())
+    };
+    let within_caps = |terms: usize| -> Result<()> {
+        crate::text::check_text_query_term_count(terms)?;
+        within_workspace(terms)
+    };
     let mut expanded = query.clone();
     expanded.prefixes.clear();
     let mut terms = query
@@ -2112,9 +2157,7 @@ async fn globally_expanded_text_query(
         .into_iter()
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
-    if terms.len() > term_cap {
-        return Ok(None);
-    }
+    within_caps(terms.len())?;
     for prefix in &query.prefixes {
         use futures::{StreamExt, TryStreamExt};
 
@@ -2137,9 +2180,9 @@ async fn globally_expanded_text_query(
             every_segment_exhausted &= values.len() < crate::text::PREFIX_EXPANSION_LIMIT;
             for value in values {
                 prefix_terms.insert(value);
-                if prefix_terms.len() > term_cap {
-                    return Ok(None);
-                }
+                // The union of every segment's candidates, before the first
+                // 64 are selected: only its memory is bounded here.
+                within_workspace(prefix_terms.len())?;
             }
         }
         if prefix_terms.len() < crate::text::PREFIX_EXPANSION_LIMIT && !every_segment_exhausted {
@@ -2176,9 +2219,7 @@ async fn globally_expanded_text_query(
                 return Ok(None);
             }
             terms.insert(term);
-            if terms.len() > term_cap {
-                return Ok(None);
-            }
+            within_caps(terms.len())?;
         }
     }
     expanded.terms = terms.into_iter().collect();
@@ -2802,6 +2843,27 @@ async fn segment_member_masks(
 #[cfg(feature = "text-index")]
 #[allow(clippy::too_many_arguments)]
 async fn text_search_with(
+    snapshot: &Snapshot<'_>,
+    index_name: &str,
+    query: &crate::text::TextQuery,
+    k: Option<usize>,
+    groups: &[(String, Vec<Value>)],
+    fresh: &TextFreshness,
+    members: Option<&[[u8; 16]]>,
+) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
+    // 3.8: the segments searched at once share one statement's read-ahead
+    // share (see `StatementSearchShare`).
+    // Boxed: the search's state machine is large, and a hybrid leg polls it
+    // on a thread with a bounded stack.
+    crate::search_workspace::with_statement_search_share(Box::pin(text_search_in_share(
+        snapshot, index_name, query, k, groups, fresh, members,
+    )))
+    .await
+}
+
+#[cfg(feature = "text-index")]
+#[allow(clippy::too_many_arguments)]
+async fn text_search_in_share(
     snapshot: &Snapshot<'_>,
     index_name: &str,
     query: &crate::text::TextQuery,

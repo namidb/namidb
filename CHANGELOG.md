@@ -516,6 +516,454 @@ crates.io release will establish and document that API explicitly.
   second (p99 74.9 s to 18.6 s). New metric:
   `namidb_snapshot_bloom_memo_total{outcome="hit"|"kept"}`.
 
+- Vector search (S1): `NAMIDB_VECTOR_RERANK_FIRST=half|bound` (opt-in)
+  re-ranks a smaller first exact wave for `k <= 128` (`half`: `4k` rows for
+  `k >= 32`; `bound`: `max(2k, k + 16)`; both plus every candidate whose
+  code bound reaches the `k`-th best estimate) instead of 3.7's `8k`. They
+  re-rank fewer rows (`bound` at `k = 100` on a 200k x 768 set: 425 instead
+  of 799) but give up the rows of the wider wave whose probabilistic code
+  bound failed (0.1-0.5% recall@k measured), so the default stays 3.7's.
+  (S10 made `half` the default after measuring it on real embeddings; see
+  below.)
+- Vector search (S1): `ef` below the default 64 now narrows the probe in
+  proportion (`ef: 16` probes a quarter of the 128-leaf floor), as the
+  procedure documentation always allowed; before, the floor hid every `ef`
+  up to 512. `ef` 64 and above probe exactly what 3.7 probed, so the default
+  answers and a large `k` are unchanged.
+- Vector search (S1): `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` sets the probe floor
+  in rows instead of leaf pages (unset keeps the 128-page floor), the setting
+  to calibrate a narrower default on a real corpus. (S10 calibrated it and
+  changed the default; see below.)
+- Vector search (S2): the RaBitQ probe rotates the query once per search
+  (`P(q - c) = Pq - Pc`) and scans each probed page from 4-bit lookup tables
+  quantized to bytes, 32 rows per shuffle (NEON on aarch64; AVX2 on x86-64
+  when the CPU has it, chosen at run time; a portable loop otherwise). A row
+  is skipped only when its quantized estimate, with the table's computed
+  error bound added, cannot reach the threshold; every other row is scored
+  from the exact table, so the candidates, their bounds and the answers are
+  those of the exact table (no bound widening). `NAMIDB_VECTOR_FASTSCAN=0`
+  restores the 3.7 scan.
+- Vector search (S2): probed pages are kept decoded (codes transposed,
+  factors, rotated centre; checksummed once) in a new cache tier
+  `vector_scan_pages`, `NAMIDB_VECTOR_SCAN_CACHE_BYTES` (default a sixteenth
+  of `NAMIDB_CACHE_MAX_BYTES`, in addition to it; about 120 bytes per 768-d
+  row), evicted by a clock across readers and emptied by the memory guard. A
+  page the tier cannot hold is scanned the 3.7 way.
+- Vector search (S2): a re-ranked row is scored in one pass (exact score and
+  estimator quality from the same sums, the same bits as before) and its
+  check against its code sums in four lanes without a division per
+  coordinate; those loops and the page preparation use NEON or AVX2 and
+  return the portable loop's bits.
+- Measured (S2) on two 200k x 768 sets (single thread, aarch64, warm cache,
+  300 queries, same bases and truth, interleaved runs): warm p50 at `k = 10`
+  9.8 ms to 3.5 ms and 10.5 ms to 4.7 ms, at `k = 100` 20.2 ms to 9.8 ms
+  and 25.6 ms to 15.3 ms; recall@k and re-ranked rows unchanged (0.9353,
+  0.9143, 0.8926, 0.8720); cold queries unchanged (they are bound by store
+  round trips). The scan stage (probe scoring with page preparation) went
+  from 7.8-9.0 ms to 2.3-3.4 ms per query.
+- Full-text search (S3): MaxScore now takes queries of up to
+  `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` distinct terms (default 256, range
+  2-4096; 3.7: a fixed 64). A 65-term query no longer falls to the block-max
+  window scorer, which walked the whole posting list of every common word one
+  store round trip at a time. Hits and scores are unchanged, bit for bit.
+  Queries of up to 64 terms keep 3.7's round sizes; beyond 64 terms on a
+  search workspace under 512 MiB the rounds shrink with the term count, so a
+  256-term query reserves under a quarter of a 256 MiB workspace.
+- Full-text search (S3): the window scorer (phrase queries, queries over the
+  MaxScore limit, `NAMIDB_TEXT_MAXSCORE=0`) sizes each cursor's read-ahead
+  in proportion to its list's bytes (3.7: 8 MiB / terms each), a store round
+  that one cursor needs also tops up every other cursor below half its window
+  (paused while pruning skips blocks), and when all of a query's lists fit
+  `NAMIDB_TEXT_QUERY_PREFETCH_BYTES` (64 MiB, at most an eighth of the search
+  workspace) they are read in the first round. It no longer scans every
+  cursor twice per scored document to find the next due block.
+- Full-text search (S3): new storage error `SearchQueryTooExpensive`
+  (deterministic; change the query, do not retry), raised before any posting
+  is read when a query has more distinct analysed terms than
+  `NAMIDB_SEARCH_TEXT_MAX_TERMS` (default 1024; `0` = no limit; phrase words
+  and prefix expansions count), when a multi-term window-scorer search would
+  walk more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB; `0` = no limit)
+  of one segment's postings, or when the query's term statistics do not fit
+  the search workspace (3.7 sent that last case to the exact flat scan of the
+  whole label). Its HTTP/Bolt mapping (422 `query_too_expensive`) belongs to
+  the error contract (W6); until it is wired the server answers 500. Every
+  posting store round now checks the statement deadline and cancel flag
+  first.
+- Full-text search (S3): the decoded-block cache takes read locks for
+  lookups, counts hits and misses per shard, marks an entry referenced only
+  when the clock cleared it, and the first-round planner checks presence
+  without counting a lookup: 1,195 lookups per NQ query instead of 2,020.
+- Measured (S3) on 200,000 synthetic passages (45 % function words) behind a
+  store with 20 ms added latency, engine on 2 CPUs, k = 40, cold engine,
+  median of 3 interleaved runs (lane head before S3 / after): 64 terms 2.9 s
+  / 2.4 s (same 8 store rounds); 65 terms 5.6 s / 2.8 s; 90 terms 8.6 s /
+  3.7 s; 121 terms 16.0 s / 6.5 s (307 dependent window rounds / 20 MaxScore
+  batches and 1); 200 terms 26.8 s / 9.1 s; 300 terms 40.8 s / 9.2 s (1,063
+  window rounds / 11); 1,100 terms more than 120 s / refused in 42 ms with no
+  store read. `NAMIDB_TEXT_MAXSCORE=0` at 121 terms: 12.8-15.2 s / 5.2-5.6 s
+  (307 window rounds / 12). On BEIR NQ (200,000 passages, 1,000 queries,
+  k = 100) the top-10 hits and scores of every query are identical and
+  nDCG@10 stays 0.5718.
+- Full-text search (S4): a decoded posting block (what search cursors hold
+  and the `text_blocks` cache keeps) is stored as columns: `u32` ordinal
+  offsets from the block's first ordinal (`u64` when a block spans more than
+  `u32::MAX` ordinals), `u16` term frequencies (`u32` when the block's largest
+  does not fit), `u32` document lengths, and positions only for the terms a
+  phrase reads. 10 bytes per posting instead of 40, so the `text_blocks` tier
+  holds about four times as many blocks in the same budget; the search
+  workspace models 16 bytes per decoded posting instead of 40. Scores are
+  computed from the same values and are identical bit for bit; nothing on
+  disk changes.
+- Full-text search (S4): MaxScore scores its essential terms window by window
+  (up to 4,096 ordinals, cut at the end of every participating essential
+  block) instead of document by document through a heap. A window whose block
+  bounds (essential blocks plus the overlapping non-essential blocks) cannot
+  reach the top-k threshold is skipped without reading it: block-max pruning
+  on the essential lists, which 3.7 did not do. Hits and scores are identical
+  to the 3.7 loop's, which `NAMIDB_TEXT_BULK_SCORER=0` restores. New metrics
+  `namidb_text_postings_scored_total` and `namidb_text_bulk_windows_total
+  {outcome="scored"|"skipped"}`.
+- Measured (S4) on BEIR NQ (200,000 passages, 1,000 queries), engine on 2
+  CPUs with a 768 MiB cache (a 19 MiB `text_blocks` tier), warm, k = 10,
+  median of 3 interleaved runs on a loaded shared host (lane head before S4 /
+  after): engine CPU per query 37.7 / 20.5 ms at one connection and 39.6 /
+  19.4 ms at 16; 22.8 / 36.1 q/s at one connection and 45.7 / 88.5 q/s at
+  16; `text_blocks` hit ratio 24.5 % / 74.4 % (k = 100 run). Nearly all of
+  the gain is the compact columns; the window scorer alone (against
+  `NAMIDB_TEXT_BULK_SCORER=0`) is within noise at k = 10 and 5-10 % less CPU
+  per query at k = 100 (3 of 3 pairs), because most of a search's CPU here
+  is completing candidates from non-essential blocks, not merging essential
+  lists. Behind a store with 20 ms added latency, 200 cold queries took a
+  median 31.0 / 23.6 s. nDCG@10 stays 0.5718 and every query's top-10 hits
+  and scores are identical.
+- Search workspace (S5): a search no longer waits for its read-ahead. The
+  bytes it cannot do without (one page of each kind, the posting cursors'
+  current blocks and windows, a 1 MiB MaxScore fetch round, heaps, filters)
+  are still reserved through the fair queue, up to the statement's deadline;
+  vector batches and re-rank waves beyond one page, VG6 scan waves beyond one
+  page, MaxScore fetch rounds beyond 1 MiB and the first posting round are
+  taken only from workspace that is free at that moment, never from the
+  pool's last planning share, and the segments of one index search
+  (`search.vector`, `search.bm25`, each leg of `search.hybrid`) hold at most
+  one planning share of read-ahead together. A trimmed grant runs smaller
+  batches; results are identical. `NAMIDB_SEARCH_READAHEAD_WAIT=1` restores
+  3.7's waiting. The MaxScore fetch-round reservation is also capped by what
+  the query's posting lists hold in all (a short-list query reserved up to
+  32 MiB it could never fill).
+- New metrics (S5): `namidb_search_workspace_readahead_trimmed_total`,
+  `namidb_search_workspace_readahead_bytes_total{kind="wanted"|"granted"}`,
+  the histogram `namidb_search_workspace_wait_seconds` (waits for required
+  bytes), and the histogram `namidb_search_hybrid_seconds{part="dense"|
+  "sparse"|"hydrate"|"total"}`.
+- Measured (S5): 200,000 NQ passages with 768-d Cohere embeddings, engine on
+  2 CPUs (256 MiB workspace, 768 MiB cache), store behind 20 ms added
+  latency, 60 s of 8 closed-loop `search.hybrid` (k = 40) next to one
+  closed-loop 60-term `search.bm25`, two interleaved runs each on a loaded
+  shared host (lane head before S5 / after): contended reservations 35-39 %
+  / 0 %, hybrid 5.2-6.0 / 6.9 statements/s, hybrid p50 1.33-1.49 / 1.02-1.07
+  s, 60-term BM25 p50 2.25-2.46 / 1.52-1.78 s; one hybrid alone reserved
+  110 / 93 MiB at its peak. With `NAMIDB_SEARCH_READAHEAD_WAIT=1` the same
+  run still had 11 % contended reservations (7 s of waiting) at about the
+  same throughput: on 2 CPUs the CPUs, not the pool, bound once the
+  reservations fit. Every hybrid, vector and BM25 result was identical.
+- Range cache (S6): with an NVMe tier, the RAM reserved for Foyer's
+  persistent index now follows what the index holds (128 bytes per entry or
+  the measured tables, plus a quarter, plus 64 MiB, never more than the
+  full-device bound) and the RAM page tier is resized as the device fills.
+  3.7 always reserved the bound for a device full of its smallest entries,
+  which took 6.7 GB of a 15.4 GB assignment for a 3.4 TB device holding
+  28 GB. Measured with a sparse 512 GiB device, 4 GiB cache maximum and a
+  1.5 GiB range request: RAM page capacity 0.47 GiB instead of 0.30 GiB
+  (index reservation 64 MiB instead of 270 MiB).
+  `NAMIDB_NVME_CACHE_INDEX_RESERVATION=full` restores 3.7. A device whose full bound and buffers would
+  take more than half of the range assignment is lowered at start (3.7 only
+  when they did not fit at all), with a warning naming the settings.
+  New gauges: `namidb_range_cache_bytes{tier="ram",
+  kind="persistent_index_full_estimate"}` and
+  `namidb_range_cache_nvme_index_entries`; `kind="persistent_index_estimate"`
+  is now the reservation in effect.
+- Range cache (S6): the default range-page request is the larger of 1.5 GiB
+  and a quarter of `NAMIDB_CACHE_MAX_BYTES` (3.7: 1.5 GiB whatever the
+  maximum). At a 16 GiB maximum with a sparse 512 GiB device the range
+  assignment is 3.25 GiB instead of 1.22 GiB and the RAM page capacity
+  3.16 GiB instead of 0.19 GiB. An explicit
+  `NAMIDB_RAM_PAGE_CACHE_MAX_BYTES` is kept.
+- Range cache (S6): counters. A read too small for the device that is
+  served from the device-sized span around it is now a `disk_hit` (3.7
+  counted it as a miss and an object-store fetch, so
+  `namidb_range_cache_lookups_total{outcome="disk_hit"}` read 0 on graph
+  workloads while the device answered half the misses);
+  `namidb_range_cache_remote_fetches_total` counts one per object-store read
+  (reads that join a span or coalesced run another read is fetching are
+  misses, not fetches); a coalesced read no longer counts its lookup twice.
+  On a graph read run behind 20 ms store latency (second pass, 256 MiB
+  cache maximum, 4 GiB device), 3.7 reported 15,213 remote fetches and
+  10,092 disk hits for 206 object-store range reads; 3.8 reports 177 remote
+  fetches for 177 reads and 24,923 disk hits.
+- Range cache (S6): the RAM tier evicts with S3-FIFO over up to 64 shards
+  (3.7: LRU over 8). A hit takes the shard's read lock instead of its write
+  lock, and a small probation queue keeps pages read once from pushing out
+  pages read again. Graph point reads with the working set resident (2 GiB
+  cache maximum, 16 cores, 64 connections): 65,000-66,000 statements/s at
+  0.223-0.226 ms CPU per statement against 64,000-64,700 at 0.233-0.235 ms
+  for 3.7, p99 of a person's friends 3.5 ms instead of 4.4 ms; the same
+  build with LRU over 8 shards gave 64,200 at 0.235 ms. With a RAM tier
+  much smaller than the working set (256 MiB maximum, every statement
+  waiting on the store) the policies were within noise.
+  `NAMIDB_RANGE_CACHE_EVICTION=lru` and `NAMIDB_RANGE_CACHE_SHARDS=8`
+  restore 3.7.
+- Cache budget (S6): when the tier requests do not fit
+  `NAMIDB_CACHE_MAX_BYTES`, the proportional split now keeps each tier at a
+  working floor (or its own smaller request): SST bodies and edge readers
+  `min(128 MiB, max/16)`, SST metadata and bloom filters `min(64 MiB,
+  max/32)`, the path registry `min(32 MiB, max/64)`, decoded search indexes
+  `min(256 MiB, max/8)`; the rest is shared by the other tiers. An explicit
+  budget below its floor is kept, with a warning (a floor never overrides
+  an operator's value). At small maxima the floors come out of the other
+  tiers: at a 256 MiB maximum the range pages get 38.8 MiB instead of
+  41.9 MiB. New metrics:
+  `namidb_cache_tier_floor_bytes{tier}`, `namidb_cache_tier_below_floor{tier}`
+  and `namidb_cache_tier_oversize_rejections_total{tier}` (entries a tier
+  refused because one entry was larger than the tier), the last also as
+  `oversize_rejections` in the cache-tier stats.
+- NVMe tier (S7): reads smaller than a device entry (posting blocks of
+  about 5 KB, 16 KiB vector re-rank pages, index pages, node records) are
+  backed by aligned device extents. Each object is cut into extents of
+  `NAMIDB_NVME_CACHE_EXTENT_BYTES` (default 64 KiB, the last one also takes
+  the tail); a small read that misses RAM is served from its extent(s) on
+  the device, read without admitting the extent to the RAM tier, and a
+  store read of small entries is widened to extent boundaries (at most one
+  extent on each side) and writes the extents of the entries it fetched to
+  the device only. 3.7 used the device only for exact small reads, through
+  spans widened around each read (a read across a 64 KiB boundary got a
+  128 KiB span holding the same bytes again) that were read through the RAM
+  tier and evicted right after; coalesced posting-block reads and coalesced
+  fine-page re-rank reads never used the device, so after every RAM
+  eviction and every restart they went back to the object store. Measured
+  with 200,000 NQ passages and their Cohere embeddings, the store behind
+  20 ms, a 4 GiB device and a 59 MB RAM range assignment (16 cores, 16
+  connections, two runs each, warm pass / pass after a restart): BM25
+  169-191 / 174-195 statements/s became 849-855 / 753-856 (object-store
+  GETs per statement 4.0-4.5 to 0), vector k=10 127-131 / 128-130 became
+  325-327 / 318-320 (GETs per statement 39 to 0; p50 116 ms to 48 ms, CPU
+  per statement 7.0-7.2 ms to 4.0 ms), hybrid k=40 34-35 / 33-36 became
+  66-71 / 66-68 (GETs 141 to 0). The cost is device bandwidth: a 16 KiB
+  page served from the device reads its 64 KiB extent (the vector run read
+  about 1 GB/s from the device). `NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS=off`
+  restores 3.7. New counter `namidb_range_cache_extent_lookups_total{outcome}`.
+  Warm-up spans are now written as extents too, so the warm-up spans a 3.7
+  device holds are not read again after the upgrade (one re-fetch). A
+  RAM-only cache is unchanged (in the same cell without a device, BM25
+  varied from 190 to 640 statements/s between runs of either build; vector
+  and hybrid were within 5 %).
+- NVMe tier (S7): a restart no longer loses device entries. Foyer's block
+  engine took an entry's sequence number before handing it to its flusher,
+  so two threads could deliver entries out of sequence order, and recovery,
+  which stops reading a block at the first lower sequence, dropped every
+  entry after that point in the block. Eight threads writing 192 entries
+  lost 18 to 110 of them in each of 40 restarts; with the vendored
+  foyer-storage now taking the sequence and submitting under one lock per
+  flusher, none in 80. The 3.7 test of small reads after a restart, which
+  failed about one run in ten, passes 80 of 80.
+- Counters (S7): ranged GETs of coalesced fine-page runs (vector re-rank)
+  are now counted in `namidb_object_store_reads_total{path="range"}` (3.7
+  left them out: the vector run above showed 0 GETs per statement against
+  39 real ones), and a coalesced posting-block read counts a block's lookup
+  once and a span's GET as one store fetch.
+- Filtered vector search (S8): the first filtered search for each filter
+  value after a restart no longer reads the filter's column over the whole
+  label. In 3.7 a filter's exact member set was built from that column the
+  first time a value was seen on a process, inside the statement and its
+  deadline. Concurrent statements read the same column side by side, and a
+  statement that timed out threw its half-built set away; on the paid test's
+  labels this read outlasted the 30 s statement timeout. Three changes:
+  - A filter the vector index decides natively (every conjunct a String/Bool
+    equality or `IN` on a property the index keeps postings for,
+    `groups_native == Some(true)`) is answered without the set, which only
+    re-checked native hits. Hydrated rows are still checked against the
+    filter. If a native round under-fills and the member scan is needed, the
+    set is built then. More than `NAMIDB_VECTOR_NATIVE_DELTA_HYDRATE_MAX`
+    (default 4096) unflushed rows keep the set.
+    `NAMIDB_VECTOR_NATIVE_SKIP_MEMBERSHIP=0` (or
+    `NAMIDB_VECTOR_FILTER_LEGACY=1`) restores 3.7.
+  - Any other set over the flushed corpus is built once per process on a
+    background task, single-flight per node-data lineage, filter and
+    watermark. At most `NAMIDB_FILTER_MEMBERSHIP_BUILDS_MAX` (default 2)
+    builds read at once, each with its own memory account and a deadline of
+    `NAMIDB_FILTER_MEMBERSHIP_BUILD_TIMEOUT` (default 300 s). Statements wait
+    for the build only until their own deadline. A statement that times out
+    leaves the build running, so the next statement is answered from it.
+    Closing the namespace cancels the builds. The property-index seek still
+    runs first. Where it declines, a single String/Bool equality or `IN`
+    filter reads its column once as a partition of the property, which holds
+    every value's members (`NAMIDB_FILTER_PARTITION_MAX_VALUES`, default
+    1024, within `NAMIDB_FILTER_CACHE_MAX_BYTES`), so a 64-value tenant column
+    costs one read instead of 64. A kept set whose carry runs past the carry
+    wait is answered by whichever finishes first, the carry or a build of the
+    new corpus. In 3.7 the statement read the column itself.
+    `NAMIDB_FILTER_MEMBERSHIP_BACKGROUND=0` restores 3.7.
+  - At open, after the existing warm-up and in the background, the
+    partition of every vector index's native filter properties is built
+    (`NAMIDB_WARM_FILTER_SETS`, labels up to
+    `NAMIDB_WARM_FILTER_SETS_MAX_ROWS`, default 2,000,000).
+
+  Answers are unchanged: the tests compare every route with the exact member
+  scan, flushed, with unflushed writes and after compaction, for
+  `search.vector` and the hybrid dense leg.
+
+  Measured on the build box against a store with 20 ms added latency, using
+  450k `:Doc` nodes with 768-d embeddings and a 64-value skewed `tenant`
+  property that the vector index filters natively. The smallest tenant is
+  about 1 % of the label, so every seek declines. The engine ran on 16 cores
+  with a 2 GiB cache and a 30 s statement timeout.
+
+  | Measure | 3.7 (`c351b762`) | 3.8 default | 3.8, skip off |
+  |---|---|---|---|
+  | First 90 s after a start (16 connections, 30 % filtered): filtered p99 / max | 1411 / 2982 ms | 618 / 729 ms | 625 / 749 ms |
+  | Same run: column reads | 80 | 0 | 0 (warm partition) |
+  | Same run: engine CPU | 152 s | 77 s | 76 s |
+  | First sighting of each of the 64 tenants, after a restart and 30 s of unfiltered warm-up: p50 / max | 1083 / 1958 ms | 134 / 206 ms | 132 / 206 ms |
+
+  Without the open-time warm-up, 15 of the first 16 statements joined one
+  partition build, and the 64 values cost one read (max 2.7 s once, then
+  p99 723 ms). With every 3.8 switch off, the same binary measured like
+  3.7. `NAMIDB_PROJECTION_SCAN_FANOUT=32` did not shorten the 3.7 column
+  read (first-sighting p50 1081 ms). New series:
+  `namidb_filter_membership_skipped_total{reason}`,
+  `namidb_filter_membership_builds_total{outcome}`,
+  `namidb_filter_membership_partition_total{outcome}`,
+  `namidb_filter_membership_warm_total{outcome}` and the gauge
+  `namidb_filter_membership_builds{state}`.
+- Elastic cache budget (S9): the cache tiers inside
+  `NAMIDB_CACHE_MAX_BYTES` now lend unused room to a tier that is full and
+  missing. In 3.7 each tier kept a fixed share: in the paid 3-node test's
+  text cell on 64 GiB nodes, 17 GiB of the 24 GiB cache maximum sat idle,
+  most of it in the empty node-view and CSR shares, while the range tier was
+  full. A governor thread moves at most 2 % of the maximum per second
+  (`NAMIDB_CACHE_REBALANCE_MS`) between the RAM range pages, decoded
+  full-text blocks, node views and CSR adjacency. Only free room is lent, never below a quarter of a tier's
+  planned share, and a lender that fills up and misses takes its share back,
+  so the targets settle instead of oscillating. The sum never exceeds the
+  plan. The SST, search-index, index-page, label-member and projected-read
+  tiers keep their fixed shares. `NAMIDB_CACHE_ELASTIC=off` restores 3.7.
+  Also new:
+  - Idle ageing (`NAMIDB_CACHE_IDLE_SECS`, default 900, `0` off): node views,
+    decoded text blocks and CSRs unused for the period are evicted while the
+    tier holds more than a quarter of its share. The range RAM tier's target
+    drops by a tenth of its share per idle period, to that quarter, while it
+    misses at most one lookup in a thousand.
+  - Node views of superseded node-data generations are dropped by a sweep
+    every `NAMIDB_NODE_CACHE_DEAD_SWEEP_SECS` (default 5, `0` off). Every node
+    commit moves later snapshots to a new generation, so their views are read
+    again, and 3.7 kept the old ones until capacity eviction.
+  - Under memory pressure the watchdog first sheds part of these tiers (least
+    valuable first, at most half of each) and clears every cache only if that
+    is not enough (`NAMIDB_CACHE_RECLAIM_SHED=0` restores 3.7).
+  - A replica process no longer creates the process-wide node-view cache. Its
+    followers' private caches divide the node-view share inside the maximum
+    (`replica_node_views` now reports `budget="cache_max"`). In 3.7 each
+    follower took a share on top of the maximum.
+  - `NAMIDB_SEARCH_HYDRATE_PROJECTED=1` (opt-in) makes id-only search
+    (`RETURN node.id`) try the projected property route before whole
+    records. It stays off: on the set below the route declined every top-k
+    chunk, and the attempt cost 2-7 % of engine CPU.
+
+  Measured on the build box against a store with 20 ms added latency: 200k NQ
+  passages paired with 768-d Cohere embeddings, FULLTEXT and VECTOR indexes, a
+  1 GiB cache with a RAM-only range tier, the engine on 16 cores, 16
+  connections, 40 s per kind after a warm pass. Before is the lane head
+  before S9 (`24a17fbe`).
+
+  | Measure | before | 3.8 | 3.8, `NAMIDB_CACHE_ELASTIC=off` |
+  |---|---|---|---|
+  | BM25: statements/s, p99, GETs per statement | 1678, 74.5 ms, 0.101 | 4184, 20.5 ms, 0.019 | 1555, 78.3 ms, 0.110 |
+  | Vector: statements/s, p99, GETs per statement | 183, 175 ms, 27.4 | 403, 85.9 ms, 10.6 | 166, 191 ms, 27.5 |
+  | Hybrid: statements/s, p99, GETs per statement | 46.0, 804 ms, 106.5 | 71.1, 418 ms, 71.3 | 43.7, 823 ms, 107.1 |
+  | Tier targets after the run: range pages / text blocks / node views / adjacency | 163 / 25 / 268 / 58 MB (fixed) | 329 / 87 / 84 / 15 MB | 163 / 25 / 268 / 58 MB |
+
+  The governor moved 231 MB in the warm pass, mostly from the node-view and
+  CSR shares, which this workload barely used, to the range and text tiers.
+  Store reads per statement fell by 81 % for BM25 and by 61 % for vector
+  search. With the switch off the binary measured within 10 % of before
+  (single runs).
+
+  Superseded generations: 20,000 `:Item` nodes, one 50-node `SET` and then
+  3 s of 8-thread reads of the whole label, 40 rounds. Before, the node-view
+  tier filled to its 268 MB share by round 8 and stayed full. With the 5 s
+  sweep it held 64-128 MB, and RSS peaked at 807 MB instead of 1144 MB (796
+  instead of 976 MB at the end). Reads were 274 statements/s over rounds
+  11-40, against 270 before. With a 30 s sweep the tier borrowed from the
+  idle range and text tiers, grew to 394 MB and stayed full, which is why
+  the default is 5 s. Idle ageing with `NAMIDB_CACHE_IDLE_SECS=60`,
+  after the warm pass and 150 s idle: decoded text blocks went from 82 to
+  6 MB, node views from 82 to 67 MB and the range target from 329 to 313 MB.
+  RSS fell by 191 MB, against 178 MB before with nothing evicted, so most of
+  the RSS drop is the allocator's, not the eviction's. New series:
+  `namidb_cache_tier_target_bytes{tier}`,
+  `namidb_cache_governor_moves_total`,
+  `namidb_cache_governor_moved_bytes_total`,
+  `namidb_cache_governor_idle_decays_total`,
+  `namidb_cache_governor_idle_evicted_entries_total`,
+  `namidb_cache_governor_idle_evicted_bytes_total`,
+  `namidb_node_cache_dead_generation_entries_total`,
+  `namidb_node_cache_dead_generation_bytes_total`,
+  `namidb_cache_governor_shed_bytes_total` and
+  `namidb_memory_reclaim_passes_total{outcome="shed"}`.
+
+- Vector search (S10): the default probe of a vector index with RaBitQ
+  codes is a floor in rows, calibrated on the real Cohere 200k x 768 set
+  (1,000 queries, exact top-100): at least 28,000 rows of the nearest leaves
+  at `ef = 64`, scaled with `ef` both ways, never wider than 3.7's 128-leaf
+  floor (so `k = 100`, whose `ef` is 100, probes what 3.7 did). The first
+  exact re-rank wave defaults to `half` (`4k` plus every candidate whose
+  bound reaches the `k`-th estimate, for `k >= 32`; 3.7's `8k` below).
+  Through the server, against the 3.7.0 image on the same data: recall@10
+  at `k = 10` 0.9715 (3.7.0: 0.9851), and at `k = 100` recall@10 0.9857
+  and recall@100 0.9676 (3.7.0: 0.9855 / 0.9685); the Neo4j HNSW index
+  measured 0.9552 / 0.9415 on this set in the 3.7 paid test. Single thread
+  (`rabitq-eval`, warm): `k = 10` 1.21 to 1.00 ms, `k = 50` 2.64 to 1.66 ms
+  (recall@50 0.975 to 0.953), `k = 100` 4.09 to 2.85 ms. End to end the
+  default used 11-15 % less CPU per vector statement than the same build
+  with `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages NAMIDB_VECTOR_RERANK_FIRST=legacy`
+  (both restore 3.7). An int8-only base and `NAMIDB_VECTOR_MIN_NPROBE` keep
+  the page floor.
+- Vector search (S10): the leaf centroids every probe ranks are scored from a
+  table built at open with each leaf's code norm stored, so a cosine ranking
+  computes one dot product per leaf instead of a dot product and a norm (same
+  scores and order as before): 134 to 106 us per query on Cohere 200k.
+- Statement costs (S10): a read statement's CPU time (its own thread) and
+  its waits for search workspace, object-store read permits and a pinned
+  object's per-object read gates (16 ranged, 128 small reads in flight) are
+  measured per statement. `"stats": true` on a single read statement returns
+  them in a `namidb-statement-stats` response header (`cpu_us`,
+  `workspace_wait_us`, `store_wait_us`, `object_gate_wait_us`); every read
+  statement is observed in `namidb_read_statement_cpu_seconds` and
+  `namidb_read_statement_wait_seconds{kind}`, and gate waits in
+  `namidb_range_object_gate_wait_seconds{gate}`. The waits follow the
+  statement into the range-cache fetch it started and into the hybrid's
+  second-thread leg.
+- Measured (S10), end to end through the server: 200k Cohere 768-d vectors
+  and 200k NQ passages, engine on 16 Graviton4 cores with the 3.7 paid
+  test's settings, object store behind 20 ms, load generator on 8 other
+  cores, 30 s per point after a 60 s warm-up, the same data loaded by each
+  build. Queries per second at 1 / 16 / 64 connections (two runs each, one
+  for the last row; `search.vector` `k = 10` `ef` 64, `search.text`
+  `k = 10`):
+
+  | Build | Vector q/s | Vector CPU ms / statement | Text q/s | Text CPU ms / statement |
+  | --- | ---: | ---: | ---: | ---: |
+  | 3.7.0 image | 189-200 / 2,832-2,924 / 2,936-3,041 | 5.0-5.3 | 349-367 / 3,850-3,948 / 4,858-4,886 | 2.7-3.2 |
+  | 3.8 before S10 | 593-643 / 7,946-7,966 / 9,241-9,347 | 1.5-1.7 | 485-487 / 5,379-5,393 / 6,631-6,800 | 2.1-2.2 |
+  | 3.8 with S10 | 737-773 / 9,568-9,574 / 10,872-10,946 | 1.28-1.35 | 490-494 / 5,297-5,495 / 6,801-6,810 | 2.0-2.2 |
+  | 3.8 with S10, 3.7 probe and wave | 659 / 8,256 / 9,371 | 1.50-1.58 | 442 / 5,159 / 6,635 | 2.2-2.3 |
+
+  NQ nDCG@10 0.5718 and recall@100 0.8847 through the server for the 3.7.0
+  image and for S10 with either probe (1,000 queries, `k = 100`). The statement-cost accounting showed no measurable cost (3.8 before
+  S10 against S10 with the 3.7 probe and wave, which differ only by it and
+  the leaf table). The search workspace was never contended at 64
+  connections (`namidb_search_workspace_reservations_total{outcome="contended"}`
+  0 in every run).
+
 ## [3.7.0] - 2026-12-08
 
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take

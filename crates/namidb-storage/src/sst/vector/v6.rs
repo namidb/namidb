@@ -917,18 +917,25 @@ impl VectorV6Reader {
         // (one round trip per wave instead of one per page) while a quarter of
         // the shared workspace still holds the extra in-flight pages.
         let page_peak = vector_page_peak_bytes(&self.footer.pages);
-        let wave_budget = shared_search_workspace().capacity_bytes() / 4;
-        let scan_wave = (1..=MAX_EXACT_SCAN_WAVE_PAGES)
-            .rev()
-            .find(|wave| {
-                workspace_bytes.saturating_add(page_peak.saturating_mul(wave - 1)) <= wave_budget
-            })
-            .unwrap_or(1);
-        let workspace_bytes =
-            workspace_bytes.saturating_add(page_peak.saturating_mul(scan_wave - 1));
-        let _workspace = shared_search_workspace()
-            .reserve("vector v6 exact search", workspace_bytes)
+        let wave_for = |budget: usize| {
+            (1..=MAX_EXACT_SCAN_WAVE_PAGES)
+                .rev()
+                .find(|wave| {
+                    workspace_bytes.saturating_add(page_peak.saturating_mul(wave - 1)) <= budget
+                })
+                .unwrap_or(1)
+        };
+        let scan_wave = wave_for(shared_search_workspace().capacity_bytes() / 4);
+        // 3.8: pages beyond the first of a wave are read-ahead, taken only
+        // from free workspace (see `reserve_with_readahead`).
+        let (_workspace, held_bytes) = shared_search_workspace()
+            .reserve_with_readahead(
+                "vector v6 exact search",
+                workspace_bytes,
+                workspace_bytes.saturating_add(page_peak.saturating_mul(scan_wave - 1)),
+            )
             .await?;
+        let scan_wave = scan_wave.min(wave_for(held_bytes));
         let (allowed, applied_filter_groups) = self.load_filter_mask(groups).await?;
         let higher_is_better = self.footer.metric != VectorMetric::Euclidean;
         let mut heap = BinaryHeap::with_capacity(k.saturating_add(1));

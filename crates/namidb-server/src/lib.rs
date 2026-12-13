@@ -1774,6 +1774,9 @@ pub async fn run_with_memory_limits(
     ));
     // 3.8 W7: reads still running long after their deadline are logged.
     drop(isolate::spawn_overrun_watchdog(shutdown_rx.clone()));
+    // 3.8: the elastic cache budget (lending between cache tiers, idle
+    // ageing, superseded node-view generations). One thread per process.
+    namidb_storage::cache_governor::start();
 
     // Multi-tenant mode: create a registry and build the multi-tenant router.
     // The registry lazily creates WriterSessions per namespace on first access.
@@ -5252,7 +5255,15 @@ struct CypherRequest {
     /// `NAMIDB_QUERY_TIMEOUT_MAX` / `NAMIDB_WRITE_TIMEOUT_MAX`. Absent or `0`
     /// = the server's.
     timeout_ms: Option<u64>,
+    /// 3.8 S10: `"stats": true` on a single read statement adds the
+    /// [`STATEMENT_STATS_HEADER`] response header.
+    stats: bool,
 }
+
+/// Response header with a read statement's CPU time and waits, in
+/// microseconds (`cpu_us=..; workspace_wait_us=..; store_wait_us=..;
+/// object_gate_wait_us=..`), when the request asked with `"stats": true`.
+pub const STATEMENT_STATS_HEADER: &str = "namidb-statement-stats";
 
 #[derive(Serialize)]
 struct CypherResponse {
@@ -7441,21 +7452,32 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 (elapsed, output)
             }
         };
-        let result = match inline {
-            Some(_slot) => read.await,
+        let (result, cost) = match inline {
+            Some(_slot) => isolate::run_read_inline_measured(read).await,
             None => {
-                isolate::run_read_isolated_until(request.query_deadline(read_timeout), read).await
+                isolate::run_read_isolated_measured(request.query_deadline(read_timeout), read)
+                    .await
             }
         };
         auto_index::offer(&state.auto_index_target(), hints.take());
         let (elapsed, result) = result;
         match result {
-            Ok(output) => ObservedQuery {
-                kind: Some(QueryKind::Read),
-                ok: true,
-                elapsed,
-                response: output.into_response(&plan),
-            },
+            Ok(output) => {
+                let mut response = output.into_response(&plan);
+                // 3.8 S10: `"stats": true` asks for the statement's CPU and
+                // waits in a response header.
+                if req.stats {
+                    if let Ok(value) = HeaderValue::from_str(&cost.header_value()) {
+                        response.headers_mut().insert(STATEMENT_STATS_HEADER, value);
+                    }
+                }
+                ObservedQuery {
+                    kind: Some(QueryKind::Read),
+                    ok: true,
+                    elapsed,
+                    response,
+                }
+            }
             Err(e) => ObservedQuery {
                 kind: Some(QueryKind::Read),
                 ok: false,
@@ -16520,6 +16542,7 @@ mod tests {
             query: "CREATE (:Person {name: 'must-not-commit'})".to_string(),
             params: Arc::new(json_params::ParamMap::default()),
             timeout_ms: None,
+            stats: false,
         };
         let principal = Principal::anonymous_rw();
         let queued = run_cypher_multi(&state, &shared, &request, &principal);

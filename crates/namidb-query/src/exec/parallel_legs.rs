@@ -30,6 +30,8 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use namidb_storage::search_workspace::{SecondsHistogram, SecondsHistogramSnapshot};
+
 /// `NAMIDB_HYBRID_PARALLEL_LEGS`: `auto` (default), `0`/`off`, `1`/`on`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegsMode {
@@ -65,6 +67,25 @@ pub fn set_mode_for_tests(mode: Option<LegsMode>) {
 
 fn mode() -> LegsMode {
     MODE_OVERRIDE.with(Cell::get).unwrap_or_else(env_mode)
+}
+
+/// 3.8: wall time of each part of a two-leg or one-leg `search.hybrid`:
+/// the dense (vector) leg, the sparse (BM25) leg, hydration of the fused
+/// results, and the whole procedure.
+pub(crate) static HYBRID_DENSE_SECONDS: SecondsHistogram = SecondsHistogram::new();
+pub(crate) static HYBRID_SPARSE_SECONDS: SecondsHistogram = SecondsHistogram::new();
+pub(crate) static HYBRID_HYDRATE_SECONDS: SecondsHistogram = SecondsHistogram::new();
+pub(crate) static HYBRID_TOTAL_SECONDS: SecondsHistogram = SecondsHistogram::new();
+
+/// Snapshots of the `search.hybrid` part histograms, as
+/// `(part, histogram)` for `dense`, `sparse`, `hydrate` and `total`.
+pub fn hybrid_part_seconds() -> [(&'static str, SecondsHistogramSnapshot); 4] {
+    [
+        ("dense", HYBRID_DENSE_SECONDS.snapshot()),
+        ("sparse", HYBRID_SPARSE_SECONDS.snapshot()),
+        ("hydrate", HYBRID_HYDRATE_SECONDS.snapshot()),
+        ("total", HYBRID_TOTAL_SECONDS.snapshot()),
+    ]
 }
 
 static PARALLEL: AtomicU64 = AtomicU64::new(0);
@@ -148,6 +169,12 @@ struct StatementScope {
     row_cap: Option<usize>,
     hints: Option<super::auto_index::AutoIndexHints>,
     memos: super::walker::StatementMemos,
+    /// 3.8: an enclosing read-ahead share of the search workspace, if the
+    /// caller scoped one, so searches on both threads hold it together.
+    search_share: Option<Arc<namidb_storage::search_workspace::StatementSearchShare>>,
+    /// 3.8 S10: the statement's wait account, so the second leg's waits
+    /// count for the statement too.
+    waits: Option<Arc<namidb_storage::statement_waits::StatementWaits>>,
 }
 
 impl StatementScope {
@@ -160,10 +187,21 @@ impl StatementScope {
             row_cap: super::limits::scoped_row_cap(),
             hints: super::auto_index::current_hints(),
             memos: super::walker::StatementMemos::capture(),
+            search_share: namidb_storage::search_workspace::current_statement_search_share(),
+            waits: namidb_storage::statement_waits::current(),
         }
     }
 
     async fn run<F: Future>(self, fut: F) -> F::Output {
+        // The leg's future lives on the heap: the scopes below wrap a
+        // pointer, so their (debug-build) frames on the leg thread's fixed
+        // stack do not grow with the leg.
+        let fut = Box::pin(fut);
+        let fut = namidb_storage::statement_waits::scoped(self.waits, fut);
+        let fut = namidb_storage::search_workspace::with_given_statement_search_share(
+            self.search_share,
+            fut,
+        );
         let fut = self.memos.scope(fut);
         let fut = async move {
             match self.hints {

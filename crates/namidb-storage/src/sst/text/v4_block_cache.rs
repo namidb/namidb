@@ -26,25 +26,36 @@
 //! hold. It is counted in the shared-cache usage and released by the memory
 //! guard's reclaim. Entries are evicted per shard by a clock sweep.
 //! `NAMIDB_TEXT_BLOCK_CACHE=0` decodes every block on every read.
+//!
+//! The hot path (3.8): a warm search looks blocks up by the hundred, from
+//! every search thread at once. A lookup takes its shard's lock for reading
+//! only, marks the entry referenced only when the clock has cleared it, and
+//! counts its hit or miss in its own shard (each shard on its own cache
+//! line), so concurrent searches share no written cache line unless they
+//! touch the same shard's entries. The counters `text_block_cache_counts`
+//! reports are the sums over the shards.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use uuid::Uuid;
 
-use super::{Posting, TermEntry};
+use super::{PostingBlock, TermEntry};
 
 /// Environment switch; `0` / `off` / `false` decodes every block per read.
 pub const TEXT_BLOCK_CACHE_ENV: &str = "NAMIDB_TEXT_BLOCK_CACHE";
 
+/// Shards of the cache. Each shard's budget is `1 / SHARDS` of the cache's,
+/// and a block larger than that is never kept, so more shards would make
+/// the larger dictionary blocks uncacheable on a small budget; the shard
+/// locks are read locks on the hot path, which is what more shards would
+/// have bought.
 const SHARDS: usize = 32;
 /// Bookkeeping charged per cached entry on top of its decoded bytes (the
 /// map slot, the `Arc` header and the `Vec` header).
 const ENTRY_OVERHEAD: usize = 112;
 
-static HITS: AtomicU64 = AtomicU64::new(0);
-static MISSES: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 static OVERRIDE_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
 
@@ -76,13 +87,101 @@ fn budget_bytes() -> usize {
     if !text_block_cache_env_enabled() {
         return 0;
     }
-    crate::cache_budget::shared_cache_capacities().text_block_capacity_bytes()
+    // 3.8: the elastic cache budget's target when it governs this tier.
+    crate::cache_governor::effective_capacity(
+        crate::cache_governor::ElasticTier::TextBlocks,
+        crate::cache_budget::shared_cache_capacities().text_block_capacity_bytes(),
+    )
+}
+
+/// The cache's byte ceiling now (3.8).
+pub fn text_block_cache_budget_bytes() -> usize {
+    budget_bytes()
+}
+
+/// Evict down to the budget now (3.8: after the elastic cache budget
+/// lowered it), keeping recently read blocks first. Returns the bytes
+/// evicted.
+pub fn trim_text_block_cache() -> usize {
+    let shard_budget = budget_bytes() / SHARDS;
+    evict_shards(|bytes| bytes.saturating_sub(shard_budget), |_| true)
+}
+
+/// Evict about `bytes` (3.8, partial reclaim under memory pressure),
+/// blocks not read since the last sweep first. Returns the bytes evicted.
+pub fn shed_text_block_cache(bytes: usize) -> usize {
+    let share = bytes.div_ceil(SHARDS);
+    evict_shards(|_| share, |_| true)
+}
+
+/// Evict the blocks no search read for at least
+/// [`crate::cache_governor::IDLE_AGE_SWEEPS`] idle sweeps (3.8) while the
+/// cache holds more than `floor_bytes`. Returns `(entries, bytes)`.
+pub fn evict_idle_text_blocks(floor_bytes: usize) -> (usize, usize) {
+    let floor = floor_bytes / SHARDS;
+    let now = crate::cache_governor::idle_epoch();
+    let mut entries = 0usize;
+    let bytes = evict_shards(
+        |bytes| bytes.saturating_sub(floor),
+        |entry: &Entry| {
+            let idle = crate::cache_governor::is_idle(now, entry.touched.load(Ordering::Relaxed));
+            entries += usize::from(idle);
+            idle
+        },
+    );
+    (entries, bytes)
+}
+
+/// For each shard, evict up to `over(shard bytes)` bytes of entries that
+/// `eligible` accepts: unreferenced entries in a first pass, any in a
+/// second. Returns the bytes evicted.
+fn evict_shards(over: impl Fn(usize) -> usize, mut eligible: impl FnMut(&Entry) -> bool) -> usize {
+    let mut total = 0usize;
+    for shard in &cache().shards {
+        let mut shard = shard
+            .map
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut left = over(shard.bytes);
+        if left == 0 {
+            continue;
+        }
+        let mut freed = 0usize;
+        for pass in 0..2 {
+            if left == 0 {
+                break;
+            }
+            shard.entries.retain(|_, entry| {
+                if left == 0 || (pass == 0 && entry.referenced.load(Ordering::Relaxed)) {
+                    return true;
+                }
+                if !eligible(entry) {
+                    return true;
+                }
+                left = left.saturating_sub(entry.weight);
+                freed += entry.weight;
+                false
+            });
+        }
+        shard.bytes -= freed;
+        BYTES.fetch_sub(freed, Ordering::Relaxed);
+        total += freed;
+    }
+    total
 }
 
 /// `(blocks served from the cache, blocks decoded from their bytes)` since
 /// process start. Only reads the cache could serve are counted.
 pub fn text_block_cache_counts() -> (u64, u64) {
-    (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+    cache()
+        .shards
+        .iter()
+        .fold((0u64, 0u64), |(hits, misses), shard| {
+            (
+                hits.wrapping_add(shard.hits.load(Ordering::Relaxed)),
+                misses.wrapping_add(shard.misses.load(Ordering::Relaxed)),
+            )
+        })
 }
 
 /// Bytes the cache holds now.
@@ -94,7 +193,8 @@ pub fn text_block_cache_bytes() -> usize {
 pub fn clear_text_block_cache() {
     for shard in &cache().shards {
         let mut shard = shard
-            .lock()
+            .map
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let freed = shard.bytes;
         shard.entries = KeyMap::default();
@@ -130,7 +230,7 @@ enum Slot {
 
 #[derive(Clone)]
 enum Cached {
-    Postings(Arc<Vec<Posting>>),
+    Postings(Arc<PostingBlock>),
     Dictionary(Arc<Vec<TermEntry>>),
 }
 
@@ -140,6 +240,9 @@ struct Entry {
     value: Cached,
     weight: usize,
     referenced: AtomicBool,
+    /// Idle epoch of the last read or insert (3.8, see
+    /// [`crate::cache_governor::idle_epoch`]).
+    touched: AtomicU8,
 }
 
 /// A multiply-rotate hasher for the cache's keys (segment ids, lengths and
@@ -185,19 +288,29 @@ impl std::hash::Hasher for KeyHasher {
 type KeyMap<V> = HashMap<(BlockObject, Slot), V, std::hash::BuildHasherDefault<KeyHasher>>;
 
 #[derive(Default)]
-struct Shard {
+struct ShardMap {
     entries: KeyMap<Entry>,
     bytes: usize,
 }
 
+/// One shard: its entries behind a read-write lock and its own lookup
+/// counters, on a cache line of its own.
+#[derive(Default)]
+#[repr(align(128))]
+struct Shard {
+    map: RwLock<ShardMap>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
 struct Cache {
-    shards: Vec<Mutex<Shard>>,
+    shards: Vec<Shard>,
 }
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE.get_or_init(|| Cache {
-        shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
+        shards: (0..SHARDS).map(|_| Shard::default()).collect(),
     })
 }
 
@@ -212,16 +325,12 @@ fn shard_of(object: &BlockObject, slot: Slot) -> usize {
     (mixed >> 32) as usize % SHARDS
 }
 
-fn postings_weight(postings: &Vec<Posting>) -> usize {
+/// A decoded block's columns, its header and the entry bookkeeping (3.8:
+/// about 10 bytes per posting; 3.7's rows took 40).
+fn postings_weight(postings: &PostingBlock) -> usize {
     postings
-        .capacity()
-        .saturating_mul(std::mem::size_of::<Posting>())
-        .saturating_add(
-            postings
-                .iter()
-                .map(|posting| posting.positions.capacity() * std::mem::size_of::<u32>())
-                .fold(0usize, usize::saturating_add),
-        )
+        .heap_bytes()
+        .saturating_add(std::mem::size_of::<PostingBlock>())
         .saturating_add(ENTRY_OVERHEAD)
 }
 
@@ -258,24 +367,45 @@ impl ObjectBlocks {
     }
 
     fn get(&self, slot: Slot, raw_xxh3: u64) -> Option<Cached> {
-        let shard = cache().shards[shard_of(&self.object, slot)]
-            .lock()
+        let shard = &cache().shards[shard_of(&self.object, slot)];
+        let map = shard
+            .map
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let found = shard
+        let found = map
             .entries
             .get(&(self.object, slot))
             .filter(|entry| entry.raw_xxh3 == raw_xxh3)
             .map(|entry| {
-                entry.referenced.store(true, Ordering::Relaxed);
+                // Written only when the clock cleared it: a block read by
+                // every search stays a shared (read-only) cache line.
+                if !entry.referenced.load(Ordering::Relaxed) {
+                    entry.referenced.store(true, Ordering::Relaxed);
+                }
+                crate::cache_governor::touch(&entry.touched);
                 entry.value.clone()
             });
-        drop(shard);
+        drop(map);
         if found.is_some() {
-            HITS.fetch_add(1, Ordering::Relaxed);
+            shard.hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            MISSES.fetch_add(1, Ordering::Relaxed);
+            shard.misses.fetch_add(1, Ordering::Relaxed);
         }
         found
+    }
+
+    /// Whether the cache holds the block at `slot` decoded from bytes whose
+    /// raw checksum is `raw_xxh3`, without counting a lookup or marking the
+    /// entry referenced: a planner deciding what to read uses it, and the
+    /// read that follows counts its own hit.
+    fn holds(&self, slot: Slot, raw_xxh3: u64) -> bool {
+        cache().shards[shard_of(&self.object, slot)]
+            .map
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(&(self.object, slot))
+            .is_some_and(|entry| entry.raw_xxh3 == raw_xxh3)
     }
 
     fn insert(&self, slot: Slot, raw_xxh3: u64, value: Cached, weight: usize) {
@@ -285,7 +415,8 @@ impl ObjectBlocks {
             return;
         }
         let mut shard = cache().shards[shard_of(&self.object, slot)]
-            .lock()
+            .map
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if shard.entries.contains_key(&(self.object, slot)) {
             return;
@@ -327,22 +458,29 @@ impl ObjectBlocks {
                 value,
                 weight,
                 referenced: AtomicBool::new(false),
+                touched: AtomicU8::new(crate::cache_governor::idle_epoch()),
             },
         );
     }
 
     /// The decoded postings (without positions) of the block at `offset`
     /// whose raw bytes hash to `raw_xxh3`.
-    pub(super) fn postings(&self, offset: u64, raw_xxh3: u64) -> Option<Arc<Vec<Posting>>> {
+    pub(super) fn postings(&self, offset: u64, raw_xxh3: u64) -> Option<Arc<PostingBlock>> {
         match self.get(Slot::Postings(offset), raw_xxh3)? {
             Cached::Postings(postings) => Some(postings),
             Cached::Dictionary(_) => None,
         }
     }
 
+    /// Whether the decoded postings of the block at `offset` (raw checksum
+    /// `raw_xxh3`) are cached; see [`Self::holds`].
+    pub(super) fn holds_postings(&self, offset: u64, raw_xxh3: u64) -> bool {
+        self.holds(Slot::Postings(offset), raw_xxh3)
+    }
+
     /// Keep a validated posting block decoded without positions.
-    pub(super) fn keep_postings(&self, offset: u64, raw_xxh3: u64, postings: &Arc<Vec<Posting>>) {
-        debug_assert!(postings.iter().all(|posting| posting.positions.is_empty()));
+    pub(super) fn keep_postings(&self, offset: u64, raw_xxh3: u64, postings: &Arc<PostingBlock>) {
+        debug_assert!(!postings.has_positions());
         let weight = postings_weight(postings);
         self.insert(
             Slot::Postings(offset),
@@ -374,5 +512,62 @@ impl ObjectBlocks {
             Cached::Dictionary(entries.clone()),
             weight,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A planner's presence check counts no lookup and marks nothing
+    /// referenced; the read that follows counts one hit; the shard counters
+    /// add up to the totals.
+    #[test]
+    fn presence_checks_count_no_lookup() {
+        // Asserts exact process-wide counters: runs alone in its own process.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "presence_checks_count_no_lookup",
+        ) {
+            return;
+        }
+        set_text_block_cache_for_tests(Some(1 << 20));
+        let blocks = ObjectBlocks::for_object(BlockObject::new(Uuid::from_u128(0x38), 7, 4_096))
+            .expect("cache on");
+        let mut builder = super::super::PostingBlockBuilder::new(1, 3, 3, 2, false, 0);
+        builder.push(3, 9, 2).expect("fits");
+        let postings = Arc::new(builder.finish());
+        let before = text_block_cache_counts();
+        assert!(!blocks.holds_postings(128, 0xABCD));
+        blocks.keep_postings(128, 0xABCD, &postings);
+        assert!(blocks.holds_postings(128, 0xABCD));
+        // Another raw checksum is another block.
+        assert!(!blocks.holds_postings(128, 0xABCE));
+        assert_eq!(text_block_cache_counts(), before);
+        let shard = &cache().shards[shard_of(&blocks.object, Slot::Postings(128))];
+        let entry_referenced = |shard: &Shard| {
+            shard
+                .map
+                .read()
+                .unwrap()
+                .entries
+                .get(&(blocks.object, Slot::Postings(128)))
+                .map(|entry| entry.referenced.load(Ordering::Relaxed))
+        };
+        assert_eq!(entry_referenced(shard), Some(false));
+        assert!(Arc::ptr_eq(
+            &blocks.postings(128, 0xABCD).expect("hit"),
+            &postings
+        ));
+        assert_eq!(entry_referenced(shard), Some(true));
+        assert!(blocks.postings(256, 0xABCD).is_none());
+        assert_eq!(
+            text_block_cache_counts(),
+            (before.0 + 1, before.1 + 1),
+            "one hit and one miss, summed over the shards"
+        );
+        clear_text_block_cache();
+        assert_eq!(text_block_cache_bytes(), 0);
+        set_text_block_cache_for_tests(None);
     }
 }

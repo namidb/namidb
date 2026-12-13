@@ -774,13 +774,18 @@ const ADJACENCY_BOOKKEEPING_MAX: usize = 4096;
 /// own `Arc`.
 pub struct AdjacencyCache {
     inner: Mutex<Inner>,
-    capacity_bytes: usize,
+    /// Byte ceiling now (3.8: the elastic cache budget moves it, see
+    /// [`AdjacencyCache::set_capacity`]).
+    capacity_bytes: std::sync::atomic::AtomicUsize,
     stats: Arc<CacheStats>,
 }
 
 struct Resident {
     adjacency: Arc<EdgeAdjacency>,
     last_used: u64,
+    /// Idle epoch of the last hit or insert (3.8, see
+    /// [`crate::cache_governor::idle_epoch`]).
+    touched: u8,
 }
 
 struct Inner {
@@ -804,7 +809,7 @@ impl std::fmt::Debug for AdjacencyCache {
         f.debug_struct("AdjacencyCache")
             .field("entries", &entries)
             .field("used_bytes", &used)
-            .field("capacity_bytes", &self.capacity_bytes)
+            .field("capacity_bytes", &self.capacity_bytes())
             .field("hits", &self.stats.hits.load(Ordering::Relaxed))
             .field("misses", &self.stats.misses.load(Ordering::Relaxed))
             .field("builds", &self.stats.builds.load(Ordering::Relaxed))
@@ -841,13 +846,82 @@ impl AdjacencyCache {
                 rejected: HashSet::new(),
                 demand: HashMap::new(),
             }),
-            capacity_bytes,
+            capacity_bytes: std::sync::atomic::AtomicUsize::new(capacity_bytes),
             stats: Arc::new(CacheStats::default()),
         }
     }
 
     pub fn capacity_bytes(&self) -> usize {
-        self.capacity_bytes
+        self.capacity_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Move the byte ceiling to `capacity_bytes` (3.8, the elastic cache
+    /// budget), evicting least recently used CSRs at once until the cache
+    /// fits it. Returns the bytes evicted.
+    pub fn set_capacity(&self, capacity_bytes: usize) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        self.capacity_bytes.store(capacity_bytes, Ordering::Relaxed);
+        self.evict_down_to(&mut inner, capacity_bytes)
+    }
+
+    /// Evict about `bytes` of least recently used CSRs and keep the ceiling
+    /// (3.8, partial reclaim). Returns the bytes evicted.
+    pub fn shed(&self, bytes: usize) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let keep = inner.used_bytes.saturating_sub(bytes);
+        self.evict_down_to(&mut inner, keep)
+    }
+
+    fn evict_down_to(&self, inner: &mut Inner, keep: usize) -> usize {
+        let before = inner.used_bytes;
+        while inner.used_bytes > keep && !inner.map.is_empty() {
+            let Some(victim_key) = inner
+                .map
+                .iter()
+                .min_by_key(|(_, resident)| resident.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(victim) = inner.map.remove(&victim_key) {
+                inner.used_bytes = inner
+                    .used_bytes
+                    .saturating_sub(adjacency_entry_weight(&victim_key, &victim.adjacency));
+                self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        shrink_map_if_sparse(&mut inner.map);
+        before.saturating_sub(inner.used_bytes)
+    }
+
+    /// Evict the CSRs no snapshot used for at least
+    /// [`crate::cache_governor::IDLE_AGE_SWEEPS`] idle sweeps (3.8),
+    /// least recently used first, while the cache holds more than
+    /// `floor_bytes`. Returns `(entries, bytes)` evicted.
+    pub fn evict_idle(&self, floor_bytes: usize) -> (usize, usize) {
+        let now = crate::cache_governor::idle_epoch();
+        let mut inner = self.inner.lock().unwrap();
+        let mut idle: Vec<(u64, AdjacencyKey)> = inner
+            .map
+            .iter()
+            .filter(|(_, resident)| crate::cache_governor::is_idle(now, resident.touched))
+            .map(|(key, resident)| (resident.last_used, key.clone()))
+            .collect();
+        idle.sort_unstable_by_key(|(last_used, _)| *last_used);
+        let (mut entries, mut bytes) = (0usize, 0usize);
+        for (_, key) in idle {
+            if inner.used_bytes <= floor_bytes {
+                break;
+            }
+            if let Some(victim) = inner.map.remove(&key) {
+                let weight = adjacency_entry_weight(&key, &victim.adjacency);
+                inner.used_bytes = inner.used_bytes.saturating_sub(weight);
+                entries += 1;
+                bytes = bytes.saturating_add(weight);
+            }
+        }
+        shrink_map_if_sparse(&mut inner.map);
+        (entries, bytes)
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -891,6 +965,7 @@ impl AdjacencyCache {
         match inner.map.get_mut(key) {
             Some(resident) => {
                 resident.last_used = tick;
+                resident.touched = crate::cache_governor::idle_epoch();
                 self.stats.hits.fetch_add(1, Ordering::Relaxed);
                 Some(resident.adjacency.clone())
             }
@@ -934,10 +1009,12 @@ impl AdjacencyCache {
         if let Some(existing) = inner.map.get_mut(&key) {
             // Another caller won the race; discard our build.
             existing.last_used = tick;
+            existing.touched = crate::cache_governor::idle_epoch();
             return existing.adjacency.clone();
         }
         inner.demand.remove(&key);
-        if self.capacity_bytes == 0 || weight > self.capacity_bytes {
+        let capacity_bytes = self.capacity_bytes();
+        if capacity_bytes == 0 || weight > capacity_bytes {
             // Correctness never depends on retention: serve this build to the
             // caller without letting one CSR exceed the cache ceiling.
             if inner.rejected.len() >= ADJACENCY_BOOKKEEPING_MAX {
@@ -968,8 +1045,7 @@ impl AdjacencyCache {
             }
         }
         // Evict to budget if necessary: least recently used first.
-        while inner.used_bytes.saturating_add(weight) > self.capacity_bytes && !inner.map.is_empty()
-        {
+        while inner.used_bytes.saturating_add(weight) > capacity_bytes && !inner.map.is_empty() {
             let victim_key = inner
                 .map
                 .iter()
@@ -989,6 +1065,7 @@ impl AdjacencyCache {
             Resident {
                 adjacency: arc.clone(),
                 last_used: tick,
+                touched: crate::cache_governor::idle_epoch(),
             },
         );
         inner.used_bytes = inner.used_bytes.saturating_add(weight);
@@ -1071,7 +1148,7 @@ impl AdjacencyCache {
             if inner.building.len() >= ADJACENCY_MAX_BACKGROUND_BUILDS {
                 return false;
             }
-            if estimate > self.capacity_bytes {
+            if estimate > self.capacity_bytes() {
                 if inner.rejected.len() >= ADJACENCY_BOOKKEEPING_MAX {
                     inner.rejected.clear();
                 }
@@ -2065,6 +2142,49 @@ mod tests {
             cache.used_bytes() < used_before,
             "pruning must release budget bytes"
         );
+    }
+
+    /// 3.8: the elastic cache budget lowers the ceiling (least recently
+    /// used CSRs go at once), raises it again, and sheds part of the cache
+    /// without changing the ceiling.
+    #[tokio::test]
+    async fn set_capacity_and_shed_evict_least_recently_used_first() {
+        let cache = AdjacencyCache::new(1024 * 1024);
+        for (index, ns) in ["tenants/a", "tenants/b", "tenants/c", "tenants/d"]
+            .into_iter()
+            .enumerate()
+        {
+            let partner = index as u8 + 2;
+            cache
+                .get_or_build(
+                    AdjacencyKey::new(ns, 1, "KNOWS", EdgeDirection::Forward),
+                    || async move {
+                        Ok(build_adj_manual(
+                            "KNOWS",
+                            EdgeDirection::Forward,
+                            1,
+                            &[(nid(1), nid(partner), 10, false)],
+                        ))
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let key = |ns| AdjacencyKey::new(ns, 1, "KNOWS", EdgeDirection::Forward);
+        // `a` is the most recently used now.
+        assert!(cache.get(&key("tenants/a")).is_some());
+        let one = cache.used_bytes() / 4;
+        let evicted = cache.set_capacity(one * 2);
+        assert_eq!(cache.capacity_bytes(), one * 2);
+        assert!(cache.used_bytes() <= one * 2);
+        assert!(evicted >= one * 2);
+        assert!(cache.get(&key("tenants/a")).is_some(), "most recent stays");
+        assert!(cache.get(&key("tenants/b")).is_none(), "least recent goes");
+        cache.set_capacity(1024 * 1024);
+        let before = cache.used_bytes();
+        let released = cache.shed(1);
+        assert!(released > 0 && cache.used_bytes() == before - released);
+        assert_eq!(cache.capacity_bytes(), 1024 * 1024);
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@ mod rabitq;
 
 #[doc(hidden)]
 pub use rabitq::override_epsilon_for_benchmarks as override_rabitq_epsilon_for_benchmarks;
+pub use rabitq::scan::{clear_scan_page_cache, scan_page_cache_bytes, scan_page_cache_counts};
 pub use rabitq::VectorV5CodePrefetch;
 pub(crate) use rabitq::{
     base_lacks_section as base_lacks_rabitq, note_base_without_section as note_base_without_rabitq,
@@ -105,6 +106,49 @@ pub(crate) fn rerank_waves_enabled() -> bool {
             Ok("0" | "false" | "off")
         )
     })
+}
+
+/// How the first exact re-rank wave of a `k <= 128` search is sized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RerankFirstWave {
+    /// The best `k * rerank_factor` estimates (3.7).
+    Legacy,
+    /// For `k >= 32`, the best `4k` estimates plus every candidate whose
+    /// upper bound reaches the `k`-th best estimate; below, 3.7's (the 3.8
+    /// default).
+    Half,
+    /// The best `max(2k, k + 16)` estimates plus every candidate whose upper
+    /// bound reaches the `k`-th best estimate.
+    Bound,
+}
+
+/// `NAMIDB_VECTOR_RERANK_FIRST` = `half` (default) | `legacy` | `bound`:
+/// how the first exact re-rank wave of a `k <= 128` search is sized. The
+/// smaller waves re-rank fewer rows but give up the rows of 3.7's wider
+/// first wave whose probabilistic code bound failed. On the real Cohere
+/// 200k x 768 set (3.8 S10) `half` re-ranks 423 instead of 676 rows at
+/// k = 100 for recall@100 0.966 instead of 0.967 (Neo4j: 0.942) and changes
+/// nothing below k = 32, so it is the default; `legacy` restores 3.7.
+pub(crate) fn rerank_first_wave() -> RerankFirstWave {
+    #[cfg(test)]
+    if let Some(mode) = RERANK_FIRST_OVERRIDE.with(|cell| cell.get()) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<RerankFirstWave> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("NAMIDB_VECTOR_RERANK_FIRST").as_deref() {
+            Ok("legacy") => RerankFirstWave::Legacy,
+            Ok("bound") => RerankFirstWave::Bound,
+            _ => RerankFirstWave::Half,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: force the first re-rank wave sizing on this thread.
+    pub(crate) static RERANK_FIRST_OVERRIDE: std::cell::Cell<Option<RerankFirstWave>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// 3.6 gatefix2 (ab2-02): `NAMIDB_VECTOR_RERANK_BUDGET=1` caps the rows the
@@ -223,6 +267,10 @@ pub struct VectorV5SearchOptions {
     /// Rows per step of adaptive probe termination past `min_probe_rows`
     /// (0: none).
     pub step_rows: usize,
+    /// Pages the initial probe takes at most when `min_probe_rows` would
+    /// take more (0: no cap). The 3.8 default row floor uses it to never
+    /// probe wider than 3.7's page floor did.
+    pub max_initial_nprobe: usize,
 }
 
 impl Default for VectorV5SearchOptions {
@@ -234,6 +282,7 @@ impl Default for VectorV5SearchOptions {
             min_probe_rows: 0,
             max_probe_rows: 0,
             step_rows: 0,
+            max_initial_nprobe: 0,
         }
     }
 }
@@ -256,8 +305,19 @@ const PROBE_FLOOR_ROWS_PER_PAGE: usize = 256;
 /// over its whole range on any layout (a page budget of `ef / 4` sat under
 /// the 128-page floor for every `ef` up to 512).
 const DEFAULT_PROBE_ROWS_PER_EF: usize = 512;
+/// The `ef` an unparameterised search uses; below it `ef` narrows the
+/// probe floor in proportion.
+const DEFAULT_EF: usize = 64;
 /// Filtered widening may reach this multiple of the initial row width.
 const PROBE_MAX_ROWS_FACTOR: usize = 8;
+/// 3.8 (S10) default probe floor of a base with RaBitQ codes, in rows at
+/// `ef = 64`, scaled with `ef` and never wider than 3.7's 128-page floor.
+/// Calibrated on the real Cohere 200k x 768 set (1,000 queries, exact
+/// top-100): 3.7's floor probed 39.9k rows for recall@10 0.984 at k = 10;
+/// 28k rows give 0.971 at k = 10, 0.964 at k = 20 and 0.955 at k = 50, all at
+/// or above the 0.955 recall@10 Neo4j measured on that set in the 3.7 paid
+/// test, while k = 100 (`ef` 100) keeps 3.7's width (recall@100 0.966).
+const DEFAULT_RABITQ_PROBE_FLOOR_ROWS: usize = 28_000;
 
 impl VectorV5SearchOptions {
     /// The engine's probe policy for `ef` on `reader`: every search route
@@ -265,7 +325,9 @@ impl VectorV5SearchOptions {
     ///
     /// `nprobe = max(ef / 4, floor)` pages (floor 128 with RaBitQ codes,
     /// 64 without), widened to 8x for selective native filters, as in
-    /// 3.5.4; plus a row budget: at least `floor * 256` rows and `ef * 512`
+    /// 3.5.4; below `ef = 64` the floor shrinks in proportion (3.8:
+    /// `ef = 16` probes a quarter of it). `NAMIDB_VECTOR_PROBE_FLOOR_ROWS`
+    /// replaces the page floor with a floor in rows. Plus a row budget: at least `floor * 256` rows and `ef * 512`
     /// (RaBitQ; 256 int8) rows, widening to 8x that, only with
     /// `NAMIDB_VECTOR_PROBE_ROWS=1` (default: 3.5.4's pages only);
     /// `NAMIDB_VECTOR_PROBE_ROWS_PER_EF` overrides the rows per `ef`.
@@ -287,7 +349,24 @@ impl VectorV5SearchOptions {
         } else {
             MIN_VECTOR_V5_NPROBE
         });
-        let nprobe = ef.div_ceil(4).max(floor).min(page_count);
+        // 3.8: `ef` below the default 64 narrows the floor in proportion
+        // (`ef = 16` probes a quarter of it): the documented way to trade
+        // recall for latency, which the floor used to swallow. `ef >= 64`
+        // keeps 3.7's width exactly: the floor up to `ef = 512`, `ef / 4`
+        // pages above, so a large `k` (whose `ef` follows it) never probes
+        // wider than 3.7 did.
+        let narrow = ef.clamp(1, DEFAULT_EF);
+        let floor_setting = probe_floor_setting();
+        let row_floor = match floor_setting {
+            ProbeFloor::Rows(rows) => Some(rows),
+            ProbeFloor::Default | ProbeFloor::Pages => None,
+        };
+        let floor_pages = if row_floor.is_some() {
+            1
+        } else {
+            floor.saturating_mul(narrow).div_ceil(DEFAULT_EF).max(1)
+        };
+        let nprobe = ef.div_ceil(4).max(floor_pages).min(page_count);
         let mut options = Self {
             nprobe,
             max_nprobe: nprobe.saturating_mul(8).max(nprobe).min(page_count),
@@ -295,22 +374,66 @@ impl VectorV5SearchOptions {
             min_probe_rows: 0,
             max_probe_rows: 0,
             step_rows: 0,
+            max_initial_nprobe: 0,
         };
+        if floor_setting == ProbeFloor::Default
+            && reader.has_rabitq()
+            && min_nprobe_override().is_none()
+            && !probe_rows_enabled()
+        {
+            // 3.8 default (S10): a row floor of 28k rows at `ef = 64`,
+            // scaled with `ef` both ways, capped at 3.7's page width (the
+            // page floor, or `ef / 4` pages above `ef = 512`). Filtered
+            // widening keeps 3.7's page budget.
+            let points = usize::try_from(reader.point_count()).unwrap_or(usize::MAX);
+            let wanted = DEFAULT_RABITQ_PROBE_FLOOR_ROWS
+                .saturating_mul(ef.max(1))
+                .div_ceil(DEFAULT_EF)
+                .max(1);
+            options.min_probe_rows = wanted.min(points);
+            options.max_initial_nprobe = nprobe;
+            options.nprobe = ef.div_ceil(4).max(1).min(nprobe);
+        }
+        if let Some(rows) = row_floor {
+            // A row floor in place of the page floor: the same share of the
+            // corpus on any leaf size (pages hold ~200-370 rows depending
+            // on the build), narrowed by `ef` below 64 like the page floor.
+            let points = usize::try_from(reader.point_count()).unwrap_or(usize::MAX);
+            let wanted = rows.saturating_mul(narrow).div_ceil(DEFAULT_EF).max(1);
+            options.min_probe_rows = wanted.min(points);
+            options.max_probe_rows = wanted.saturating_mul(PROBE_MAX_ROWS_FACTOR).min(points);
+        }
         if probe_rows_enabled() {
             let points = usize::try_from(reader.point_count()).unwrap_or(usize::MAX);
             if reader.has_rabitq() && adaptive_probe_enabled() {
                 options.step_rows = ef.saturating_mul(8).max(ADAPTIVE_STEP_ROWS_MIN).min(points);
             }
-            let floor_rows = floor * PROBE_FLOOR_ROWS_PER_PAGE;
+            let floor_rows = (floor * PROBE_FLOOR_ROWS_PER_PAGE)
+                .saturating_mul(narrow)
+                .div_ceil(DEFAULT_EF);
             let per_ef = probe_rows_per_ef(reader.has_rabitq());
             let wanted = ef.saturating_mul(per_ef);
-            options.min_probe_rows = floor_rows.max(wanted).min(points);
+            options.min_probe_rows = floor_rows
+                .max(wanted)
+                .max(options.min_probe_rows)
+                .min(points);
             options.max_probe_rows = options
                 .min_probe_rows
+                .max(options.max_probe_rows)
                 .max(wanted.saturating_mul(PROBE_MAX_ROWS_FACTOR))
                 .min(points);
         }
         options
+    }
+}
+
+/// The initial probe extent `extent` (pages of the leaf order, at least
+/// `nprobe`) cut to `cap` pages when a cap is set (never below `nprobe`).
+pub(super) fn capped_initial_extent(extent: usize, nprobe: usize, cap: usize) -> usize {
+    if cap == 0 {
+        extent
+    } else {
+        extent.min(cap.max(nprobe))
     }
 }
 
@@ -409,6 +532,69 @@ fn min_nprobe_override() -> Option<usize> {
             .and_then(|raw| raw.trim().parse::<usize>().ok())
             .filter(|floor| *floor > 0)
     })
+}
+
+/// The probe floor setting (`NAMIDB_VECTOR_PROBE_FLOOR_ROWS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeFloor {
+    /// Unset: 3.8's default, a row floor of
+    /// [`DEFAULT_RABITQ_PROBE_FLOOR_ROWS`] at `ef = 64` scaled with `ef` and
+    /// capped at 3.7's page width, for bases with RaBitQ codes (int8 bases
+    /// and `NAMIDB_VECTOR_MIN_NPROBE` keep the page floor).
+    Default,
+    /// `pages` (or `0`): 3.7's page floor (128 pages with RaBitQ codes).
+    Pages,
+    /// A number: a floor in rows in place of the page floor, narrowed by
+    /// `ef` below 64 and not capped (the 3.8 S1 calibration setting).
+    Rows(usize),
+}
+
+/// `NAMIDB_VECTOR_PROBE_FLOOR_ROWS`: unset is the 3.8 default (see
+/// [`ProbeFloor::Default`]); `pages` or `0` restores 3.7's page floor; a
+/// number is a floor in rows in place of the page floor: every
+/// clustered-base probe at `ef >= 64` covers at least this many rows of the
+/// leaves nearest the query, whatever the leaf size. Recall at a given
+/// width depends on the data.
+pub(crate) fn probe_floor_setting() -> ProbeFloor {
+    #[cfg(test)]
+    if let Some(floor) = PROBE_FLOOR_OVERRIDE.with(|cell| cell.get()) {
+        return floor;
+    }
+    static FLOOR: std::sync::OnceLock<ProbeFloor> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        parse_probe_floor(
+            std::env::var("NAMIDB_VECTOR_PROBE_FLOOR_ROWS")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_probe_floor(raw: Option<&str>) -> ProbeFloor {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return ProbeFloor::Default;
+    };
+    if raw.eq_ignore_ascii_case("pages") || raw.eq_ignore_ascii_case("legacy") {
+        return ProbeFloor::Pages;
+    }
+    match raw.parse::<usize>() {
+        Ok(0) => ProbeFloor::Pages,
+        Ok(rows) => ProbeFloor::Rows(rows),
+        Err(_) => {
+            tracing::warn!(
+                value = raw,
+                "NAMIDB_VECTOR_PROBE_FLOOR_ROWS is not a number or `pages`; using the default"
+            );
+            ProbeFloor::Default
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the probe floor setting on this thread.
+    pub(crate) static PROBE_FLOOR_OVERRIDE: std::cell::Cell<Option<ProbeFloor>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -557,6 +743,45 @@ pub struct VectorV5Reader {
     raw_pages: Box<[AtomicU8]>,
     /// The RaBitQ navigation section, when the base carries a valid one.
     rabitq: RabitqState,
+    /// The leaf centroids every probe ranks, with their code norms
+    /// precomputed (3.8 S10).
+    leaves: LeafCentroids,
+}
+
+/// The leaf centroids of a base in footer order, for
+/// [`VectorV5Reader::rank_leaf_pages`]: the footer node and page of each
+/// leaf and `sqrt(sum(code²))` of its int8 code, which a cosine ranking
+/// used to recompute for every leaf on every query. Same values, same
+/// bits: the norm is the integer sum's square root as before.
+#[derive(Debug, Default)]
+struct LeafCentroids {
+    nodes: Vec<u32>,
+    pages: Vec<u32>,
+    code_roots: Vec<f32>,
+}
+
+impl LeafCentroids {
+    fn new(footer: &Footer) -> Self {
+        let mut leaves = Self::default();
+        for (index, node) in footer.nodes.iter().enumerate() {
+            let Some(page) = node.page else {
+                continue;
+            };
+            let code_sum = node
+                .codes
+                .iter()
+                .map(|code| i64::from(*code) * i64::from(*code))
+                .sum::<i64>();
+            leaves.nodes.push(u32::try_from(index).unwrap_or(u32::MAX));
+            leaves.pages.push(page);
+            leaves.code_roots.push((code_sum as f32).sqrt());
+        }
+        leaves
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.nodes.len() * 3 * std::mem::size_of::<u32>()
+    }
 }
 
 /// Whether a base carries a RaBitQ section ([`rabitq`]).
@@ -921,6 +1146,7 @@ impl VectorV5Reader {
             tail,
         )
         .await?;
+        let leaves = LeafCentroids::new(&footer);
         Ok(Self {
             source,
             file_len,
@@ -929,6 +1155,7 @@ impl VectorV5Reader {
             metric,
             raw_pages,
             rabitq,
+            leaves,
         })
     }
 
@@ -1068,6 +1295,7 @@ impl VectorV5Reader {
         };
         centroids
             .saturating_add(rabitq)
+            .saturating_add(self.leaves.resident_bytes())
             .saturating_add(self.footer.pages.len() * std::mem::size_of::<PageRef>())
             .saturating_add(
                 self.footer
@@ -1373,16 +1601,30 @@ impl VectorV5Reader {
             groups,
             rabitq::search_planning_budget(),
         )?;
-        let _workspace = shared_search_workspace()
-            .reserve("vector v5 search", workspace_plan.required_bytes)
+        // 3.8: batches beyond one page come only from free workspace (see
+        // `SearchWorkspacePool::reserve_with_readahead`).
+        let smallest = vector_workspace_plan(&self.footer, rerank_k, final_k, groups, 0)?
+            .required_bytes
+            .min(workspace_plan.required_bytes);
+        let (_workspace, held_bytes) = shared_search_workspace()
+            .reserve_with_readahead("vector v5 search", smallest, workspace_plan.required_bytes)
             .await?;
+        let workspace_plan = if held_bytes >= workspace_plan.required_bytes {
+            workspace_plan
+        } else {
+            vector_workspace_plan(&self.footer, rerank_k, final_k, groups, held_bytes)?
+        };
         let supported_groups = prepare_groups(&self.footer.filter_properties, groups);
         let applied_filter_groups = supported_groups.len();
         let leaf_order = {
             namidb_core::profile_scope!("v5.rank_leaves");
             self.rank_leaf_pages(query)?
         };
-        let initial_nprobe = self.probe_extent(&leaf_order, initial_nprobe, options.min_probe_rows);
+        let initial_nprobe = capped_initial_extent(
+            self.probe_extent(&leaf_order, initial_nprobe, options.min_probe_rows),
+            initial_nprobe,
+            options.max_initial_nprobe,
+        );
         let max_nprobe = max_nprobe.max(initial_nprobe).max(self.probe_extent(
             &leaf_order,
             0,
@@ -1771,6 +2013,59 @@ impl VectorV5Reader {
     }
 
     fn rank_leaf_pages(&self, query: &[f32]) -> Result<Vec<u32>, Error> {
+        // Every leaf centroid is scored (see `rank_leaf_pages_reference`
+        // for why), from the precomputed leaf table: a cosine score needs
+        // only the dot product per leaf, the code norm is stored. The
+        // scores, and so the order, are bit for bit the reference's.
+        let leaves = &self.leaves;
+        if leaves.pages.len() != self.footer.pages.len() {
+            return Err(Error::invariant(
+                "vector v5 centroid traversal did not reach every page",
+            ));
+        }
+        let query_norm = lane_norm(query);
+        let mut ranked: Vec<(u32, f64)> = Vec::with_capacity(leaves.pages.len());
+        for ((node, page), code_root) in leaves
+            .nodes
+            .iter()
+            .zip(&leaves.pages)
+            .zip(&leaves.code_roots)
+        {
+            let node = &self.footer.nodes[*node as usize];
+            let score = match self.metric {
+                // The stored norm covers the whole code; a query of another
+                // length is scored over the common prefix as before.
+                _ if query.len() != node.codes.len() => {
+                    approximate_score(self.metric, query, query_norm, &node.codes, node.scale)
+                }
+                VectorMetric::Cosine => {
+                    if query_norm == 0.0 || *code_root == 0.0 || node.scale == 0.0 {
+                        0.0
+                    } else {
+                        lane_dot_i8(query, &node.codes) / (query_norm * code_root)
+                    }
+                }
+                VectorMetric::Dot => lane_dot_i8(query, &node.codes) * node.scale,
+                VectorMetric::Euclidean => {
+                    approximate_score(self.metric, query, query_norm, &node.codes, node.scale)
+                }
+            };
+            ranked.push((*page, quality(self.metric, score as f64)));
+        }
+        // Pages are unique, so the unstable sort orders exactly as the
+        // reference's stable one.
+        ranked.sort_unstable_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        Ok(ranked.into_iter().map(|(page, _)| page).collect())
+    }
+
+    /// 3.7's leaf ranking, kept to check [`Self::rank_leaf_pages`] against.
+    #[cfg(test)]
+    fn rank_leaf_pages_reference(&self, query: &[f32]) -> Result<Vec<u32>, Error> {
         let query_norm = lane_norm(query);
         // A parent centroid's score is not an upper bound on any descendant
         // (especially for inner product), so comparing nodes from different
@@ -3108,6 +3403,31 @@ fn lane_norm(query: &[f32]) -> f32 {
         sum += *q * *q;
     }
     sum.sqrt()
+}
+
+/// `query · codes` summed in the same eight fixed lanes as
+/// [`approximate_score`] (so the same bits as its dot product).
+fn lane_dot_i8(query: &[f32], codes: &[i8]) -> f32 {
+    const LANES: usize = 8;
+    let len = query.len().min(codes.len());
+    let (query, codes) = (&query[..len], &codes[..len]);
+    let split = len - len % LANES;
+    let mut dot = [0.0f32; LANES];
+    for (q, c) in query[..split]
+        .as_chunks::<LANES>()
+        .0
+        .iter()
+        .zip(codes[..split].as_chunks::<LANES>().0)
+    {
+        for lane in 0..LANES {
+            dot[lane] += q[lane] * c[lane] as f32;
+        }
+    }
+    let mut dot_sum = dot.iter().sum::<f32>();
+    for (q, c) in query[split..].iter().zip(&codes[split..]) {
+        dot_sum += *q * *c as f32;
+    }
+    dot_sum
 }
 
 /// Score of `query` (whose [`lane_norm`] is `query_norm`) against the int8

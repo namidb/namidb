@@ -75,7 +75,15 @@ pub fn spawn(cell: Arc<SnapshotCell>, namespace: String, status: Arc<WarmStatus>
                 )
             )
         };
+        // 3.8 (S8): then the partitions of every vector-index filter
+        // property (`NAMIDB_WARM_FILTER_SETS`), on a task of their own so the
+        // published-state follow below starts now. Over the flushed corpus
+        // only: it pins no memtable.
+        let partitions = namidb_query::filter_partition_warm(&owned.borrow());
         drop(owned);
+        if let Some(partitions) = partitions {
+            tokio::spawn(partitions.run());
+        }
         match outcome {
             Ok(summary) => {
                 crate::metrics::count_single_tenant_warm("warmed");

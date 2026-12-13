@@ -130,6 +130,11 @@ fn knobs(wait_ms: u64, backoff_ms: u64, max: Option<u64>, delay_ms: u64, fail: b
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_or_failing_carry_never_holds_a_statement_past_its_deadline() {
+    // The 3.7 fallback (a statement resolves the filter itself when a carry
+    // does not settle in time) is what this test pins down; 3.8 answers it
+    // from a background build instead by default (see
+    // `filter_membership_background.rs`).
+    namidb_query::set_filter_membership_builds_for_tests(Some(false), None, 0);
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut writer = WriterSession::open(store, paths()).await.unwrap();
     let mut docs = BTreeMap::new();

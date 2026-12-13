@@ -26,6 +26,12 @@ use super::row::Row;
 use super::value::{NodeValue, RelValue, RuntimeValue};
 
 pub mod all_shortest;
+mod filter_builds;
+pub use filter_builds::{
+    filter_membership_builds, filter_membership_builds_pending, filter_partition_warm,
+    set_filter_membership_builds_for_tests, warm_filter_partitions, FilterMembershipBuilds,
+    FilterPartitionWarm, WarmFilterSets,
+};
 pub mod id_bfs;
 pub mod lower_bound;
 pub mod node_similarity;
@@ -7477,6 +7483,7 @@ async fn bm25_search(
                 text_analyzer_for(snapshot, &options.label, &props),
                 &options.query,
             );
+            namidb_storage::text::check_text_query_cost(&parsed)?;
             bm25_ranked_filtered_unbounded(
                 snapshot,
                 &options.label,
@@ -7751,6 +7758,12 @@ fn effective_node_projection(projection: &ProcNodeProjection) -> ProcNodeProject
     }
 }
 
+/// Whether ranked hits under a property projection are read through the
+/// projected route (3.8, `NAMIDB_SEARCH_HYDRATE_PROJECTED`, default off).
+fn search_hydrate_projected_enabled() -> bool {
+    namidb_storage::search_query_telemetry::env_flag("NAMIDB_SEARCH_HYDRATE_PROJECTED", false)
+}
+
 /// How a hit set of `hits` ids is hydrated under a non-`All` projection.
 fn hydrate_mode_for(
     snapshot: &Snapshot<'_>,
@@ -7864,9 +7877,37 @@ async fn hydrate_ranked(
         _ => Vec::new(),
     };
     if mode == HydrateMode::Point {
+        // 3.8, opt-in (`NAMIDB_SEARCH_HYDRATE_PROJECTED=1`): read only the
+        // kept properties through the projected route
+        // (`Snapshot::try_batch_lookup_nodes_projected`), so `RETURN
+        // node.id` neither decodes a hit's text and embedding nor leaves
+        // its whole record in a node-view cache. A chunk the route declines
+        // is read whole, as before. Off by default: on the 200k NQ/Cohere
+        // set the route declined every top-k chunk (a sparse read of 10-40
+        // rows is cheaper than their property pages) and the attempt cost
+        // 2-7 % of a statement's CPU; the node views it would have saved
+        // are bounded inside the cache maximum on replicas instead.
+        let keep: Option<BTreeSet<String>> =
+            search_hydrate_projected_enabled().then(|| keys.iter().cloned().collect());
         for chunk in ids.chunks(POINT_BATCH) {
             crate::exec::limits::check_deadline()?;
-            let views = snapshot.batch_lookup_nodes(label, chunk).await?;
+            let projected = match &keep {
+                Some(keep) => {
+                    snapshot
+                        .try_batch_lookup_nodes_projected(chunk, keep)
+                        .await?
+                }
+                None => None,
+            };
+            let views = match projected {
+                // The point reader is label-scoped: a node that no longer
+                // carries the searched label is absent, as there.
+                Some(views) => views
+                    .into_iter()
+                    .map(|view| view.filter(|view| label.is_empty() || view.labels.contains(label)))
+                    .collect(),
+                None => snapshot.batch_lookup_nodes(label, chunk).await?,
+            };
             for view in views {
                 let node = view.map(|view| keys_projected_node(view, &keys));
                 if meter.active() {
@@ -8054,6 +8095,9 @@ async fn bm25_ranked(
     if parsed.is_empty() {
         return Ok(Vec::new());
     }
+    // 3.8: a query with more distinct terms than NAMIDB_SEARCH_TEXT_MAX_TERMS
+    // fails here, before the index or the flat scan reads anything.
+    namidb_storage::text::check_text_query_cost(&parsed)?;
 
     // (`text-index`): serve from a registered full-text index that covers
     // (label, props); `text_search` merges unflushed documents in exactly, and
@@ -8558,6 +8602,7 @@ async fn bm25_ranked_filtered(
     if parsed.is_empty() {
         return Ok(Vec::new());
     }
+    namidb_storage::text::check_text_query_cost(&parsed)?;
 
     // Why the exact scan below answers, for the fallback counter.
     #[cfg_attr(not(feature = "text-index"), allow(unused_mut))]
@@ -10713,6 +10758,8 @@ async fn hybrid_search_procedure(
     // the legs' CPU sections overlap too (see `parallel_legs`).
     let parallel =
         dense_input.is_some() && sparse_input.is_some() && super::parallel_legs::choose_parallel();
+    // Each leg's index search holds one read-ahead share of the search
+    // workspace for all its segments (3.8, `StatementSearchShare`).
     let ((dense, dense_elapsed), (sparse, sparse_elapsed)) = if parallel {
         with_eligibility_memo(async {
             let (dense, sparse) = super::parallel_legs::run_pair(dense_leg, sparse_leg);
@@ -10722,6 +10769,12 @@ async fn hybrid_search_procedure(
     } else {
         with_eligibility_memo(futures::future::try_join(dense_leg, sparse_leg())).await?
     };
+    if dense_input.is_some() {
+        super::parallel_legs::HYBRID_DENSE_SECONDS.observe(dense_elapsed);
+    }
+    if sparse_input.is_some() {
+        super::parallel_legs::HYBRID_SPARSE_SECONDS.observe(sparse_elapsed);
+    }
 
     let legs_done = std::time::Instant::now();
     // Both legs are filtered before fusion. RRF therefore uses ranks within the
@@ -10738,10 +10791,11 @@ async fn hybrid_search_procedure(
     // passed it in their respective retrieval leg.
     //
     // Hydrate in rank-order batches: one `batch_lookup_nodes` call resolves a
-    // whole window of sparse-leg ids together (the dense leg's nodes are
-    // already in the snapshot's node cache). Looking ids up one at a time made
-    // each sparse-only hit a separate cold walk over every node run, so a
-    // fused top-10 cost ten sequential object-store walks.
+    // whole window of fused ids together. Neither leg leaves its nodes in the
+    // snapshot's node cache (the dense leg runs IdentityOnly unless a residual
+    // filter made it read them), so every fused id is looked up here. Looking
+    // ids up one at a time made each hit a separate cold walk over every node
+    // run, so a fused top-10 cost ten sequential object-store walks.
     //
     // The statement may read only part of each node; the defensive filter
     // re-check reads the filter's properties, so those are bound too and
@@ -10798,6 +10852,8 @@ async fn hybrid_search_procedure(
             ]);
         }
     }
+    super::parallel_legs::HYBRID_HYDRATE_SECONDS.observe(legs_done.elapsed());
+    super::parallel_legs::HYBRID_TOTAL_SECONDS.observe(started.elapsed());
     tracing::debug!(
         target: "namidb::search_timing",
         k,
@@ -13282,6 +13338,41 @@ async fn seek_or_column_membership(
     filter: &Expression,
     params: &Params,
 ) -> Result<(Option<Arc<FilterMembership>>, bool), ExecError> {
+    // Boxed (here and at the callers): these futures nest inside every
+    // search leg's, and some legs run on threads with a fixed stack.
+    Box::pin(seek_or_column_membership_with(
+        snapshot,
+        label,
+        alias,
+        properties,
+        filter,
+        params,
+        |_| {
+            Box::pin(compute_filter_membership(
+                snapshot, label, alias, properties, filter, params,
+            ))
+        },
+    ))
+    .await
+}
+
+/// [`seek_or_column_membership`] with `column(speculative)` as the column
+/// route, told whether it runs next to the seek (speculative) or after the
+/// seek declined (3.8: a background build answers a partitionable filter
+/// from the partition of its property, see `filter_builds`).
+async fn seek_or_column_membership_with<F, C>(
+    snapshot: &Snapshot<'_>,
+    label: &str,
+    alias: &str,
+    properties: &BTreeSet<String>,
+    filter: &Expression,
+    params: &Params,
+    column: F,
+) -> Result<(Option<Arc<FilterMembership>>, bool), ExecError>
+where
+    F: FnOnce(bool) -> C,
+    C: std::future::Future<Output = Result<Option<Arc<FilterMembership>>, ExecError>>,
+{
     use std::sync::atomic::Ordering::Relaxed;
     if !speculate_column_read(snapshot, label, alias, filter, params) {
         if let Some(membership) =
@@ -13289,9 +13380,7 @@ async fn seek_or_column_membership(
         {
             return Ok((Some(membership), false));
         }
-        let membership =
-            compute_filter_membership(snapshot, label, alias, properties, filter, params).await?;
-        return Ok((membership, true));
+        return Ok((column(false).await?, true));
     }
     // With the `namidb::search_timing` debug target on, each racer's time
     // inside `poll` is measured: both share this statement's thread, so the
@@ -13301,10 +13390,7 @@ async fn seek_or_column_membership(
         seek_filter_membership(snapshot, label, alias, properties, filter, params),
         timed,
     );
-    let mut column = PollTimer::new(
-        compute_filter_membership(snapshot, label, alias, properties, filter, params),
-        timed,
-    );
+    let mut column = PollTimer::new(column(true), timed);
     let started = std::time::Instant::now();
     let mut column_done = None;
     let mut column_ran = None;
@@ -13373,27 +13459,45 @@ async fn compute_fresh_filter_membership(
         // No set can be kept across statements for this snapshot (staged
         // writes, or more unflushed rows than a patch reads): resolve it
         // whole, through the index when it serves the filter.
-        return Ok(
-            seek_or_column_membership(snapshot, label, alias, properties, filter, params)
-                .await?
-                .0,
-        );
+        return Ok(Box::pin(seek_or_column_membership(
+            snapshot, label, alias, properties, filter, params,
+        ))
+        .await?
+        .0);
     };
-    let base = match persisted_filter_membership(
-        snapshot, lineage, key, label, alias, properties, filter, params,
-    )
+    let base = match Box::pin(persisted_filter_membership(
+        snapshot,
+        lineage.clone(),
+        key,
+        label,
+        alias,
+        properties,
+        filter,
+        params,
+    ))
     .await?
     {
         Kept::Set(base) => base,
-        Kept::Deferred => {
-            // The kept set is being carried in the background (or its carry
-            // backs off after failing): this statement resolves the filter
-            // whole, as for a filter seen for the first time.
-            return Ok(seek_or_column_membership(
-                snapshot, label, alias, properties, filter, params,
-            )
+        Kept::Deferred(carry) => {
+            // The kept set is being carried in the background past the carry
+            // wait (or its carry backs off after failing, or is over the
+            // cap): the carry or a background build of this corpus answers,
+            // whichever comes first (3.8). Only when neither can run does
+            // this statement resolve the filter whole itself, as 3.7 did.
+            match Box::pin(filter_builds::deferred_set(
+                snapshot, &lineage, key, label, alias, properties, filter, params, carry,
+            ))
             .await?
-            .0);
+            {
+                Some(base) => base,
+                None => {
+                    return Ok(Box::pin(seek_or_column_membership(
+                        snapshot, label, alias, properties, filter, params,
+                    ))
+                    .await?
+                    .0);
+                }
+            }
         }
     };
     let Some(base) = base else {
@@ -13711,104 +13815,139 @@ async fn persisted_filter_membership(
     // A set the index route built is not an answer once that route is turned
     // off: the column read below replaces it.
     let seek_off = filter_membership_seek_cap() == 0;
-    let cached = persisted_membership_get(&cache_key, watermark)
-        .filter(|cached| !(seek_off && cached.membership.as_ref().is_some_and(|m| m.from_index)));
-    if let Some(cached) = cached {
-        if cached.membership.as_ref().is_some_and(|m| m.from_index) {
-            MEMBERSHIP_SEEK_CACHED.fetch_add(1, Relaxed);
-        }
-        let in_list = |list: &[namidb_storage::NodeSstSpan], id: uuid::Uuid| {
-            list.binary_search_by_key(&id, |span| span.id).is_ok()
-        };
-        let removed = cached
-            .ssts
-            .iter()
-            .filter(|span| !in_list(&ssts, span.id))
-            .collect::<Vec<_>>();
-        let added = ssts
-            .iter()
-            .filter(|span| !in_list(&cached.ssts, span.id))
-            .collect::<Vec<_>>();
-        // Every row at or below `W` was in the set's SSTs, so a new SST of
-        // such rows is a rewrite of removed ones; with nothing removed it is
-        // an attach of rows the set never saw.
-        let attach =
-            removed.is_empty() && added.iter().any(|span| span.max_lsn <= cached.watermark);
-        // SSTs gone and every new one at or below `W`: a compaction rewrote
-        // only rows the set already reflects, so the newest version of each
-        // row, and the set, are unchanged. Carried without reading the new
-        // SSTs' keys: on a large label that read can outlast a statement,
-        // and a carry that never finishes is never kept.
-        // A compaction output keeps its inputs' high-water LSN, so one that
-        // consumed a newer row (a tombstone dropped with the row it shadows
-        // included) is above `W`; the removed SSTs are checked as well.
-        let rewrite_only = carry_is_rewrite_only(&removed, &added, cached.watermark);
-        tracing::debug!(
-            target: "namidb::search_timing",
-            label,
-            removed = removed.len(),
-            added = added.len(),
-            attach,
-            rewrite_only,
-            from = cached.watermark,
-            to = watermark,
-            "filter membership kept for an earlier corpus"
-        );
-        if !attach {
-            if removed.is_empty() && added.is_empty() {
-                MEMBERSHIP_REUSED.fetch_add(1, Relaxed);
-                return Ok(Kept::Set(cached.membership.clone()));
+    // 3.8 (S8): nothing kept is built once per process, off the statement
+    // (see `filter_builds`); a set built for an older corpus is carried
+    // forward like any kept set, so the lookup runs again after it.
+    let mut attach_seen = false;
+    let mut build_tried = false;
+    loop {
+        let cached = persisted_membership_get(&cache_key, watermark).filter(|cached| {
+            !(seek_off && cached.membership.as_ref().is_some_and(|m| m.from_index))
+        });
+        if let Some(cached) = cached {
+            if cached.membership.as_ref().is_some_and(|m| m.from_index) {
+                MEMBERSHIP_SEEK_CACHED.fetch_add(1, Relaxed);
             }
-            if cached.membership.is_none() {
-                // Too large to keep: it stays declined until a recompute.
-                MEMBERSHIP_CARRIED.fetch_add(1, Relaxed);
-                persisted_membership_put(
-                    cache_key,
-                    Arc::new(PersistedMembership {
-                        membership: None,
-                        watermark,
-                        ssts,
-                    }),
-                );
-                return Ok(Kept::Set(None));
-            }
-            if rewrite_only {
-                MEMBERSHIP_CARRIED.fetch_add(1, Relaxed);
-                tracing::debug!(
-                    target: "namidb::search_timing",
-                    label,
-                    added = added.len(),
-                    removed = removed.len(),
-                    from = cached.watermark,
-                    to = watermark,
-                    "filter membership carried over a rewrite of seen rows"
-                );
-                persisted_membership_put(
-                    cache_key,
-                    Arc::new(PersistedMembership {
-                        membership: cached.membership.clone(),
-                        watermark,
-                        ssts,
-                    }),
-                );
-                return Ok(Kept::Set(cached.membership.clone()));
-            }
-            // Newer rows to read: a background job, so no statement waits
-            // past a short grace on it (see `carry_in_background`).
-            let job = CarryJob {
-                persisted: snapshot.persisted_only(),
-                removed: removed.into_iter().copied().collect(),
-                added: added.into_iter().copied().collect(),
-                cached: cached.clone(),
-                ssts,
-                watermark,
-                cache_key,
-                label: label.to_string(),
-                alias: alias.to_string(),
-                filter: filter.clone(),
-                params: params.clone(),
+            let in_list = |list: &[namidb_storage::NodeSstSpan], id: uuid::Uuid| {
+                list.binary_search_by_key(&id, |span| span.id).is_ok()
             };
-            return Ok(carry_in_background(job).await);
+            let removed = cached
+                .ssts
+                .iter()
+                .filter(|span| !in_list(&ssts, span.id))
+                .collect::<Vec<_>>();
+            let added = ssts
+                .iter()
+                .filter(|span| !in_list(&cached.ssts, span.id))
+                .collect::<Vec<_>>();
+            // Every row at or below `W` was in the set's SSTs, so a new SST of
+            // such rows is a rewrite of removed ones; with nothing removed it is
+            // an attach of rows the set never saw.
+            let attach =
+                removed.is_empty() && added.iter().any(|span| span.max_lsn <= cached.watermark);
+            // SSTs gone and every new one at or below `W`: a compaction rewrote
+            // only rows the set already reflects, so the newest version of each
+            // row, and the set, are unchanged. Carried without reading the new
+            // SSTs' keys: on a large label that read can outlast a statement,
+            // and a carry that never finishes is never kept.
+            // A compaction output keeps its inputs' high-water LSN, so one that
+            // consumed a newer row (a tombstone dropped with the row it shadows
+            // included) is above `W`; the removed SSTs are checked as well.
+            let rewrite_only = carry_is_rewrite_only(&removed, &added, cached.watermark);
+            tracing::debug!(
+                target: "namidb::search_timing",
+                label,
+                removed = removed.len(),
+                added = added.len(),
+                attach,
+                rewrite_only,
+                from = cached.watermark,
+                to = watermark,
+                "filter membership kept for an earlier corpus"
+            );
+            if attach {
+                attach_seen = true;
+            } else {
+                if removed.is_empty() && added.is_empty() {
+                    MEMBERSHIP_REUSED.fetch_add(1, Relaxed);
+                    return Ok(Kept::Set(cached.membership.clone()));
+                }
+                if cached.membership.is_none() {
+                    // Too large to keep: it stays declined until a recompute.
+                    MEMBERSHIP_CARRIED.fetch_add(1, Relaxed);
+                    persisted_membership_put(
+                        cache_key,
+                        Arc::new(PersistedMembership {
+                            membership: None,
+                            watermark,
+                            ssts,
+                        }),
+                    );
+                    return Ok(Kept::Set(None));
+                }
+                if rewrite_only {
+                    MEMBERSHIP_CARRIED.fetch_add(1, Relaxed);
+                    tracing::debug!(
+                        target: "namidb::search_timing",
+                        label,
+                        added = added.len(),
+                        removed = removed.len(),
+                        from = cached.watermark,
+                        to = watermark,
+                        "filter membership carried over a rewrite of seen rows"
+                    );
+                    persisted_membership_put(
+                        cache_key,
+                        Arc::new(PersistedMembership {
+                            membership: cached.membership.clone(),
+                            watermark,
+                            ssts,
+                        }),
+                    );
+                    return Ok(Kept::Set(cached.membership.clone()));
+                }
+                // Newer rows to read: a background job, so no statement waits
+                // past a short grace on it (see `carry_in_background`).
+                let job = CarryJob {
+                    persisted: snapshot.persisted_only(),
+                    removed: removed.into_iter().copied().collect(),
+                    added: added.into_iter().copied().collect(),
+                    cached: cached.clone(),
+                    ssts,
+                    watermark,
+                    cache_key,
+                    label: label.to_string(),
+                    alias: alias.to_string(),
+                    filter: filter.clone(),
+                    params: params.clone(),
+                };
+                return Ok(carry_in_background(job).await);
+            }
+        }
+        if build_tried {
+            break;
+        }
+        build_tried = true;
+        // Boxed: this future sits inside every search leg's (some run on
+        // threads with a fixed stack).
+        match Box::pin(filter_builds::kept_set(
+            snapshot,
+            &cache_key.0,
+            &cache_key,
+            watermark,
+            &ssts,
+            label,
+            alias,
+            properties,
+            filter,
+            params,
+            !attach_seen,
+        ))
+        .await?
+        {
+            filter_builds::Built::Set(membership) => return Ok(Kept::Set(membership)),
+            filter_builds::Built::KeptOlder => continue,
+            filter_builds::Built::Foreground => break,
         }
     }
     // Nothing kept for this lineage: the flushed corpus through the index
@@ -13838,8 +13977,10 @@ async fn persisted_filter_membership(
             "filter membership not kept for this corpus"
         );
     }
-    let (membership, from_columns) =
-        seek_or_column_membership(&persisted, label, alias, properties, filter, params).await?;
+    let (membership, from_columns) = Box::pin(seek_or_column_membership(
+        &persisted, label, alias, properties, filter, params,
+    ))
+    .await?;
     if from_columns {
         MEMBERSHIP_RECOMPUTED.fetch_add(1, Relaxed);
     }
@@ -13875,7 +14016,8 @@ fn carry_is_rewrite_only(
 /// the kept set runs in the background (or backs off after failing).
 enum Kept {
     Set(Option<Arc<FilterMembership>>),
-    Deferred,
+    /// With the running carry's completion signal, when one is in flight.
+    Deferred(Option<tokio::sync::watch::Receiver<bool>>),
 }
 
 /// A carry or patch of a kept set to a newer flushed corpus, owned so it
@@ -13958,10 +14100,12 @@ fn filter_membership_carry_max() -> usize {
     })
 }
 
-/// Cancel every carry of `namespace_prefix` (the namespace closes) and drop
-/// its kept sets and back-off records. A carry only fills a process cache,
-/// so stopping one at any point loses nothing durable.
+/// Cancel every carry and background filter-set build of
+/// `namespace_prefix` (the namespace closes) and drop its kept sets,
+/// partitions and back-off records. Both only fill a process cache, so
+/// stopping one at any point loses nothing durable.
 pub fn cancel_filter_membership_carries(namespace_prefix: &str) {
+    filter_builds::cancel_namespace(namespace_prefix);
     let mut states = carry_states()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -14224,17 +14368,22 @@ async fn carry_in_background(job: CarryJob) -> Kept {
                     .min(deadline.saturating_duration_since(std::time::Instant::now()))
             },
         );
-        let settled = tokio::time::timeout(wait, receiver.wait_for(|done| *done)).await;
-        if matches!(settled, Ok(Ok(_))) {
+        let settled = matches!(
+            tokio::time::timeout(wait, receiver.wait_for(|done| *done)).await,
+            Ok(Ok(_))
+        );
+        if settled {
             if let Some(kept) =
                 persisted_membership_get(&key, watermark).filter(|kept| kept.watermark == watermark)
             {
                 return Kept::Set(kept.membership.clone());
             }
         }
+        CARRY_DEFERRED.fetch_add(1, Relaxed);
+        return Kept::Deferred(Some(receiver));
     }
     CARRY_DEFERRED.fetch_add(1, Relaxed);
-    Kept::Deferred
+    Kept::Deferred(None)
 }
 
 /// Between two reads of a carry: charge the `held` bytes it keeps to its
@@ -14934,10 +15083,45 @@ async fn try_index_search(
     let q_rv = RuntimeValue::Vector(qv.clone());
     let mut delta_candidates_materialized_completely = true;
     let mut delta_scored: Vec<(f64, NodeId)> = Vec::with_capacity(delta.len());
+    let widen = source_filter.is_some();
+    // Whether the index can apply every equality group natively, asked from
+    // its metadata before any probe: `Some(false)` skips the native probe a
+    // legacy base would only refuse after running it whole.
+    let groups_native =
+        if widen && !filter_groups.is_empty() && vector_routes::enabled(Switch::NativeCheck) {
+            snapshot
+                .vector_filter_groups_native(&index_name, filter_groups)
+                .await?
+        } else {
+            None
+        };
+    // The filter is exactly its native groups: the index's own postings
+    // decide it, so neither the exact member set nor a member probe can do
+    // better than the native probe.
+    let index_decides_filter = !filter_groups.is_empty()
+        && groups_native != Some(false)
+        && !source_filter.is_some_and(|filter| filter_has_residual(filter, alias, params));
+    // 3.8 (S8): a filter the index provably decides (its metadata said so:
+    // `Some(true)`, not merely "not refused") routes on its native groups
+    // alone, so its exact member set would only re-check hits. Building that
+    // set reads the filter's column over the whole label the first time a
+    // value is seen, which after a restart outlasted the statement timeout.
+    // Without it, native hits are re-checked on the rows they hydrate and
+    // the unflushed rows (at most `native_delta_hydrate_max`) are hydrated
+    // and evaluated, exactly as for any filter without a set. A round that
+    // under-fills builds the set late, below.
+    let skip_membership = index_decides_filter
+        && groups_native == Some(true)
+        && vector_routes::enabled(Switch::NativeSkipMembership)
+        && delta_len <= vector_routes::native_delta_hydrate_max();
     // A property-only residual filter is decided by its membership set (read
     // once from the filter's columns): candidates are filtered before the
     // int8 rescore and never hydrated just to test the predicate.
-    let membership = match source_filter {
+    let mut membership = match source_filter {
+        Some(_) if skip_membership => {
+            vector_routes::record_membership_skipped(false);
+            None
+        }
         Some(filter) => filter_membership(snapshot, label, alias, property, filter, params).await?,
         None => None,
     };
@@ -15019,7 +15203,6 @@ async fn try_index_search(
                                        // fetch a wider pool than k even without a filter: membership then depends
                                        // on true scores, confining the quantization error to beam recall.
     const INT8_RESCORE_POOL: usize = 4;
-    let widen = source_filter.is_some();
     // The probe width of an int8 descriptor stays `INT8_RESCORE_POOL * k`
     // whether or not its hits are re-scored below: only the hydration is
     // skipped, never the candidates the index is asked for (3.5.5's recall).
@@ -15039,23 +15222,6 @@ async fn try_index_search(
     } else {
         index_int8
     };
-    // Whether the index can apply every equality group natively, asked from
-    // its metadata before any probe: `Some(false)` skips the native probe a
-    // legacy base would only refuse after running it whole.
-    let groups_native =
-        if widen && !filter_groups.is_empty() && vector_routes::enabled(Switch::NativeCheck) {
-            snapshot
-                .vector_filter_groups_native(&index_name, filter_groups)
-                .await?
-        } else {
-            None
-        };
-    // The filter is exactly its native groups: the index's own postings
-    // decide it, so neither the exact member set nor a member probe can do
-    // better than the native probe.
-    let index_decides_filter = !filter_groups.is_empty()
-        && groups_native != Some(false)
-        && !source_filter.is_some_and(|filter| filter_has_residual(filter, alias, params));
     // Whether a member probe may answer this filter at all.
     let member_probe_eligible = membership.as_ref().is_some_and(|membership| {
         widen
@@ -15466,7 +15632,14 @@ async fn try_index_search(
         // `VECTOR_HYDRATE_CHUNK` with two calls in flight; when the filter
         // must read the node, windows growing 64, 128, ... 1024 (at most
         // twice what is needed). Rows and order are identical.
-        let filter_reads_nodes = source_filter.is_some() && membership.is_none();
+        // A native round of a filter the index decides (its set skipped)
+        // returns only rows the index's postings admit: hydrate exactly the
+        // rows still missing, as with a known set, not growing windows of
+        // candidates (3.8, S8). Each hydrated row is still checked against
+        // the filter below.
+        let natively_admitted = skip_membership && round_route == Route::Native;
+        let filter_reads_nodes =
+            source_filter.is_some() && membership.is_none() && !natively_admitted;
         let mut next_candidate = 0_usize;
         let mut grow = HYDRATE_BATCH;
         'batches: while out.len() < k && next_candidate < hydrate_candidates.len() {
@@ -15649,6 +15822,18 @@ async fn try_index_search(
             }
         }
         if !member_scanned && scan_after > 0 && underfilled_rounds >= scan_after {
+            // A skipped set (the index decides the filter) is built now that
+            // a round under-filled and the member scan needs it; the
+            // selective check above usually built it already.
+            if membership.is_none() && skip_membership {
+                if let Some(filter) = source_filter {
+                    vector_routes::record_membership_skipped(true);
+                    membership = Box::pin(filter_membership(
+                        snapshot, label, alias, property, filter, params,
+                    ))
+                    .await?;
+                }
+            }
             if let Some(membership) = membership.as_ref() {
                 member_scanned = true;
                 // Fresh writes are scored from the delta; their persisted

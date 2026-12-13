@@ -232,6 +232,48 @@ where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
+    run_read_isolated_measured(deadline, fut).await.0
+}
+
+/// What one read statement cost besides its wall time (3.8 S10): the CPU
+/// time of its own thread and its waits for shared resources (see
+/// [`namidb_storage::statement_waits`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StatementCost {
+    /// `None` when not measured (a read run inline on a runtime worker).
+    pub cpu: Option<std::time::Duration>,
+    pub waits: namidb_storage::statement_waits::StatementWaitsSnapshot,
+}
+
+impl StatementCost {
+    /// The `namidb-statement-stats` response header: microseconds of CPU
+    /// (when measured) and of each wait.
+    pub(crate) fn header_value(&self) -> String {
+        use namidb_storage::statement_waits::WaitKind;
+        let mut out = String::with_capacity(96);
+        if let Some(cpu) = self.cpu {
+            out.push_str(&format!("cpu_us={}; ", cpu.as_micros()));
+        }
+        out.push_str(&format!(
+            "workspace_wait_us={}; store_wait_us={}; object_gate_wait_us={}",
+            self.waits.micros(WaitKind::Workspace),
+            self.waits.micros(WaitKind::StorePermit),
+            self.waits.object_gate_micros(),
+        ));
+        out
+    }
+}
+
+/// [`run_read_isolated_until`], also returning the statement's
+/// [`StatementCost`] (observed in the process metrics either way).
+pub(crate) async fn run_read_isolated_measured<T, F>(
+    deadline: Option<Instant>,
+    fut: F,
+) -> (T, StatementCost)
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
     let flag = namidb_storage::cancel::current_cancel_flag().unwrap_or_default();
     let abandoned = Arc::new(AtomicBool::new(false));
     let mut guard = CancelOnDrop(Some(Arc::clone(&flag)), Arc::clone(&abandoned));
@@ -239,10 +281,23 @@ where
     let running = Running::enter(deadline, abandoned);
     let worker = tokio::task::spawn_blocking(move || {
         let _running = running;
-        let output = handle.block_on(namidb_storage::cancel::with_cancel_flag(flag, fut));
+        let waits = namidb_storage::statement_waits::StatementWaits::new();
+        let cpu_start = namidb_storage::statement_waits::thread_cpu_time();
+        let output = handle.block_on(namidb_storage::cancel::with_cancel_flag(
+            flag,
+            namidb_storage::statement_waits::with_statement_waits(Arc::clone(&waits), fut),
+        ));
+        let cpu = cpu_start.and_then(|start| {
+            namidb_storage::statement_waits::thread_cpu_time().map(|end| end.saturating_sub(start))
+        });
+        let cost = StatementCost {
+            cpu,
+            waits: waits.snapshot(),
+        };
+        namidb_storage::statement_waits::observe_statement(cost.cpu, &cost.waits);
         // 3.7: near the ceiling, hand what this read freed back now.
         crate::memory::after_blocking_statement();
-        output
+        (output, cost)
     });
     let output = worker.await;
     guard.0 = None;
@@ -250,6 +305,20 @@ where
         Ok(output) => output,
         Err(error) => std::panic::resume_unwind(error.into_panic()),
     }
+}
+
+/// Run a read inline (on the current task) with a wait account, observing
+/// its waits (no CPU: an inline read shares its worker thread).
+pub(crate) async fn run_read_inline_measured<F: Future>(fut: F) -> (F::Output, StatementCost) {
+    let waits = namidb_storage::statement_waits::StatementWaits::new();
+    let output =
+        namidb_storage::statement_waits::with_statement_waits(Arc::clone(&waits), fut).await;
+    let cost = StatementCost {
+        cpu: None,
+        waits: waits.snapshot(),
+    };
+    namidb_storage::statement_waits::observe_statement(None, &cost.waits);
+    (output, cost)
 }
 
 /// Run a read that borrows connection state (a Bolt explicit transaction's
@@ -400,5 +469,30 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_output_comes_back() {
         assert_eq!(run_read_isolated(async { 42 }).await, 42);
+        // 3.8 S10: the measured variant reports the read's own CPU and waits.
+        let (value, cost) = run_read_isolated_measured(None, async {
+            namidb_storage::statement_waits::record(
+                namidb_storage::statement_waits::WaitKind::Workspace,
+                Duration::from_micros(250),
+            );
+            let mut x = 0u64;
+            for i in 0..5_000_000u64 {
+                x = x.wrapping_mul(31).wrapping_add(i);
+            }
+            std::hint::black_box(x)
+        })
+        .await;
+        std::hint::black_box(value);
+        assert!(cost.cpu.is_some_and(|cpu| cpu > Duration::ZERO), "{cost:?}");
+        assert_eq!(
+            cost.waits
+                .micros(namidb_storage::statement_waits::WaitKind::Workspace),
+            250
+        );
+        let header = cost.header_value();
+        assert!(header.starts_with("cpu_us="), "{header}");
+        assert!(header.contains("workspace_wait_us=250"), "{header}");
+        let (inline, cost) = run_read_inline_measured(async { 7 }).await;
+        assert_eq!((inline, cost.cpu), (7, None));
     }
 }

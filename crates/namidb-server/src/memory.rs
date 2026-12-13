@@ -257,6 +257,9 @@ pub const RECLAIM_TRIM_FIRST_ENV: &str = "NAMIDB_RECLAIM_TRIM_FIRST";
 const TRIM_ONLY_MIN_INTERVAL: Duration = Duration::from_secs(30);
 static RECLAIM_TRIM_ONLY: AtomicU64 = AtomicU64::new(0);
 static RECLAIM_CLEARED: AtomicU64 = AtomicU64::new(0);
+/// 3.8: reclaim passes a partial shed of the elastic cache tiers was enough
+/// for (`namidb_storage::cache_governor::shed`).
+static RECLAIM_SHED: AtomicU64 = AtomicU64::new(0);
 
 fn reclaim_trim_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -277,6 +280,12 @@ pub fn reclaim_outcomes() -> (u64, u64) {
         RECLAIM_TRIM_ONLY.load(Ordering::Relaxed),
         RECLAIM_CLEARED.load(Ordering::Relaxed),
     )
+}
+
+/// Reclaim passes that a partial shed of the elastic cache tiers was enough
+/// for, without clearing every cache (3.8).
+pub fn reclaim_sheds() -> u64 {
+    RECLAIM_SHED.load(Ordering::Relaxed)
 }
 const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
 /// How often a statement waiting for memory headroom re-samples it.
@@ -1683,8 +1692,31 @@ impl MemoryGovernor {
                     None => false,
                 }
             };
+            // 3.8: shed part of the elastic cache tiers (least valuable
+            // first, at most half of each) before clearing them all; the
+            // caches that still pay for themselves stay warm when that is
+            // enough. `NAMIDB_CACHE_RECLAIM_SHED=0` skips it.
+            let shed_enough =
+                !trimmed_enough && namidb_storage::cache_governor::reclaim_shed_enabled() && {
+                    let want = resident.saturating_sub(self.resume_bytes);
+                    let released = namidb_storage::cache_governor::shed(want);
+                    released > 0 && {
+                        trim_allocator();
+                        match sample_resident_bytes() {
+                            Some(after) => {
+                                resident = after;
+                                self.resident_bytes.store(after, Ordering::Relaxed);
+                                self.publish_pressure(after);
+                                after < self.reclaim_bytes
+                            }
+                            None => false,
+                        }
+                    }
+                };
             if trimmed_enough {
                 RECLAIM_TRIM_ONLY.fetch_add(1, Ordering::Relaxed);
+            } else if shed_enough {
+                RECLAIM_SHED.fetch_add(1, Ordering::Relaxed);
             } else {
                 namidb_storage::clear_shared_caches();
                 global_purge(PurgeTrigger::Reclaim, self.idle_now());

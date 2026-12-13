@@ -17,7 +17,7 @@ use std::{
     future::Future,
     marker::PhantomData,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Instant,
@@ -430,12 +430,14 @@ where
 
         let admission_filter = self.admission_filter.with_condition(IoThrottle);
 
+        let enqueue_order = (0..flushers.len()).map(|_| Mutex::new(())).collect();
         let inner = BlockEngineInner {
             admission_filter,
             device,
             indexer,
             block_manager,
             flushers,
+            enqueue_order,
             submit_queue_size,
             submit_queue_size_threshold: self.submit_queue_size_threshold,
             sequence,
@@ -511,6 +513,16 @@ where
     block_manager: BlockManager,
 
     flushers: Vec<Flusher<K, V, P>>,
+
+    /// namidb patch: one lock per flusher, held from taking an entry's
+    /// sequence to handing the entry to its flusher, so that every flusher
+    /// receives (and writes into its block) entries in sequence order.
+    /// Recovery stops reading a block at the first entry whose sequence is
+    /// lower than the one before it (that is how it detects the stale tail
+    /// of a reused block), so two threads that took sequences `n` and `n+1`
+    /// and submitted them in the other order made a restart drop every
+    /// entry written after them in that block.
+    enqueue_order: Vec<Mutex<()>>,
 
     submit_queue_size: Arc<AtomicUsize>,
     submit_queue_size_threshold: usize,
@@ -594,9 +606,14 @@ where
             return;
         }
 
+        let flusher = piece.hash() as usize % self.inner.flushers.len();
+        // namidb patch: sequence and submission in one step (see `enqueue_order`).
+        let _ordered = self.inner.enqueue_order[flusher]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed);
 
-        self.inner.flushers[piece.hash() as usize % self.inner.flushers.len()].submit(Submission::CacheEntry {
+        self.inner.flushers[flusher].submit(Submission::CacheEntry {
             piece,
             estimated_size,
             sequence,
@@ -828,6 +845,10 @@ where
 
     fn may_contains(&self, hash: u64) -> bool {
         self.may_contains(hash)
+    }
+
+    fn index_usage(&self) -> Option<crate::engine::IndexUsage> {
+        Some(self.inner.indexer.usage())
     }
 
     fn destroy(&self) -> BoxFuture<'static, Result<()>> {

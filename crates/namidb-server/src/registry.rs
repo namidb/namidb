@@ -1757,6 +1757,7 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
     // 3.8 W8: label count seeds, from the namespace's current snapshot.
     // Held weakly, like the follow loop.
     let seed_state = Arc::downgrade(state);
+    let mut partitions_cancel = state.cancel_tx.subscribe();
     // 3.6 fcold: after the open-time warm-up, keep warming what each flush
     // or compaction publishes (`NAMIDB_WARM_PUBLISHED`). Held weakly: the
     // loop never keeps an evicted namespace alive.
@@ -1810,6 +1811,22 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
                     );
                 }
             },
+        }
+        // 3.8 (S8): then the partitions of every vector-index filter
+        // property (`NAMIDB_WARM_FILTER_SETS`), on a task of their own that
+        // eviction stops (its builds are cancelled with the namespace too).
+        // Over the flushed corpus only: it pins no memtable.
+        let partitions = (!*cancel.borrow())
+            .then(|| namidb_query::filter_partition_warm(&owned.borrow()))
+            .flatten();
+        if let Some(partitions) = partitions {
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = partitions_cancel.changed() => {}
+                    _ = partitions.run() => {}
+                }
+            });
         }
         // The follow loop below must not keep this snapshot (its memtable)
         // alive: it loads the current one on every poll.

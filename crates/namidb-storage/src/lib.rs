@@ -18,6 +18,7 @@ pub mod background;
 pub mod backup;
 pub mod cache;
 pub mod cache_budget;
+pub mod cache_governor; // 3.8 elastic cache budget
 pub mod cache_tiers; // 3.7 per-tier cache metrics
 pub mod cancel;
 pub mod clock_probe;
@@ -73,6 +74,7 @@ pub mod search_workspace;
 pub mod sidecar_fanout;
 pub(crate) mod spooled_object;
 pub mod sst;
+pub mod statement_waits; // 3.8 S10 per-statement waits
 pub mod store_keepalive; // 3.6 fcold
 pub mod store_limit;
 #[cfg(test)]
@@ -131,11 +133,12 @@ pub use cache::{
     DEFAULT_SST_CACHE_BUDGET_MIB,
 };
 pub use cache_budget::{
-    cache_max_bytes, default_cache_max_bytes, search_index_cache_max_bytes,
-    set_memory_ceiling_bytes, shared_cache_capacities, shared_cache_capacity_bytes,
-    shared_cache_usage_bytes, validate_cache_configuration, CacheCapacities,
-    DEFAULT_CACHE_MAX_BYTES,
+    cache_max_bytes, default_cache_max_bytes, replica_process, search_index_cache_max_bytes,
+    set_memory_ceiling_bytes, set_replica_process, shared_cache_capacities,
+    shared_cache_capacity_bytes, shared_cache_usage_bytes, validate_cache_configuration,
+    CacheCapacities, CacheTierFloor, DEFAULT_CACHE_MAX_BYTES,
 };
+pub use cache_governor::{cache_governor_stats, CacheGovernorStats, ElasticTier};
 pub use cache_tiers::{cache_tiers, CacheTierStats, TierBudget};
 #[cfg(feature = "text-index")]
 pub use compact::PreparedTextReanalysis;

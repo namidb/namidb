@@ -594,6 +594,89 @@ BM25 corpus statistics are always unfiltered. Native filter bitmaps restrict
 candidates before scoring/WAND, but do not change `N`, `avgdl`, or `df`,
 matching the existing flat scorer.
 
+### Queries with many terms (3.8)
+
+An FT4 segment is scored by one of two exact scorers; both give the same hits
+and the same scores bit for bit:
+
+- **MaxScore** orders terms by their largest block bound. Once the top-k
+  threshold exceeds the summed bounds of the lowest-bound terms, those terms
+  become non-essential: their lists (the long lists of common words) are no
+  longer walked, and a candidate an essential term finds is completed from the
+  non-essential blocks that cover it, fetched for a batch of candidates in one
+  store round. A queued candidate records the partition *generation* it was
+  queued in; the terms it knows are the essential terms of that generation.
+  3.7 kept that set as a 64-bit mask, so a query with 65 distinct terms fell to
+  the window scorer. 3.8 takes up to `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` (default
+  256). Its memory is bounded per query: the pending candidates' frequency list
+  holds at most 2^19 entries (8 MiB) and a fetch round at most 32 MiB (the
+  first round 16 MiB). Up to 64 terms the rounds keep these 3.7 sizes, so
+  queries 3.7 served make no more store rounds; beyond 64 terms, on a search
+  workspace smaller than 512 MiB, the rounds shrink in proportion to the term
+  count down to 1/16 (1/32 for the first round) of the workspace, so a
+  256-term search on a 256 MiB workspace reserves less than a quarter of it.
+- **The block-max window scorer** walks every list in document order and
+  skips a window of blocks only when the sum of the bounds overlapping it is
+  below the threshold. It scores phrase queries, queries over the MaxScore
+  limit, and everything when `NAMIDB_TEXT_MAXSCORE=0`. Its cursors read ahead
+  in windows that share 8 MiB in proportion to each list's bytes (3.7: 8 MiB /
+  terms each), and a store round that one cursor needs also tops up every other
+  cursor below half its window (3.7: one dependent round trip per cursor and
+  window), unless pruning skipped blocks in the last four loads. When all of a
+  query's lists fit `NAMIDB_TEXT_QUERY_PREFETCH_BYTES` (64 MiB, at most an
+  eighth of the search workspace), they are read in the first round.
+
+#### Bulk MaxScore and decoded posting columns (3.8)
+
+MaxScore walks its essential terms **window by window** (Lucene's
+`MaxScoreBulkScorer` shape) instead of merging their cursors document by
+document through a heap. A window starts at the smallest document an essential
+cursor can produce and spans at most 4,096 ordinals, cut at the end of the
+block every participating essential cursor stands in, so each essential term
+meets the window with exactly one block. When the top k is full and the
+window's bound (those blocks' bounds plus, per non-essential term, the largest
+bound of its blocks overlapping the window) cannot reach the threshold, the
+essential cursors skip the window without reading its blocks: block-max
+pruning on the essential lists, which the 3.7 loop did not do. Otherwise the
+due cursors load their blocks in one store round, their postings in the window
+are bucketed by document (a counting sort for dense windows, a comparison sort
+of the few entries of a sparse one), and each document takes exactly the 3.7
+path: ranked at once while no term is non-essential, else bounded and queued
+for the batch that completes it from the non-essential lists; a document whose
+known score plus the window's non-essential bound cannot reach the threshold is
+dropped before the per-term bound. Documents are visited in increasing order
+and scored from the same term frequencies in lexical term order, so hits and
+scores are identical, bit for bit, to the 3.7 loop's; the essential set is
+revised between windows. `NAMIDB_TEXT_BULK_SCORER=0` restores the
+document-at-a-time loop. `namidb_text_postings_scored_total` counts the
+postings the block-max scorers walk and `namidb_text_bulk_windows_total
+{outcome="scored"|"skipped"}` the windows.
+
+A decoded posting block (what cursors hold and the decoded-block cache keeps)
+is a set of columns: document ordinals as `u32` offsets from the block's first
+ordinal (`u64` when a block spans more than `u32::MAX` ordinals), term
+frequencies as `u16` (`u32` when the block's largest does not fit), document
+lengths as `u32`, and positions only for the terms a phrase reads, as one flat
+array. That is 10 bytes per posting instead of 3.7's 40 (a `Vec` header per
+posting for positions scoring never reads), so the `text_blocks` tier holds
+about four times as many blocks in the same budget; the search workspace models
+16 bytes per decoded posting (the widest layout). The column widths are chosen
+from the block's directory entry and a posting that does not fit them cannot
+agree with it, so such a block fails closed exactly as before. Nothing on disk
+changed.
+
+Before any posting is read, a search fails with `SearchQueryTooExpensive`
+when it has more distinct analysed terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS`
+(1024; prefix expansions are counted once expanded), or when the window
+scorer would have to walk more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB)
+of one segment's postings in a multi-term query. The error is deterministic;
+the statement must change, not be retried. (3.7 sent a query whose terms did
+not fit the coordinator's term statistics to the exact flat scan of the whole
+label instead.) Every store round of either scorer first checks the
+statement's deadline and cancel flag, and the scoring loops check them every
+1,024 documents, so a search stops at its deadline with only the reads already
+in flight left to finish.
+
 ### Explicitly rejected BM25 shortcut
 
 Summing per-segment `doc_freq` while ignoring updated/deleted older documents,

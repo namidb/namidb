@@ -282,6 +282,13 @@ where
         self.inner.engine.device().statistics()
     }
 
+    /// namidb patch: size of the engine's in-memory index (see
+    /// [`crate::engine::Engine::index_usage`]); `None` for an engine
+    /// without one.
+    pub fn index_usage(&self) -> Option<crate::engine::IndexUsage> {
+        self.inner.engine.index_usage()
+    }
+
     /// Get the io throttle of the disk cache.
     pub fn throttle(&self) -> &Throttle {
         self.inner.engine.device().statistics().throttle()
