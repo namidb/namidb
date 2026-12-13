@@ -1703,14 +1703,18 @@ impl MemoryGovernor {
                 !trimmed_enough && namidb_storage::cache_governor::reclaim_shed_enabled() && {
                     let want = resident.saturating_sub(self.resume_bytes);
                     let released = namidb_storage::cache_governor::shed(want);
+                    // Judged like every other step of this pass (3.8 W9): a
+                    // purge on every runtime thread, then the guard measure
+                    // (in use, or RSS at the backstop) from the governor's
+                    // own sampler, not a fresh RSS read on this thread.
                     released > 0 && {
-                        trim_allocator();
-                        match sample_resident_bytes() {
+                        global_purge(PurgeTrigger::Reclaim, self.idle_now());
+                        match self.sample_guard() {
                             Some(after) => {
-                                resident = after;
-                                self.resident_bytes.store(after, Ordering::Relaxed);
+                                guard = after;
                                 self.publish_pressure(after);
-                                after < self.reclaim_bytes
+                                resident = self.reclaim_measure(after);
+                                resident < self.reclaim_bytes
                             }
                             None => false,
                         }
