@@ -26,6 +26,8 @@ crates.io release will establish and document that API explicitly.
   re-rank fewer rows (`bound` at `k = 100` on a 200k x 768 set: 425 instead
   of 799) but give up the rows of the wider wave whose probabilistic code
   bound failed (0.1-0.5% recall@k measured), so the default stays 3.7's.
+  (S10 made `half` the default after measuring it on real embeddings; see
+  below.)
 - Vector search (S1): `ef` below the default 64 now narrows the probe in
   proportion (`ef: 16` probes a quarter of the 128-leaf floor), as the
   procedure documentation always allowed; before, the floor hid every `ef`
@@ -33,7 +35,8 @@ crates.io release will establish and document that API explicitly.
   answers and a large `k` are unchanged.
 - Vector search (S1): `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` sets the probe floor
   in rows instead of leaf pages (unset keeps the 128-page floor), the setting
-  to calibrate a narrower default on a real corpus.
+  to calibrate a narrower default on a real corpus. (S10 calibrated it and
+  changed the default; see below.)
 - Vector search (S2): the RaBitQ probe rotates the query once per search
   (`P(q - c) = Pq - Pc`) and scans each probed page from 4-bit lookup tables
   quantized to bytes, 32 rows per shuffle (NEON on aarch64; AVX2 on x86-64
@@ -410,6 +413,59 @@ crates.io release will establish and document that API explicitly.
   `namidb_cache_governor_shed_bytes_total` and
   `namidb_memory_reclaim_passes_total{outcome="shed"}`.
 
+- Vector search (S10): the default probe of a vector index with RaBitQ
+  codes is a floor in rows, calibrated on the real Cohere 200k x 768 set
+  (1,000 queries, exact top-100): at least 28,000 rows of the nearest leaves
+  at `ef = 64`, scaled with `ef` both ways, never wider than 3.7's 128-leaf
+  floor (so `k = 100`, whose `ef` is 100, probes what 3.7 did). The first
+  exact re-rank wave defaults to `half` (`4k` plus every candidate whose
+  bound reaches the `k`-th estimate, for `k >= 32`; 3.7's `8k` below).
+  Through the server, against the 3.7.0 image on the same data: recall@10
+  at `k = 10` 0.9715 (3.7.0: 0.9851), and at `k = 100` recall@10 0.9857
+  and recall@100 0.9676 (3.7.0: 0.9855 / 0.9685); the Neo4j HNSW index
+  measured 0.9552 / 0.9415 on this set in the 3.7 paid test. Single thread
+  (`rabitq-eval`, warm): `k = 10` 1.21 to 1.00 ms, `k = 50` 2.64 to 1.66 ms
+  (recall@50 0.975 to 0.953), `k = 100` 4.09 to 2.85 ms. End to end the
+  default used 11-15 % less CPU per vector statement than the same build
+  with `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages NAMIDB_VECTOR_RERANK_FIRST=legacy`
+  (both restore 3.7). An int8-only base and `NAMIDB_VECTOR_MIN_NPROBE` keep
+  the page floor.
+- Vector search (S10): the leaf centroids every probe ranks are scored from a
+  table built at open with each leaf's code norm stored, so a cosine ranking
+  computes one dot product per leaf instead of a dot product and a norm (same
+  scores and order as before): 134 to 106 us per query on Cohere 200k.
+- Statement costs (S10): a read statement's CPU time (its own thread) and
+  its waits for search workspace, object-store read permits and a pinned
+  object's per-object read gates (16 ranged, 128 small reads in flight) are
+  measured per statement. `"stats": true` on a single read statement returns
+  them in a `namidb-statement-stats` response header (`cpu_us`,
+  `workspace_wait_us`, `store_wait_us`, `object_gate_wait_us`); every read
+  statement is observed in `namidb_read_statement_cpu_seconds` and
+  `namidb_read_statement_wait_seconds{kind}`, and gate waits in
+  `namidb_range_object_gate_wait_seconds{gate}`. The waits follow the
+  statement into the range-cache fetch it started and into the hybrid's
+  second-thread leg.
+- Measured (S10), end to end through the server: 200k Cohere 768-d vectors
+  and 200k NQ passages, engine on 16 Graviton4 cores with the 3.7 paid
+  test's settings, object store behind 20 ms, load generator on 8 other
+  cores, 30 s per point after a 60 s warm-up, the same data loaded by each
+  build. Queries per second at 1 / 16 / 64 connections (two runs each, one
+  for the last row; `search.vector` `k = 10` `ef` 64, `search.text`
+  `k = 10`):
+
+  | Build | Vector q/s | Vector CPU ms / statement | Text q/s | Text CPU ms / statement |
+  | --- | ---: | ---: | ---: | ---: |
+  | 3.7.0 image | 189-200 / 2,832-2,924 / 2,936-3,041 | 5.0-5.3 | 349-367 / 3,850-3,948 / 4,858-4,886 | 2.7-3.2 |
+  | 3.8 before S10 | 593-643 / 7,946-7,966 / 9,241-9,347 | 1.5-1.7 | 485-487 / 5,379-5,393 / 6,631-6,800 | 2.1-2.2 |
+  | 3.8 with S10 | 737-773 / 9,568-9,574 / 10,872-10,946 | 1.28-1.35 | 490-494 / 5,297-5,495 / 6,801-6,810 | 2.0-2.2 |
+  | 3.8 with S10, 3.7 probe and wave | 659 / 8,256 / 9,371 | 1.50-1.58 | 442 / 5,159 / 6,635 | 2.2-2.3 |
+
+  NQ nDCG@10 0.5718 and recall@100 0.8847 through the server for the 3.7.0
+  image and for S10 with either probe (1,000 queries, `k = 100`). The statement-cost accounting showed no measurable cost (3.8 before
+  S10 against S10 with the 3.7 probe and wave, which differ only by it and
+  the leaf table). The search workspace was never contended at 64
+  connections (`namidb_search_workspace_reservations_total{outcome="contended"}`
+  0 in every run).
 ## [3.7.0] - 2026-12-08
 
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take

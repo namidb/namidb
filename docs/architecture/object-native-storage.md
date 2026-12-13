@@ -116,9 +116,12 @@ its upper bound still reaches it (the same bound that admitted it). The
 first wave is also a safety net: the code bound is probabilistic (a few rows
 in a hundred fall outside it at `ε0 = 1.9`), and a row of the first wave is
 read whether or not its bound holds. 3.8 measured smaller first waves
-(`NAMIDB_VECTOR_RERANK_FIRST=half|bound`, opt-in): at `k = 100` on a
-200k × 768 set `bound` re-ranks 425 rows instead of 799, but recall@k drops
-by 0.1-0.5%, so the default stays `8k`. A page
+(`NAMIDB_VECTOR_RERANK_FIRST=half|bound`): at `k = 100` on a synthetic
+200k × 768 set `bound` re-ranks 425 rows instead of 799, with recall@k
+0.1-0.5% lower. On the real Cohere 200k × 768 set `half` (the best `4k`
+estimates plus the bound-reaching candidates, for `k >= 32`) re-ranks 423
+rows instead of 676 at `k = 100` for recall@100 0.966 instead of 0.967, so
+since 3.8 S10 `half` is the default (`legacy` restores `8k`). A page
 stored at exactly the raw-frame length of its rows is read as raw without
 first reading its frame header; every row is checked against its code, and
 a page whose rows do not check out is re-read whole. Since 3.8 a re-ranked
@@ -131,12 +134,22 @@ x86-64 CPUs that have it, chosen at run time; they add the same lanes in
 the same order as the portable loop and fuse no multiply-add, so every CPU
 returns the same bits.
 
-A base with the section probes at least 128 leaf pages (`ef / 4` above
-that; 3.8: below `ef = 64` the floor shrinks in proportion, so `ef: 16`
+A base with the section probed at least 128 leaf pages in 3.7 (`ef / 4`
+above that; 3.8: below `ef = 64` the floor shrinks in proportion, so `ef: 16`
 probes 32 pages, and `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` replaces the page floor
 with a floor in rows), twice the int8 floor, because a probed page costs a 140-byte code row
-per row instead of a 1,044-byte int8 row. Measured under a simulated 30 ms
-object store, 200 queries, `k = 10`:
+per row instead of a 1,044-byte int8 row. Since 3.8 S10 the default is a
+floor in rows: 28,000 rows of the nearest leaves at `ef = 64`, scaled with
+`ef` and never wider than the 128-page floor, calibrated on the real Cohere
+200k × 768 set (1,000 queries, exact top-100): 3.7's floor probed 39.9k rows
+for recall@10 0.984 at `k = 10`; 28k rows give 0.971 at `k = 10`, 0.964 at
+`k = 20` and 0.953 at `k = 50` (with the `half` first wave), and `k = 100`
+(`ef` 100) keeps the 3.7 width (recall@100 0.965). The Neo4j HNSW index
+measured 0.955 recall@10 and 0.942 recall@100 on the same set in the 3.7
+paid test. Single thread, warm: 1.21 to 1.00 ms at `k = 10`, 2.64 to 1.66 ms
+at `k = 50`, 4.09 to 2.85 ms at `k = 100` (`rabitq-eval`, Graviton4).
+Measured under a simulated 30 ms object store, 200 queries, `k = 10` (3.7
+floor):
 
 | Set | Tier, pages probed | overlap@10 | Re-ranked rows, mean / p95 | Warm p50 | Cold p50 |
 | --- | --- | ---: | ---: | ---: | ---: |
