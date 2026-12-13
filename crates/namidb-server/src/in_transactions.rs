@@ -796,15 +796,19 @@ impl HttpHost for crate::AppState {
         // engine write timeout.
         let write_timeout = state.write_timeout;
         let section = tokio::spawn(async move {
+            // Boxed: the write section's state machine is large, and this
+            // task must not carry it inline (it is built and moved on the
+            // stack of the thread that spawns it).
+            let section = Box::pin(crate::run_write_section(
+                state,
+                plan,
+                params,
+                writer,
+                write_timeout,
+            ));
             match cancel_flag {
-                Some(flag) => {
-                    namidb_storage::cancel::with_cancel_flag(
-                        flag,
-                        crate::run_write_section(state, plan, params, writer, write_timeout),
-                    )
-                    .await
-                }
-                None => crate::run_write_section(state, plan, params, writer, write_timeout).await,
+                Some(flag) => namidb_storage::cancel::with_cancel_flag(flag, section).await,
+                None => section.await,
             }
         });
         match section.await {
@@ -890,25 +894,18 @@ impl HttpHost for MultiHost<'_> {
         // engine write timeout.
         let write_timeout = shared.write_timeout;
         let section = tokio::spawn(async move {
+            // Boxed, as in the single-tenant host.
+            let section = Box::pin(crate::run_write_section_multi(
+                ns,
+                shared,
+                plan,
+                params,
+                writer,
+                write_timeout,
+            ));
             match cancel_flag {
-                Some(flag) => {
-                    namidb_storage::cancel::with_cancel_flag(
-                        flag,
-                        crate::run_write_section_multi(
-                            ns,
-                            shared,
-                            plan,
-                            params,
-                            writer,
-                            write_timeout,
-                        ),
-                    )
-                    .await
-                }
-                None => {
-                    crate::run_write_section_multi(ns, shared, plan, params, writer, write_timeout)
-                        .await
-                }
+                Some(flag) => namidb_storage::cancel::with_cancel_flag(flag, section).await,
+                None => section.await,
             }
         });
         match section.await {
