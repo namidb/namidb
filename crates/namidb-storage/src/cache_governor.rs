@@ -17,21 +17,24 @@
 //!
 //! Every [`NAMIDB_CACHE_REBALANCE_MS`](CACHE_REBALANCE_MS_ENV) (1 s) a tier
 //! is *hungry* when it holds at least 90 % of its capacity and missed at
-//! least `max(16, lookups / 100)` lookups since the last tick. The hungry
-//! tier whose misses cost the most (misses times a fixed per-tier weight:
-//! a range-page miss is a device or object-store read, the other tiers'
-//! misses are decodes) gets up to 2 % of the cache maximum per tick, taken
-//! in this order:
+//! least `max(16, lookups / 100)` lookups since the last tick (16 when it is
+//! below its planned share). One hungry tier gets up to 2 % of
+//! the cache maximum per tick: a hungry tier below its planned share first
+//! (the plan is every tier's entitlement, whatever another tier's misses),
+//! else the one whose misses cost the most (misses times a fixed per-tier
+//! weight: a range-page miss is a device or object-store read, the other
+//! tiers' misses are decodes). The bytes are taken in this order:
 //!
 //! 1. bytes no tier holds (given up by idle decay, below);
 //! 2. when the hungry tier is below its planned share, bytes of tiers above
-//!    theirs, evicting if need be: the plan stays every tier's entitlement;
+//!    theirs, evicting if need be;
 //! 3. free room of the other tiers (capacity not in use, less a sixteenth),
 //!    never taking a tier below its floor (a quarter of its share).
 //!
 //! The sum of the targets never exceeds the sum of the planned shares, so
 //! the process bound is unchanged. A lender that fills its lowered target
-//! and starts missing takes its bytes back through rule 2.
+//! and starts missing takes its bytes back through rule 2 (review rS89-3:
+//! before, it did so only when its misses outweighed the borrower's).
 //!
 //! **Idle ageing** ([`NAMIDB_CACHE_IDLE_SECS`](CACHE_IDLE_SECS_ENV), 900 s,
 //! `0` = off): node views, decoded text blocks and CSRs carry the epoch of
@@ -313,7 +316,24 @@ impl TierView {
         self.present
             && self.capacity > 0
             && self.used.saturating_mul(100) >= self.capacity.saturating_mul(FULL_PERCENT)
-            && self.misses >= MIN_HUNGRY_MISSES.max(self.lookups / HUNGRY_MISS_RATIO)
+            && self.misses >= self.hungry_misses()
+    }
+
+    /// Misses per tick that make a full tier hungry: `max(16, lookups /
+    /// 100)`, or just 16 for a tier below its planned share, which takes
+    /// back what it lent as soon as it fills and misses (a lender at 97 %
+    /// of its share missing under 1 % of its lookups stayed there for good).
+    fn hungry_misses(&self) -> u64 {
+        if self.target < self.base {
+            MIN_HUNGRY_MISSES
+        } else {
+            MIN_HUNGRY_MISSES.max(self.lookups / HUNGRY_MISS_RATIO)
+        }
+    }
+
+    /// Hungry below its planned share: it borrows before any other tier.
+    fn owed(&self) -> bool {
+        self.hungry() && self.target < self.base
     }
 
     fn value(&self) -> u64 {
@@ -322,15 +342,20 @@ impl TierView {
 }
 
 /// One rebalancing step: the new targets, or `None` when nothing moves.
-/// Moves at most `step` bytes to the most valuable hungry tier, from the
-/// unassigned pool, then (up to its planned share) from tiers above theirs,
-/// then from the free room of the others; see the module docs.
+/// Moves at most `step` bytes to one hungry tier (one below its planned
+/// share first, else the most valuable), from the unassigned pool, then (up
+/// to its planned share) from tiers above theirs, then from the free room of
+/// the others; see the module docs.
 pub(crate) fn rebalance(tiers: &[TierView], step: usize) -> Option<Vec<usize>> {
     let (borrower, _) = tiers
         .iter()
         .enumerate()
         .filter(|(_, tier)| tier.hungry())
-        .max_by(|(a, x), (b, y)| x.value().cmp(&y.value()).then(b.cmp(a)))?;
+        .max_by(|(a, x), (b, y)| {
+            (x.owed(), x.value())
+                .cmp(&(y.owed(), y.value()))
+                .then(b.cmp(a))
+        })?;
     let mut targets: Vec<usize> = tiers.iter().map(|tier| tier.target).collect();
     let total_base: usize = tiers.iter().map(|tier| tier.base).sum();
     let assigned: usize = targets.iter().sum();
@@ -930,9 +955,12 @@ mod tests {
         let mut nodes = tier(100 * MIB, 60 * MIB, 59 * MIB, 500, 2_000);
         nodes.weight = 1;
         let range_heavy = TierView { weight: 8, ..range };
-        // Range misses are worth more, so range is the borrower: nothing to
-        // take (nodes are full, no pool).
-        assert_eq!(rebalance(&[range_heavy, nodes], 10 * MIB), None);
+        // Range misses are worth more, but the nodes are below their share
+        // and hungry: they take it back first (review rS89-3: they used to
+        // wait until range stopped missing, which on a dataset larger than
+        // the cache is never).
+        let targets = rebalance(&[range_heavy, nodes], 10 * MIB).expect("moves");
+        assert_eq!(targets, vec![130 * MIB, 70 * MIB]);
         // When range stops missing, the nodes take their share back, 10 MiB
         // per tick, up to their base and no further.
         let calm = TierView {
@@ -1024,6 +1052,57 @@ mod tests {
         assert_eq!(idle_decay(&low, 0, 0), Some(25 * MIB));
         let floor = tier(100 * MIB, 25 * MIB, 25 * MIB, 0, 0);
         assert_eq!(idle_decay(&floor, 0, 0), None);
+    }
+
+    /// Review rS89-3: node views lent down at startup (empty while range
+    /// pages fill and miss) take their share back once they are full and
+    /// missing, although range pages keep missing more (weight 8) on a
+    /// dataset far larger than the cache; and nothing oscillates.
+    #[test]
+    fn lent_node_views_take_their_share_back_from_a_range_tier_that_keeps_missing() {
+        let base = 100 * MIB;
+        let step = 2 * base / STEP_DIVISOR;
+        for (range_misses_per_mib, node_misses_per_mib) in [(100u64, 100u64), (10, 1_000)] {
+            let range_wants = 10_000 * MIB;
+            let node_wants = base;
+            let mut targets = [base, base];
+            let mut node_loaded = 0usize;
+            let mut history = Vec::new();
+            let mut lowest_node_target = base;
+            for _ in 0..3_600 {
+                // Node views warm at 1 MiB per tick.
+                node_loaded = (node_loaded + MIB).min(node_wants);
+                let node_used = node_loaded.min(targets[1]);
+                let range_misses = ((range_wants - targets[0]) / MIB) as u64 * range_misses_per_mib;
+                let node_misses = (node_wants.saturating_sub(targets[1]) / MIB) as u64
+                    * node_misses_per_mib
+                    + if node_loaded < node_wants { 100 } else { 0 };
+                let views = [
+                    TierView {
+                        weight: 8,
+                        ..tier(base, targets[0], targets[0], range_misses, 100_000)
+                    },
+                    tier(base, targets[1], node_used, node_misses, 100_000),
+                ];
+                if let Some(next) = rebalance(&views, step) {
+                    targets = [next[0], next[1]];
+                }
+                assert!(targets[0] + targets[1] <= 2 * base);
+                assert!(targets[1] >= base / FLOOR_DIVISOR);
+                lowest_node_target = lowest_node_target.min(targets[1]);
+                history.push(targets);
+            }
+            let last = *history.last().unwrap();
+            assert!(
+                lowest_node_target < base,
+                "the empty node views were lent at startup: {lowest_node_target}"
+            );
+            assert_eq!(last, [base, base], "node views got their share back");
+            assert!(
+                history[1_000..].iter().all(|t| *t == last),
+                "settled, no oscillation"
+            );
+        }
     }
 
     #[test]
