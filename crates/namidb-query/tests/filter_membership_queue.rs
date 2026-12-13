@@ -162,11 +162,15 @@ async fn the_build_queue_is_bounded_and_drops_builds_nobody_waits_for() {
     let filters = (0..10)
         .flat_map(|r| (0..40).map(move |t| (r, t)))
         .collect::<Vec<_>>();
+    let flood_filters = filters
+        .iter()
+        .map(|&(r, t)| range_filter(r, t))
+        .collect::<Vec<_>>();
     let started = Instant::now();
     let results = futures::future::join_all(
-        filters
+        flood_filters
             .iter()
-            .map(|&(r, t)| answer(&writer, &range_filter(r, t), Duration::from_millis(1))),
+            .map(|filter| answer(&writer, filter, Duration::from_millis(1))),
     )
     .await;
     let flood = started.elapsed();
@@ -223,10 +227,14 @@ async fn the_build_queue_is_bounded_and_drops_builds_nobody_waits_for() {
         });
         (stop, peak, handle)
     };
+    let combo_filters = combos
+        .iter()
+        .map(|&(r, t)| range_filter(r, t))
+        .collect::<Vec<_>>();
     let results = futures::future::join_all(
-        combos
+        combo_filters
             .iter()
-            .map(|&(r, t)| answer(&writer, &range_filter(r, t), Duration::from_secs(60))),
+            .map(|filter| answer(&writer, filter, Duration::from_secs(60))),
     )
     .await;
     watch.0.store(true, std::sync::atomic::Ordering::Relaxed);
