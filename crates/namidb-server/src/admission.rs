@@ -879,11 +879,16 @@ fn sample_live(limit: Option<usize>) {
     };
     // 3.8 W9: what the memory guard measures (the memory in use on its
     // default basis, so free memory the allocator keeps does not hold new
-    // reads back), minus the caches.
+    // reads back), minus the caches: every cache tier, inside the maximum
+    // or with a budget of its own (S2's vector scan pages, the vector codes,
+    // the edge property pages...), all reconstructible.
     let Some(resident) = crate::memory::sample_guard_bytes() else {
         return;
     };
-    let live = resident.saturating_sub(namidb_storage::shared_cache_usage_bytes());
+    let caches = namidb_storage::cache_tiers()
+        .iter()
+        .fold(0usize, |sum, tier| sum.saturating_add(tier.resident_bytes));
+    let live = resident.saturating_sub(caches);
     LIVE_BYTES.store(live, Ordering::Relaxed);
     LIVE_LIMIT.store(limit_bytes, Ordering::Relaxed);
     let over = next_live_over(LIVE_OVER.load(Ordering::Relaxed), live, limit);
