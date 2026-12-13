@@ -897,9 +897,17 @@ pub fn shared_cache_usage_bytes() -> usize {
     let adjacency = crate::adjacency::shared_adjacency_cache()
         .as_ref()
         .map_or(0, |cache| cache.used_bytes());
+    // 3.8: in a replica process the followers' private node views hold the
+    // node-view share inside the maximum (`replica_node_views`).
+    let replica_nodes = if replica_process() {
+        crate::follower::private_node_cache_bytes().1
+    } else {
+        0
+    };
     let range_pages = crate::range_cache::shared_range_cache_usage_bytes();
     let label_members = crate::label_members::label_members_cache_bytes();
     sst.saturating_add(nodes)
+        .saturating_add(replica_nodes)
         .saturating_add(adjacency)
         .saturating_add(label_members)
         .saturating_add(range_pages)
