@@ -494,8 +494,11 @@ crates.io release will establish and document that API explicitly.
   would come more than 1.2 x after its admission window ends; a queue that
   drains fast still serves everyone. `NAMIDB_READ_QUEUE_MAX` (default 0,
   none) is an optional hard bound, and `NAMIDB_READ_QUEUE_COLD_MAX` (default
-  16 x read slots, at least 64) bounds the queue only while the drain rate is
-  not yet known (a just-started engine); both answer `reason: queue_full`.
+  0, none) bounds the queue while the meter has no rate: after a start and
+  after any 10 s in which the gate was not saturated; both answer
+  `reason: queue_full`. With no rate and no cold bound the window decides,
+  as in 3.7 (a 16 x slots default refused 75-85% of a burst from idle that
+  3.7.0 served).
   `NAMIDB_ADMISSION_EARLY_REFUSE=0` turns the early refusals off.
   **Behaviour change:** the default admission window
   (`NAMIDB_QUERY_ADMISSION_WAIT_MS`) is 10 s (was 30 s), still at most half
@@ -521,12 +524,17 @@ crates.io release will establish and document that API explicitly.
   container limit or physical memory), new reads wait while at least one
   read runs and are refused at the end of their window with
   `memory_pressure` (`reason: live_memory`).
-- **The HTTP request cap refuses instead of queueing (W7).** A request over
-  `NAMIDB_HTTP_MAX_CONCURRENCY` gets 503 `overloaded` (`gate: http`,
-  `reason: queue_full`) at once; before, it waited without a bound in front
-  of the request timeout. `NAMIDB_HTTP_SHED=0` restores the waiting cap.
+- **The HTTP request cap waits a bounded time, then refuses (W7).** A
+  request over `NAMIDB_HTTP_MAX_CONCURRENCY` (1024) waits for a permit at
+  most the admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, 10 s; `0`
+  refuses at once) and then gets 503 `overloaded` (`gate: http`,
+  `reason: queue_full`); before, it waited without a bound in front of the
+  request timeout. `NAMIDB_HTTP_SHED=0` restores the unbounded wait.
   `/v0/livez`, `/v0/health`, `/v0/version` and `/v0/metrics` are outside the
-  cap and answer while it is full. The HTTP and Bolt listeners accept with a
+  cap and answer while it is full, and so are the operator routes
+  (`/v0/admin/flush`, `compact`, `sweep`, `backup`, `restore-points`,
+  `restore`, `queries` and `queries/:id/cancel`), which have a waiting cap of
+  their own (`NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY`, 64). The HTTP and Bolt listeners accept with a
   backlog of `NAMIDB_HTTP_LISTEN_BACKLOG` (4096; tokio's default was 1024),
   and the runtime's blocking-thread ceiling is sized above the most reads
   admission can run at once (at least tokio's 512).

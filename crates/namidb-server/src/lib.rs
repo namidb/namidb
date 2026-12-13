@@ -975,8 +975,8 @@ pub fn build_router(state: AppState) -> Router {
     // flush restores its frozen memtable on cancellation. Compaction is
     // excluded for the same reason and one more: draining a post-bulk-load L0
     // legitimately runs for minutes, so the outer 120s ceiling would cut every
-    // call that was worth making. The outer global
-    // concurrency cap bounds clients waiting for that gate.
+    // call that was worth making. Their own waiting cap
+    // ([`admin_limit_router`]) bounds clients waiting for that gate.
     let maintenance = Router::new()
         .route("/v0/admin/flush", post(admin_flush))
         .route("/v0/admin/compact", post(admin_compact))
@@ -1006,15 +1006,18 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state.clone());
 
     // 3.8 W7: the probes and metrics sit outside the request cap, so they
-    // answer while it is full (a full cap now refuses at once).
+    // answer while it is full (a full cap refuses).
+    // xConc-3 / rW67-2: so do the operator routes, behind a waiting cap of
+    // their own, so listing and cancelling statements and the relief flush
+    // stay reachable while Cypher fills the request cap.
     let probes = timeout_router(public).with_state(state.clone());
     normalize_router(
         limit_router(
             Router::new()
                 .merge(timeout_router(admitted))
-                .merge(maintenance)
-                .with_state(state),
+                .with_state(state.clone()),
         )
+        .merge(admin_limit_router(maintenance.with_state(state)))
         .merge(probes)
         .merge(replication),
     )
@@ -1172,17 +1175,16 @@ fn normalize_router(router: Router) -> Router {
     router.layer(middleware::from_fn(refusal::normalize))
 }
 
-/// Keep one process-wide in-flight request cap, including maintenance.
+/// Keep one process-wide in-flight cap on the Cypher route.
 ///
-/// This bounds authenticated clients queuing behind the single-flight flush
-/// semaphore. Memory-pressure query rejections complete quickly and release
-/// their permits, so the relief route remains reachable without admitting an
-/// unbounded number of waiting tasks.
-///
-/// 3.8 W7: a request over the cap is refused at once (503 `overloaded`,
-/// `details.gate: "http"`, `reason: "queue_full"`) instead of waiting, with
-/// no bound, in front of the request timeout; `NAMIDB_HTTP_SHED=0` restores
-/// the waiting cap. The probes and metrics are outside it.
+/// 3.8 W7: a request over the cap waits for a permit at most the read
+/// admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, default 10 s; `0`
+/// refuses at once) and is then refused (503 `overloaded`,
+/// `details.gate: "http"`, `reason: "queue_full"`), instead of waiting with
+/// no bound in front of the request timeout. rW67-2: an immediate refusal
+/// turned away bursts over the cap that 3.7 queued and served within
+/// seconds. `NAMIDB_HTTP_SHED=0` restores the 3.7 waiting cap. The probes,
+/// metrics and operator routes are outside it ([`admin_limit_router`]).
 fn limit_router(router: Router) -> Router {
     let cap = http_max_concurrency();
     if !http_shed() {
@@ -1193,13 +1195,27 @@ fn limit_router(router: Router) -> Router {
         move |request: axum::extract::Request, next: middleware::Next| {
             let permits = Arc::clone(&permits);
             async move {
-                match permits.try_acquire_owned() {
-                    Ok(permit) => {
+                let permit = match Arc::clone(&permits).try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        let wait = http_cap_wait();
+                        if wait.is_zero() {
+                            None
+                        } else {
+                            tokio::time::timeout(wait, permits.acquire_owned())
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                        }
+                    }
+                };
+                match permit {
+                    Some(permit) => {
                         let response = next.run(request).await;
                         drop(permit);
                         response
                     }
-                    Err(_) => {
+                    None => {
                         admission::count_refusal("http", "queue_full");
                         refusal::Refusal::new(
                             "overloaded",
@@ -1216,6 +1232,42 @@ fn limit_router(router: Router) -> Router {
                 }
             }
         },
+    ))
+}
+
+/// How long a request over the HTTP cap waits for a permit: the read
+/// admission window, never more than the HTTP request ceiling.
+fn http_cap_wait() -> Duration {
+    let wait = read_admission_wait();
+    let ceiling = http_request_timeout();
+    if ceiling.is_zero() {
+        wait
+    } else {
+        wait.min(ceiling)
+    }
+}
+
+/// Default of `NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY`.
+pub const DEFAULT_HTTP_ADMIN_MAX_CONCURRENCY: usize = 64;
+
+fn http_admin_max_concurrency() -> usize {
+    std::env::var("NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_HTTP_ADMIN_MAX_CONCURRENCY)
+}
+
+/// The operator routes (flush, compact, sweep, backup, restore points,
+/// restore, the statement list and cancel): outside the Cypher cap, so they
+/// answer while Cypher fills it (xConc-3), behind a waiting cap of their
+/// own (`NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY`, default 64). It bounds the
+/// clients queuing behind the flush and compaction single-flight gates;
+/// excess requests wait, in order, as all requests did in 3.7. Not under
+/// the request timeout (a flush or compaction may run for minutes).
+fn admin_limit_router(router: Router) -> Router {
+    router.layer(tower::limit::GlobalConcurrencyLimitLayer::new(
+        http_admin_max_concurrency(),
     ))
 }
 
@@ -1330,16 +1382,17 @@ pub fn build_multi_tenant_router(shared: SharedAppState) -> Router {
         ))
         .with_state(shared.clone());
 
-    // 3.8 W7: probes and metrics outside the request cap (see build_router).
+    // 3.8 W7: probes and metrics outside the request cap (see build_router),
+    // and (xConc-3) the operator routes behind their own waiting cap.
     let probes = timeout_router(Router::new().merge(public).merge(namespace_public))
         .with_state(shared.clone());
     normalize_router(
         limit_router(
             Router::new()
                 .merge(timeout_router(namespace_admitted))
-                .merge(namespace_maintenance)
-                .with_state(shared),
+                .with_state(shared.clone()),
         )
+        .merge(admin_limit_router(namespace_maintenance.with_state(shared)))
         .merge(probes)
         .merge(namespace_replication),
     )
