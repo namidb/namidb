@@ -327,6 +327,10 @@ const FETCH_FROM_DEVICE_SPAN: u8 = 1;
 const FETCH_FROM_MEMORY_SPAN: u8 = 2;
 /// From an object-store read another reader issued and this one joined.
 const FETCH_JOINED: u8 = 3;
+/// From span GETs this read led, each already counted as an outer fetch
+/// where it was issued (one small read across an extent boundary issues
+/// two): a miss, but the read-through must not count it again.
+const FETCH_SPANS_COUNTED: u8 = 4;
 
 /// Filled in by a read-through's fetch: one of the `FETCH_*` values.
 type FetchOrigin = Arc<std::sync::atomic::AtomicU8>;
@@ -2687,9 +2691,18 @@ impl ImmutableRangeCache {
             span: first.clone(),
             ..read.clone()
         };
+        // A span GET this read led was counted where it was issued (see
+        // `fetch_small_read_span`), so the read reports it as counted.
+        let counted = |from: u8| {
+            if from == FETCH_FROM_STORE {
+                FETCH_SPANS_COUNTED
+            } else {
+                from
+            }
+        };
         let Some(second) = second else {
             let (wire, from) = self.span_bytes(first_read).await?;
-            return Self::slice_spans(&[(first, wire)], page).map(|bytes| (bytes, from));
+            return Self::slice_spans(&[(first, wire)], page).map(|bytes| (bytes, counted(from)));
         };
         let second_read = SpanRead {
             span: second.clone(),
@@ -2708,7 +2721,8 @@ impl ImmutableRangeCache {
         } else {
             from_b
         };
-        Self::slice_spans(&[(first, wire_a), (second, wire_b)], page).map(|bytes| (bytes, from))
+        Self::slice_spans(&[(first, wire_a), (second, wire_b)], page)
+            .map(|bytes| (bytes, counted(from)))
     }
 
     /// `page` copied out of the adjacent `spans` that cover it. A copy, not
@@ -2844,6 +2858,10 @@ impl ImmutableRangeCache {
                     if let Some(counters) = counters.as_ref() {
                         counters.remote_requests.fetch_add(1, Ordering::Relaxed);
                     }
+                    // Counted where it is issued: a small read across an
+                    // extent boundary leads two of these, and a body this
+                    // process just uploaded (above) issues none.
+                    self.counters.outer_fetches.fetch_add(1, Ordering::Relaxed);
                     let options = generation.get_options(span.clone());
                     let result = store.get_opts(&location, options).await.ok()?;
                     validate_get_result(&result, &location, &generation, object_size, &span)

@@ -1141,3 +1141,58 @@ async fn a_damaged_extent_falls_back_to_the_store() {
     );
     cache.close().await.unwrap();
 }
+
+/// 3.8 (review rS67-1): a small read that crosses an extent boundary and
+/// leads the GETs of both extents issues two object-store reads, and
+/// `outer_fetches` (`namidb_range_cache_remote_fetches_total`) counts both:
+/// a span GET is counted where it is issued, not once per read-through.
+/// The deterministic form of the race that made
+/// `small_reads_come_back_from_the_device_after_eviction_and_restart` fail
+/// at its `outer_fetches == first` assertion now and then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_across_two_extents_counts_both_store_reads() {
+    let dir = tempfile::Builder::new()
+        .prefix(".range-cache-two-extents-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+    let mut config = fault_config(dir.path());
+    config.key_namespace = "test-two-extent-count".into();
+    let cache = ImmutableRangeCache::open(config).await.unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let location = ObjectPath::from("objects/two-extents");
+    let body = Bytes::from(
+        (0..OBJECT_BYTES as u32)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    store
+        .put(&location, PutPayload::from(body.clone()))
+        .await
+        .unwrap();
+    let meta = store.head(&location).await.unwrap();
+    let source =
+        PinnedObjectRangeSource::from_meta_with_cache(store.clone(), meta, Some(cache.clone()))
+            .unwrap();
+    let range = 3 * PAGE - 100..3 * PAGE + 135;
+    let got = source
+        .read_range_as(range.clone(), ReadGranularity::Block)
+        .await
+        .unwrap();
+    assert_eq!(got, body.slice(range.start as usize..range.end as usize));
+    let gets = source.stats().remote_requests;
+    let stats = cache.stats();
+    assert_eq!(gets, 2, "both extents fetched: {stats:?}");
+    assert_eq!(
+        stats.outer_fetches, gets,
+        "remote fetches equal object-store reads: {stats:?}"
+    );
+    assert_eq!(stats.misses, 1, "one read, one miss: {stats:?}");
+    // Read again: served from memory or the device, no fetch counted.
+    let again = source
+        .read_range_as(range.clone(), ReadGranularity::Block)
+        .await
+        .unwrap();
+    assert_eq!(again, got);
+    assert_eq!(cache.stats().outer_fetches, gets);
+    cache.close().await.unwrap();
+}
