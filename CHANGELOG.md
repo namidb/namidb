@@ -1254,8 +1254,9 @@ crates.io release will establish and document that API explicitly.
   DESC, forum.id`). The value then held is the one the plain path binds, so
   answers, order and errors are unchanged. LDBC Interactive 7's liker and
   message, 11's friend and company, 5's forum, 4's tag and 10's city and
-  friend are bound late. A top-k whose materialised input would pass the
-  row cap or the memory budget goes back to its 3.7 routes. Not with
+  friend are bound late. A top-k whose materialised input would pass 64
+  times its window (at least 16,384 rows), the row cap or the memory budget
+  goes back to its 3.7 routes, on the budget as it stood before. Not with
   `NAMIDB_FACTORIZE=1`, nor in writing statements, UNION, procedures or
   vector search. EXPLAIN adds a `# late binding:` line per alias.
   `NAMIDB_LATE_BIND=0` restores 3.7. See

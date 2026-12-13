@@ -1571,7 +1571,25 @@ pub(crate) fn execute_topn_window<'a>(
         // 3.8 (`exec::late_bind`): keys that read nodes bound late below
         // rank the materialised input after those nodes are hydrated.
         if let Some(hydrations) = routing.late_plan().pre_hook(input) {
-            match execute_inner_with_routing(input, snapshot, params, outer, routing).await {
+            // rQ78-1: the input is materialised to rank it, where the 3.7
+            // routes keep a bounded heap. So it may hold only a bounded
+            // number of rows (`late_bind::materialise_bound`); a larger one,
+            // or one the memory budget refuses, goes to the 3.7 routes with
+            // the plain bindings, on the budget as it was before the try.
+            let fallback = routing.late_fallback();
+            let mark = crate::exec::memory::frame_base();
+            let storage_mark = crate::exec::memory::storage_retained_bytes();
+            let materialised = match fallback {
+                Some(_) => {
+                    crate::exec::limits::with_row_cap_at_most(
+                        crate::exec::late_bind::materialise_bound(skip, limit),
+                        execute_inner_with_routing(input, snapshot, params, outer, routing),
+                    )
+                    .await
+                }
+                None => execute_inner_with_routing(input, snapshot, params, outer, routing).await,
+            };
+            match materialised {
                 Ok(rows) => {
                     let rows = crate::exec::late_bind::prune_for_window(
                         rows, keys, skip, limit, hydrations, params,
@@ -1579,19 +1597,22 @@ pub(crate) fn execute_topn_window<'a>(
                     let rows = crate::exec::late_bind::hydrate(rows, hydrations, snapshot).await?;
                     return topn_sort_window(rows, keys, skip, limit, params);
                 }
-                // Too large to hold: the 3.7 routes (streamed, paged) with
-                // the plain bindings.
-                Err(ExecError::RowCap(_) | ExecError::MemoryLimit(_))
-                    if routing.late_fallback().is_some() =>
-                {
+                Err(e) => {
+                    let Some(fallback) = fallback else {
+                        return Err(e);
+                    };
+                    if !matches!(e, ExecError::RowCap(_) | ExecError::MemoryLimit(_))
+                        || !crate::exec::memory::recover_for_fallback(&e, mark)
+                    {
+                        return Err(e);
+                    }
+                    crate::exec::memory::release_storage_since(storage_mark);
                     crate::exec::late_bind::record_fallback();
-                    let fallback = routing.late_fallback().expect("checked above");
                     return execute_topn_window(
                         input, keys, skip, limit, snapshot, params, outer, fallback,
                     )
                     .await;
                 }
-                Err(e) => return Err(e),
             }
         }
         // LIMIT-pushdown: with no ORDER BY (keys empty) and a finite

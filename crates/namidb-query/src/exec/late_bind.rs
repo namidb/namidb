@@ -102,7 +102,8 @@ pub struct LateBindCounts {
     /// Rows a top-k left out before hydrating, by its leading keys.
     pub pruned: u64,
     /// Top-ks that went back to their plain routes because the input they
-    /// would rank materialised passed the row cap or the memory budget.
+    /// would rank passed [`materialise_bound`], the row cap or the memory
+    /// budget.
     pub fallbacks: u64,
 }
 
@@ -116,6 +117,24 @@ pub fn late_bind_counts() -> LateBindCounts {
         fallbacks: FALLBACKS.load(Ordering::Relaxed),
     }
 }
+
+/// rQ78-1: input rows a top-k that ranks late-bound nodes may materialise:
+/// a multiple of its window, and at least [`MATERIALISE_MIN_ROWS`]. Past
+/// that, it takes its 3.7 routes (a bounded heap) with the plain bindings,
+/// so a large input costs at most this many rows of extra work and memory
+/// instead of being held whole.
+pub(crate) fn materialise_bound(skip: u64, limit: u64) -> usize {
+    super::walker::row_count_as_usize(skip)
+        .saturating_add(super::walker::row_count_as_usize(limit))
+        .saturating_mul(MATERIALISE_WINDOW_FACTOR)
+        .max(MATERIALISE_MIN_ROWS)
+}
+
+/// See [`materialise_bound`].
+pub(crate) const MATERIALISE_MIN_ROWS: usize = 16_384;
+
+/// See [`materialise_bound`].
+pub(crate) const MATERIALISE_WINDOW_FACTOR: usize = 64;
 
 pub(crate) fn record_fallback() {
     FALLBACKS.fetch_add(1, Ordering::Relaxed);

@@ -80,10 +80,17 @@ order among the rest is decided as before (stable, ties by input position).
 Interactive 5 ranks forums by `postCount DESC, forum.id ASC`, so only the
 forums at or above the twentieth count are read.
 
-If that materialised input passes the row cap or the memory budget, the
-top-k goes back to its 3.7 routes with the analysis without late binding
-(kept with the plan for that case), so a statement the streamed route
-answered is still answered (`namidb_late_bind_total{event="fallbacks"}`).
+The materialised input may hold at most 64 times the window (`skip +
+limit`) and at least 16,384 rows. A larger input, or one that passes the
+row cap or the memory budget, sends the top-k back to its 3.7 routes (a
+bounded heap) with the analysis without late binding (kept with the plan
+for that case): a large input costs at most that many rows of extra work
+and memory, not its whole size. The 3.7 route starts from the budget as it
+stood before the try, since the budget's refusal is sticky (a stop for
+process memory pressure stands), so a statement the streamed route
+answered is still answered (`namidb_late_bind_total{event="fallbacks"}`,
+rQ78-1). The batched list route forgets a memory refusal the same way
+before its serial loop answers a window.
 
 ## Exactness
 

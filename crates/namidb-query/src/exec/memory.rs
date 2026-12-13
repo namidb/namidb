@@ -497,6 +497,22 @@ impl QueryMemoryBudget {
         exceeded
     }
 
+    /// rQ78-1: forget the refusal this budget recorded, so a route that
+    /// stopped on it can hand the statement to a cheaper route: a refusal
+    /// is sticky (every later probe stops the query), so without this the
+    /// cheaper route stopped at its first probe. A process-pressure refusal
+    /// is kept (`false`): the host is short of memory whatever route runs.
+    /// A refusal the cheaper route meets itself still stops the query.
+    pub(crate) fn forget_refusal(&self) -> bool {
+        let mut slot = self.exceeded.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some_and(|e| e.scope == QueryMemoryScope::Process) {
+            return false;
+        }
+        *slot = None;
+        self.tripped.store(false, Ordering::Release);
+        true
+    }
+
     /// The refusal to report for a stop that came through storage or a
     /// cooperative probe. Always `Some` after a refusal; the fallback only
     /// covers a hook that was dropped mid-query.
@@ -778,6 +794,26 @@ pub async fn with_query_memory<F: Future>(
 /// task (task-locals do not cross `tokio::spawn`).
 pub fn current_query_memory() -> Option<Arc<QueryMemoryBudget>> {
     BUDGET.try_with(Arc::clone).ok()
+}
+
+/// rQ78-1: before a route that failed with `err` hands the statement to a
+/// cheaper route, return the charged total to `mark` (a [`frame_base`]
+/// taken before the failed route ran) and, for a memory refusal, forget it
+/// (see [`QueryMemoryBudget::forget_refusal`]). `false`: the error must
+/// stand (a process-pressure refusal, or a timeout or cancellation).
+pub(crate) fn recover_for_fallback(err: &ExecError, mark: Option<usize>) -> bool {
+    match err {
+        ExecError::Timeout | ExecError::Cancelled => return false,
+        ExecError::MemoryLimit(exceeded) if exceeded.scope == QueryMemoryScope::Process => {
+            return false;
+        }
+        _ => {}
+    }
+    restore(mark);
+    match err {
+        ExecError::MemoryLimit(_) => with_budget(QueryMemoryBudget::forget_refusal).unwrap_or(true),
+        _ => true,
+    }
 }
 
 /// The [`ExecError::MemoryLimit`] for a stop reported by storage or a

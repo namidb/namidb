@@ -276,6 +276,9 @@ where
                     }
                 }
                 Err(e) if final_error(&e) => return Err(e),
+                // rQ78-1: a memory refusal is sticky; the serial loop below
+                // needs it forgotten (a process-pressure one stands).
+                Err(e) if !crate::exec::memory::recover_for_fallback(&e, mark) => return Err(e),
                 Err(_) => unwind_failed = true,
             }
             window.push(pending.next().expect("peeked"));
@@ -289,6 +292,7 @@ where
             match run_window(&shape, elements, window.len(), snapshot, params, routing).await {
                 Ok(answers) => Some(answers),
                 Err(e) if final_error(&e) => return Err(e),
+                Err(e) if !crate::exec::memory::recover_for_fallback(&e, mark) => return Err(e),
                 Err(_) => None,
             }
         };
