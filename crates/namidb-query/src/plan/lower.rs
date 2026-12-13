@@ -469,13 +469,23 @@ fn lower_clause_seq(
                     // uncorrelated body (no Argument) runs once and its
                     // answer is reused for every row.
                     check_optional_call_body(cs, &subplan)?;
+                    // Only the call's own columns are padded: a variable
+                    // bound before the call keeps its value on a row the
+                    // body answers with no row. `lower_call_subquery`
+                    // already refuses or drops an outer name, so this only
+                    // guards a case it would miss.
+                    let pad: Vec<String> = produced
+                        .iter()
+                        .filter(|a| !ctx.bindings.contains(*a))
+                        .cloned()
+                        .collect();
                     for a in &produced {
                         ctx.bindings.insert(a.clone());
                     }
                     plan = Some(LogicalPlan::Apply {
                         input: Box::new(base.unwrap_or(LogicalPlan::Empty)),
                         subplan: Box::new(subplan),
-                        optional: Some(produced),
+                        optional: Some(pad),
                     });
                     continue;
                 }
@@ -540,6 +550,7 @@ fn lower_call_subquery(
         // Argument copies each imported value for every run, and a large
         // list the body never reads would be copied for nothing.
         check_returns_not_outer(cs, outer_ctx)?;
+        check_call_returns(cs, outer_ctx)?;
         let imports = call_all_imports(&cs.query, &outer_ctx.bindings);
         if !imports.is_empty() {
             if !cs.query.tail.is_empty() {
@@ -559,9 +570,12 @@ fn lower_call_subquery(
             };
             let subplan = lower_clause_seq(&cs.query.head.clauses, &mut sub, Some(base), cs.span)?;
             let produced = subquery_produced(&cs.query.head, &subplan);
+            let produced = settle_produced(cs, produced, outer_ctx, &imports)?;
             return Ok((subplan, produced, true));
         }
         // Names no outer variable: an uncorrelated body (below).
+    } else {
+        check_call_returns(cs, outer_ctx)?;
     }
     if let Some(Clause::With(w)) = cs.query.head.clauses.first() {
         let imports_outer = w.items.iter().any(|it| {
@@ -621,13 +635,77 @@ fn lower_call_subquery(
             let subplan =
                 lower_clause_seq(&cs.query.head.clauses[1..], &mut sub, Some(base), cs.span)?;
             let produced = subquery_produced(&cs.query.head, &subplan);
+            let produced = settle_produced(cs, produced, outer_ctx, &imports)?;
             return Ok((subplan, produced, true));
         }
     }
     // Uncorrelated: lower the (possibly UNION) body as a self-contained query.
     let subplan = lower_query(&cs.query, false)?;
     let produced = subquery_produced(&cs.query.head, &subplan);
+    let produced = settle_produced(cs, produced, outer_ctx, &[])?;
     Ok((subplan, produced, false))
+}
+
+/// Every CALL subquery form (`CALL { … }`, an importing `WITH`, `CALL (x)`
+/// and `CALL (*)`, optional or not): a RETURN column may not be named like a
+/// variable bound before the call (Neo4j: "variable already declared"). The
+/// column would replace the outer value, and an `OPTIONAL CALL` would pad
+/// the outer variable with NULL on a row the body answers with no row.
+/// `RETURN *` is settled by [`settle_produced`].
+fn check_call_returns(
+    cs: &ast::CallSubqueryClause,
+    outer_ctx: &LowerCtx,
+) -> Result<(), LowerError> {
+    let parts = std::iter::once(&cs.query.head).chain(cs.query.tail.iter().map(|p| &p.query));
+    for part in parts {
+        let Some(Clause::Return(r)) = part.clauses.last() else {
+            continue;
+        };
+        for item in &r.items {
+            let name = match (&item.alias, &item.expression.kind) {
+                (Some(alias), _) => alias.name.clone(),
+                (None, ExpressionKind::Star) => continue,
+                (None, _) => canonical_alias(&item.expression),
+            };
+            if outer_ctx.bindings.contains(&name) && !is_internal_binding(&name) {
+                return Err(outer_return_error(&name, item.span));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The columns a CALL subquery adds to the outer row. A name `RETURN *`
+/// expanded to that is an imported variable is dropped: the body cannot
+/// rebind it, so its value is the outer one, and keeping it would let an
+/// `OPTIONAL CALL` pad it with NULL. Any other outer name is refused, as
+/// [`check_call_returns`] refuses a named column.
+fn settle_produced(
+    cs: &ast::CallSubqueryClause,
+    produced: Vec<String>,
+    outer_ctx: &LowerCtx,
+    imports: &[String],
+) -> Result<Vec<String>, LowerError> {
+    let mut kept = Vec::with_capacity(produced.len());
+    for name in produced {
+        if !outer_ctx.bindings.contains(&name) || is_internal_binding(&name) {
+            kept.push(name);
+        } else if !imports.contains(&name) {
+            return Err(outer_return_error(&name, cs.span));
+        }
+    }
+    Ok(kept)
+}
+
+fn outer_return_error(name: &str, span: SourceSpan) -> LowerError {
+    LowerError::new(
+        LowerErrorKind::DoubleBinding,
+        format!(
+            "variable `{name}` is already declared in the outer scope, so a CALL \
+             subquery cannot RETURN a column of that name (rename the column)"
+        ),
+        span,
+    )
 }
 
 /// The bindings a CALL subquery exposes to the enclosing scope: its trailing
