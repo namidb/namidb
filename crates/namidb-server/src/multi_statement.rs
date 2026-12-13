@@ -219,13 +219,21 @@ pub(crate) async fn with_json_fields(
         object.remove("retry_after_ms");
         parts.headers.remove(header::RETRY_AFTER);
     }
+    // rW67-1: an error answer is completed here with what the edit decided,
+    // and the response layer leaves it alone.
+    let error = parts.status.as_u16() >= 400;
+    crate::refusal::normalize_decided(&mut object, &mut parts.headers, parts.status);
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
     let body = serde_json::to_vec(&serde_json::Value::Object(object)).unwrap_or_default();
-    Response::from_parts(parts, Body::from(body))
+    let mut response = Response::from_parts(parts, Body::from(body));
+    if error {
+        crate::refusal::mark_normalized(&mut response);
+    }
+    response
 }
 
 fn json_object(bytes: &[u8]) -> serde_json::Map<String, serde_json::Value> {
@@ -283,15 +291,26 @@ fn body_with_results(
 
 fn json_response(
     status: StatusCode,
-    object: serde_json::Map<String, serde_json::Value>,
+    mut object: serde_json::Map<String, serde_json::Value>,
     results: Vec<Bytes>,
 ) -> Response {
+    let mut headers = axum::http::HeaderMap::new();
+    let error = status.as_u16() >= 400;
+    if error {
+        // rW67-1: complete the error object here, so the response layer
+        // never has to buffer (and could never drop) the results after it.
+        crate::refusal::normalize_decided(&mut object, &mut headers, status);
+    }
     let mut response = Response::new(body_with_results(object, results));
     *response.status_mut() = status;
+    *response.headers_mut() = headers;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
+    if error {
+        crate::refusal::mark_normalized(&mut response);
+    }
     response
 }
 
@@ -380,12 +399,16 @@ where
                 object.remove("retry_after_ms");
                 parts.headers.remove(header::RETRY_AFTER);
             }
+            // rW67-1: decided here, results and all; the layer leaves it.
+            crate::refusal::normalize_decided(&mut object, &mut parts.headers, status);
             parts.headers.remove(header::CONTENT_LENGTH);
             parts.headers.insert(
                 header::CONTENT_TYPE,
                 header::HeaderValue::from_static("application/json"),
             );
-            return Response::from_parts(parts, body_with_results(object, results));
+            let mut response = Response::from_parts(parts, body_with_results(object, results));
+            crate::refusal::mark_normalized(&mut response);
+            return response;
         }
         if let Some(v) = response.headers().get(crate::version_token::VERSION_HEADER) {
             last_version = Some(v.clone());
