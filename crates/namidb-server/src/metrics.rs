@@ -4719,7 +4719,7 @@ mod tests {
             .iter()
             .any(|q| q.statement == "MATCH (n) WHERE n.k = 7 RETURN n"));
         // A cancel reaches the flag of that id only, and only in its namespace.
-        let target = held[7].id;
+        let target = held[7].keeper.id;
         assert!(!registry.cancel(target, Some("a")));
         assert!(registry.cancel(target, Some("b")));
         for (i, query) in held.iter().enumerate() {
