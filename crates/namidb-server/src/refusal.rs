@@ -227,6 +227,13 @@ impl DrainTick {
     }
 }
 
+impl DrainTick {
+    /// The admission was given back unused (rW67-4): not a drained read.
+    pub(crate) fn disarm(self) {
+        std::mem::forget(self);
+    }
+}
+
 impl Drop for DrainTick {
     fn drop(&mut self) {
         DRAINED.fetch_add(1, Ordering::Relaxed);

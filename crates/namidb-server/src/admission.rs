@@ -506,6 +506,13 @@ impl HoldTicket {
     }
 }
 
+impl HoldTicket {
+    /// The admission was given back unused (rW67-4): record nothing.
+    pub(crate) fn disarm(self) {
+        std::mem::forget(self);
+    }
+}
+
 impl Drop for HoldTicket {
     fn drop(&mut self) {
         record_hold(self.key, self.admitted.elapsed());
@@ -679,12 +686,17 @@ pub fn live_memory() -> (usize, usize, bool) {
 }
 
 /// Wait, until `deadline`, while live memory is over its bound and some
-/// read is running. `Err` at the deadline.
-pub(crate) async fn await_live_memory(deadline: tokio::time::Instant) -> Result<(), ()> {
+/// read is running. `Err` at the deadline. `already_counted`: this read
+/// waited for live memory before (it gave a slot back after
+/// [`live_memory_lets_admitted_read_run`]), so it is not counted again.
+pub(crate) async fn await_live_memory(
+    deadline: tokio::time::Instant,
+    already_counted: bool,
+) -> Result<(), ()> {
     if !LIVE_OVER.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let mut counted = false;
+    let mut counted = already_counted;
     let mut queued: Option<namidb_storage::load::QueuedRead> = None;
     loop {
         // One read always runs, so the bound can never stall the engine.
@@ -702,6 +714,20 @@ pub(crate) async fn await_live_memory(deadline: tokio::time::Instant) -> Result<
         queued.get_or_insert_with(namidb_storage::load::QueuedRead::enter);
         tokio::time::sleep_until(deadline.min(now + Duration::from_millis(10))).await;
     }
+}
+
+/// rW67-4: the live-memory check repeated by a read that already holds its
+/// slot (and so counts itself among the admitted reads): it may run unless
+/// live memory is over its bound and another read is running too (one read
+/// always runs, so the bound never stalls the engine).
+pub(crate) fn live_memory_lets_admitted_read_run() -> bool {
+    !LIVE_OVER.load(Ordering::Relaxed) || namidb_storage::load::admitted_reads() <= 1
+}
+
+/// Test hook: force the live-memory "over" flag.
+#[doc(hidden)]
+pub fn set_live_over_for_tests(over: bool) {
+    LIVE_OVER.store(over, Ordering::Relaxed);
 }
 
 /// Reads that waited for live memory.

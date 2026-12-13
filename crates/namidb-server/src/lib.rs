@@ -38,6 +38,8 @@ pub use maintenance::{configure_sweep_guards, SweepGuards};
 #[doc(hidden)]
 pub use read_body::set_read_body_on_query_thread_for_tests;
 pub(crate) mod admission; // 3.8 W7
+#[doc(hidden)]
+pub use admission::set_live_over_for_tests;
 pub mod alloc_count; // 3.8 W9
 mod maintenance;
 pub mod memory;
@@ -3462,7 +3464,26 @@ impl ReadAdmission {
     pub fn holds_scan_permit(&self) -> bool {
         self._scan.is_some()
     }
+
+    /// rW67-4: give every permit back without having run: the learning
+    /// tickets (hold time, short-read streak, drain rate) record nothing.
+    fn give_back(mut self) {
+        if let Some(hold) = self._hold.take() {
+            hold.disarm();
+        }
+        if let Some(drain) = self._drain.take() {
+            drain.disarm();
+        }
+        if let Some(short) = self._short.take() {
+            short.returned_unused();
+        }
+    }
 }
+
+/// rW67-4: a slot wait at least this long makes the read check memory
+/// again once it has the slot (a shorter one keeps the check it passed a
+/// moment before, so the common path takes no second sample).
+const RECHECK_MEMORY_AFTER: Duration = Duration::from_millis(1);
 
 /// Admit one read: bounded wait on the namespace's own gate (when one is
 /// configured) and then the process-wide concurrency gate, then the scan
@@ -3548,18 +3569,49 @@ pub async fn acquire_read_admission_for_statement(
 ) -> Result<ReadAdmission, AdmissionRefused> {
     // 3.8 W7: memory first, so a read waiting for memory headroom does not
     // hold a read slot another read could use meanwhile.
-    if let Some(memory) = memory {
-        memory
-            .await_query_headroom(deadline)
+    // rW67-4: the slot wait can last the whole window, so once the slot is
+    // taken memory is checked again (without waiting); a read that fails it
+    // gives every permit back and waits for memory again, slot-less, within
+    // the same deadline.
+    let mut live_waited = false;
+    loop {
+        if let Some(memory) = memory {
+            memory
+                .await_query_headroom(deadline)
+                .await
+                .map_err(AdmissionRefused::Memory)?;
+        }
+        let live_over = !admission::live_memory_lets_admitted_read_run();
+        admission::await_live_memory(deadline, live_waited)
             .await
-            .map_err(AdmissionRefused::Memory)?;
+            .map_err(|()| AdmissionRefused::Queue(LIVE_MEMORY_KNOB))?;
+        live_waited |= live_over;
+        let slot_wait = std::time::Instant::now();
+        let admission = acquire_read_slots(plan, statement_key, namespace_gate, deadline, catalog)
+            .await
+            .map_err(AdmissionRefused::Queue)?;
+        let waited = slot_wait.elapsed() >= RECHECK_MEMORY_AFTER;
+        let memory_refused = memory.filter(|_| waited).and_then(|memory| {
+            memory
+                .headroom_after_slot_wait()
+                .err()
+                .map(|pressure| (memory, pressure))
+        });
+        let live_refused = !admission::live_memory_lets_admitted_read_run();
+        if memory_refused.is_none() && !live_refused {
+            return Ok(admission);
+        }
+        admission.give_back();
+        if tokio::time::Instant::now() >= deadline {
+            return Err(match memory_refused {
+                Some((memory, pressure)) => {
+                    AdmissionRefused::Memory(memory.refuse_after_recheck(pressure))
+                }
+                None => AdmissionRefused::Queue(LIVE_MEMORY_KNOB),
+            });
+        }
+        live_waited |= live_refused;
     }
-    admission::await_live_memory(deadline)
-        .await
-        .map_err(|()| AdmissionRefused::Queue(LIVE_MEMORY_KNOB))?;
-    acquire_read_slots(plan, statement_key, namespace_gate, deadline, catalog)
-        .await
-        .map_err(AdmissionRefused::Queue)
 }
 
 /// 3.8 W6: admit one read of a statement whose time limit is `timeout`.

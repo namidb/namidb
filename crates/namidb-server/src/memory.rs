@@ -1012,6 +1012,40 @@ impl MemoryGovernor {
         }
     }
 
+    /// rW67-4: the non-blocking check a read repeats once it waited for its
+    /// slot, after [`Self::await_query_headroom`] passed before that wait:
+    /// the guard below the ceiling (on the admission sample, reused when
+    /// recent) and, with an admission wait, room in the query pool. Starts
+    /// no reclaim and counts no refusal: the caller gives its slot back and
+    /// waits again, and the final refusal is counted by
+    /// [`Self::refuse_after_recheck`].
+    pub(crate) fn headroom_after_slot_wait(&self) -> Result<(), MemoryPressure> {
+        if self.max_bytes == 0 && self.query_memory_pool.is_none() {
+            return Ok(());
+        }
+        let resident = self.observe_admission_resident().unwrap_or(0);
+        if let Some(pressure) = self.guard_pressure(resident, 0) {
+            return Err(pressure);
+        }
+        if !self.admission_wait.is_zero() && !self.query_pool_has_room() {
+            return Err(MemoryPressure {
+                resident_bytes: resident,
+                requested_headroom_bytes: 0,
+                max_bytes: self.max_bytes,
+                rss_bytes: self.resident_bytes.load(Ordering::Relaxed),
+                basis: self.ceiling_basis(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Count `pressure` as a refusal (the read's window ended after a
+    /// failed [`Self::headroom_after_slot_wait`]).
+    pub(crate) fn refuse_after_recheck(&self, pressure: MemoryPressure) -> MemoryPressure {
+        self.note_rejection(&pressure);
+        pressure
+    }
+
     /// The effective per-query working-memory budget; zero when disabled.
     pub fn query_memory_max_bytes(&self) -> usize {
         self.query_memory_max_bytes
