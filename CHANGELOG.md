@@ -1368,6 +1368,37 @@ crates.io release will establish and document that API explicitly.
   rows than asked for (Q6).** It counted an endpoint once per seed that
   reached it; emission is now deduplicated across seeds when the
   `DISTINCT` reads only the endpoint.
+- **The same walk missed the seed on a longer cycle (also in 3.7.0).**
+  Undirected, a range of three hops or more (`MATCH (a)-[:R*1..3]-(f)
+  RETURN DISTINCT f` on a triangle) did not return `a` itself. The walk now
+  looks for a closed trail through the seed of at most `max` relationships
+  when it has not emitted it.
+- **`OPTIONAL CALL` could set an outer variable to `null` (Q3).** A
+  correlated `CALL` subquery may
+  no longer `RETURN` a column named like a variable of the outer scope
+  (the imported one, an alias reusing an outer name, or one `RETURN *`
+  would add): the statement is refused, as Neo4j refuses it. `RETURN *`
+  leaves out the names it imported. New columns are padded with `null` as
+  before.
+- **A correlated writing `CALL` subquery that reads before it writes, or
+  `RETURN`s, failed with "not allowed in a FOREACH body" (also in 3.7.0).**
+  Its body now runs once per outer row through the write executor, seeded
+  with that row, and reads the statement's earlier writes; `IN
+  TRANSACTIONS` included. A body of updating clauses only takes the FOREACH
+  route as before.
+- **`ORDER BY` a projected expression after an aggregation failed with
+  "binding not bound" (also in 3.7.0).** `RETURN b.id, count(r) ORDER BY
+  b.id` (also with an alias on the item, and `RETURN DISTINCT ... ORDER BY
+  ... LIMIT`) orders by that column, as in Cypher.
+- **User Cypher could call the optimizer's tolerant wrapper
+  `__keep_on_error`**, which swallows errors. The parser refuses the name.
+- **The process-memory probe ran only every 64th cooperative check, so a
+  statement with few checks was never probed.** It is due by time again,
+  read from a coarse monotonic clock on every check (a precise read every
+  64th).
+- **A late-bound top-k's fallback after a memory stop stopped too, and the
+  batched list route's serial fallback likewise:** the budget's refusal is
+  sticky. Both start from the budget as it stood before the try.
 
 ## [3.7.0] - 2026-12-08
 
