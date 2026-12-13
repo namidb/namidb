@@ -18,7 +18,9 @@
 //! Every [`NAMIDB_CACHE_REBALANCE_MS`](CACHE_REBALANCE_MS_ENV) (1 s) a tier
 //! is *hungry* when it holds at least 90 % of its capacity and missed at
 //! least `max(16, lookups / 100)` lookups since the last tick (16 when it is
-//! below its planned share). One hungry tier gets up to 2 % of
+//! below its planned share), or when it
+//! refused an entry for size that would fit its planned share (a CSR larger
+//! than a lent CSR tier: its *demand*). One hungry tier gets up to 2 % of
 //! the cache maximum per tick: a hungry tier below its planned share first
 //! (the plan is every tier's entitlement, whatever another tier's misses),
 //! else the one whose misses cost the most (misses times a fixed per-tier
@@ -29,12 +31,15 @@
 //! 2. when the hungry tier is below its planned share, bytes of tiers above
 //!    theirs, evicting if need be;
 //! 3. free room of the other tiers (capacity not in use, less a sixteenth),
-//!    never taking a tier below its floor (a quarter of its share).
+//!    never taking a tier below its floor (a quarter of its share) or below
+//!    its demand.
 //!
 //! The sum of the targets never exceeds the sum of the planned shares, so
 //! the process bound is unchanged. A lender that fills its lowered target
-//! and starts missing takes its bytes back through rule 2 (review rS89-3:
-//! before, it did so only when its misses outweighed the borrower's).
+//! and starts missing, or refuses an entry that fit its share, takes its
+//! bytes back through rule 2 (review rS89-2/3: before, it did so only when
+//! its misses outweighed the borrower's, and a CSR tier lent below one CSR
+//! never filled, so it never got its share back).
 //!
 //! **Idle ageing** ([`NAMIDB_CACHE_IDLE_SECS`](CACHE_IDLE_SECS_ENV), 900 s,
 //! `0` = off): node views, decoded text blocks and CSRs carry the epoch of
@@ -309,14 +314,19 @@ pub(crate) struct TierView {
     pub lookups: u64,
     /// Relative cost of one miss.
     pub weight: u64,
+    /// Bytes of the largest entry it refused for size that would fit its
+    /// planned share (`0`: none). It may not be lent below this, and is
+    /// hungry while its capacity is under it.
+    pub demand: usize,
 }
 
 impl TierView {
     fn hungry(&self) -> bool {
         self.present
-            && self.capacity > 0
-            && self.used.saturating_mul(100) >= self.capacity.saturating_mul(FULL_PERCENT)
-            && self.misses >= self.hungry_misses()
+            && ((self.capacity > 0
+                && self.used.saturating_mul(100) >= self.capacity.saturating_mul(FULL_PERCENT)
+                && self.misses >= self.hungry_misses())
+                || self.demand > self.capacity)
     }
 
     /// Misses per tick that make a full tier hungry: `max(16, lookups /
@@ -391,7 +401,7 @@ pub(crate) fn rebalance(tiers: &[TierView], step: usize) -> Option<Vec<usize>> {
                 .capacity
                 .saturating_sub(tier.used)
                 .saturating_sub(tier.capacity / SLACK_MARGIN_DIVISOR);
-            free.min(target.saturating_sub(tier.floor))
+            free.min(target.saturating_sub(tier.floor.max(tier.demand)))
         };
         let mut lenders: Vec<usize> = (0..tiers.len())
             .filter(|&j| j != borrower && tiers[j].present && !tiers[j].hungry())
@@ -448,6 +458,9 @@ struct Observation {
     /// Bytes of the target the entries can never fill (the range tier's
     /// write buffers and persistent-index reservation).
     overhead: usize,
+    /// Bytes of the largest entry refused for size that would fit the
+    /// planned share (the CSR tier; `0` for the others).
+    demand: usize,
 }
 
 fn base(tier: ElasticTier) -> usize {
@@ -469,6 +482,7 @@ fn observe(tier: ElasticTier) -> Option<Observation> {
                 misses,
                 lookups,
                 overhead: budget.saturating_sub(capacity),
+                demand: 0,
             },
         ),
         ElasticTier::TextBlocks => {
@@ -485,6 +499,7 @@ fn observe(tier: ElasticTier) -> Option<Observation> {
                     misses,
                     lookups: hits.saturating_add(misses),
                     overhead: 0,
+                    demand: 0,
                 })
             }
             #[cfg(not(feature = "text-index"))]
@@ -502,6 +517,7 @@ fn observe(tier: ElasticTier) -> Option<Observation> {
                     misses,
                     lookups,
                     overhead: 0,
+                    demand: 0,
                 })
             } else {
                 crate::node_cache::shared_node_cache().map(|cache| {
@@ -512,6 +528,7 @@ fn observe(tier: ElasticTier) -> Option<Observation> {
                         misses,
                         lookups: misses.saturating_add(cache.hits()),
                         overhead: 0,
+                        demand: 0,
                     }
                 })
             }
@@ -524,6 +541,7 @@ fn observe(tier: ElasticTier) -> Option<Observation> {
                 misses,
                 lookups: misses.saturating_add(cache.hits()),
                 overhead: 0,
+                demand: cache.size_demand(base(ElasticTier::Adjacency)),
             }
         }),
     }
@@ -722,6 +740,7 @@ impl Governor {
                     misses,
                     lookups,
                     weight: tier.miss_weight(),
+                    demand: seen.demand.min(base),
                 };
                 LAST_VALUE[index].store(view.value(), Ordering::Relaxed);
                 view
@@ -915,6 +934,7 @@ mod tests {
             misses,
             lookups,
             weight: 1,
+            demand: 0,
         }
     }
 
@@ -1103,6 +1123,89 @@ mod tests {
                 "settled, no oscillation"
             );
         }
+    }
+
+    /// Review rS89-2: the CSR tier caches whole CSRs. Lent down to its floor
+    /// while empty at startup, it refuses a CSR larger than that floor but
+    /// within its planned share; the refusal is demand, so the tier takes
+    /// its share back while range pages keep missing, is never lent below
+    /// the CSR again, and then retains it.
+    #[tokio::test]
+    async fn a_csr_tier_lent_below_a_csr_that_fits_its_share_takes_it_back_and_keeps_it() {
+        use crate::adjacency::{AdjacencyCache, AdjacencyKey, EdgeAdjacency};
+        use crate::EdgeDirection;
+        let key = AdjacencyKey::new("tenants/governor", 1, "KNOWS", EdgeDirection::Forward);
+        let build = || async {
+            Ok(EdgeAdjacency::empty(
+                "KNOWS".into(),
+                EdgeDirection::Forward,
+                1,
+            ))
+        };
+        // Weight of one CSR, measured through a cache large enough for it.
+        let probe = AdjacencyCache::new(64 * MIB);
+        probe.get_or_build(key.clone(), build).await.unwrap();
+        let csr = probe.used_bytes();
+        assert!(csr > 0);
+        // The planned share holds it twice over (3.7: retained).
+        let share = 2 * csr;
+        let cache = AdjacencyCache::new(share);
+        let range_base = 100 * share;
+        let step = (range_base + share) / STEP_DIVISOR;
+        let views = |targets: [usize; 2], cache: &AdjacencyCache, misses: u64| {
+            [
+                TierView {
+                    weight: 8,
+                    ..tier(range_base, targets[0], targets[0], 100_000, 1_000_000)
+                },
+                TierView {
+                    weight: 4,
+                    demand: cache.size_demand(share),
+                    ..tier(share, targets[1], cache.used_bytes(), misses, misses)
+                },
+            ]
+        };
+        // Startup: range pages fill and miss at once; the empty CSR tier
+        // lends its free room down to its floor.
+        let mut targets = [range_base, share];
+        for _ in 0..50 {
+            if let Some(next) = rebalance(&views(targets, &cache, 0), step) {
+                targets = [next[0], next[1]];
+                cache.set_capacity(targets[1]);
+            }
+        }
+        assert_eq!(targets[1], share / FLOOR_DIVISOR, "lent at startup");
+        // The CSR is built and refused: it does not fit the lent capacity.
+        cache.get_or_build(key.clone(), build).await.unwrap();
+        assert_eq!(cache.used_bytes(), 0, "not retained at the floor");
+        assert!(cache.refused_for_size(&key), "the scheduler skips it now");
+        assert_eq!(cache.size_demand(share), csr, "the refusal is demand");
+        assert_eq!(cache.size_demand(csr - 1), 0, "a CSR over the share is not");
+        // Range pages keep missing; the CSR tier still takes its share back.
+        for _ in 0..100 {
+            if let Some(next) = rebalance(&views(targets, &cache, 1_000), step) {
+                targets = [next[0], next[1]];
+                cache.set_capacity(targets[1]);
+            }
+            assert!(targets[0] + targets[1] <= range_base + share);
+        }
+        assert!(targets[1] >= csr, "room for the CSR again: {targets:?}");
+        assert!(
+            !cache.refused_for_size(&key),
+            "the background scheduler builds it again once it fits"
+        );
+        // Built again, it is retained; nothing lends it away below the CSR.
+        cache.get_or_build(key.clone(), build).await.unwrap();
+        assert_eq!(cache.used_bytes(), csr, "retained");
+        assert_eq!(cache.size_demand(share), 0, "retained: no demand left");
+        for _ in 0..200 {
+            if let Some(next) = rebalance(&views(targets, &cache, 0), step) {
+                targets = [next[0], next[1]];
+                cache.set_capacity(targets[1]);
+            }
+            assert!(targets[1] >= csr, "never lent below the resident CSR");
+        }
+        assert_eq!(cache.used_bytes(), csr, "still retained");
     }
 
     #[test]

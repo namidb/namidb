@@ -967,8 +967,11 @@ crates.io release will establish and document that API explicitly.
   full. A governor thread moves at most 2 % of the maximum per second
   (`NAMIDB_CACHE_REBALANCE_MS`) between the RAM range pages, decoded
   full-text blocks, node views and CSR adjacency. Only free room is lent, never below a quarter of a tier's
-  planned share, and a lender that fills up and misses takes its share back,
-  so the targets settle instead of oscillating. The sum never exceeds the
+  planned share, and a lender that fills up and misses, or refuses a CSR
+  that fits its planned share, takes its share back before any other tier
+  borrows (whatever the borrower's misses), so the targets settle instead of
+  oscillating. A CSR refused while its tier was lent out is built again once
+  the room is back, and the tier is not lent below it again. The sum never exceeds the
   plan. The SST, search-index, index-page, label-member and projected-read
   tiers keep their fixed shares. `NAMIDB_CACHE_ELASTIC=off` restores the
   fixed 3.7 tier shares, not the 3.7 replica node-view sizing (below).
