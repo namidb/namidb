@@ -4776,6 +4776,9 @@ pub(crate) async fn execute_expand_projected_into(
         let mut hop_results: Vec<Row> = Vec::new();
         let mut hop_meter = crate::exec::memory::GrowthMeter::new();
         let mut matched_any = false;
+        // Whether this seed already emitted itself as its own endpoint (the
+        // zero-hop row, or a closed trail the BFS walked).
+        let mut seed_emitted = false;
         // Semi-join mode: a surviving zero-hop row already decides the seed.
         let mut zero_decides = false;
         if min == 0 {
@@ -4826,6 +4829,7 @@ pub(crate) async fn execute_expand_projected_into(
             if zero_keeps && (!endpoint_bfs || !global_dedup || emitted.insert(starting)) {
                 hop_results.push(zero_row);
                 matched_any = true;
+                seed_emitted = true;
                 zero_decides = semi.is_some();
             }
         }
@@ -5646,6 +5650,7 @@ pub(crate) async fn execute_expand_projected_into(
                                     }
                                 }
                                 matched_any = true;
+                                seed_emitted |= target_id == starting;
                                 match sink.as_mut() {
                                     // 3.6 c-plan: streamed, never collected.
                                     Some(sink) => sink.emit(hit_row)?,
@@ -5772,6 +5777,67 @@ pub(crate) async fn execute_expand_projected_into(
             frontier = next_frontier;
             if frontier.is_empty() {
                 break;
+            }
+        }
+
+        // rQ46-1: undirected, the endpoint BFS walks back to the seed only
+        // through a self-loop or two relationships to one neighbour: its
+        // visited set prunes a longer cycle (a triangle under `*1..3`). Decide
+        // the seed as its own endpoint apart, after its walk and in the same
+        // place in both a capped and an uncapped run, so a pushed LIMIT still
+        // gets a prefix of the uncapped answer.
+        if endpoint_bfs
+            && direction == RelationshipDirection::Both
+            && max >= 3
+            && !seed_emitted
+            && !cap_met
+            && !seed_done
+            && !(emit.is_some_and(|emit| emit.global) && emitted.contains(&starting))
+            && !cap.is_some_and(|c| out.len() + hop_results.len() >= c)
+        {
+            if let Some(trail) = seed_closed_trail(
+                snapshot,
+                &edge_types,
+                starting,
+                max,
+                &bound_rels,
+                edge_read_mode,
+                &neighbour_memo,
+            )
+            .await?
+            {
+                if let Some(seed_row) = seed_endpoint_row(
+                    &row,
+                    source,
+                    starting,
+                    target_alias,
+                    target_labels,
+                    rel_alias,
+                    &trail,
+                    skip_target_materialize,
+                    &stub_labels,
+                    projection,
+                    snapshot,
+                )
+                .await?
+                {
+                    let keeps = match semi {
+                        Some(semi) => semi.passes(&seed_row)?,
+                        None => true,
+                    } && match emit {
+                        Some(emit) => emit.passes(&seed_row)?,
+                        None => true,
+                    };
+                    if keeps && (!emit.is_some_and(|emit| emit.global) || emitted.insert(starting))
+                    {
+                        matched_any = true;
+                        crate::exec::traversal_shapes::record_seed_cycle();
+                        match sink.as_mut() {
+                            Some(sink) => sink.emit(seed_row)?,
+                            None => hop_results.push(seed_row),
+                        }
+                    }
+                }
             }
         }
 
@@ -6486,6 +6552,210 @@ fn record_projection(view: &namidb_storage::NodeView, keep: &BTreeSet<String>) {
         .filter(|key| !keep.contains(*key))
         .count();
     crate::exec::graph_routes::record_projected_binding(dropped);
+}
+
+/// rQ46-1: a trail of 1..=`max` relationships (of `edge_types`, either
+/// direction, none of them in `bound`) that leaves `seed` and comes back to
+/// it, in walk order; `None` when there is none.
+///
+/// Such a trail exists exactly when the seed has a self-loop, two
+/// relationships to one neighbour, or lies on a simple cycle of length at
+/// most `max` (the first return to the seed holds one). The cycle is found
+/// with one breadth-first search of the graph without the seed: every
+/// neighbour starts labelled by the relationship that reaches it, a node
+/// inherits the label of the node it was first reached from, and a cycle of
+/// length at most `max` exists exactly when a relationship joins two nodes
+/// of different labels whose distances add up to at most `max - 1` (their
+/// two tree paths are disjoint, and on a short cycle the labels must change
+/// somewhere between its two ends). Nodes farther than `max - 2` cannot be
+/// on such a meeting, so the search stops there: O(V + E) of the seed's
+/// `max - 2` neighbourhood, which the endpoint BFS read already.
+async fn seed_closed_trail(
+    snapshot: &Snapshot<'_>,
+    edge_types: &[String],
+    seed: NodeId,
+    max: u32,
+    bound: &[EdgeIdentity],
+    edge_read_mode: EdgeReadMode,
+    memo: &crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>>,
+) -> Result<Option<Vec<EdgeView>>, ExecError> {
+    struct Visit {
+        label: usize,
+        dist: u32,
+        prev: NodeId,
+        edge: EdgeView,
+    }
+    async fn adjacency(
+        snapshot: &Snapshot<'_>,
+        edge_types: &[String],
+        node: NodeId,
+        edge_read_mode: EdgeReadMode,
+        memo: &crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>>,
+    ) -> Result<Arc<Vec<EdgeView>>, ExecError> {
+        Ok(match memo.get(&node) {
+            Some(list) => Arc::clone(list),
+            None => Arc::new(
+                neighbours_of_any(
+                    snapshot,
+                    edge_types,
+                    RelationshipDirection::Both,
+                    node,
+                    edge_read_mode,
+                    None,
+                )
+                .await?,
+            ),
+        })
+    }
+    // The relationships from `node` back to the seed, seed side first.
+    fn chain(
+        visits: &crate::exec::id_hash::IdMap<Visit>,
+        mut node: NodeId,
+        seed: NodeId,
+    ) -> Vec<EdgeView> {
+        let mut edges = Vec::new();
+        while node != seed {
+            let Some(visit) = visits.get(&node) else {
+                break;
+            };
+            edges.push(visit.edge.clone());
+            node = visit.prev;
+        }
+        edges.reverse();
+        edges
+    }
+    let mut probe = crate::exec::limits::DeadlineProbe::new();
+    let seed_edges = adjacency(snapshot, edge_types, seed, edge_read_mode, memo).await?;
+    let mut visits: crate::exec::id_hash::IdMap<Visit> = crate::exec::id_hash::id_map(0);
+    let mut queue: std::collections::VecDeque<NodeId> = std::collections::VecDeque::new();
+    for (label, edge) in seed_edges.iter().enumerate() {
+        probe.tick()?;
+        if reuses_bound_rel(bound, edge) {
+            continue;
+        }
+        if edge.src == seed && edge.dst == seed {
+            return Ok(Some(vec![edge.clone()]));
+        }
+        let neighbour = partner_id(edge, RelationshipDirection::Both, seed);
+        if let Some(visit) = visits.get(&neighbour) {
+            // A second relationship to the same neighbour.
+            return Ok(Some(vec![visit.edge.clone(), edge.clone()]));
+        }
+        visits.insert(
+            neighbour,
+            Visit {
+                label,
+                dist: 1,
+                prev: seed,
+                edge: edge.clone(),
+            },
+        );
+        queue.push_back(neighbour);
+    }
+    let reach = max.saturating_sub(2);
+    while let Some(x) = queue.pop_front() {
+        let (x_label, x_dist) = match visits.get(&x) {
+            Some(v) => (v.label, v.dist),
+            None => continue,
+        };
+        if x_dist > reach {
+            continue;
+        }
+        let edges = adjacency(snapshot, edge_types, x, edge_read_mode, memo).await?;
+        for edge in edges.iter() {
+            probe.tick()?;
+            if reuses_bound_rel(bound, edge) {
+                continue;
+            }
+            let y = partner_id(edge, RelationshipDirection::Both, x);
+            if y == seed || y == x {
+                continue;
+            }
+            match visits.get(&y) {
+                Some(v) if v.label != x_label => {
+                    if x_dist + v.dist < max {
+                        let mut trail = chain(&visits, x, seed);
+                        trail.push(edge.clone());
+                        let mut back = chain(&visits, y, seed);
+                        back.reverse();
+                        trail.extend(back);
+                        return Ok(Some(trail));
+                    }
+                }
+                Some(_) => {}
+                None if x_dist < reach => {
+                    visits.insert(
+                        y,
+                        Visit {
+                            label: x_label,
+                            dist: x_dist + 1,
+                            prev: x,
+                            edge: edge.clone(),
+                        },
+                    );
+                    queue.push_back(y);
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The row of a seed that is its own endpoint through `trail` (see
+/// [`seed_closed_trail`]): the endpoint bound as a hop's endpoint is (an
+/// id-only stub, or the projected node), the relationship list as the
+/// trail. `None` when the seed does not carry the target labels or is gone.
+#[allow(clippy::too_many_arguments)]
+async fn seed_endpoint_row(
+    row: &Row,
+    source: &str,
+    seed: NodeId,
+    target_alias: &str,
+    target_labels: &[String],
+    rel_alias: Option<&str>,
+    trail: &[EdgeView],
+    skip_target_materialize: bool,
+    stub_labels: &namidb_storage::LabelSet,
+    projection: Option<&BTreeSet<String>>,
+    snapshot: &Snapshot<'_>,
+) -> Result<Option<Row>, ExecError> {
+    let value = if skip_target_materialize {
+        let carries = match row.get(source) {
+            Some(RuntimeValue::Node(n)) => target_labels.iter().all(|l| n.labels.contains(l)),
+            _ => false,
+        };
+        if !carries {
+            return Ok(None);
+        }
+        RuntimeValue::Node(Arc::new(NodeValue {
+            heap: Default::default(),
+            id: seed,
+            labels: stub_labels.clone(),
+            properties: Default::default(),
+        }))
+    } else {
+        match expand_point_read(snapshot, seed).await? {
+            Some(view) if target_labels.iter().all(|l| view.labels.contains(l)) => {
+                projected_node(view, projection)
+            }
+            _ => return Ok(None),
+        }
+    };
+    let mut out = row.clone();
+    out.set(target_alias.to_string(), value);
+    if let Some(name) = rel_alias {
+        out.set(
+            name.to_string(),
+            RuntimeValue::List(
+                trail
+                    .iter()
+                    .map(|edge| RuntimeValue::Rel(Box::new(RelValue::from(edge.clone()))))
+                    .collect(),
+            ),
+        );
+    }
+    Ok(Some(out))
 }
 
 /// [`scan_node_for_id`] for one expansion endpoint, counted as a hydration.

@@ -1174,7 +1174,7 @@ crates.io release will establish and document that API explicitly.
   order are the same. An exact length of two (`*2..2`) enumerates trails
   by relationship identity and binds only the distinct endpoints. An
   undirected range past two hops takes the new routes only when a filter
-  drops the seed as its own endpoint (a 3.7 limitation, see
+  drops the seed as its own endpoint (see
   `docs/architecture/traversal-shapes.md`). `NAMIDB_ENDPOINT_BFS_FILTERS=0`
   and `NAMIDB_ENDPOINT_DISTINCT_CHAIN=0` restore 3.7.
 - **A `WHERE` on an alias a `WITH` computes is also tried below the
