@@ -1434,7 +1434,18 @@ impl FilterPartitionWarm {
     pub async fn run(self) -> WarmFilterSets {
         let started = Instant::now();
         let mut summary = WarmFilterSets::default();
+        // Every unit added here is taken off again however `run` ends: the
+        // registry drops this future when the namespace closes or is
+        // evicted mid-warm, and a dropped future runs no code after its
+        // `.await`, so the remainder comes off in the guard's `Drop`.
+        struct Pending(u64);
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                WARM_PENDING.fetch_sub(self.0, Relaxed);
+            }
+        }
         WARM_PENDING.fetch_add(self.wanted.len() as u64, Relaxed);
+        let mut pending = Pending(self.wanted.len() as u64);
         for (label, property) in &self.wanted {
             let outcome = warm_one(
                 &self.persisted,
@@ -1445,6 +1456,7 @@ impl FilterPartitionWarm {
                 &self.ssts,
             )
             .await;
+            pending.0 -= 1;
             WARM_PENDING.fetch_sub(1, Relaxed);
             let counter = match outcome {
                 WarmOne::Built => {
