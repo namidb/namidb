@@ -177,8 +177,10 @@ fn read_f32_rows(path: &Path, dim: usize, limit: usize) -> Result<Vec<Vec<f32>>>
         .chunks_exact(dim * 4)
         .take(limit.min(rows))
         .map(|row| {
-            row.chunks_exact(4)
-                .map(|v| f32::from_le_bytes(v.try_into().expect("4")))
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| f32::from_le_bytes(*v))
                 .collect()
         })
         .collect())
@@ -440,8 +442,8 @@ fn build(config: &RabitqEvalConfig, desc: &VectorIndexDescriptor) -> Result<Buil
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(error) => return Err(error.into()),
         }
-        for (dst, src) in vector.iter_mut().zip(row.chunks_exact(4)) {
-            *dst = f32::from_le_bytes(src.try_into().expect("4"));
+        for (dst, src) in vector.iter_mut().zip(row.as_chunks::<4>().0) {
+            *dst = f32::from_le_bytes(*src);
         }
         collector
             .push(node_id(rows), &vector, &filters)
@@ -831,11 +833,7 @@ async fn exact_id_truth(
             return Ok(bytes
                 .chunks_exact(row_bytes)
                 .take(queries.len())
-                .map(|row| {
-                    row.chunks_exact(16)
-                        .map(|id| id.try_into().expect("16"))
-                        .collect()
-                })
+                .map(|row| row.as_chunks::<16>().0.to_vec())
                 .collect());
         }
     }
@@ -897,8 +895,10 @@ pub async fn run(config: RabitqEvalConfig) -> Result<RabitqEvalReport> {
             .chunks_exact(config.truth_k * 4)
             .take(queries.len())
             .map(|row| {
-                row.chunks_exact(4)
-                    .map(|v| node_id(u32::from_le_bytes(v.try_into().expect("4"))))
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|v| node_id(u32::from_le_bytes(*v)))
                     .collect()
             })
             .collect()

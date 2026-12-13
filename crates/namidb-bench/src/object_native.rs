@@ -674,7 +674,7 @@ fn validate_config(config: &ObjectNativeConfig) -> Result<()> {
         bail!("--filter-buckets must be greater than zero");
     }
     let eligible = (0..config.vectors)
-        .filter(|&row| filter_bucket(row, config.clusters) % config.filter_buckets == 0)
+        .filter(|&row| filter_bucket(row, config.clusters).is_multiple_of(config.filter_buckets))
         .count();
     if eligible < config.k {
         bail!(
@@ -1018,14 +1018,14 @@ async fn run_text(config: &ObjectNativeConfig) -> Result<TextReport> {
         source.reset_stats();
         let started = Instant::now();
         let cold = reader
-            .search_query(&query, Some(config.k))
+            .search_query(query, Some(config.k))
             .await
             .map_err(|error| anyhow!("cold NAMIFT03 {name} query: {error}"))?;
         cold_us.push(elapsed_us(started));
         cold_io.observe(source.stats(), artifact_bytes);
 
         let (node_ids_equal, scores_equal, max_score_abs_error) =
-            compare_text_results(&expected, &cold);
+            compare_text_results(expected, &cold);
         parity.push(TextParityReport {
             name,
             syntax,
@@ -1038,7 +1038,7 @@ async fn run_text(config: &ObjectNativeConfig) -> Result<TextReport> {
         source.reset_stats();
         let started = Instant::now();
         let warm = reader
-            .search_query(&query, Some(config.k))
+            .search_query(query, Some(config.k))
             .await
             .map_err(|error| anyhow!("warm NAMIFT03 {name} query: {error}"))?;
         warm_us.push(elapsed_us(started));
@@ -1149,6 +1149,7 @@ fn query_vector(
     vector
 }
 
+#[allow(clippy::type_complexity)]
 fn exact_vector_top_k_batch(
     config: &ObjectNativeConfig,
     centroids: &[Vec<f32>],
@@ -1179,7 +1180,7 @@ fn exact_vector_top_k_batch(
             0.0
         };
         let id = node_id(row);
-        let eligible = filter_bucket(row, config.clusters) % config.filter_buckets == 0;
+        let eligible = filter_bucket(row, config.clusters).is_multiple_of(config.filter_buckets);
         for (query_no, query) in queries.iter().enumerate() {
             let candidate = (
                 id,
@@ -1321,13 +1322,13 @@ fn legal_document(row: usize, seed: u64) -> String {
     let domain = DOMAINS[(salt as usize) % DOMAINS.len()];
     // Guarantee that the combined phrase+prefix workload has enough winners
     // even in the 256-document unit corpus.
-    let action = if row % 7 == 0 {
+    let action = if row.is_multiple_of(7) {
         "reforma"
     } else {
         ACTIONS[((salt >> 11) as usize) % ACTIONS.len()]
     };
     let authority = AUTHORITIES[((salt >> 23) as usize) % AUTHORITIES.len()];
-    let phrase = if row % 7 == 0 {
+    let phrase = if row.is_multiple_of(7) {
         "derecho laboral tutela efectiva"
     } else if row % 7 == 1 {
         "derecho procesal tutela judicial"

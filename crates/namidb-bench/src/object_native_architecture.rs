@@ -656,7 +656,7 @@ fn filter_values(row: usize, active: bool, buckets: usize) -> BTreeMap<String, S
 }
 
 fn base_active(row: usize) -> bool {
-    row % 3 != 0
+    !row.is_multiple_of(3)
 }
 
 fn updated_vector(
@@ -1564,6 +1564,7 @@ async fn coordinated_vector_query(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn measure_vector_track(
     config: &ObjectNativeConfig,
     centroids: &[Vec<f32>],
@@ -2287,7 +2288,7 @@ impl ObjectStore for CountingObjectStore {
         self.counters.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
         if let Ok(result) = &result {
             self.counters.fetched_bytes.fetch_add(
-                result.range.end.saturating_sub(result.range.start) as u64,
+                result.range.end.saturating_sub(result.range.start),
                 AtomicOrdering::SeqCst,
             );
         }
