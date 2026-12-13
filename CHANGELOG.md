@@ -94,6 +94,10 @@ crates.io release will establish and document that API explicitly.
   doubling to 2 s) and never resolved by deleting the body. If it cannot
   land, the session is poisoned, the next write answers
   `commit_outcome_unknown`, and the reopen publishes the pointer.
+  - Multi-tenant eviction and a single-tenant shutdown (after the HTTP and
+    Bolt drains, for at most 3 s) wait for the owed pointer, so other
+    processes see the last acknowledged commit without waiting for the next
+    claim.
   - The default stays `pointer`, the 3.7 commit. Any other value stops the
     start-up.
   - `/v0/version` has a new field, `build_commit_ack`.

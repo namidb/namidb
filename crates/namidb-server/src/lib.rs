@@ -2571,6 +2571,7 @@ pub async fn run_with_memory_limits(
         })
     });
 
+    let settle_state = state.clone();
     let app = build_router(state);
     // 3.6 gate r3 (F4): leases go first, the drains after.
     replica_answer::release_leases_on_shutdown(shutdown_rx.clone());
@@ -2603,9 +2604,79 @@ pub async fn run_with_memory_limits(
                 }
             }
         }
-        None => await_bolt_drain(bolt_task, &bolt_drain_rx).await,
+        None => {
+            await_bolt_drain(bolt_task, &bolt_drain_rx).await;
+            // rW1011-3: no request can commit any more; let the last commit
+            // settle, as multi-tenant eviction does (a replica has no writer).
+            settle_writer_on_shutdown(&settle_state, SHUTDOWN_SETTLE_BOUND).await;
+        }
     }
     served
+}
+
+/// rW1011-3: how long a single-tenant shutdown waits for the writer's last
+/// commit to settle, well inside the runtime's own shutdown grace (5 s) and a
+/// supervisor's (30 s). An owed pointer create retries for longer than this
+/// (eight attempts, back-off up to 2 s), so the wait has to be bounded.
+pub const SHUTDOWN_SETTLE_BOUND: Duration = Duration::from_secs(3);
+
+/// rW1011-3: settle the writer of a single-tenant server once the HTTP and
+/// Bolt drains are over, as the multi-tenant registry's eviction does before
+/// a namespace leaves: answer the group batch's durable waiters, let a sealed
+/// batch still in flight reach its outcome, and wait for the pointer a
+/// body-acknowledged commit (`NAMIDB_COMMIT_ACK=body`) still owes. Without
+/// it the runtime's shutdown dropped that pointer create, so replicas,
+/// backups and read-only opens missed the last acknowledged commit until a
+/// writer claimed the namespace again (nothing was lost: that claim
+/// publishes it). Bounded by `bound`; returns whether everything settled.
+#[doc(hidden)]
+pub async fn settle_writer_on_shutdown(state: &AppState, bound: Duration) -> bool {
+    let settle = async {
+        let mut writer = state.writer.lock().await;
+        if let Some(group) = &state.group_commit {
+            if state.snapshot.manifest_version() != writer.manifest_version() {
+                state.snapshot.store(writer.owned_snapshot());
+            }
+            group.settle(&writer);
+        }
+        if writer.in_flight_last_lsn().is_some() {
+            let installed = writer.settle_in_flight().await;
+            if let Some(group) = &state.group_commit {
+                match installed {
+                    Ok(_) => {
+                        state.snapshot.store(writer.owned_snapshot());
+                        group.settle(&writer);
+                    }
+                    Err(e) => group.wake_all_err(SharedCommitError(Arc::new(
+                        namidb_query::exec::ExecError::Storage(e),
+                    ))),
+                }
+            }
+        }
+        if writer.manifest_store().has_owed_pointer() {
+            if let Err(error) = writer.settle_owed_pointer().await {
+                warn!(
+                    namespace = %state.namespace,
+                    %error,
+                    "owed manifest pointer at shutdown did not land; the next claim publishes it"
+                );
+                return false;
+            }
+        }
+        true
+    };
+    match tokio::time::timeout(bound, settle).await {
+        Ok(settled) => settled,
+        Err(_) => {
+            warn!(
+                namespace = %state.namespace,
+                bound_ms = bound.as_millis() as u64,
+                "the writer did not settle within the shutdown bound; the next claim publishes \
+                 any owed manifest pointer"
+            );
+            false
+        }
+    }
 }
 
 /// How long shutdown waits for the Bolt drain before it releases a
