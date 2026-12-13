@@ -496,9 +496,9 @@ crates.io release will establish and document that API explicitly.
   `namidb_sweep_periodic_last_start_seconds`.
   Measured with W5's ingest settings (1.5 M documents with 64-dim vectors,
   4 engine cores, store 30 ms away, `NAMIDB_COMPACTION_INTERVAL=30s`): the
-  store held 11,757 MB after a 240 s idle on the lane head before the
-  change and 6,116 MB with it (3.17 GB live in both); 7 sweeps ran between
-  passes. Such a sweep keeps the next pass waiting while it runs (8-41 s
+  store held 11,758 MB after a 240 s idle on the lane head before the
+  change and 6,381 MB with it (3.17 GB live in both); 7 sweeps ran between
+  passes. A 600 k load: 4,190 MB before, 2,909 MB after. Such a sweep keeps the next pass waiting while it runs (8-41 s
   in that run), so with a 30 s interval the 1.5 M load took 767 s instead
   of 639 s (52 L0 refusals instead of 32); a 600 k load in the other slot
   order took 97 s instead of 150 s. With the default 300 s interval the
