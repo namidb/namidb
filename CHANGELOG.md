@@ -15,6 +15,507 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+## [3.8.0] - Unreleased
+
+### Added
+
+- **Where a write's time goes (W1).** `/v0/metrics` gains
+  `namidb_write_phase_seconds{protocol,phase}` (phases `resolve`: endpoint
+  and unique-key lookups, `execute`: the plan on a fork, `fork_apply`:
+  applying a fork's write set to the writer, `stage`: running the plan on the
+  writer, `commit_wait`: waiting for the statement's durable commit),
+  `namidb_commit_io_seconds{part=wal_put|body_put|pointer_cas}`,
+  `namidb_writer_lock_hold_seconds{purpose}` (statements, flushes, the
+  compaction basis and install), `namidb_compaction_bucket_seconds{kind,step}`,
+  `namidb_store_request_seconds{class,size}` (every object-store request,
+  GETs until their body is read, by `small` <= 64 KiB, `medium` <= 1 MiB,
+  `large`, `unsized`), `namidb_search_build_start_delay_seconds` (from a
+  `CREATE FULLTEXT/VECTOR INDEX` to the start of its first base build) and
+  `namidb_equality_confirmations_total{outcome=candidates|confirmed|other_label|other_value}`.
+  Phases nest: `resolve` is part of `execute` or `stage`. The slow-query
+  warning carries the statement's phases and its count of dependent search
+  rounds; `RUST_LOG=namidb::write_timing=debug` logs every write statement's
+  phases.
+- **Search stage timings.** `RUST_LOG=namidb::search_timing=debug` logs one
+  `search stage` event per BM25 stage (`open_generation`, `shadowed`,
+  `expand`, `df_stats`, `member_masks`, `segment_search`, `reconcile`,
+  `score`, `hydrate`) with its elapsed time, object-store reads and bytes, and
+  the `first_round` / `maxscore_batch` posting rounds now carry `fetch_ms`.
+- **Compaction and index-build logs.** Every merged compaction bucket logs one
+  INFO line (`compaction bucket merged`: kind, scope, tiered or leveled,
+  inputs, input and output bytes, GET / merge / search rebuild / PUT ms), and
+  a full-text or vector base build logs each phase (gate wait, scan, finish,
+  upload and install) with fetch and checkpoint time and the wait since the
+  index's DDL.
+- **Readiness that means "normal latency" (W8).** `/v0/health` (single- and
+  multi-tenant, primaries and replicas) carries a `warm` object: the
+  open-time warm-up's state (`off`, `warming`, `warm`, `failed`,
+  `timed_out`), each phase with its state, time, bytes and items, the time
+  to ready, and the shared builds running. `/v0/health?ready=warm` (and
+  `/<namespace>/v0/health?ready=warm`) answers 503 `warming` with
+  `Retry-After` until the read metadata, the vector codes and full-text
+  metadata (within their range-cache budgets, as before) and the label count
+  seeds are done, at most `NAMIDB_READY_MAX_WAIT` (60 s) after the open; a
+  failed phase does not hold it. The plain `/v0/health` answers as before.
+  Labels whose count the manifest cannot answer are now seeded during the
+  warm-up, smallest first, bounded by `NAMIDB_WARM_COUNT_SEED_MAX_ROWS`
+  (50,000,000), `NAMIDB_WARM_COUNT_SEED_MAX_BYTES` (8 GiB) and
+  `NAMIDB_WARM_COUNT_SEED_MAX_WAIT` (20 s); a read replica, which has no
+  background seeds, reconciles its counts once instead
+  (`NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS`, 5,000,000 node rows). Measured on
+  a 200,000-passage namespace over a store with 25 ms latency: ready=warm
+  after 3.9 s (plain health 0.3 s); the first vector search after it took
+  136 ms against 112 ms for a new one on the warm engine (276 ms when routed
+  at plain health), and the first label count over overlapping node SSTs
+  0.5 ms (621 ms; 0.6 ms against 279 ms on a replica). See
+  `docs/readiness.md`.
+
+- **Memory guard metrics (W9).** `namidb_memory_guard_basis{basis}`,
+  `namidb_memory_in_use_bytes`, `namidb_memory_allocator_retained_bytes`
+  (RSS minus in use), `namidb_memory_live_heap_bytes`,
+  `namidb_memory_in_use_baseline_bytes`,
+  `namidb_memory_guard_refusals_total{stage=admission|running,basis=in_use|rss|rss_backstop}`,
+  `namidb_memory_purges_total{trigger=reclaim|probe|idle|retained}`,
+  `namidb_memory_purge_thread_collects_total` and
+  `namidb_memory_purge_sweep_tasks_total`. New settings:
+  `NAMIDB_MEMORY_GUARD_BASIS`, `NAMIDB_MEMORY_SMALL_PLAN`,
+  `NAMIDB_MEMORY_PURGE_IDLE_MS`, `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`. See
+  `docs/memory-guard.md`.
+
+- **One-round-trip commit, opt-in (W10).** `NAMIDB_COMMIT_ACK=body`
+  acknowledges a write once its WAL segment and manifest body have landed,
+  which is one object-store round trip instead of two. The manifest pointer
+  is created right after, and the next commit's first round waits for it
+  alongside its own PUTs. The body create decides who owns the version, so a
+  writer that dies between the acknowledgement and its pointer loses nothing:
+  the next claim's stall repair publishes exactly that pointer. At most one
+  pointer is owed, and every pointer create settles it first, so the pointer
+  family stays contiguous. An owed pointer is retried (8 attempts, 50 ms
+  doubling to 2 s) and never resolved by deleting the body. If it cannot
+  land, the session is poisoned, the next write answers
+  `commit_outcome_unknown`, and the reopen publishes the pointer.
+  - The default stays `pointer`, the 3.7 commit. Any other value stops the
+    start-up.
+  - `/v0/version` has a new field, `build_commit_ack`.
+  - New metrics: `namidb_commit_ack_mode{mode}`,
+    `namidb_commit_body_acks_total`,
+    `namidb_commit_owed_pointers_total{outcome=published|published_by_peer|failed}`,
+    `namidb_commit_owed_pointer_retries_total`,
+    `namidb_commit_owed_pointer_waits_total` and
+    `namidb_commit_owed_pointer_wait_seconds_total`.
+
+  Measurements were taken on the build box against a local rustfs with a
+  30 ms netem delay (50-60 ms per request), group commit at 5 ms, 30 s closed
+  loops, two rounds each. Throughput, before W10 then with `body`:
+
+  | load | before W10 | `body` |
+  |---|---|---|
+  | one connection, CREATE | 9.5 st/s (p50 105 ms) | 16.1 st/s (p50 61 ms) |
+  | MERGE update, one connection | 4.3 st/s (p50 238 ms) | 5.4 st/s (p50 182 ms) |
+  | CREATE, 16 connections | 152 st/s | 256 st/s |
+  | CREATE, 64 connections | 578 st/s | 960 st/s |
+  | 500-node UNWIND, 4 connections | 29.6 st/s | 43.3 st/s |
+
+  The commit wait fell from about 106 ms to about 62 ms. The MERGE update's
+  p50 is mostly its read: the 3.8 target of under 100 ms is not reached with
+  a store 30 ms away. With the store 10 ms away it was 79 ms against 104 ms,
+  but that is a single round, because the second round was disturbed by load
+  on the box.
+
+  A kill -9 test killed the engine 45 times during 8-connection writes in
+  `body` mode, then reopened it, in `body` mode and in `pointer` mode. Not
+  one of 24,224 acknowledged writes was lost, and no unwritten row appeared.
+  Not yet run: a long soak or a real cloud object store. See
+  `docs/commit-ack.md`.
+- **Warm-up state on `/v0/metrics` (W11, the metric W8 left out).**
+  `namidb_warm_namespaces{state}`, `namidb_warm_ready_namespaces`,
+  `namidb_warm_ready_seconds_max`, `namidb_warm_warming_seconds_max` and
+  `namidb_warm_background_namespaces` report the open namespaces' warm-up
+  with no namespace label. See `docs/readiness.md`.
+
+### Changed
+
+- **A malformed `NAMIDB_SEARCH_LSM_*` value stops the start-up, naming the
+  variable** (ingest-stall fix 7). In 3.7 the value failed every compaction
+  pass instead, so the Nodes and edge merges stopped too, L0 grew and writes
+  eventually stalled for good. An unknown `NAMIDB_SEARCH_LSM_*` name is
+  warned about. If a value still fails to parse at run time, a full
+  compaction pass now merges the node and edge buckets and skips only the
+  search consolidations (logged as an error).
+- **Per-object read cap is a setting.** `NAMIDB_STORE_OBJECT_RANGE_READS`
+  (default 16, as before) bounds the concurrent page-range and coalesced
+  span GETs of one SST object, and `namidb_store_object_cap_waits_total{cap}`
+  / `namidb_store_object_cap_wait_seconds_total{cap}` count the reads that
+  waited for it. The read limiter defaults are unchanged: on 2 CPUs with a
+  30 ms store, a cold 121-term BM25 query never waited for one of the 64
+  read permits, sixteen at once did not get faster with 256 permits or with
+  64 per object (64 per object was slower), and the time went to about 240
+  dependent posting rounds instead.
+- Object-store requests are now always routed through the limiter's wrapper,
+  also when every limit is off, so they are timed; with the limits off it
+  admits every request at once, as before.
+- **Relationship endpoint lookups read less (W2).** An equality lookup of
+  one label (a write statement's `MATCH (a:Person {id: row.s})`, `MERGE`,
+  correlated `MATCH`) no longer confirms the nodes of other labels that hold
+  the same value by reading their records: the per-SST label sidecars drop
+  them first (`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns this off). The
+  remaining candidates are confirmed in one batched read instead of 256 at a
+  time, one batch after the other (`NAMIDB_EQUALITY_CONFIRM_BATCH=256` gives
+  the 3.7 behaviour); a lookup of 64 nodes or fewer probes the record
+  locators of up to 32 SSTs at once instead of 8
+  (`NAMIDB_BATCH_LOOKUP_SMALL_FAN_OUT`); the two endpoint `MATCH`es of
+  `UNWIND $rows AS r MATCH (a:L {k: r.s}) MATCH (b:L {k: r.d}) CREATE ...`
+  resolve both key lists in one batched lookup
+  (`NAMIDB_SIBLING_LOOKUP_MERGE=0` turns this off); and a correlated batch
+  lookup no longer reads the nodes it matched a second time
+  (`NAMIDB_CORRELATED_SINGLE_HYDRATION=0` turns this off). Answers are
+  unchanged. `/v0/metrics` gains the `label_filtered` outcome of
+  `namidb_equality_confirmations_total` and
+  `namidb_equality_label_prefilter_total{answer=resident|paged|skipped}`, and
+  `RUST_LOG=namidb::store_get=trace` logs every object-store GET. Measured
+  locally against an S3-compatible store with 30 ms added latency, 500-row
+  relationship batches at 16 connections went from 1,750-2,008 to
+  2,742-2,875 rows/s; at 4 connections, where that store's throughput was the
+  limit, they did not change (about 900-1,100 rows/s before and after); a
+  single `MERGE` update kept its p50 (274 ms before, 266 ms after).
+- **A new full-text or vector index starts building at once (W3).**
+  `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` first flushes the rows
+  still in the memtable (up to `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES`, default
+  1 GiB; `NAMIDB_INDEX_DDL_FLUSH_FIRST=0` turns this off), so the index's
+  Building generation starts with the DDL instead of at the next flush, and
+  its first base covers every row without a delta build. The DDL then
+  requests compaction; when the compaction worker is busy (a Nodes merge
+  after a bulk load can take minutes) the first base is built in a lane of
+  its own beside it (`NAMIDB_SEARCH_FIRST_BUILD_LANE=0` turns the lane
+  off). Only the first base of a Building generation goes to the lane; the
+  two never build the same base. A Nodes merge prepared before the
+  activation is abandoned at its install and redone, as before when a DDL
+  changed the catalog. The DDL statement now takes as long as that flush.
+- **Faster full-text base builds (W3).** The base scan decides from the raw
+  labels whether a row belongs to the index before decoding it, decodes a
+  member without re-encoding its properties, tokenizes each member once
+  instead of three times, and fetches up to
+  `NAMIDB_SEARCH_BASE_FETCH_CONCURRENCY` (default 8, at most 1 GiB in
+  flight) Nodes SST bodies at once instead of one after the other. The
+  external FT4 builder keeps each distinct term once in its sort buffer
+  instead of one string per term occurrence, and writes each spilled record
+  with one write. A base build whose label holds less than
+  `NAMIDB_SEARCH_BUILD_CHECKPOINT_MIN_BYTES` (default 2 GiB, estimated from
+  the label's share of each Nodes SST; `0` checkpoints every build as in
+  3.7) writes no durable checkpoints: it is cheaper to redo than to upload.
+  The FT4 output is byte for byte the 3.7 output, and answers are
+  unchanged. Measured locally against an S3-compatible store with
+  30 ms added latency, the engine on 4 CPUs of a shared, busy machine, after
+  loading 200,000 vectors of another label and 200,000 NQ passages:
+  `CREATE FULLTEXT INDEX` to ONLINE went from 208 s (3.7.0: the build
+  started 74 s after the DDL, at the next flush) to 101-128 s over three
+  runs (the build starts within 0.5 s of the DDL; scan 44-67 s and finish
+  47-53 s, beside a Nodes merge on the same CPUs). The 30 s goal for 200,000
+  passages is not reached: the single-threaded FT4 builder (one record per
+  term occurrence, then posting-block compression) is most of what is left.
+  The DDL statement itself took 3.8-7.8 s, most of it the flush.
+- **Sustained ingest keeps the L0 merge going (W4).** Under a sustained
+  load the compaction pass now does the work that frees writes first:
+  - When a bucket is at the soft write stall (`NAMIDB_WRITE_STALL_L0`, or
+    half `NAMIDB_WRITE_HARD_STALL_L0` without one), the pass runs the Nodes
+    and edge merges before the search base builds (the first base of an
+    index a user just created still goes first), and plans no opportunistic
+    vector base rebuild (row bound, idle rule, layout or RaBitQ upgrade); a
+    stall no longer makes an index look idle.
+    `NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST=0` keeps the 3.7 order.
+  - A vector base rebuild is due at the larger of 32,768 delta rows and
+    `NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT` (default 25, `0` = the 3.7
+    rule) of the base, so a large base is no longer rebuilt every 32k rows.
+    The flat tail is bounded by `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`
+    (default 131,072), which plans a rebuild even under write pressure.
+  - New, off by default: with `NAMIDB_COMPACTION_TIERED_DRAIN=1`, a bucket
+    over `NAMIDB_COMPACTION_MAX_L0_INPUTS` that still holds an earlier
+    tiered output (an L0 of at least half the cap times the median L0, in
+    bytes or LSN span) merges its oldest run into the levels instead of
+    tiering another run back into L0, so at most one tiered output stays in
+    L0. Such a merge never rebuilds a search index from its winners, and is
+    counted as `tiered_l0_drain` in `namidb_compaction_bounded_total`. It
+    is off because each drain cascades into the deepest level once the
+    flushes outgrow the shallow level budgets, rewriting the base for a few
+    L0s: in the local benchmark below one run with it was as fast as
+    without (590 s against 603 s) and one was slower (876 s).
+  - The node and edge buckets of one pass merge concurrently, up to
+    `NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (default the build slots, at
+    most 4), and each fetches its inputs up to
+    `NAMIDB_COMPACTION_FETCH_CONCURRENCY` (default 8) at once instead of one
+    after the other.
+  - A statement waiting for the writer or for memtable or L0 room no longer
+    holds maintenance at the foreground duty, and while statements run the
+    duty in force is the higher of the configured one and the CPU they leave
+    idle less 10% (`NAMIDB_INDEX_BUILD_DUTY_ADAPTIVE=0` keeps the fixed
+    duty). New metrics: `namidb_maintenance_duty_pauses_total{duty}` and
+    `namidb_parked_statements`.
+  - A held write wakes the flush loop once and then every 5 s, instead of
+    every 250 ms.
+  - An HTTP write refused because L0 is still at the hard bound now answers
+    `503` with `"code": "write_stall_l0"`, `l0_files` and `l0_hard_bound`,
+    and a `Retry-After` of what the running compaction pass still needs
+    (judged by the last pass that merged, 1-60 s) instead of the generic
+    writer-busy body with 2 s. Bolt refusals are unchanged.
+  Measured locally against an S3-compatible store with 30 ms added latency,
+  the engine on 4 CPUs of a shared, busy machine, loading 300,000 768-d
+  vectors (the vector index created first), each with two relationships, at
+  500 rows per statement on 4 connections, with low L0 bounds so the 3.7
+  stall shows within one load (L0 trigger 3, soft stall 5, hard stall 8, 4
+  L0 inputs per merge): the load took 1,292 s and 1,175 s on 3.7 (132 and
+  118 refused statements, the slowest 591 s and 493 s) and 565-603 s over
+  three runs with these defaults (36-44 refused, the slowest 169-220 s).
+  The vector base was rebuilt once or twice per load (twice on 3.7), and
+  with the buckets merging concurrently the Nodes and edge step took
+  0.77-0.88 of its summed bucket time (the Nodes bucket is most of it). With every new switch
+  off the load took 732 s (48 refused): the parked statements, the single
+  flush-loop wake and the longer `Retry-After` are not switchable.
+- **Vector base builds run on several threads (W5).** The external V5 base
+  builder hands the subtrees below the first split of its centroid tree to
+  helper threads. Each builds into scratch files of its own, and the subtrees
+  are appended in order with their node, page and block offsets moved. Above
+  that split, the k-means steps of the large splits run per row on the same
+  threads. The artifact is byte for byte the serial (and 3.7.0) artifact for
+  any thread count. Threads: `NAMIDB_VECTOR_BUILD_THREADS` (default the build
+  slots, at most 8; `1` builds serially). A build gets no more threads than
+  `NAMIDB_INDEX_BUILD_MEMORY_BYTES` funds at its per-thread working-set bound,
+  and each parallel stage takes only build slots that are free when it
+  starts. The serial path also does less I/O. The collector's spool becomes
+  the root partition when no row is dropped (3.7 copied it). Partitions are
+  written and read through 64 KiB buffers (3.7 made three system calls per
+  record). The hash-sampled passes decode only the rows that enter the
+  sample. Measured on 200,000 real 768-d Cohere embeddings, 8 CPUs of a
+  shared, busy machine, three interleaved rounds: the build (`finish`) took
+  44-51 s on the 3.7.0 code. The new code took 24-25 s on one thread, 16-24 s
+  on two and 11.8-13.6 s on four, with the same artifact bytes in every run.
+- **Key-range merges for node and relationship buckets (W5, opt-in).** With
+  `NAMIDB_COMPACTION_KEY_RANGE_PARTITIONS=1` a merge takes its L0s and only
+  the level SSTs whose key ranges overlap theirs, and writes one SST beside
+  the others at the bucket's deepest level. Neighbours coalesce up to
+  `NAMIDB_COMPACTION_PARTITION_BYTES` (default 256 MiB). The plan is used
+  only where it rewrites fewer level bytes than the leveled-lite plan; on a
+  tie the leveled-lite plan wins, so random keys are planned as before. Above
+  the L0 cap it is used only where it rewrites no more than the L0 run holds.
+  Node ids are UUIDv7, so under ingest new keys land past the stored ones and
+  a merge no longer rewrites them. Levels may now hold several SSTs with
+  disjoint key ranges. 3.7.0 already reads such levels, and its planner
+  merges them back into one SST per level, so the storage format version is
+  unchanged. Such a merge never rebuilds a search index from its winners
+  unless it took every SST of the bucket. New event `key_range_merge` in
+  `namidb_compaction_bounded_total`. Off by default until a longer soak.
+  Why: measured after W4, the quadratic term of the ingest-stall diagnosis
+  was still there. Setup: an S3-compatible store with 30 ms added latency,
+  4 engine CPUs, 16 MiB memtable, L0 trigger 3, stall 5/8, L0 cap 4, level
+  budgets scaled to 2 MiB and ratio 4, :Doc with an 8-d vector index, and a
+  :REF and a :SIM node per doc. With the defaults, the Nodes merge of each
+  pass read 6.2, 9.7, 16.9, 24.0 and then 31.2 MB, growing with the data:
+  each pass tiered the L0 run back into L0, together with the earlier tiered
+  output. With `NAMIDB_COMPACTION_TIERED_DRAIN=1`, each drain cascaded into
+  a fresh base holding the whole bucket, at 18.6, 33.1 and 44.3 MB. With
+  key-range merges (64 MiB partitions) the passes read 6.2, 12.1, 7.6, 8.3,
+  8.5, 39.9 (L0 bytes only) and 6.6 MB, with no trend. Edge merges read 98 MB
+  where the default run read 136 MB, though that run stored 15% fewer docs.
+  The same 2.85 GB store bound stopped the default run at 736,500 docs and
+  the key-range run at 865,000. Wall time to 700,000 docs did not change on
+  this shared machine (326 s default, 325 s key-range); the runs are too
+  short to show the divergence.
+
+- **One error contract for every refusal (W6).** Every error answer carries
+  a machine `code` and `retryable`; the `Retry-After` header (and
+  `retry_after_ms` in the body) is sent exactly when `retryable` is true, so
+  a client or proxy that retries on `Retry-After` never replays a request
+  that fails the same way again. Refusals add a `details` object (`gate`,
+  `reason`, `queued_ms`, `executed_ms`, `timeout_ms`, `waited_ms`,
+  `queue_depth`, `drain_per_s`, `eta_ms`, ...). On Bolt a refusal's message
+  starts with `[code] ` and a retryable one ends with `; retry after N ms`;
+  only retryable codes use a `TransientError` class. The table of codes is
+  in `docs/error-contract.md`. Status changes, listed because clients that
+  match on status see them: `search_workspace_capacity` 503 -> 413 (not
+  retryable); `search_index_cache_capacity` 503 -> 500 (not retryable, Bolt
+  `DatabaseError`); a deadline that passed while the statement waited for
+  search workspace other statements held is a retryable 503 `overloaded`
+  (`reason: deadline_in_queue`, `gate: search_workspace`) instead of a 504;
+  a deadline that passed while a label count waited on a running count seed
+  is a retryable 503 `warming` (with `eta_ms`) instead of a 504. A 504
+  `timeout` now says how the time was spent (`queued_ms`, `executed_ms`,
+  `timeout_ms`). New `query_too_expensive` (422, gql 54000, Bolt
+  `ResourceLimitExceeded`) for a full-text search refused by its cost bound
+  before any read. Codes on answers that had none: `writer_busy`
+  (`applied: false`), `writer_unavailable`, `namespace_unavailable`,
+  `storage_degraded` (the persistence-degraded 507; Bolt no longer
+  `TransientError`), `storage_error` (retryable store or file-system
+  failures) and `internal_error` (corruption, invariants: Bolt
+  `DatabaseError`, no longer `TransientError`); any other uncoded 503 is
+  `unavailable`, and the request-timeout 408 has a JSON body with
+  `code: "request_timeout"`. A statement list or a `CALL { ... } IN
+  TRANSACTIONS` that stops after earlier statements or batches were applied
+  says `retryable: false`. `replica_behind` advises 1 s instead of 2 s.
+- **Waits bounded by the statement's deadline (W6).** The scan permit
+  (`NAMIDB_MAX_CONCURRENT_SCANS`) is now waited for only until the admission
+  window ends, then refused with 503 `overloaded` (`gate: scan`); before, a
+  scan held its read slot behind the permit with no bound but the HTTP
+  request ceiling and then timed out at once when it finally ran. The
+  admission window is computed from the statement's own limit (a request's
+  smaller `timeout_ms` included), and a read whose queue wait left it less
+  than 20 ms is refused as `overloaded` (`reason: deadline_in_queue`) instead
+  of running into a 504 (a statement whose own limit is shorter than that
+  still gets its 504).
+- **`Retry-After` from the queue (W6).** An `overloaded` refusal advises the
+  time the queued reads need to drain at the rate reads have been finishing
+  (about a 2 s average), 1-30 s plus up to 20% jitter (2 s before a first
+  measurement). `memory_pressure` advises the average statement time plus
+  the reclaim interval, 1-30 s; it says "split the request" only when the
+  request's projected headroom is at least 1 MiB.
+- **Read admission that degrades gracefully (W7).** A read that would queue
+  for a read slot is refused at once with 503 `overloaded`
+  (`reason: expected_wait`) when, at the rate reads have been leaving the
+  full gate over the last 10 s (from at least 20 such completions in at least
+  2 seconds), its turn
+  would come more than 1.2 x after its admission window ends; a queue that
+  drains fast still serves everyone. `NAMIDB_READ_QUEUE_MAX` (default 0,
+  none) is an optional hard bound, and `NAMIDB_READ_QUEUE_COLD_MAX` (default
+  16 x read slots, at least 64) bounds the queue only while the drain rate is
+  not yet known (a just-started engine); both answer `reason: queue_full`.
+  `NAMIDB_ADMISSION_EARLY_REFUSE=0` turns the early refusals off.
+  **Behaviour change:** the default admission window
+  (`NAMIDB_QUERY_ADMISSION_WAIT_MS`) is 10 s (was 30 s), still at most half
+  the time limit.
+- **Adaptive read slots (W7).** Unless `NAMIDB_MAX_CONCURRENT_QUERIES` is
+  set, the read gate grows by an eighth every second while reads queue and
+  the CPUs are under 60% busy (reads waiting on object-store I/O held all
+  two-per-CPU slots with the CPUs idle), keeps a step only while it raises
+  the drain rate, and shrinks when the CPUs pass 85%, after 10 s without a
+  queue, or at once when live memory reaches its bound. It stays between two
+  slots per CPU and `NAMIDB_ADAPTIVE_READ_SLOTS_MAX` (8 x that, at least 32);
+  `NAMIDB_ADAPTIVE_READ_SLOTS=0|1` forces it off or on.
+- **A reserve of read slots for short statements (W7).** A statement whose
+  recent executions held their slot longer than `NAMIDB_LONG_READ_MS`
+  (100 ms) takes a permit of the long-read class first:
+  `NAMIDB_LONG_READ_SLOTS` (default one per CPU, half the slots, plus the
+  adaptive extra; off when `NAMIDB_MAX_CONCURRENT_QUERIES` is set).
+- **Admission order (W7).** Memory headroom and the scan permit are now taken
+  before the read slot, so a read waiting for them no longer holds a slot.
+- **A bound on the live memory of admitted reads (W7).** When resident
+  memory outside the caches reaches `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of
+  the memory the process may use (`NAMIDB_MEMORY_MAX_BYTES`, else the
+  container limit or physical memory), new reads wait while at least one
+  read runs and are refused at the end of their window with
+  `memory_pressure` (`reason: live_memory`).
+- **The HTTP request cap refuses instead of queueing (W7).** A request over
+  `NAMIDB_HTTP_MAX_CONCURRENCY` gets 503 `overloaded` (`gate: http`,
+  `reason: queue_full`) at once; before, it waited without a bound in front
+  of the request timeout. `NAMIDB_HTTP_SHED=0` restores the waiting cap.
+  `/v0/livez`, `/v0/health`, `/v0/version` and `/v0/metrics` are outside the
+  cap and answer while it is full. The HTTP and Bolt listeners accept with a
+  backlog of `NAMIDB_HTTP_LISTEN_BACKLOG` (4096; tokio's default was 1024),
+  and the runtime's blocking-thread ceiling is sized above the most reads
+  admission can run at once (at least tokio's 512).
+- **Reads that outlive their client (W7).** `namidb_reads_abandoned_total{stage=queued|running}`
+  counts reads whose client left while they queued or ran; a running one
+  stays in `/v0/admin/queries` with `abandoned: true` until it has really
+  stopped (`namidb_reads_abandoned_running`). A watchdog logs once, at WARN
+  with the statement, every read still running at twice its time limit and
+  counts it in `namidb_reads_overrun_total`. New admission metrics:
+  `namidb_read_slots{kind}`, `namidb_read_slot_adjustments_total`,
+  `namidb_read_queue_depth{gate}`, `namidb_read_drain_per_second`,
+  `namidb_read_admission_refusals_total{gate,reason}`,
+  `namidb_read_admission_wait_seconds`, `namidb_reads_isolated`,
+  `namidb_read_live_memory_bytes{kind}`.
+- **The memory ceiling guards the memory in use, not the resident set
+  (W9).** `NAMIDB_MEMORY_MAX_BYTES` is compared with live heap bytes (a
+  counting wrapper around the allocator) plus shared resident pages plus
+  the start-up baseline. Memory the allocator keeps after it was freed no
+  longer refuses or stops statements: RSS at the ceiling makes every
+  runtime thread return its free pages (a purge) and is sampled again; RSS
+  at 105% of the ceiling is a backstop that refuses and, as on the old
+  basis, clears the caches. At the ceiling only the running statement
+  holding the most working memory is stopped (any growing one after 1 s).
+  `NAMIDB_MEMORY_GUARD_BASIS=rss` restores the 3.7 guard. The 503 body adds
+  `details.basis` (`in_use`, `rss`, `rss_backstop`) and
+  `details.rss_bytes`; `details.reason` stays `process_ceiling`. The read
+  admission live bound (W7) compares the same measure. Measured (2 CPUs,
+  50,000 NQ passages, 60 sequential BM25 k=40): at a 64 MiB ceiling 60 of
+  60 answered (6 of 60 before; the rest were `memory_pressure`); at 128,
+  256 and 512 MiB all answered on both. At 20,000,000 bytes, under the
+  process's own footprint, every BM25 is still refused, and RETURN 1 is now
+  refused too (0 of 20, was 18 of 20): the idle RSS (21.3-21.9 MB) stays
+  above the 21 MB backstop. On a 4.8 GiB ceiling with 2 CPUs (the 6 GiB
+  plan) and 4 hybrid k=40 + 1 chained OPTIONAL MATCH clients over 200,000
+  passages with embeddings, neither build refused anything (0
+  `memory_pressure` before and after, so that report did not reproduce
+  here); peak RSS 1,375 MiB against 1,888 MiB, 1,212 against 1,792 MiB at
+  the end; hybrid 47.1/s against 47.7/s (37.6/s against 39.3/s with 8 + 2
+  clients; single runs). Counting costs nothing
+  measurable: vector search k=10 at 64 connections on 16 cores ran
+  2,516/s counting, 2,491/s with the wrapper only forwarding and 2,487/s
+  before W9 (3 rounds each, spread about 2%).
+- **Small plans (W9).** Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0`
+  turns it off): mimalloc purge delay 1 s (was 10 s), the `auto`
+  per-query budget is 25% of the ceiling (was 50%), a statement's
+  guaranteed share of the query pool is min(budget/8, pool/16, 64 MiB),
+  caches are reclaimed at 85% (was 90%) and idle runtime threads leave
+  after 10 s (was 60 s). For every plan a concurrent write's fork reserves
+  at most 1/16 of the ceiling for its projected growth.
+- **Retained memory is returned (W9).** The watchdog purges when RSS minus
+  in use is above 10% of the ceiling (at most every 5 s) and once per idle
+  period after 2 s with no statement running. After a 20 s burst of 8
+  hybrid k=40 clients on the 6 GiB plan, RSS fell from 943 to 860 MiB in
+  1 s and to 730 MiB in 30 s (before W9: 1,078, then 937 MiB after 30 s).
+  What stays (about 300 MiB over 420 MiB in use) did not go with more
+  purges; most likely pages that still hold a live block, which mimalloc
+  cannot return (not verified). The design's "retained memory gone within
+  5 s" was not reached.
+- **Storage format 5 (W10).** While `NAMIDB_COMMIT_ACK=body` is on, every
+  manifest is stamped format 5, so 3.7 refuses a namespace whose newest
+  commits may still lack their pointer. A 3.8 writer started in `pointer`
+  mode relaxes an exact 5/5/5 stamp back to what the contents need, at its
+  claim (`NAMIDB_STORAGE_FORMAT_RELAX=0` keeps it). Rolling back to 3.7 from
+  `body` mode therefore takes one 3.8 start in `pointer` mode first.
+  - `NEWEST_STORAGE_FORMAT_VERSION` is now 5, so `/v0/version`
+    `build_newest_storage_format` reports 5. With the setting off, nothing 3.8
+    writes needs format 5.
+  - The janitor keeps the WAL segments and objects of manifest bodies above
+    the current pointer, whatever their age.
+  - Multi-tenant eviction settles an owed pointer before it lets the
+    namespace go.
+- **The periodic orphan sweep also runs under sustained ingest (W11).**
+  Before, it waited for the compaction scheduler to go idle with no limit.
+  During a long load the scheduler never goes idle, so the sweep never ran
+  and superseded objects (merged-away SSTs, flushed WAL segments, retired
+  manifest versions) piled up in the store. The restore point window
+  refresh and the read-fence probe of the same loop stopped with it. Now
+  the sweep waits at most
+  `NAMIDB_SWEEP_IDLE_WAIT` (default `30s`) for idle. After that it takes the
+  same fair guard as before, which comes as soon as the running pass has
+  installed. The sweep then runs between two passes, and the next pass
+  waits for it. Every pass holds that guard from its basis to its install,
+  so no pass is between an upload and its install while the sweep deletes.
+  The retention horizon, the age guards and the restore point window are
+  unchanged. New metrics: `namidb_sweep_periodic_total{entry="idle"|"between_passes"}`,
+  `namidb_sweep_periodic_wait_seconds_total` and
+  `namidb_sweep_periodic_last_start_seconds`.
+  Measured with W5's ingest settings (1.5 M documents with 64-dim vectors,
+  4 engine cores, store 30 ms away, `NAMIDB_COMPACTION_INTERVAL=30s`): the
+  store held 11,758 MB after a 240 s idle on the lane head before the
+  change and 6,381 MB with it (3.17 GB live in both); 7 sweeps ran between
+  passes. A 600 k load: 4,190 MB before, 2,909 MB after. Such a sweep keeps the next pass waiting while it runs (8-41 s
+  in that run), so with a 30 s interval the 1.5 M load took 767 s instead
+  of 639 s (52 L0 refusals instead of 32); a 600 k load in the other slot
+  order took 97 s instead of 150 s. With the default 300 s interval the
+  sweep runs at most once per 5 minutes.
+- **A statement fetches each bloom of a compacted-away SST once (W11).**
+  Installing a compaction prunes its inputs from the shared SST cache and
+  stops the cache admitting them again. A statement whose snapshot was
+  taken before the install still reads those inputs, and it fetched the
+  same bloom side-car again for every key it looked up. With 64
+  connections of 500-row relationship batches and a store 30 ms away, a
+  compaction during a 60 s run made 2,000-92,000 bloom GETs and a p99 of
+  up to 117 s on the lane head (3.7.0 did not compact during that run). The snapshot now keeps such blooms itself (at most
+  4 MiB and 128 blooms, dropped with the snapshot). In the same run, bloom
+  GETs fell from 75,327 to 114 and the batches went from 11.9 to 14.1 per
+  second (p99 74.9 s to 18.6 s). New metric:
+  `namidb_snapshot_bloom_memo_total{outcome="hit"|"kept"}`.
+
 ## [3.7.0] - 2026-12-08
 
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take

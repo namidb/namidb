@@ -1,0 +1,303 @@
+//! 3.8 W9: live heap bytes, counted by a wrapper around the global
+//! allocator.
+//!
+//! The memory guard used to compare the process's resident set with the
+//! ceiling. The resident set also holds memory the allocator keeps after it
+//! was freed (mimalloc keeps freed pages committed for its purge delay, and
+//! a thread's free pages stay in that thread's heap until it runs again), so
+//! a small plan refused or stopped statements for memory nobody was using.
+//! [`CountingAlloc`] counts the bytes handed out and not yet returned, which
+//! is what [`crate::memory`] now guards (`NAMIDB_MEMORY_GUARD_BASIS`).
+//!
+//! Cost on the hot path: one out-of-line call, one thread-local add and one
+//! compare per allocation and per free. A thread's running delta goes to one of
+//! [`SHARDS`] cache-line padded process counters only when it passes
+//! [`FLUSH_BYTES`] either way, so threads almost never touch a shared line.
+//! [`live_heap_bytes`] sums the shards.
+//!
+//! What a thread has not flushed yet (less than [`FLUSH_BYTES`] per thread)
+//! is missing from the sum. The runtime's threads flush when they stop
+//! (`on_thread_stop` in `main.rs`, see [`flush_thread`]); a thread started
+//! outside the runtime that exits leaves at most [`FLUSH_BYTES`] uncounted,
+//! of either sign. Thread-local destructors are deliberately not used: the
+//! first access would register one from inside the allocator, and on some
+//! platforms that registration allocates.
+
+use std::alloc::{GlobalAlloc, Layout};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+
+/// Process counters the per-thread deltas are flushed into.
+pub const SHARDS: usize = 64;
+/// A thread flushes its delta once it reaches this many bytes either way.
+pub const FLUSH_BYTES: isize = 16 * 1024;
+
+/// One process counter on its own cache line (128 bytes covers the
+/// adjacent-line prefetch of current x86 and arm64 cores).
+#[repr(align(128))]
+struct Shard(AtomicIsize);
+
+static COUNTERS: [Shard; SHARDS] = [const { Shard(AtomicIsize::new(0)) }; SHARDS];
+/// Hands each thread its shard, round robin.
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+/// Set by the binary that installs [`CountingAlloc`] as its global
+/// allocator ([`mark_installed`]); until then [`live_heap_bytes`] is `None`.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Cleared by [`disable`]: the wrapper then only forwards.
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Shard index meaning "not assigned yet".
+const UNASSIGNED: usize = usize::MAX;
+
+thread_local! {
+    /// This thread's unflushed delta and its shard. `const` and without a
+    /// destructor: plain thread-local storage, valid for the whole thread.
+    static STATE: Cell<(isize, usize)> = const { Cell::new((0, UNASSIGNED)) };
+}
+
+/// Add `delta` bytes to this thread's running count, flushing it into the
+/// thread's shard when it reaches [`FLUSH_BYTES`] either way.
+#[inline]
+fn note(delta: isize) {
+    let flushed = STATE.try_with(|state| {
+        let (mut pending, mut shard) = state.get();
+        pending = pending.wrapping_add(delta);
+        if !(-FLUSH_BYTES..FLUSH_BYTES).contains(&pending) {
+            if shard == UNASSIGNED {
+                shard = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
+            }
+            COUNTERS[shard].0.fetch_add(pending, Ordering::Relaxed);
+            pending = 0;
+        }
+        state.set((pending, shard));
+    });
+    if flushed.is_err() {
+        // Thread-local storage unavailable (never expected for a
+        // destructor-less `const` local): count it directly.
+        COUNTERS[0].0.fetch_add(delta, Ordering::Relaxed);
+    }
+}
+
+/// Flush this thread's unflushed delta into the process counters. The
+/// runtime calls it as each of its threads stops; anyone may call it.
+pub fn flush_thread() {
+    let _ = STATE.try_with(|state| {
+        let (pending, shard) = state.get();
+        if pending != 0 {
+            let shard = if shard == UNASSIGNED { 0 } else { shard };
+            COUNTERS[shard].0.fetch_add(pending, Ordering::Relaxed);
+        }
+        state.set((0, shard));
+    });
+}
+
+/// The sum of the process counters: bytes allocated and not freed, minus
+/// what threads have not flushed yet. Can be negative only through that
+/// unflushed part.
+pub fn counted_bytes() -> isize {
+    COUNTERS.iter().fold(0isize, |sum, shard| {
+        sum.wrapping_add(shard.0.load(Ordering::Relaxed))
+    })
+}
+
+/// Live heap bytes of the process, or `None` when the global allocator is
+/// not a [`CountingAlloc`] (library users, tests) or counting was turned
+/// off ([`disable`]).
+pub fn live_heap_bytes() -> Option<usize> {
+    if !INSTALLED.load(Ordering::Acquire) || !ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(counted_bytes().max(0) as usize)
+}
+
+/// Called once by the binary whose `#[global_allocator]` is a
+/// [`CountingAlloc`], before anything reads [`live_heap_bytes`].
+pub fn mark_installed() {
+    INSTALLED.store(true, Ordering::Release);
+}
+
+/// Stop counting for good (`NAMIDB_MEMORY_GUARD_BASIS=rss`): the wrapper
+/// then only forwards and [`live_heap_bytes`] answers `None`. Counting
+/// cannot be turned back on, because frees of memory allocated meanwhile
+/// would be subtracted without the matching additions.
+pub fn disable() {
+    ENABLED.store(false, Ordering::Relaxed);
+}
+
+/// Whether counting is on.
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// A global allocator that forwards to `A` and counts live bytes (see the
+/// module docs). Use as
+/// `#[global_allocator] static A: CountingAlloc<MiMalloc> = CountingAlloc::new(MiMalloc);`
+/// and call [`mark_installed`] at startup.
+pub struct CountingAlloc<A> {
+    inner: A,
+}
+
+impl<A> CountingAlloc<A> {
+    pub const fn new(inner: A) -> Self {
+        Self { inner }
+    }
+}
+
+// Out of line on purpose: with LTO the allocator shim is inlined into every
+// allocation site, and an inlined count (thread-local access, compare,
+// atomic) grew the server's `.text` from 45.8 to 62.6 MiB (measured), which
+// cost about 1-2% of vector search throughput with counting on or off.
+// One call level is cheaper than that.
+//
+// SAFETY: every method forwards to `A` with the caller's arguments
+// unchanged and returns `A`'s answer unchanged; the counting touches only
+// thread-local and atomic state and never allocates.
+unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
+    #[inline(never)]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded as received (see the impl comment).
+        let ptr = unsafe { self.inner.alloc(layout) };
+        if !ptr.is_null() && ENABLED.load(Ordering::Relaxed) {
+            note(layout.size() as isize);
+        }
+        ptr
+    }
+
+    #[inline(never)]
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded as received.
+        let ptr = unsafe { self.inner.alloc_zeroed(layout) };
+        if !ptr.is_null() && ENABLED.load(Ordering::Relaxed) {
+            note(layout.size() as isize);
+        }
+        ptr
+    }
+
+    #[inline(never)]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded as received.
+        unsafe { self.inner.dealloc(ptr, layout) };
+        if ENABLED.load(Ordering::Relaxed) {
+            note(-(layout.size() as isize));
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: forwarded as received.
+        let new = unsafe { self.inner.realloc(ptr, layout, new_size) };
+        if !new.is_null() && ENABLED.load(Ordering::Relaxed) {
+            note((new_size as isize).wrapping_sub(layout.size() as isize));
+        }
+        new
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::alloc::System;
+
+    /// The counters are process-wide: tests that move them run one at a
+    /// time (no global allocator of the test binary counts into them).
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    static COUNTING: CountingAlloc<System> = CountingAlloc::new(System);
+
+    fn churn(chunks: usize, chunk: usize, flush: bool) {
+        let layout = Layout::from_size_align(chunk, 16).unwrap();
+        let mut held = Vec::with_capacity(chunks);
+        for i in 0..chunks {
+            // SAFETY: a non-zero layout; every pointer is freed below
+            // with the layout it was allocated with.
+            let p = unsafe {
+                if i % 3 == 0 {
+                    COUNTING.alloc_zeroed(layout)
+                } else {
+                    COUNTING.alloc(layout)
+                }
+            };
+            assert!(!p.is_null());
+            held.push(p);
+        }
+        for (i, p) in held.into_iter().enumerate() {
+            // SAFETY: as above; realloc keeps the block valid for dealloc
+            // with the new size.
+            unsafe {
+                if i % 5 == 0 {
+                    let bigger = COUNTING.realloc(p, layout, chunk * 2);
+                    assert!(!bigger.is_null());
+                    COUNTING.dealloc(bigger, Layout::from_size_align(chunk * 2, 16).unwrap());
+                } else {
+                    COUNTING.dealloc(p, layout);
+                }
+            }
+        }
+        if flush {
+            flush_thread();
+        }
+    }
+
+    /// The design's test: allocating and freeing 1 GiB across 64 threads
+    /// returns the count to where it started, within one flush threshold
+    /// per thread when the threads exit without flushing, and exactly when
+    /// they flush.
+    #[test]
+    fn a_gibibyte_across_64_threads_comes_back_to_the_start() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for flush in [true, false] {
+            let before = counted_bytes();
+            let threads: Vec<_> = (0..64)
+                // 64 threads x 256 chunks x 64 KiB = 1 GiB in all.
+                .map(|_| std::thread::spawn(move || churn(256, 64 * 1024, flush)))
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            let drift = counted_bytes() - before;
+            if flush {
+                assert_eq!(drift, 0, "flushed threads leave nothing behind");
+            } else {
+                assert!(
+                    drift.abs() <= 64 * FLUSH_BYTES,
+                    "at most one flush threshold per exited thread: {drift}"
+                );
+            }
+        }
+    }
+
+    /// Live bytes rise by what is held and fall back when it is freed;
+    /// small allocations stay thread-local until the threshold.
+    #[test]
+    fn held_memory_is_counted_once_flushed() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        flush_thread();
+        let before = counted_bytes();
+        let layout = Layout::from_size_align(1 << 20, 64).unwrap();
+        // SAFETY: non-zero layout, freed below.
+        let p = unsafe { COUNTING.alloc(layout) };
+        assert!(!p.is_null());
+        assert_eq!(
+            counted_bytes() - before,
+            1 << 20,
+            "a large block flushes at once"
+        );
+        let small = Layout::from_size_align(64, 8).unwrap();
+        // SAFETY: non-zero layout, freed below.
+        let q = unsafe { COUNTING.alloc(small) };
+        assert_eq!(counted_bytes() - before, 1 << 20, "a small one waits");
+        flush_thread();
+        assert_eq!(counted_bytes() - before, (1 << 20) + 64);
+        // SAFETY: allocated above with these layouts.
+        unsafe {
+            COUNTING.dealloc(q, small);
+            COUNTING.dealloc(p, layout);
+        }
+        flush_thread();
+        assert_eq!(counted_bytes(), before);
+        assert!(
+            live_heap_bytes().is_none() || INSTALLED.load(Ordering::Relaxed),
+            "None until a binary installs the allocator"
+        );
+    }
+}

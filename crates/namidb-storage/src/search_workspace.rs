@@ -253,7 +253,23 @@ impl SearchWorkspacePool {
         if !crate::cancel::guarded() || !reserve_interruptible() {
             return acquire.await.map_err(|_| closed());
         }
+        // 3.8 W6: a deadline that passes here passed in the queue, behind
+        // other statements' searches: the server answers it as a retryable
+        // `overloaded` refusal, not as the 504 of a statement that ran out of
+        // time doing its own work.
+        // A deadline already gone before the wait began is the statement's
+        // own time: the plain timeout.
         crate::cancel::check().inspect_err(|_| self.note_interrupted())?;
+        let queued_since = std::time::Instant::now();
+        let check = || {
+            crate::op_timing::note_if_timeout(
+                crate::cancel::check(),
+                crate::op_timing::StopKind::QueueDeadline,
+                "search_workspace",
+                queued_since,
+            )
+            .inspect_err(|_| self.note_interrupted())
+        };
         tokio::pin!(acquire);
         loop {
             let poll_at = tokio::time::Instant::now() + RESERVE_INTERRUPT_POLL;
@@ -264,9 +280,7 @@ impl SearchWorkspacePool {
             tokio::select! {
                 biased;
                 permit = &mut acquire => return permit.map_err(|_| closed()),
-                () = tokio::time::sleep_until(wake_at) => {
-                    crate::cancel::check().inspect_err(|_| self.note_interrupted())?;
-                }
+                () = tokio::time::sleep_until(wake_at) => check()?,
             }
         }
     }
@@ -473,6 +487,53 @@ mod tests {
         drop(second);
         assert_eq!(pool.metrics().reserved_bytes, 0);
         assert_eq!(pool.metrics().contended_reservations, 1);
+    }
+
+    /// 3.8 W6: a deadline that passes while the reservation waits behind
+    /// other searches leaves a queue-deadline note on the statement's trace
+    /// (the server answers it as `overloaded`); one already gone before the
+    /// wait began leaves none (a plain timeout).
+    #[tokio::test]
+    async fn a_deadline_passed_in_the_queue_is_noted_on_the_statement() {
+        use crate::op_timing::{register_statement, StopKind};
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let pool = Arc::new(SearchWorkspacePool::new(2 * SEARCH_WORKSPACE_UNIT_BYTES));
+        let _held = pool
+            .reserve("holder", 2 * SEARCH_WORKSPACE_UNIT_BYTES)
+            .await
+            .unwrap();
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard = register_statement(&flag);
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let waited = crate::cancel::with_cancel_flag(
+            Arc::clone(&flag),
+            crate::cancel::with_deadline(
+                Some(deadline),
+                pool.reserve("waiter", SEARCH_WORKSPACE_UNIT_BYTES),
+            ),
+        )
+        .await;
+        assert!(matches!(waited, Err(Error::Timeout)), "{waited:?}");
+        let note = guard.trace().stop().expect("queue deadline noted");
+        assert_eq!(note.kind, StopKind::QueueDeadline);
+        assert_eq!(note.what, "search_workspace");
+        assert!(note.waited >= Duration::from_millis(60), "{note:?}");
+
+        let late_flag = Arc::new(AtomicBool::new(false));
+        let late = register_statement(&late_flag);
+        let expired = crate::cancel::with_cancel_flag(
+            Arc::clone(&late_flag),
+            crate::cancel::with_deadline(
+                Some(Instant::now()),
+                pool.reserve("late", SEARCH_WORKSPACE_UNIT_BYTES),
+            ),
+        )
+        .await;
+        assert!(matches!(expired, Err(Error::Timeout)));
+        assert_eq!(late.trace().stop(), None);
     }
 
     /// A search waiting for workspace another query holds gives up at its

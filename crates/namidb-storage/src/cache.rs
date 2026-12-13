@@ -2232,19 +2232,22 @@ impl SstCache {
         }
     }
 
-    /// Store a parsed bloom filter.
-    pub fn insert_bloom_filter(&self, key: String, filter: Arc<BloomFilter>) {
+    /// Store a parsed bloom filter. Returns whether the cache holds it now:
+    /// `false` when it does not fit, or when the path is no longer admitted
+    /// (an object the current manifest dropped; see `retain_paths`).
+    pub fn insert_bloom_filter(&self, key: String, filter: Arc<BloomFilter>) -> bool {
         self.stats.bloom_inserts.fetch_add(1, Ordering::Relaxed);
         if !fits_capacity(
             self.budgets.decoded.bloom_bytes,
             bloom_filter_weight(&key, &filter),
         ) {
-            return;
+            return false;
         }
         let tracked = TrackedCacheEntry::Bloom(key.clone());
-        self.insert_tracked(tracked, || {
+        self.insert_tracked(tracked.clone(), || {
             self.bloom_filters.insert(key, filter);
         });
+        self.tracked_entry_present(&tracked)
     }
 
     pub fn bloom_hits(&self) -> u64 {

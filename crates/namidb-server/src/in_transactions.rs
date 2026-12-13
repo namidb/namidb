@@ -507,8 +507,13 @@ pub(crate) async fn http_failure(
     match stop {
         Stop::Failed(response) => {
             progress["failed_batch"] = serde_json::json!(totals.batches);
+            let committed = totals.batches > 0;
             crate::multi_statement::with_json_fields(response, |body| {
                 body.insert("transactions".into(), progress);
+                // 3.8 W6: the committed batches would run again.
+                if committed {
+                    body.insert("retryable".into(), serde_json::Value::Bool(false));
+                }
             })
             .await
         }
@@ -520,6 +525,8 @@ pub(crate) async fn http_failure(
                      committed before it",
                     totals.batches, totals.rows
                 ),
+                // 3.8 W6: the committed batches would run again.
+                "retryable": totals.batches == 0,
                 "transactions": progress,
             })),
         )
@@ -591,23 +598,24 @@ pub(crate) async fn read_outer(
     let budget = read.memory.query_budget();
     let plan = Arc::new(plan);
     let owned = read.owned;
-    let rows = crate::isolate::run_read_isolated({
-        let plan = Arc::clone(&plan);
-        let budget = budget.clone();
-        let deadline = request.query_deadline(read.query_timeout);
-        let params = params.clone();
-        async move {
-            let _admission = admission;
-            let snap = owned.borrow();
-            namidb_query::with_query_memory(
-                budget,
-                namidb_query::execute_with_limits(&plan, &snap, &params, deadline, None),
-            )
-            .await
-        }
-    })
-    .await
-    .map_err(OuterError::Exec)?;
+    let rows =
+        crate::isolate::run_read_isolated_until(request.query_deadline(read.query_timeout), {
+            let plan = Arc::clone(&plan);
+            let budget = budget.clone();
+            let deadline = request.query_deadline(read.query_timeout);
+            let params = params.clone();
+            async move {
+                let _admission = admission;
+                let snap = owned.borrow();
+                namidb_query::with_query_memory(
+                    budget,
+                    namidb_query::execute_with_limits(&plan, &snap, &params, deadline, None),
+                )
+                .await
+            }
+        })
+        .await
+        .map_err(OuterError::Exec)?;
     Ok((rows, budget))
 }
 
@@ -769,7 +777,13 @@ impl HttpHost for crate::AppState {
                 .await
             {
                 Some(writer) => Some(writer),
-                None => return Err(crate::writer_busy_response()),
+                None => {
+                    return Err(crate::write_refusal_response(
+                        &self.snapshot,
+                        self.write_hard_stall_l0,
+                        &self.compaction_scheduler,
+                    ))
+                }
             }
         } else {
             None
@@ -802,7 +816,11 @@ impl HttpHost for crate::AppState {
                     crate::exec_failure_response("write execution failed", f.as_exec())
                 })
             }
-            Ok(crate::WriteSection::Busy) => Err(crate::writer_busy_response()),
+            Ok(crate::WriteSection::Busy) => Err(crate::write_refusal_response(
+                &self.snapshot,
+                self.write_hard_stall_l0,
+                &self.compaction_scheduler,
+            )),
             Err(join_error) => Err(crate::exec_failure_response(
                 "write execution failed",
                 &namidb_query::ExecError::Runtime(format!(
@@ -854,7 +872,13 @@ impl HttpHost for MultiHost<'_> {
         let writer = if crate::http_write_wait_in_handler() {
             match crate::lock_namespace_writer_for_write(self.ns, self.shared).await {
                 Some(writer) => Some(writer),
-                None => return Err(crate::writer_busy_response()),
+                None => {
+                    return Err(crate::write_refusal_response(
+                        &self.ns.snapshot,
+                        self.shared.write_hard_stall_l0,
+                        &self.ns.compaction_scheduler,
+                    ))
+                }
             }
         } else {
             None
@@ -896,7 +920,11 @@ impl HttpHost for MultiHost<'_> {
                     crate::exec_failure_response("write execution failed", f.as_exec())
                 })
             }
-            Ok(crate::WriteSectionMulti::Busy) => Err(crate::writer_busy_response()),
+            Ok(crate::WriteSectionMulti::Busy) => Err(crate::write_refusal_response(
+                &self.ns.snapshot,
+                self.shared.write_hard_stall_l0,
+                &self.ns.compaction_scheduler,
+            )),
             Ok(crate::WriteSectionMulti::Retired) => {
                 Err(crate::namespace_retired_observation(self.started).response)
             }

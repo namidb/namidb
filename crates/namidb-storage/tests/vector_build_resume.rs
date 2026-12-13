@@ -199,6 +199,7 @@ fn checkpoints(every_ids: u64, stop_after: Option<u32>) -> BuildCheckpointConfig
         ttl: Duration::from_secs(3600),
         max_resumes: 3,
         remote_runs: true,
+        min_member_bytes: 0,
         every_ids: Some(every_ids),
         stop_after,
     }

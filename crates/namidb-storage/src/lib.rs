@@ -22,6 +22,7 @@ pub mod cache_tiers; // 3.7 per-tier cache metrics
 pub mod cancel;
 pub mod clock_probe;
 pub mod cold_path; // 3.6 fcold
+pub mod commit_ack; // 3.8 W10
 pub mod compact;
 // 3.6 fmw
 pub mod concurrent;
@@ -48,6 +49,7 @@ pub mod mem_estimate;
 pub mod memtable;
 pub mod ndv_fold; // 3.6 c-write
 pub mod node_cache;
+pub mod op_timing; // 3.8 W1
 pub mod parallel_edges;
 pub mod parallel_meta; // 3.6 c-edges
 pub mod parquet_loader;
@@ -88,7 +90,8 @@ pub(crate) mod vector_tail;
 pub mod wal;
 // 3.6 p
 pub mod warm;
-// 3.6 t1
+pub mod warm_status; // 3.8 W8
+                     // 3.6 t1
 pub mod search_query_telemetry;
 // 3.6 r
 pub mod row_route;
@@ -137,8 +140,9 @@ pub use cache_tiers::{cache_tiers, CacheTierStats, TierBudget};
 #[cfg(feature = "text-index")]
 pub use compact::PreparedTextReanalysis;
 pub use compact::{
-    compact_l0_to_l1, compaction_due, install_prepared, prepare_compaction, CompactionBasis,
-    CompactionOutcome, NodeLayoutMigration, PreparedCompaction,
+    compact_l0_to_l1, compaction_due, install_prepared, prepare_compaction,
+    validate_search_lsm_env, CompactionBasis, CompactionOutcome, NodeLayoutMigration,
+    PreparedCompaction,
 };
 pub use error::{Error, Result};
 pub use fence::{Epoch, WriterFence};
@@ -231,6 +235,10 @@ pub use read::VectorFilterSearch;
 pub use read::{
     csr_fast_partner_reads_on_this_thread, csr_fast_partners_enabled,
     set_csr_fast_partners_for_tests, NeighbourIds,
+};
+pub use read::{
+    equality_label_prefilter_stats, set_equality_label_prefilter_for_tests,
+    snapshot_bloom_memo_stats, EqualityLabelPrefilterStats,
 };
 pub use read::{
     equality_sidecar_probe_stats, property_index_population, EdgeListView, EdgeScanCursor,

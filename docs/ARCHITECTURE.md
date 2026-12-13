@@ -250,6 +250,75 @@ is_deepest = target ≥ deepest_present
 
 L0s always drain into L1. A merge **cascades** into the next deeper occupied level only when the accumulated bytes exceed a level's budget, so large base levels are rewritten rarely — this is what bounds write amplification while read amplification stays ≈ the number of levels. A brand-new bucket lands its first SST in L1 and cascades only on a later sweep once a shallow level overflows. The output at `target_level` is the bucket's **deepest occupied level** iff `is_deepest`, which gates all garbage collection below. `needs_compaction()` (`CompactionBasis`) is a metadata-only mirror (`any_bucket_plans`) that runs `plan_bucket_merge` over the manifest with no object-store I/O, so an idle maintenance tick skips the expensive phase; only `Nodes`, `EdgesFwd`, `EdgesInv` buckets are planned (vector/text SSTs are rebuilt, not merged).
 
+### Sustained ingest: the L0 cap, write pressure and concurrent merges
+
+A merge's memory grows with its inputs, so a bucket holding more than
+`NAMIDB_COMPACTION_MAX_L0_INPUTS` (default 32) L0s is not merged whole: the
+pass takes a run of that many L0s, consecutive in LSN order, and writes their
+merge back to L0 (a *tiered* step). Under a sustained load the bucket never
+gets back under the cap, and in 3.7 every pass tiered the cheapest run again,
+leaving one large output in L0 per pass while the oldest flushes stayed.
+Since 3.8, with `NAMIDB_COMPACTION_TIERED_DRAIN=1` (off by default), once L0
+holds such an output (an L0 of at least half the cap times the median L0, in
+bytes or in LSN span), the next passes instead merge the oldest run into the
+levels with the ordinary cascade until that output went down, so at most one
+tiered output stays in L0 (`oldest_l0_run_to_drain`). It is off by default
+because once flushes outgrow the shallow level budgets, each drain cascades
+into the deepest level and rewrites the base for a few L0s.
+Every L0 left behind is newer than every input, so last-writer-wins and
+tombstone GC at the deepest level stay exact; such a plan has
+`covers_all_l0 = false` and is never used to rebuild a search index from its
+winners (it is not the whole corpus).
+
+Since 3.8, with `NAMIDB_COMPACTION_KEY_RANGE_PARTITIONS=1` (off by default),
+a merge may go by key range instead (`key_range_plan`). Node ids are UUIDv7,
+so under ingest new keys land past every stored key, and a whole-level
+rewrite mostly copies rows that did not change. The plan takes the L0s (all
+of them, or above the cap the oldest run) and every level SST whose key
+range overlaps theirs, widening the range with each SST it takes until no
+SST outside overlaps it. The output then shares no key with any SST left
+out, so it is written at the bucket's deepest level beside them and may drop
+tombstones (`is_deepest`). Neighbours at that level coalesce while they hold
+no more than what is merged and the result stays under
+`NAMIDB_COMPACTION_PARTITION_BYTES` (default 256 MiB), so SST sizes grow by
+doubling. Levels then hold several SSTs with disjoint key ranges, which
+`DescriptorIndex` already searches per level (3.7 too, and the 3.7 planner
+merges them back into one SST per level), so no storage format version
+changes. The key-range plan is taken only where it rewrites fewer level
+bytes than the leveled-lite plan (on a tie the leveled-lite plan wins, so
+random keys keep the geometric level growth), and above the L0 cap only
+where it rewrites no more level bytes than the run holds. It never covers the
+whole bucket unless it took every SST (`whole_bucket`), so no search index is
+rebuilt from its winners. Counted as `key_range_merge` in
+`namidb_compaction_bounded_total`.
+
+Writes stop at `NAMIDB_WRITE_HARD_STALL_L0` L0s in a bucket. When the
+published state is at the soft stall (`write_stall_l0`, or half the hard bound
+without one), the server's pass runs the Nodes and edge merges before the
+search base builds: first only the first base of a Building generation (an
+index a user just created), then the merges, then the remaining base work
+(`NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST=0` keeps the 3.7 order). The basis is
+marked `under_write_pressure`: opportunistic vector rebuilds (the row bound,
+the idle rule, layout and RaBitQ upgrades) are not planned, and a generation
+whose flushes the stall stopped is not taken for idle. Repairs, Building
+activations, the segment cap and the flat-tail cap
+(`NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`, default 131,072 rows) still
+plan. Outside pressure a vector rebuild is due at the larger of the fixed row
+bound (32,768) and `NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT` (default 25)
+of the base, within that cap, so the base grows geometrically between
+rebuilds.
+
+Inside one prepare, every node and edge bucket merge is independent, so up to
+`NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (default the build slots, at most 4)
+run at once, and each bucket fetches its input bodies up to
+`NAMIDB_COMPACTION_FETCH_CONCURRENCY` (default 8) at once. Outcomes are folded
+in plan order. Maintenance threads still take build slots and pass the memory
+gate at every pace point. A statement waiting for the writer or for memtable
+or L0 room is *parked* and no longer holds maintenance at the foreground duty
+cycle, and while statements do run, the duty in force is the configured one
+or the CPU they leave idle (less a 10% margin), whichever is higher
+(`NAMIDB_INDEX_BUILD_DUTY_ADAPTIVE=0` keeps the fixed duty).
+
 ### Tombstone GC and index-rebuild authority
 
 A **tombstone** (a delete marker row) or a superseded version may be physically dropped only when no un-merged deeper level can still hold a live row it shadows. The rule (`prepare_leveled`) is:
@@ -267,6 +336,46 @@ The same `gc` predicate gates **index rebuilds**. A Vamana vector graph or BM25 
 A sweep is split so the single writer lock is held only for the cheap manifest CAS. `WriterSession::compaction_basis()` (`ingest.rs`) clones a `CompactionBasis{ manifest_store, fence, base }` under the lock (two Arc-backed clones plus a manifest clone). `CompactionBasis::prepare` → `prepare_leveled` then runs **off-lock**: it plans every bucket, maps local file-store inputs directly, streams every remote input — including individually small L0 objects — into an anonymous file, forces writeback with `sync_data`, and mmaps it, performs the k-way merges and any required vector/text index rebuilds on the blocking pool (`run_cpu` via `spawn_blocking`), and PUTs every output body, bloom, and sidecar at immutable UUID-v7-derived paths (`{uuid.simple}-{tag}-{scope}.{parquet|csr|vg|ft}`). Node Parquet output follows the same synchronised spool-then-mmap path and exact-record values remain synchronised and spooled through upload, so the corpus-sized node input/output byte streams are file-backed rather than heap-resident (an actually stale vector/text generation still requires its rebuild members in memory). Spool placement is controlled by `NAMIDB_SPOOL_DIR` (disk-backed `/var/tmp` on bare Unix deployments; `/var/tmp/namidb-spool` in the official image). An embedder can override it process-wide with `set_default_spool_dir`; the Python client does so with `<root>/.namidb-spool` for `file://` URIs, and also runs compaction inline from `flush()` past an L0 trigger and sweeps after every applied pass, since it has no maintenance loop. A full-backlog node pass temporarily needs `sum(inputs) + parquet_output + exact_record_output` on that filesystem — roughly three times the compacted live bytes, plus superseded-version headroom. The result `PreparedCompaction{ new_descs, removed_ids, bloom_count, base_version }` references no manifest.
 
 `install_prepared` re-takes the lock only to fold the plan into the manifest **current at commit time** (which may have advanced) and run the fence-checked CAS. It asserts the epoch is still alive, then verifies **every** `removed_id` is still referenced by `current` (writes and flushes only ADD SSTs, so a missing input means another compaction already merged it away); a missing input aborts with `Error::Precondition`, leaving the manifest untouched. Otherwise it builds `next = current.next_version(writer_id)`, retains SSTs not in `removed_set`, extends with `new_descs`, and commits. A flush that interleaved during the prepare simply contributed new L0 SSTs that survive into `next` and merge on a later sweep — and any index rebuilt by this prepare is older than that L0, so the LSN freshness gate already routes those reads to the flat scan. An **abandoned prepare is safe by construction**: its outputs are unreferenced UUID-named garbage that the orphan sweep reclaims once past `min_age`.
+
+Search-index base builds are compactions too. Since 3.8 a `CREATE FULLTEXT
+INDEX` / `CREATE VECTOR INDEX` flushes the memtable first (so the new index's
+Building generation starts with the DDL and its first base covers every row),
+then requests compaction. A busy worker (a Nodes merge after a bulk load) does
+not delay that first base: a first-build lane per namespace runs a base-only
+pass restricted to Building generations beside it. The worker's base passes
+and the lane share one in-flight set of indexes (`search_in_flight` in the
+server's `CompactionScheduler`); a pass protects, plans and registers its
+bases under one lock of that set, so the two never build the same base, and
+the delta passes leave the in-flight prefixes alone. The lane's install is an
+ordinary search install; a Nodes merge prepared before the activation fails
+its generation check at install and is redone by the worker's next pass.
+
+The full-text base scan decides membership from the raw label column before
+it decodes a row (non-members only feed the winner digest), tokenizes each
+member once, and fetches the Nodes SST bodies up to
+`NAMIDB_SEARCH_BASE_FETCH_CONCURRENCY` at once. The external FT4 builder's
+sort buffer holds each distinct term once with its records' bodies; a spill
+sorts the terms and writes each term's records in their order, the same run
+bytes a one-by-one sort wrote, so the artifact is unchanged.
+
+A vector base (V5, built externally from a NodeId-sorted spool) is a tree
+built depth first: a node is numbered before its children and each leaf
+appends its blocks in visit order, so a child's subtree is one contiguous run
+of node numbers, page numbers, artifact bytes and RaBitQ section bytes. Since
+3.8 the first node with children hands its children to up to
+`NAMIDB_VECTOR_BUILD_THREADS` threads (default the build slots, at most 8, and
+at most what `NAMIDB_INDEX_BUILD_MEMORY_BYTES` funds per thread). Each builds
+its subtrees into scratch files of its own, numbered from zero, and the
+caller appends them in child order with their numbers and offsets moved by
+where the run starts. Above that fork, the k-means steps of the large splits
+(training assignments and the nearest centroid of every row) run per row on
+the same threads and are put together in row order, while sums stay serial.
+The artifact is byte-identical to the serial build for any thread count. Each
+parallel stage takes only build slots that are free when it starts, and the
+helper threads pace like any maintenance thread. The serial path also does
+less I/O: the collector's spool is the root partition when no row is dropped,
+partitions are written and read through 64 KiB buffers, and the hash-sampled
+passes decode only the rows that enter the sample.
 
 ### The k-way streaming merge
 
@@ -317,6 +426,24 @@ duplicate/non-unique postings to a set, so 1.5M distinct keys do not allocate
 1.5M tiny hash tables. Consequently both unique and non-unique indexed
 `MERGE`/correlated `MATCH` remain O(1) or O(matches) after one population while
 retaining exact residual confirmation.
+
+Equality sidecars are per property across every label, so a labelled lookup
+(`MATCH (p:Person {id: $k})` when `Event` nodes also carry `id`) is posted
+the other labels' nodes too. Since 3.8 the lookup first asks the per-SST
+label sidecars (`(LabelId, NodeId)` trees, resident ids when loaded, else a
+paged probe) which candidates hold the label, and confirms by their records
+only the rest. A candidate is dropped only when no SST that posted it holds
+it under the label and the memtable has no entry for it; a missing,
+unreadable or legacy sidecar keeps every candidate, so the answer is the
+exact one in every case and the prefilter only saves reads
+(`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns it off). The remaining candidates
+of one lookup are confirmed in one batched record read
+(`NAMIDB_EQUALITY_CONFIRM_BATCH`, `0` = one batch; 3.7 read 256 at a time,
+one batch after the other), and a write statement whose two endpoint
+`MATCH`es look up the same label and property
+(`UNWIND $rows AS r MATCH (a:L {k: r.s}) MATCH (b:L {k: r.d}) CREATE ...`)
+resolves both endpoint key lists in one batched lookup
+(`NAMIDB_SIBLING_LOOKUP_MERGE=0` resolves them one after the other).
 
 ### Ranged reads and pushdown (RFC-003/011/013/015)
 

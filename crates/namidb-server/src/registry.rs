@@ -632,6 +632,7 @@ impl NamespaceRegistry {
                 ))
             }),
             replica: None,
+            warm: namidb_storage::warm_status::WarmStatus::for_open(metadata_prefetch_enabled()),
         });
 
         if claim_pending {
@@ -735,6 +736,7 @@ impl NamespaceRegistry {
             }),
             group_commit: None,
             replica: Some(Arc::clone(&link)),
+            warm: namidb_storage::warm_status::WarmStatus::for_open(metadata_prefetch_enabled()),
         });
         let follow = crate::replica::spawn_follow_loop(link, state.cancel_tx.subscribe());
         if let Some(late) = state.track_maintenance_task(follow) {
@@ -837,6 +839,8 @@ impl NamespaceRegistry {
                             lock_started.elapsed(),
                             true,
                         );
+                        // 3.8 W1: each locked section of the flush.
+                        let mut hold = Some(metrics.writer_hold(WriterLockKind::Flush));
                         // Eviction marks retirement before it cancels this
                         // task. If the flush worker was already queued on the
                         // writer, abort without touching the old incarnation
@@ -878,6 +882,7 @@ impl NamespaceRegistry {
                             match w.begin_background_flush().await {
                                 Ok(None) => Ok(None),
                                 Ok(Some(ticket)) => {
+                                    drop(hold.take());
                                     drop(w);
                                     match ticket.build().await {
                                         Ok(built) => {
@@ -888,6 +893,8 @@ impl NamespaceRegistry {
                                                 lock_started.elapsed(),
                                                 true,
                                             );
+                                            let _ = hold
+                                                .insert(metrics.writer_hold(WriterLockKind::Flush));
                                             if s.is_retired() {
                                                 drop(w);
                                                 return;
@@ -1157,16 +1164,19 @@ impl NamespaceRegistry {
                         }
                     }
                     if sweep.sweep_due(tick_index) {
-                        // Do not sweep immutable compaction outputs while an
-                        // active or pending pass can still be between upload
-                        // and manifest install.
-                        s.compaction_scheduler.wait_idle().await;
-                        // A trigger can arrive immediately after `wait_idle`.
-                        // The fair write guard closes that race: compaction
-                        // holds a read guard across prepare+install, so no
-                        // unreferenced output can be uploaded while deletion
-                        // is in progress.
-                        let _sweep_guard = s.compaction_scheduler.sweep_guard().await;
+                        // The fair write guard keeps every compaction pass
+                        // out while the sweep deletes: a pass holds the read
+                        // side across prepare+install, so no unreferenced
+                        // output can be uploaded meanwhile. The sweep waits
+                        // a bounded time for the burst to drain and then
+                        // runs between two passes (3.8 W11: an unbounded
+                        // wait for idle never ended under sustained ingest).
+                        let entry = s
+                            .compaction_scheduler
+                            .periodic_sweep_guard(crate::maintenance::sweep_idle_wait())
+                            .await;
+                        entry.observe(&ns, &metrics);
+                        let _sweep_guard = entry.guard;
                         // Orphan sweep — no writer lock; the retention horizon
                         // (RFC-027) keeps it from deleting a body a live
                         // reader still references. The clock probe, then the
@@ -1250,6 +1260,19 @@ impl NamespaceRegistry {
             .count()
     }
 
+    /// The warm-up state of every open namespace (3.8 W11: the
+    /// `namidb_warm_*` metrics).
+    pub(crate) async fn warm_reports(&self) -> Vec<namidb_storage::warm_status::WarmReport> {
+        let states: Vec<Arc<NamespaceState>> = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter_map(|slot| slot.get().cloned())
+            .collect();
+        states.iter().map(|state| state.warm.report()).collect()
+    }
+
     /// `true` when no namespaces are open.
     pub async fn is_empty(&self) -> bool {
         self.len().await == 0
@@ -1313,6 +1336,9 @@ pub struct NamespaceState {
     /// 3.6 c-replica: the follower this namespace is served from on a read
     /// replica; `None` on a primary.
     pub(crate) replica: Option<Arc<crate::replica::ReplicaLink>>,
+    /// 3.8 W8: the open-time warm-up, reported by this namespace's
+    /// `/v0/health` and awaited by `?ready=warm`.
+    pub(crate) warm: Arc<namidb_storage::warm_status::WarmStatus>,
 }
 
 impl NamespaceState {
@@ -1407,6 +1433,20 @@ impl NamespaceState {
                                     namidb_query::exec::ExecError::Storage(e),
                                 ))),
                             }
+                        }
+                    }
+                    // 3.8 W10: with `NAMIDB_COMMIT_ACK=body` the last
+                    // commit's pointer may still be owed: let it land, so
+                    // the next incarnation's claim does not wait for its
+                    // stall repair (nothing is lost either way).
+                    if writer.manifest_store().has_owed_pointer() {
+                        if let Err(error) = writer.settle_owed_pointer().await {
+                            warn!(
+                                namespace = %self.namespace,
+                                %error,
+                                "owed manifest pointer at eviction did not land; the next claim \
+                                 publishes it"
+                            );
                         }
                     }
                     // 3.7: the claim and the last commit or flush leave their
@@ -1707,12 +1747,16 @@ async fn complete_deferred_claim(
 /// start or wake do not pay those round trips one at a time. Reads metadata
 /// only and stops on eviction.
 fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
-    if !metadata_prefetch_enabled() {
+    if !metadata_prefetch_enabled() || !state.warm.is_on() {
         return;
     }
     let snapshot = state.snapshot.load();
     let namespace = state.namespace.clone();
     let mut cancel = state.cancel_tx.subscribe();
+    let status = Arc::clone(&state.warm);
+    // 3.8 W8: label count seeds, from the namespace's current snapshot.
+    // Held weakly, like the follow loop.
+    let seed_state = Arc::downgrade(state);
     // 3.6 fcold: after the open-time warm-up, keep warming what each flush
     // or compaction publishes (`NAMIDB_WARM_PUBLISHED`). Held weakly: the
     // loop never keeps an evicted namespace alive.
@@ -1724,7 +1768,15 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
         let owned = snapshot.arc();
         let work = async {
             let snapshot = owned.borrow();
-            snapshot.prefetch_read_metadata().await
+            let (prefetched, ()) = tokio::join!(
+                snapshot.prefetch_read_metadata_with(Some(&status)),
+                namidb_storage::warm_status::warm_count_seeds(
+                    move || seed_state.upgrade().map(|state| state.snapshot.load()),
+                    &status,
+                    namidb_storage::warm_status::CountSeedBudget::from_env(),
+                )
+            );
+            prefetched
         };
         tokio::select! {
             biased;
@@ -1746,11 +1798,17 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
                     deferred_ms = summary.deferred.as_millis() as u64,
                     "prefetched namespace read metadata"
                 ),
-                Err(error) => tracing::warn!(
-                    namespace = %namespace,
-                    error = %error,
-                    "namespace metadata prefetch stopped"
-                ),
+                Err(error) => {
+                    status.fail_unfinished(
+                        namidb_storage::warm_status::PREFETCH_PHASES,
+                        &error.to_string(),
+                    );
+                    tracing::warn!(
+                        namespace = %namespace,
+                        error = %error,
+                        "namespace metadata prefetch stopped"
+                    );
+                }
             },
         }
         // The follow loop below must not keep this snapshot (its memtable)

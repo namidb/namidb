@@ -96,6 +96,12 @@ impl StoreClass {
 }
 
 /// Default read cap for `cpus` CPUs: 32 per CPU, at least 64, at most 1024.
+///
+/// 3.8 W1 measured whether this floor (64 on 2 CPUs) slows cold full-text
+/// queries on a store with 30 ms of latency: one query never waited for a
+/// permit, sixteen at once waited little, and a higher floor did not change
+/// their latency beyond run-to-run noise. The serial posting rounds were the
+/// cost. `namidb_store_waits_total{class="read"}` shows when it binds.
 pub fn default_max_inflight_reads(cpus: usize) -> usize {
     cpus.saturating_mul(32).clamp(64, 1024)
 }
@@ -596,15 +602,15 @@ impl Drop for ClassPermit {
     }
 }
 
-/// Wrap a remote store with the process-wide limits, unless both classes
-/// are unbounded (then the store itself is returned).
+/// Wrap a remote store with the process-wide limits (and the request
+/// timing of [`crate::op_timing::store_request`]).
 pub fn limit_remote_store(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
     // 3.6 fcold: keep the client's pooled connections warm while in use.
     crate::store_keepalive::spawn_for(&store);
     let limits = StoreLimits::process();
-    if !limits.is_bounded() {
-        return store;
-    }
+    // 3.8 W1: wrapped even when both classes are unbounded, so every remote
+    // request is timed (`namidb_store_request_seconds`); an unbounded class
+    // takes no permit.
     let _ = PROCESS_LIMITS_USED.set(limits);
     Arc::new(LimitedStore::new(store, limits.clone()))
 }
@@ -652,6 +658,10 @@ impl ObjectStore for LimitedStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        let _timer = crate::op_timing::RequestTimer::start(
+            false,
+            crate::op_timing::RequestSize::of(payload.content_length() as u64),
+        );
         let _permit = if self.limits.bypasses_put(payload.content_length()) {
             let i = StoreClass::Write.index();
             STATS.requests[i].fetch_add(1, Ordering::Relaxed);
@@ -670,6 +680,10 @@ impl ObjectStore for LimitedStore {
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         let upload = {
             let _permit = self.limits.acquire(StoreClass::Write).await?;
+            let _timer = crate::op_timing::RequestTimer::start(
+                false,
+                crate::op_timing::RequestSize::Unsized,
+            );
             self.inner.put_multipart_opts(location, opts).await?
         };
         Ok(Box::new(LimitedUpload {
@@ -684,11 +698,24 @@ impl ObjectStore for LimitedStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         let permit = self.limits.acquire(StoreClass::Read).await?;
+        // 3.8 W1: `namidb_store_request_seconds`, from the permit to the
+        // end of the body (how long the request held its connection).
+        let size = get_request_size(&options);
+        // 3.8 W2: `RUST_LOG=namidb::store_get=trace` lists every GET (the
+        // dependent reads of one statement show as their timestamps).
+        tracing::trace!(
+            target: "namidb::store_get",
+            path = %location,
+            range = ?options.range,
+            "store get"
+        );
+        crate::op_timing::note_store_read(match size {
+            (_, Some(bytes)) => bytes,
+            _ => 0,
+        });
+        let timer = crate::op_timing::RequestTimer::start(true, size.0);
         let result = self.inner.get_opts(location, options).await?;
-        Ok(match permit {
-            Some(permit) => hold_until_read(result, permit),
-            None => result,
-        })
+        Ok(hold_until_read(result, permit, timer))
     }
 
     async fn get_ranges(
@@ -697,6 +724,10 @@ impl ObjectStore for LimitedStore {
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
         let _permit = self.limits.acquire(StoreClass::Read).await?;
+        let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        crate::op_timing::note_store_read(bytes);
+        let _timer =
+            crate::op_timing::RequestTimer::start(true, crate::op_timing::RequestSize::of(bytes));
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -711,6 +742,10 @@ impl ObjectStore for LimitedStore {
                 Ok(permit) => PermitStream {
                     inner: inner.delete_stream(locations),
                     permit,
+                    timer: Some(crate::op_timing::RequestTimer::start(
+                        false,
+                        crate::op_timing::RequestSize::Unsized,
+                    )),
                 }
                 .boxed(),
                 Err(error) => futures::stream::once(async move { Err(error) }).boxed(),
@@ -744,6 +779,8 @@ impl ObjectStore for LimitedStore {
         options: CopyOptions,
     ) -> object_store::Result<()> {
         let _permit = self.limits.acquire(StoreClass::Write).await?;
+        let _timer =
+            crate::op_timing::RequestTimer::start(false, crate::op_timing::RequestSize::Unsized);
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -754,17 +791,36 @@ impl ObjectStore for LimitedStore {
         options: RenameOptions,
     ) -> object_store::Result<()> {
         let _permit = self.limits.acquire(StoreClass::Write).await?;
+        let _timer =
+            crate::op_timing::RequestTimer::start(false, crate::op_timing::RequestSize::Unsized);
         self.inner.rename_opts(from, to, options).await
     }
 }
 
-/// Keep `permit` until the GET's body stream is consumed or dropped.
-fn hold_until_read(result: GetResult, permit: ClassPermit) -> GetResult {
+/// The size class of a GET (and its bytes when the range is bounded).
+fn get_request_size(options: &GetOptions) -> (crate::op_timing::RequestSize, Option<u64>) {
+    match &options.range {
+        Some(object_store::GetRange::Bounded(range)) if !options.head => {
+            let bytes = range.end.saturating_sub(range.start);
+            (crate::op_timing::RequestSize::of(bytes), Some(bytes))
+        }
+        _ => (crate::op_timing::RequestSize::Unsized, None),
+    }
+}
+
+/// Keep `permit` (and the request's timer) until the GET's body stream is
+/// consumed or dropped.
+fn hold_until_read(
+    result: GetResult,
+    permit: Option<ClassPermit>,
+    timer: crate::op_timing::RequestTimer,
+) -> GetResult {
     let payload = match result.payload {
         GetResultPayload::Stream(stream) => GetResultPayload::Stream(
             PermitStream {
                 inner: stream,
-                permit: Some(permit),
+                permit,
+                timer: Some(timer),
             }
             .boxed(),
         ),
@@ -777,6 +833,8 @@ fn hold_until_read(result: GetResult, permit: ClassPermit) -> GetResult {
 struct PermitStream<S> {
     inner: S,
     permit: Option<ClassPermit>,
+    /// 3.8 W1: records the request when the body is complete or dropped.
+    timer: Option<crate::op_timing::RequestTimer>,
 }
 
 impl<S: Stream + Unpin> Stream for PermitStream<S> {
@@ -787,6 +845,7 @@ impl<S: Stream + Unpin> Stream for PermitStream<S> {
         if let Poll::Ready(None) = polled {
             // The body is complete: free the slot before the stream is dropped.
             self.permit = None;
+            self.timer = None;
         }
         polled
     }
@@ -806,16 +865,20 @@ struct LimitedUpload {
 #[async_trait]
 impl MultipartUpload for LimitedUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        let size = crate::op_timing::RequestSize::of(data.content_length() as u64);
         let part = self.upload.put_part(data);
         let limits = self.limits.clone();
         Box::pin(async move {
             let _permit = limits.acquire(StoreClass::Write).await?;
+            let _timer = crate::op_timing::RequestTimer::start(false, size);
             part.await
         })
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
         let _permit = self.limits.acquire(StoreClass::Write).await?;
+        let _timer =
+            crate::op_timing::RequestTimer::start(false, crate::op_timing::RequestSize::Unsized);
         self.upload.complete().await
     }
 
@@ -1331,13 +1394,57 @@ mod tests {
         assert_eq!(interrupt_in_chain(&other), None);
     }
 
+    /// 3.8 W1: every request through the wrapper is timed by class and
+    /// size, bounded or not, a GET once its body was read.
+    #[tokio::test]
+    async fn requests_are_timed_by_class_and_size() {
+        use crate::op_timing::{store_request, RequestSize};
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for limits in [StoreLimits::new(0, 0), StoreLimits::new(4, 4)] {
+            let store = LimitedStore::new(inner.clone(), limits);
+            let path = Path::from("w1/timed");
+            let puts = store_request(false, RequestSize::Small).count();
+            store
+                .put(&path, PutPayload::from(vec![7u8; 1000]))
+                .await
+                .unwrap();
+            assert!(store_request(false, RequestSize::Small).count() > puts);
+
+            let ranged = store_request(true, RequestSize::Small).count();
+            let (reads, _) = crate::op_timing::store_reads();
+            let result = store
+                .get_opts(
+                    &path,
+                    GetOptions {
+                        range: Some((0..100).into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            // Recorded when the body is read, not when the headers arrive.
+            assert_eq!(result.bytes().await.unwrap().len(), 100);
+            assert!(store_request(true, RequestSize::Small).count() > ranged);
+            assert!(crate::op_timing::store_reads().0 > reads);
+
+            let whole = store_request(true, RequestSize::Unsized).count();
+            store.get(&path).await.unwrap().bytes().await.unwrap();
+            assert!(store_request(true, RequestSize::Unsized).count() > whole);
+
+            let small = store_request(true, RequestSize::Small).count();
+            store.get_ranges(&path, &[0..10, 10..20]).await.unwrap();
+            assert!(store_request(true, RequestSize::Small).count() > small);
+        }
+    }
+
     #[test]
     fn the_wrapper_keeps_the_inner_identity_and_limits_default_by_cpu() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let limited = LimitedStore::new(inner.clone(), StoreLimits::new(1, 1));
         assert_eq!(limited.to_string(), inner.to_string());
         assert_eq!(default_max_inflight_reads(1), 64);
-        assert_eq!(default_max_inflight_reads(8), 256);
+        assert_eq!(default_max_inflight_reads(2), 64);
+        assert_eq!(default_max_inflight_reads(16), 512);
         assert_eq!(default_max_inflight_reads(64), 1024);
         assert!(!StoreLimits::new(0, 0).is_bounded());
         assert_eq!(StoreLimits::new(0, 5).limit(StoreClass::Write), 5);

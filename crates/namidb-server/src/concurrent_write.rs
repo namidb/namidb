@@ -122,11 +122,30 @@ static FORK_EXPECTED: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 pub(crate) fn fork_ledger_bytes() -> (usize, usize) {
     (
         FORK_RESERVED.load(Ordering::Relaxed),
-        FORK_EXPECTED
-            .load(Ordering::Relaxed)
-            .max(FORK_RESERVATION_FLOOR),
+        fork_reservation(
+            FORK_EXPECTED.load(Ordering::Relaxed),
+            crate::memory::process_ceiling(),
+        ),
     )
 }
+
+/// One fork's reservation from the decaying peak `expected`: at least
+/// [`FORK_RESERVATION_FLOOR`] and, 3.8 W9, at most a sixteenth of the
+/// process ceiling (when there is one). One fork that peaked high (a large
+/// batch) used to make every following fork reserve that peak, so on a
+/// small plan a few forks filled the ledger and statements fell back to the
+/// writer.
+fn fork_reservation(expected: usize, ceiling: usize) -> usize {
+    let capped = if ceiling > 0 {
+        expected.min(ceiling / FORK_RESERVATION_CEILING_DIVISOR)
+    } else {
+        expected
+    };
+    capped.max(FORK_RESERVATION_FLOOR)
+}
+
+/// 3.8 W9: a fork reserves at most `ceiling / 16`.
+const FORK_RESERVATION_CEILING_DIVISOR: usize = 16;
 
 /// A finished fork reached `peak` bytes: a larger peak becomes the estimate
 /// at once, a smaller one moves it down by a sixteenth of the gap.
@@ -1044,6 +1063,22 @@ mod tests {
     /// until it ends, so the next admission sees every fork in flight; a
     /// larger peak raises the estimate at once and smaller ones lower it
     /// slowly.
+    /// 3.8 W9: a fork's reservation is capped at a sixteenth of the
+    /// ceiling, never below the floor, and uncapped without a ceiling.
+    #[test]
+    fn a_fork_reserves_at_most_a_sixteenth_of_the_ceiling() {
+        let gib = 1usize << 30;
+        assert_eq!(fork_reservation(3 * gib, 0), 3 * gib, "no ceiling");
+        assert_eq!(fork_reservation(3 * gib, 4 * gib), gib / 4);
+        assert_eq!(fork_reservation(100 << 20, 4 * gib), 100 << 20);
+        assert_eq!(fork_reservation(0, 4 * gib), FORK_RESERVATION_FLOOR);
+        assert_eq!(
+            fork_reservation(64 << 20, 8 << 20),
+            FORK_RESERVATION_FLOOR,
+            "the floor wins over a tiny ceiling"
+        );
+    }
+
     #[test]
     fn the_fork_ledger_reserves_what_recent_forks_took() {
         assert!(fork_ledger(), "the default");

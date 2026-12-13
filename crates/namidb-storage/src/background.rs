@@ -165,12 +165,6 @@ fn foreground_duty_percent() -> u32 {
     })
 }
 
-/// The pause after each slice while a statement runs.
-fn foreground_pause() -> Duration {
-    let duty = foreground_duty_percent();
-    SLICE * (100 - duty) / duty
-}
-
 static FOREGROUND: AtomicUsize = AtomicUsize::new(0);
 
 /// Held for the run of a statement (query, write, DDL): maintenance yields
@@ -197,9 +191,191 @@ impl Drop for Foreground {
     }
 }
 
-/// Whether a statement is running.
+static PARKED: AtomicUsize = AtomicUsize::new(0);
+
+/// 3.8 W4 (ingest-stall fix 5): held by a statement while it waits for the
+/// writer, or for memtable or L0 room (the server's write admission). A
+/// parked statement uses no CPU, and what it waits for is maintenance: a
+/// flush or a compaction pass. Counting it as foreground made every
+/// maintenance thread run at the foreground duty cycle for as long as writes
+/// were parked behind L0 debt, a priority inversion that slowed the very
+/// merge they waited for. While every running statement is parked,
+/// maintenance runs at full speed.
+#[derive(Debug)]
+pub struct Parked(());
+
+impl Parked {
+    pub fn new() -> Self {
+        PARKED.fetch_add(1, Ordering::Relaxed);
+        Self(())
+    }
+}
+
+impl Default for Parked {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        PARKED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Statements parked now (see [`Parked`]).
+pub fn parked_statements() -> usize {
+    PARKED.load(Ordering::Relaxed)
+}
+
+/// Whether a statement is running, not counting statements parked on write
+/// admission ([`Parked`]).
 pub fn foreground_active() -> bool {
-    FOREGROUND.load(Ordering::Relaxed) > 0
+    FOREGROUND.load(Ordering::Relaxed) > PARKED.load(Ordering::Relaxed)
+}
+
+// ── Adaptive duty (3.8 W4, ingest-stall fix 5) ──────────────────────────
+//
+// The duty cycle bounds what maintenance takes from statements, but a
+// statement that waits on the object store uses no CPU: with the CPUs idle,
+// the fixed 20% duty only slowed maintenance down. The duty in force is the
+// configured one, or the CPU the statements leave idle when that is more:
+// the process's CPU time minus maintenance threads' own, over the CPUs this
+// process may use, sampled at most every [`SPARE_SAMPLE_EVERY`]. Maintenance
+// threads stay at the raised nice value, so the kernel still serves
+// statements first. `NAMIDB_INDEX_BUILD_DUTY_ADAPTIVE=0` keeps the fixed duty
+// (3.7).
+
+/// How often the spare CPU is re-sampled.
+const SPARE_SAMPLE_EVERY: Duration = Duration::from_millis(250);
+/// Spare CPU (percent) left to statements beyond what they used.
+const SPARE_MARGIN_PERCENT: u32 = 10;
+
+/// CPU time (ns) maintenance threads used, added at each slice boundary and
+/// when a maintenance thread ends.
+static MAINTENANCE_CPU_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn adaptive_duty_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    if FIXED_DUTY_FOR_TEST.load(Ordering::Relaxed) {
+        return false;
+    }
+    *ON.get_or_init(|| !env_flag_off("NAMIDB_INDEX_BUILD_DUTY_ADAPTIVE"))
+}
+
+/// Tests that measure the configured duty itself turn the adaptive raise off.
+#[cfg(test)]
+static FIXED_DUTY_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Percent of `capacity_ns` that `statements_ns` left idle.
+fn spare_percent_of(statements_ns: u64, capacity_ns: u64) -> u32 {
+    if capacity_ns == 0 {
+        return 0;
+    }
+    100 - (u128::from(statements_ns) * 100 / u128::from(capacity_ns)).min(100) as u32
+}
+
+/// CPU time of the calling thread, in ns (Linux; 0 elsewhere).
+fn thread_cpu_ns() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: plain syscall writing into a local timespec.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+        }
+    }
+    0
+}
+
+/// CPU time of the whole process, in ns (Linux; 0 elsewhere).
+fn process_cpu_ns() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: plain syscall writing into a local timespec.
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+        }
+    }
+    0
+}
+
+struct SpareSample {
+    at: Instant,
+    process_ns: u64,
+    maintenance_ns: u64,
+    spare_percent: u32,
+}
+
+/// Percent of the process's CPUs the statements left idle over the last
+/// sample window (0, so the configured duty, before the first window closes
+/// and while another thread samples).
+fn spare_cpu_percent() -> u32 {
+    static SAMPLE: OnceLock<Mutex<SpareSample>> = OnceLock::new();
+    let cell = SAMPLE.get_or_init(|| {
+        Mutex::new(SpareSample {
+            at: Instant::now(),
+            process_ns: process_cpu_ns(),
+            maintenance_ns: MAINTENANCE_CPU_NS.load(Ordering::Relaxed),
+            spare_percent: 0,
+        })
+    });
+    let Ok(mut sample) = cell.try_lock() else {
+        return 0;
+    };
+    let elapsed = sample.at.elapsed();
+    if elapsed >= SPARE_SAMPLE_EVERY {
+        let process_ns = process_cpu_ns();
+        let maintenance_ns = MAINTENANCE_CPU_NS.load(Ordering::Relaxed);
+        let statements_ns = process_ns
+            .saturating_sub(sample.process_ns)
+            .saturating_sub(maintenance_ns.saturating_sub(sample.maintenance_ns));
+        let capacity_ns = (elapsed.as_nanos() as u64).saturating_mul(available_cpus() as u64);
+        sample.at = Instant::now();
+        sample.process_ns = process_ns;
+        sample.maintenance_ns = maintenance_ns;
+        sample.spare_percent = spare_percent_of(statements_ns, capacity_ns);
+    }
+    sample.spare_percent
+}
+
+/// The duty cycle in force while a statement runs: the configured one, or
+/// the spare CPU less [`SPARE_MARGIN_PERCENT`] when adaptive and higher.
+pub fn effective_duty_percent() -> u32 {
+    let configured = foreground_duty_percent();
+    if configured >= 100 || !adaptive_duty_enabled() {
+        return configured;
+    }
+    configured.max(
+        spare_cpu_percent()
+            .saturating_sub(SPARE_MARGIN_PERCENT)
+            .clamp(1, 100),
+    )
+}
+
+static DUTY_RAISED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DUTY_CONFIGURED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(paused slices at the configured duty, paused slices at a duty raised by
+/// spare CPU)` since start (3.8 W4).
+pub fn duty_stats() -> (u64, u64) {
+    (
+        DUTY_CONFIGURED.load(Ordering::Relaxed),
+        DUTY_RAISED.load(Ordering::Relaxed),
+    )
 }
 
 /// For maintenance that runs as an async task (its reads await on the
@@ -209,8 +385,11 @@ pub fn foreground_active() -> bool {
 /// second, as a maintenance thread pauses between slices; otherwise it
 /// returns at once.
 pub async fn yield_to_foreground(worked: Duration) {
-    let duty = foreground_duty_percent();
-    if !foreground_active() || duty >= 100 {
+    if !foreground_active() {
+        return;
+    }
+    let duty = effective_duty_percent();
+    if duty >= 100 {
         return;
     }
     let pause = worked.max(SLICE) * (100 - duty) / duty;
@@ -267,6 +446,9 @@ struct SliceState {
     holds_slot: bool,
     slice_start: Instant,
     calls: u32,
+    /// The thread's CPU time when its CPU was last added to
+    /// [`MAINTENANCE_CPU_NS`].
+    cpu_ns: u64,
 }
 
 thread_local! {
@@ -281,12 +463,18 @@ struct MaintenanceThread;
 
 impl MaintenanceThread {
     fn enter() -> Self {
-        let holds_slot = build_slots().acquire();
+        Self::enter_holding(build_slots().acquire())
+    }
+
+    /// Mark the thread; `holds_slot` says whether it already holds a slot
+    /// (taken for it by `try_take_build_slots`).
+    fn enter_holding(holds_slot: bool) -> Self {
         MAINTENANCE.with(|state| {
             state.set(Some(SliceState {
                 holds_slot,
                 slice_start: Instant::now(),
                 calls: 0,
+                cpu_ns: thread_cpu_ns(),
             }))
         });
         Self
@@ -296,10 +484,55 @@ impl MaintenanceThread {
 impl Drop for MaintenanceThread {
     fn drop(&mut self) {
         let state = MAINTENANCE.with(|state| state.take());
+        if let Some(state) = state {
+            note_maintenance_cpu(state.cpu_ns);
+        }
         if state.is_some_and(|state| state.holds_slot) {
             build_slots().release();
         }
     }
+}
+
+/// 3.8 W5: up to `wanted` build slots that are free right now, taken
+/// without waiting. Each one is handed to a helper thread through
+/// [`run_as_maintenance_helper`] (with `holds_slot`), or given back with
+/// [`release_build_slots`].
+#[cfg(feature = "vector-index")]
+pub(crate) fn try_take_build_slots(wanted: usize) -> usize {
+    let slots = build_slots();
+    let mut free = slots.free.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = wanted.min(*free);
+    *free -= taken;
+    taken
+}
+
+/// Give back slots taken by [`try_take_build_slots`] that no helper used.
+#[cfg(feature = "vector-index")]
+pub(crate) fn release_build_slots(count: usize) {
+    for _ in 0..count {
+        build_slots().release();
+    }
+}
+
+/// 3.8 W5: run `f` on the calling thread (a helper a build spawned in a
+/// thread scope) as a maintenance thread: lower priority, [`pace`] yields
+/// to statements and to the memory gate, CPU counted as maintenance.
+/// `holds_slot` is whether the caller took a build slot for this helper
+/// with [`try_take_build_slots`]; the slot is released when `f` returns.
+#[cfg(feature = "vector-index")]
+pub(crate) fn run_as_maintenance_helper<T>(holds_slot: bool, f: impl FnOnce() -> T) -> T {
+    let already = MAINTENANCE.with(|state| state.get().is_some());
+    if already {
+        // Nested on a maintenance thread: it already paces; hand the
+        // extra slot back now.
+        if holds_slot {
+            build_slots().release();
+        }
+        return f();
+    }
+    lower_current_thread_priority(background_nice());
+    let _maintenance = MaintenanceThread::enter_holding(holds_slot);
+    f()
 }
 
 /// A yield point of maintenance work; call it from every hot loop of a
@@ -325,13 +558,31 @@ pub fn pace() {
     })
 }
 
+/// Add the calling maintenance thread's CPU since `since_ns`; returns its
+/// CPU time now.
+fn note_maintenance_cpu(since_ns: u64) -> u64 {
+    let now = thread_cpu_ns();
+    MAINTENANCE_CPU_NS.fetch_add(now.saturating_sub(since_ns), Ordering::Relaxed);
+    now
+}
+
 #[cold]
 fn yield_slice(mut state: SliceState) -> SliceState {
     if state.holds_slot {
         build_slots().release();
     }
-    if foreground_active() && foreground_duty_percent() < 100 {
-        std::thread::sleep(foreground_pause());
+    state.cpu_ns = note_maintenance_cpu(state.cpu_ns);
+    if foreground_active() {
+        let configured = foreground_duty_percent();
+        let duty = effective_duty_percent();
+        if duty < 100 {
+            if duty > configured {
+                DUTY_RAISED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DUTY_CONFIGURED.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(SLICE * (100 - duty) / duty);
+        }
     }
     wait_out_memory_pressure();
     state.holds_slot = build_slots().acquire();
@@ -582,18 +833,52 @@ mod tests {
         .unwrap()
     }
 
-    /// While a statement runs, maintenance works a fraction of the time.
+    /// While a statement runs, maintenance works a fraction of the time (at
+    /// the configured duty: the statement here is idle, so the 3.8 adaptive
+    /// raise would otherwise give maintenance the idle CPU).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn maintenance_yields_while_a_statement_runs() {
+        FIXED_DUTY_FOR_TEST.store(true, Ordering::Relaxed);
         let alone = paced_units(Duration::from_millis(400)).await;
         let statement = Foreground::new();
         let beside = paced_units(Duration::from_millis(400)).await;
         drop(statement);
+        FIXED_DUTY_FOR_TEST.store(false, Ordering::Relaxed);
         // The default duty is 20%; leave room for a loaded test host.
         assert!(
             beside * 2 < alone,
             "alone {alone} units, beside a statement {beside}"
         );
+    }
+
+    /// 3.8 W4 (ingest-stall fix 5): a statement parked on write admission
+    /// does not count as foreground.
+    #[test]
+    fn a_parked_statement_does_not_hold_maintenance_back() {
+        let before = parked_statements();
+        let statement = Foreground::new();
+        assert!(foreground_active());
+        let parked = Parked::new();
+        assert!(parked_statements() > before);
+        // Other tests of this process may run statements too: this one no
+        // longer counts, whatever they do.
+        assert_eq!(
+            foreground_active(),
+            FOREGROUND.load(Ordering::Relaxed) > PARKED.load(Ordering::Relaxed)
+        );
+        drop(parked);
+        drop(statement);
+    }
+
+    /// 3.8 W4: the duty in force is never below the configured one, and the
+    /// spare CPU is what the statements left of the capacity.
+    #[test]
+    fn the_adaptive_duty_never_goes_below_the_configured_one() {
+        assert!(effective_duty_percent() >= foreground_duty_percent());
+        assert_eq!(spare_percent_of(0, 1_000), 100);
+        assert_eq!(spare_percent_of(250, 1_000), 75);
+        assert_eq!(spare_percent_of(5_000, 1_000), 0);
+        assert_eq!(spare_percent_of(5, 0), 0);
     }
 
     #[tokio::test]

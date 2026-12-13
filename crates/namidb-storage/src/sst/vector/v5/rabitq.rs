@@ -470,7 +470,7 @@ fn residual_into(
 }
 
 /// Reusable buffers for coding rows.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Encoder {
     metric: VectorMetric,
     rotation: Rotation,
@@ -730,6 +730,27 @@ impl SectionBuilder {
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| Error::invariant("vector v5 rabitq section overflows u64"))?;
         Ok(block)
+    }
+
+    /// 3.8 W5: append the pages of `other`, whose blocks the caller has
+    /// just copied to `out` right after this builder's blocks, as if they
+    /// had been pushed here (offsets move by this builder's length).
+    pub(crate) fn append_section(&mut self, other: SectionBuilder) -> Result<(), Error> {
+        let base = self.written;
+        self.pages.reserve(other.pages.len());
+        for mut page in other.pages {
+            for block in [&mut page.codes, &mut page.ids, &mut page.filters] {
+                block.offset = block
+                    .offset
+                    .checked_add(base)
+                    .ok_or_else(|| Error::invariant("vector v5 rabitq offset overflows"))?;
+            }
+            self.pages.push(page);
+        }
+        self.written = base
+            .checked_add(other.written)
+            .ok_or_else(|| Error::invariant("vector v5 rabitq section overflows u64"))?;
+        Ok(())
     }
 
     /// Bytes of page blocks pushed so far.

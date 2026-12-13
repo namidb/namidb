@@ -82,11 +82,15 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
             && body.contains("\"code\":\"overloaded\""),
         "rejection must be actionable: {body}"
     );
-    assert_eq!(
-        retry_after.as_deref(),
-        Some("2"),
-        "refusals carry Retry-After"
-    );
+    // 3.8 W6: Retry-After is sized from the queue's drain rate, 1-30 s
+    // plus up to 20% jitter (it was a constant 2 s).
+    let retry_after: u64 = retry_after
+        .as_deref()
+        .expect("refusals carry Retry-After")
+        .parse()
+        .unwrap();
+    assert!((1..=36).contains(&retry_after), "{retry_after}");
+    assert!(body.contains("\"retryable\":true"), "{body}");
 
     // A storage-free read does not queue behind the full gate (3.6).
     let bypassed = namidb_server::statement::trivial_reads_bypassed();
@@ -156,8 +160,9 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(started.elapsed() < Duration::from_millis(100));
 
-    // A read waiting for memory headroom keeps its slot meanwhile (the
-    // line does not move past it) and gives it back when it is refused.
+    // 3.8 W7: a read waiting for memory headroom waits BEFORE it takes a
+    // slot, so the slot serves other reads meanwhile (it used to stay with
+    // the waiter), and a memory refusal has no slot to give back.
     let starved = std::sync::Arc::new(
         namidb_server::memory::MemoryGovernor::new(1).with_admission_wait(Duration::from_secs(5)),
     );
@@ -177,13 +182,10 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let soon = || tokio::time::Instant::now() + Duration::from_millis(50);
-    assert_eq!(
-        namidb_server::acquire_read_admission_until(&plan, None, soon())
-            .await
-            .map(drop),
-        Err("NAMIDB_MAX_CONCURRENT_QUERIES"),
-        "the slot stays with the read waiting for memory"
-    );
+    let other = namidb_server::acquire_read_admission_until(&plan, None, soon())
+        .await
+        .expect("the slot is free while a read waits for memory");
+    drop(other);
     assert!(matches!(
         waiting.await.unwrap(),
         Err(namidb_server::AdmissionRefused::Memory(_))
@@ -192,7 +194,7 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
         namidb_server::acquire_read_admission_until(&plan, None, soon())
             .await
             .is_ok(),
-        "a memory refusal releases the slot"
+        "the slot is still free after the memory refusal"
     );
 
     // The admission window is never more than half the read timeout, and

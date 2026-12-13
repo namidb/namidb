@@ -588,8 +588,13 @@ struct Cli {
 /// per-thread heaps (no shared arena lock on the hot path) and returns freed
 /// pages to the OS on a short delay. Kernel time does not vanish: what
 /// remains is mostly copying range-cache misses out of the page cache.
+///
+/// 3.8 W9: wrapped in a counter of live bytes ([`namidb_server::alloc_count`]),
+/// which the memory guard compares with `NAMIDB_MEMORY_MAX_BYTES` instead of
+/// the resident set (`NAMIDB_MEMORY_GUARD_BASIS`).
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: namidb_server::alloc_count::CountingAlloc<mimalloc::MiMalloc> =
+    namidb_server::alloc_count::CountingAlloc::new(mimalloc::MiMalloc);
 
 /// Memory-governor reclaim hook for mimalloc: return free memory now
 /// instead of after the purge delay. `mi_collect` runs on the calling
@@ -640,8 +645,10 @@ fn mimalloc_pressure(prompt: bool) {
 
 /// Apply [`DEFAULT_PURGE_DELAY_MS`] unless the operator set
 /// `MIMALLOC_PURGE_DELAY` (mimalloc reads that itself; `1000` restores the
-/// allocator's own default).
-fn tune_allocator() {
+/// allocator's own default). 3.8 W9: a small plan (a ceiling under 8 GiB,
+/// `memory_max_bytes`) keeps mimalloc's one second: there, freed memory
+/// held for ten seconds is a large share of the ceiling.
+fn tune_allocator(memory_max_bytes: usize) {
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
         // SAFETY: `mi_option_get` only reads the option (mimalloc parses the
         // environment variable on first read).
@@ -649,10 +656,13 @@ fn tune_allocator() {
         NORMAL_PURGE_DELAY_MS.store(delay as isize, std::sync::atomic::Ordering::Relaxed);
         return;
     }
+    let delay = namidb_server::memory::allocator_purge_delay_ms(memory_max_bytes)
+        .map_or(DEFAULT_PURGE_DELAY_MS, |ms| ms as std::os::raw::c_long);
+    NORMAL_PURGE_DELAY_MS.store(delay as isize, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: `mi_option_set` only stores the option's value; it is read on
     // the next purge decision.
     unsafe {
-        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, DEFAULT_PURGE_DELAY_MS);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, delay);
     }
 }
 
@@ -698,7 +708,18 @@ fn raise_open_file_limit() {
 }
 
 fn main() -> anyhow::Result<()> {
-    tune_allocator();
+    // 3.8 W9: this binary's global allocator counts live bytes; the guard
+    // may use them unless told to compare the resident set.
+    namidb_server::alloc_count::mark_installed();
+    let guard_basis = namidb_server::memory::parse_guard_basis(
+        std::env::var(namidb_server::memory::GUARD_BASIS_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    if guard_basis == namidb_server::memory::GuardBasis::Rss {
+        namidb_server::alloc_count::disable();
+    }
     namidb_server::memory::set_allocator_reclaim(mimalloc_reclaim);
     namidb_server::memory::set_allocator_pressure_hook(mimalloc_pressure);
     tracing_subscriber::fmt()
@@ -808,6 +829,7 @@ fn main() -> anyhow::Result<()> {
 
     let memory_max_bytes = namidb_server::memory::resolve_memory_max_bytes(&cli.memory_max_bytes)
         .map_err(anyhow::Error::msg)?;
+    tune_allocator(memory_max_bytes);
     // 3.7: an unset NAMIDB_CACHE_MAX_BYTES is derived from the ceiling.
     namidb_storage::set_memory_ceiling_bytes(memory_max_bytes);
     let query_memory_max_bytes = namidb_server::memory::resolve_query_memory_max_bytes(
@@ -815,6 +837,8 @@ fn main() -> anyhow::Result<()> {
         memory_max_bytes,
     )
     .map_err(anyhow::Error::msg)?;
+    let workers = namidb_server::available_cpus();
+    namidb_server::memory::set_runtime_workers(workers);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         // Statements are parsed on the runtime workers and reads execute on
@@ -826,13 +850,32 @@ fn main() -> anyhow::Result<()> {
         // One async worker per CPU this process may actually use (std reads
         // the cgroup CPU quota, so a `--cpus 2` container gets two, not the
         // host's core count).
-        .worker_threads(namidb_server::available_cpus())
+        .worker_threads(workers)
         // Reads run on blocking-pool threads and the local store reads files
         // there too. The default ten-second keep-alive let a bursty workload
         // tear threads down and respawn them, and tokio spawns a thread while
         // holding the pool's queue lock; keep idle threads around longer.
-        .thread_keep_alive(std::time::Duration::from_secs(60))
+        // 3.8 W9: 10 s on a small plan, where an idle thread's heap is a
+        // large share of the ceiling.
+        .thread_keep_alive(namidb_server::memory::runtime_thread_keep_alive(
+            memory_max_bytes,
+        ))
+        // 3.8 W9: runtime threads collect their free pages once per
+        // process-wide purge (workers when they park), and flush their
+        // live-byte count and give their heap back when they stop.
+        .on_thread_start(namidb_server::memory::on_runtime_thread_start)
+        .on_thread_stop(|| {
+            namidb_server::alloc_count::flush_thread();
+            namidb_server::memory::on_runtime_thread_stop();
+        })
+        .on_thread_park(namidb_server::memory::on_runtime_thread_park)
+        // 3.8 W7: reads hold a blocking thread each; size the pool above
+        // the most reads admission can run at once.
+        .max_blocking_threads(namidb_server::max_blocking_threads())
         .build()?;
+    // 3.8 W9: what is resident outside the counted heap once the runtime's
+    // threads exist (stacks, static data) is part of the memory in use.
+    namidb_server::memory::init_in_use_baseline();
     let served = rt.block_on(namidb_server::run_with_memory_limits(
         config,
         memory_max_bytes,
@@ -884,10 +927,18 @@ mod tests {
             before == 1000 || before == DEFAULT_PURGE_DELAY_MS,
             "option 15 is not the purge delay: {before}"
         );
-        tune_allocator();
+        tune_allocator(0);
         // SAFETY: as above.
         let after = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
         assert_eq!(after, DEFAULT_PURGE_DELAY_MS);
+        // 3.8 W9: a small plan keeps mimalloc's own second.
+        if namidb_server::memory::small_plan(4 << 30) {
+            tune_allocator(4 << 30);
+            // SAFETY: as above.
+            let small = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+            assert_eq!(small, 1_000);
+            tune_allocator(0);
+        }
         // 3.7: near the ceiling the delay is zero, then back to normal.
         mimalloc_pressure(true);
         // SAFETY: as above.

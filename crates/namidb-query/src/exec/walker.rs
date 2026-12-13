@@ -7806,6 +7806,9 @@ async fn hydrate_ranked(
     const EXIST_BATCH: usize = 4096;
     let mode = hydrate_mode_for(snapshot, label, ids.len(), projection);
     record_hydrate(mode, ids.len());
+    // 3.8 W1: the hydration stage of a search (`namidb::search_timing`).
+    let mut _stage = namidb_storage::op_timing::SearchStage::start("hydrate");
+    _stage.set_detail(ids.len() as u64);
     let mut meter = crate::exec::memory::GrowthMeter::new();
     let mut out: Vec<Option<NodeValue>> = Vec::with_capacity(ids.len());
     match mode {

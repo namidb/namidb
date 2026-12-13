@@ -646,17 +646,31 @@ cache, and admission guarantees are specified in the
 | `NAMIDB_NVME_CACHE_WRITE_BUFFER_BYTES` | one quarter of the effective page-cache RAM, capped at 16 MiB | Size of each Foyer active/rotating disk write buffer. Two such buffers are deducted from the page-cache RAM assignment rather than added to it. |
 | `NAMIDB_COUNT_SEED_ON_OPEN` | off | `1` seeds the count ledger of vector-indexed labels (and the presence of their vector properties) in the background as soon as a namespace opens. Off, the first count that needs the ledger seeds it on demand. |
 | `NAMIDB_PREFETCH` | on | When a namespace opens (first request after a start or wake), read in the background what its first queries would otherwise fetch one round trip at a time: up to 256 node SST footers and every vector and full-text index generation's segment metadata (centroid and routing levels, dictionaries, object stats). Metadata only, held by the caches above. `0`/`false`/`off` disables it. |
+| `NAMIDB_READY_MAX_WAIT` | `60s` | 3.8: the longest the open-time warm-up holds `/v0/health?ready=warm` (503 `warming` until the read metadata, the vector codes, the full-text metadata and the label count seeds are done). Past it, or when a phase fails, the probe answers 200 with `warm.state` `timed_out` or `failed`. The plain `/v0/health` does not wait. See [readiness](./docs/readiness.md). |
+| `NAMIDB_WARM_COUNT_SEED_MAX_ROWS` | `50000000` | 3.8: labels whose count the manifest cannot answer are counted during the warm-up, smallest first, when their node SSTs hold at most this many rows (an upper bound). `0` turns the open-time seeds off; statements still seed a label the first time they count it. |
+| `NAMIDB_WARM_COUNT_SEED_MAX_BYTES` | `8589934592` (8 GiB) | 3.8: the same bound in SST bytes attributable to the label. |
+| `NAMIDB_WARM_COUNT_SEED_MAX_WAIT` | `20s` | 3.8: the longest the open-time count seeds hold readiness. A seed running then finishes in the background; labels not started are left to the statements that count them. |
+| `NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS` | `5000000` | 3.8, read replicas: a replica has no background count seeds, so its warm-up runs once the reconciliation the first counting statement would run (every node's id and labels, about 100 bytes a node while it runs), when the namespace holds at most this many node rows. `0` turns it off. |
 | `NAMIDB_SEARCH_WORKSPACE_MAX_BYTES` | 128 MiB per CPU, at least 256 MiB, at most 2 GiB and 1/8 of `NAMIDB_MEMORY_MAX_BYTES` | Process-wide fair semaphore for compressed ranges, decoded posting/vector pages, candidate heaps and other transient object-native search memory. Queries wait behind the shared cap; a single query that cannot fit fails explicitly without reducing accuracy. |
 | `NAMIDB_SEARCH_MAX_RESULT_BYTES` | `67108864` (64 MiB) | Materialised-result ceiling for legacy unbounded (`k = None`) FTS APIs. Crossing it is an explicit error, never silent truncation; finite `k` stays bounded by its heap. |
 | `NAMIDB_BM25_MAX_DOCUMENT_BYTES` | `1048576` (1 MiB) | Maximum UTF-8 bytes across one document's configured string fields in the exact BM25 fallback. Tokenization is streaming, but the unique-term map reserves a conservative 160× document allowance together with result memory; raise this and `NAMIDB_SEARCH_WORKSPACE_MAX_BYTES` together with matching process headroom. |
-| `NAMIDB_MEMORY_MAX_BYTES` | `0` (disabled); `auto` in the official Compose example | Server-only total RSS/working-set admission ceiling. An exact byte count is accepted; `auto` selects 90% of a finite cgroup limit and fails startup if no hard limit exists. A 500 ms watchdog clears reconstructible caches at 90% of the resulting rail even without incoming work; at the ceiling new Cypher receives a retryable 503/Bolt transient error until memory falls. |
-| `NAMIDB_QUERY_MEMORY_MAX_BYTES` | `auto`: 50% of `NAMIDB_MEMORY_MAX_BYTES` (45% of a container's limit when that is `auto`), or 25% of the memory available to the process (physical memory, or a smaller cgroup limit) only when that is `0` | Working-memory budget of one running query: materialised rows plus sort, grouping, `collect()`, DISTINCT and cross-product state, the rows a storage scan or lookup decodes for it, estimated conservatively as they grow, plus the HTTP body's copies of the result (charged before a write commits); a Bolt result keeps its budget until it is pulled. Over budget the query fails with 413 `query_memory_limit` (Bolt `ResourceLimitExceeded`) instead of the process being OOM-killed. With a ceiling, running queries also share a pool of 75% of it and re-sample RSS as they grow; hitting either fails the query with a retryable 503 `memory_pressure`. An exact byte count works without a ceiling; `0` disables. |
+| `NAMIDB_MEMORY_MAX_BYTES` | `0` (disabled); `auto` in the official Compose example | Server-only process memory admission ceiling. Since 3.8 the guard compares the memory in use (live heap + shared pages + start-up baseline) and keeps RSS at 105% as a backstop; see `docs/memory-guard.md`. An exact byte count is accepted; `auto` selects 90% of a finite cgroup limit and fails startup if no hard limit exists. A 500 ms watchdog clears reconstructible caches at 90% of the resulting rail even without incoming work; at the ceiling new Cypher receives a retryable 503/Bolt transient error until memory falls. |
+| `NAMIDB_QUERY_MEMORY_MAX_BYTES` | `auto`: 50% of `NAMIDB_MEMORY_MAX_BYTES` (25% when that is under 8 GiB, 3.8) (45% of a container's limit when that is `auto`), or 25% of the memory available to the process (physical memory, or a smaller cgroup limit) only when that is `0` | Working-memory budget of one running query: materialised rows plus sort, grouping, `collect()`, DISTINCT and cross-product state, the rows a storage scan or lookup decodes for it, estimated conservatively as they grow, plus the HTTP body's copies of the result (charged before a write commits); a Bolt result keeps its budget until it is pulled. Over budget the query fails with 413 `query_memory_limit` (Bolt `ResourceLimitExceeded`) instead of the process being OOM-killed. With a ceiling, running queries also share a pool of 75% of it and re-sample RSS as they grow; hitting either fails the query with a retryable 503 `memory_pressure`. An exact byte count works without a ceiling; `0` disables. |
+| `NAMIDB_MEMORY_GUARD_BASIS` | `in_use` | What `NAMIDB_MEMORY_MAX_BYTES` is compared with (3.8). `in_use`: live heap bytes counted by the allocator wrapper plus shared resident pages plus the start-up baseline; RSS at the ceiling makes the allocator return its free memory first, and RSS at 105% of the ceiling refuses. `rss`: the 3.7 guard on RSS alone (the allocator wrapper then only forwards). Any other value stops the start-up. |
+| `NAMIDB_MEMORY_SMALL_PLAN` | on | Under an 8 GiB ceiling: mimalloc purge delay 1 s, `auto` per-query budget 25%, guaranteed pool share at most 64 MiB, cache reclaim at 85%, idle runtime threads kept 10 s. `0` keeps the large-plan defaults. |
+| `NAMIDB_MEMORY_PURGE_IDLE_MS` | `2000` | After this long with no statement running, the allocator's free memory is returned once (when at least 32 MiB or 1% of the ceiling is retained). `0` turns it off. |
+| `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` | `10` | The watchdog returns the allocator's free memory when RSS minus the memory in use is above this share of the ceiling (at most every 5 s). |
 | `NAMIDB_BOLT_MEMORY_BUDGET_BYTES` | half of `NAMIDB_MEMORY_MAX_BYTES`, or `1073807360` (~1 GiB) when that governor is disabled | Process-wide admission budget shared by framed, decoded, converted and prefetched authenticated Bolt data. An incomplete frame holds `64 KiB + 2 × wire body bytes`; at its terminator a data frame must atomically upgrade to `64 KiB + 16 × wire body bytes` or fail retryably. Use smaller batches or raise this only with matching process/cgroup headroom. |
 | `NAMIDB_BOLT_PARTIAL_MESSAGE_TIMEOUT` | `120s` | Deadline from the first byte of an authenticated partial frame through framing/budget admission. `0s` disables it; a completely idle connection holds no message-memory permit and has no partial-frame deadline. |
 | `NAMIDB_CORRELATED_WRITE_CHUNK_ROWS` | `128` (hard-clamped to `1024`) | Existing-node rows point-probed and hydrated at once for a write-only `UNWIND … MATCH (n {unique_key: …}) SET …`. The request parameters remain caller-owned, while old wide node values (including embeddings) are released one bounded chunk at a time. |
 | `NAMIDB_SPOOL_DIR` | `/var/tmp` on Unix; native temp directory elsewhere; `/var/tmp/namidb-spool` in the official image | Disk directory for corpus-sized exact-node values and remote compaction inputs. Size it for all compacted inputs plus the new Parquet and exact-record outputs (roughly 3× the compacted live node bytes; commonly 12–15 GiB per million 1024d nodes, with extra headroom for superseded versions). The embedded Python client defaults to `<root>/.namidb-spool` for `file://` URIs and takes a `spool_dir=` argument. |
 | `NAMIDB_PANIC_LOG` | unset | File that every panic is appended to (UTC timestamp, pid, thread, `file:line:col`, message, backtrace) before the process aborts, with one `O_APPEND` write per record. It rotates once to `<path>.1` past 16 MiB. Put it on a persistent volume that outlives the container and is not emptied at start (not the spool). Panics are always logged at ERROR and printed to stderr as well. |
 | `NAMIDB_INDEX_BUILD_SPOOL_DIR` | compaction spool, then `NAMIDB_SPOOL_DIR` | Dedicated disk directory for external FTS/vector sort runs and immutable output bodies. |
+| `NAMIDB_INDEX_DDL_FLUSH_FIRST` | on | `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` first flushes the memtable, so the index's base build starts with the DDL and covers every row. `0`/`false`/`off` restores the 3.7 behaviour (the build starts after the next flush). |
+| `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES` | `1073741824` (1 GiB) | Largest memtable the DDL above flushes; a larger one is left to the background flush. |
+| `NAMIDB_SEARCH_FIRST_BUILD_LANE` | on | Builds the first base of a newly created full-text or vector index beside a busy compaction worker instead of after its current pass. |
+| `NAMIDB_SEARCH_BASE_FETCH_CONCURRENCY` | `8` (1 to 64) | Nodes SST bodies a full-text or vector base build fetches at once (at most 1 GiB in flight). |
+| `NAMIDB_SEARCH_BUILD_CHECKPOINT_MIN_BYTES` | `2147483648` (2 GiB) | Base builds whose indexed label holds fewer Nodes bytes than this write no durable checkpoints; `0` checkpoints every base build. |
 | `NAMIDB_INDEX_BUILD_MEMORY_BYTES` | `268435456` (256 MiB) on the compaction rebuild path; `67108864` (64 MiB) for per-flush Search-LSM delta builders | Aggregate logical memory ceiling used by external search-index builders; corpus-sized state spills to the index spool. One explicit setting overrides both paths, so size it for the larger full-corpus rebuild. |
 | `NAMIDB_SEARCH_LSM_MAX_SEGMENTS` | `24` | Live-segment ceiling per active vector/full-text generation. Values must be at least `2` and are capped at `32`, the most any reader accepts. A flush is never refused by it: an embedded `flush()` first consolidates the index's deltas (a bounded, search-only compaction that never merges node tables); the server's off-lock flush goes past it, up to `32`, while the server runs that consolidation first in its next compaction pass. Only at `32` does a flush wait (a few seconds) for it. An exactly proven-empty event needs no slot. |
 | `NAMIDB_SEARCH_LSM_COMPACT_SEGMENTS` | `min(MAX_SEGMENTS - 2, 4)`, at least `2` | Size-tiered delta compaction: the newest this-many deltas are consolidated in one delta-only pass once none of them is more than twice the newer ones combined (deltas under 1 MiB always qualify), so a consolidated delta waits for peers of its size and each row is rewritten O(log n) times instead of on every pass. With twice this many segments the newest run is merged whatever its sizes. |
@@ -710,8 +724,9 @@ monolithic `.vg`/`.ft` readers. Unused text capacity is available to vectors
 and vice versa; an explicit reservation is carved out of, and never increases,
 `NAMIDB_CACHE_MAX_BYTES`. Admission estimates serialized expansion before a
 full-body GET/decode. If a valid monolithic index does not fit, NamiDB returns
-HTTP 503 with `code: "search_index_cache_capacity"` or a retryable Bolt
-storage error instead of silently selecting an `O(corpus)` scan. Missing,
+HTTP 500 with `code: "search_index_cache_capacity"` (not retryable: a
+configuration problem; Bolt `DatabaseError`) instead of silently selecting an
+`O(corpus)` scan. Missing,
 stale, legacy-unsupported, or corrupt optional indexes retain their
 correctness-preserving exact fallback.
 
@@ -852,11 +867,17 @@ The server also takes durability/backpressure knobs for critical workloads:
 | `--query-timeout` (`NAMIDB_QUERY_TIMEOUT`) | 30s | Wall-clock budget for a single read query (HTTP and Bolt), counted from when the statement arrived, so time spent in the admission queue is part of it; a runaway scan aborts with a timeout error instead of pinning a worker. `0s` = unbounded. |
 | `--write-timeout` (`NAMIDB_WRITE_TIMEOUT`) | 60s | Wall-clock budget for a single write statement — its own default, deliberately larger than the read budget. For a bulk load, set `NAMIDB_WRITE_TIMEOUT=0s` (unbounded) or chunk the writes into smaller statements. `0s` = unbounded. |
 | `--fence-policy` (`NAMIDB_FENCE_POLICY`) | `steal` | What a writer does when another process claims its namespace. `steal` reopens and takes it back, which suits a single server. `yield` leaves it to the new owner and keeps the writer degraded until the process (or, in multi-tenant mode, the namespace) is opened again; use it when a control plane decides which node owns each namespace. |
+| `NAMIDB_COMMIT_ACK` (3.8) | `pointer` | Where a write commit is acknowledged. `pointer` waits for the manifest pointer create, as in 3.7 (two object-store round trips). `body` acknowledges once the WAL segment and the manifest body have landed (one round trip), and creates the pointer right after. A writer that dies in between loses nothing, because the next claim publishes the pointer. In `body` mode, manifests are stamped storage format 5, which 3.7 refuses; before rolling back, start 3.8 once in `pointer` mode. Any other value stops the start-up. See [`docs/commit-ack.md`](./docs/commit-ack.md). |
+| `NAMIDB_SWEEP_IDLE_WAIT` (3.8, env only) | `30s` | How long a periodic orphan sweep waits for compaction to go idle. After that it runs between two compaction passes: it waits for the running pass to install, and the next pass waits for the sweep. Before 3.8 it waited for idle without a limit, so under sustained ingest it never ran and superseded objects piled up in the store. `0s` never waits for idle. |
 | `--restore-point-retention` (`NAMIDB_RESTORE_POINT_RETENTION`) | 0 (off) | Keep every committed version of this long (e.g. `24h`, `7d`) restorable for a point-in-time backup (`as_of`). Storage grows by what the namespace writes in the window. Needs `NAMIDB_COMPACTION_INTERVAL` above zero. |
 | `--http-max-body-bytes` (`NAMIDB_HTTP_MAX_BODY_BYTES`) | 16 MiB, at most what makes one request reserve 1/4 of `NAMIDB_MEMORY_MAX_BYTES` (never below 2 MiB) | Largest JSON body `/v0/cypher` accepts; larger requests get 413. 16 MiB holds several hundred 1024-dimension embeddings per request. Each request reserves about 16x its size of working memory before its JSON is decoded (16x the limit when it has no `Content-Length`), so with a small `NAMIDB_MEMORY_MAX_BYTES` send fewer large requests at a time. |
 | `NAMIDB_CREATE_ONLY_HEAD_CACHE_MAX_ENTRIES` (env only) | 16384 | How many object-size answers (HEADs) of immutable SST objects the process keeps, so a write or read does not re-HEAD the same SST sidecars after every commit. `0` disables it. |
-| `NAMIDB_MAX_CONCURRENT_QUERIES` (env only) | two per CPU, at least 4 | Reads that execute at once. CPUs are counted from the container's CPU quota, not the host's cores. Reads beyond this wait in a fair (first come, first served) admission queue. `0` disables the gate. |
-| `NAMIDB_QUERY_ADMISSION_WAIT_MS` (env only) | 30000, capped at half of `--query-timeout` (15 s with the default) | How long a statement waits in the admission queue, in total, for request memory, a slot and execution memory headroom (the process below `NAMIDB_MEMORY_MAX_BYTES`, room in the shared query working-memory pool) before it is refused with a retryable 503 (`code: "overloaded"` or `"memory_pressure"`) carrying `Retry-After`. Never more than half the read timeout, so a statement admitted late still has half its budget. Statements inside a Bolt explicit transaction never wait for memory. |
+| `NAMIDB_MAX_CONCURRENT_QUERIES` (env only) | two per CPU, at least 4, adaptive | Reads that execute at once. CPUs are counted from the container's CPU quota, not the host's cores. Reads beyond this wait in a fair (first come, first served) admission queue. `0` disables the gate. Unset, the gate grows while reads queue with the CPUs idle (up to `NAMIDB_ADAPTIVE_READ_SLOTS_MAX`, 8 x the default, at least 32) and shrinks back; set, it is a fixed limit (`NAMIDB_ADAPTIVE_READ_SLOTS=1` keeps adapting). |
+| `NAMIDB_ADMISSION_EARLY_REFUSE` (env only) | on | Refuse a read at once (503 `overloaded`, `reason: expected_wait`) when the queue's measured drain rate says it cannot be admitted within its window. `NAMIDB_READ_QUEUE_MAX` (0: none) is a hard queue bound; `NAMIDB_READ_QUEUE_COLD_MAX` (16 x slots, at least 64) applies only before the drain rate is known. |
+| `NAMIDB_LONG_READ_SLOTS` / `NAMIDB_LONG_READ_MS` (env only) | one per CPU / 100 | Statements that recently held their slot longer than `NAMIDB_LONG_READ_MS` share this many slots (plus the adaptive extra), so short statements keep a reserve. Off when `NAMIDB_MAX_CONCURRENT_QUERIES` is set; `0` turns it off. |
+| `NAMIDB_READ_LIVE_MEMORY_PERCENT` (env only) | 80 | When resident memory outside the caches reaches this share of the memory the process may use, new reads wait for running ones (and get 503 `memory_pressure`, `reason: live_memory`, at the end of their window). `0` turns it off. |
+| `NAMIDB_HTTP_SHED` / `NAMIDB_HTTP_LISTEN_BACKLOG` (env only) | on / 4096 | A request over `NAMIDB_HTTP_MAX_CONCURRENCY` is refused at once (503 `overloaded`, `gate: http`); `0` makes it wait as before 3.8. The backlog is the HTTP and Bolt accept queue. |
+| `NAMIDB_QUERY_ADMISSION_WAIT_MS` (env only) | 10000 (30000 before 3.8), capped at half of `--query-timeout` | How long a statement waits in the admission queue, in total, for request memory, a slot and execution memory headroom (the process below `NAMIDB_MEMORY_MAX_BYTES`, room in the shared query working-memory pool) before it is refused with a retryable 503 (`code: "overloaded"` or `"memory_pressure"`) carrying `Retry-After`. Never more than half the read timeout, so a statement admitted late still has half its budget. Statements inside a Bolt explicit transaction never wait for memory. |
 | `NAMIDB_LOCAL_IO_THREADS` (env only) | eight per CPU, 8 to 64 | Threads that serve ranged reads of a `file://` store. |
 | `NAMIDB_MAX_CONCURRENT_QUERIES_PER_NAMESPACE` (env only) | 0 (off) | In `--multi-tenant` mode, cap the concurrent reads of each namespace inside the process-wide read gate (`NAMIDB_MAX_CONCURRENT_QUERIES`), so one busy tenant cannot take every permit. |
 | `NAMIDB_LOAD_AWARE` (env only) | on | The server counts running and queued reads and samples its own CPU use every 250 ms (from its cgroup inside a container, else from the process), and reports the result as `namidb_reads_admitted`, `namidb_reads_queued`, `namidb_cpu_busy_ratio` and `namidb_load_pressure{level}` on `/v0/metrics`. `0` stops the sampling and reports the level as idle at all times. |
@@ -865,16 +886,21 @@ A poisoned writer, or a fenced one under the default `steal` policy, reopens its
 
 ### Concurrent queries and overload
 
-A burst of queries queues instead of failing. Each read takes a slot of
-`NAMIDB_MAX_CONCURRENT_QUERIES` (two per CPU by default) and then waits, at
-the head of the line, until the process is below its memory ceiling and the
-shared query working-memory pool has room. Waiters are served in arrival
-order. One deadline, set when the request arrives, covers every stage of the
-wait: `NAMIDB_QUERY_ADMISSION_WAIT_MS` (30 s), but never more than half of
-`--query-timeout` (so 15 s with the default 30 s timeout). A statement still
-waiting then is refused with a 503 and a `Retry-After` header; every
-overload refusal (`overloaded`, `memory_pressure`, a full search workspace)
-carries `Retry-After`. The read timeout counts from arrival too, so a
+A burst of queries queues instead of failing. Each read first waits until
+the process is below its memory ceiling and the shared query working-memory
+pool has room, takes its scan permit (`NAMIDB_MAX_CONCURRENT_SCANS`) when it
+scans a large label, and then takes a slot of `NAMIDB_MAX_CONCURRENT_QUERIES`
+(two per CPU by default, more while reads wait on the object store with the
+CPUs idle). Waiters are served in arrival order. One deadline, set when the
+request arrives, covers every stage of the wait:
+`NAMIDB_QUERY_ADMISSION_WAIT_MS` (10 s), but never more than half of
+`--query-timeout`. A statement still waiting then is refused with a 503 and
+a `Retry-After` header sized from the queue's drain rate (1-30 s plus
+jitter); a statement that, at the rate the queue drains, could not be
+admitted in time is refused at once instead of after the wait. Every
+retryable refusal carries `Retry-After` and no other answer does (see
+[docs/error-contract.md](docs/error-contract.md) for every code and the
+admission rules). The read timeout counts from arrival too, so a
 client or proxy that bounds a request by the read timeout always hears back
 from the server before its own deadline: an answer, a 504 for a statement
 that ran out of time, or a 503 to retry. A client that disconnects while
@@ -912,6 +938,34 @@ too), typically within milliseconds, when any of these happens:
 A read inside a Bolt explicit transaction borrows the transaction and runs
 on its connection's worker, which hands its other connections to the rest
 of the runtime for the duration; it is stopped by the same limits.
+
+### Where the time goes
+
+`/v0/metrics` splits a write statement into phases,
+`namidb_write_phase_seconds{protocol,phase}`: `resolve` (looking up the
+endpoints and unique keys it matches; part of the next two), `execute` (the
+plan on a private fork), `stage` (the plan on the writer), `fork_apply`
+(applying a fork's writes to the writer) and `commit_wait` (waiting for the
+durable commit, alone or in a group). `namidb_commit_io_seconds{part}` splits
+each commit into its write-ahead-log PUT, manifest body PUT and pointer
+compare-and-swap; `namidb_writer_lock_hold_seconds{purpose}` is how long
+statements, flushes and compactions hold the single writer;
+`namidb_store_request_seconds{class,size}` is the latency of every
+object-store request (a GET until its body is read). Compaction logs one
+`compaction bucket merged` line per merged bucket with its GET, merge and
+PUT time, and a full-text or vector index build logs each of its phases and
+how long it waited after its `CREATE ... INDEX`. With
+`RUST_LOG=info,namidb::search_timing=debug` every BM25 stage logs its time
+and object-store reads; with `namidb::write_timing=debug` every write logs
+its phases. The slow-query warning (`--slow-query-threshold`) carries both.
+
+`NAMIDB_STORE_MAX_INFLIGHT_READS` (default `clamp(32 x CPUs, 64, 1024)`) caps
+concurrent object-store reads; `namidb_store_waits_total{class="read"}`
+counts the reads that waited for a slot. `NAMIDB_STORE_OBJECT_RANGE_READS`
+(default 16) caps the concurrent range reads of one SST object;
+`namidb_store_object_cap_waits_total{cap}` counts the reads that waited for
+it. A malformed `NAMIDB_SEARCH_LSM_*` setting stops the server at start-up
+with the variable's name.
 
 <br />
 

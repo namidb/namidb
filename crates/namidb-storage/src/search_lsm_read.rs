@@ -2810,12 +2810,17 @@ async fn text_search_with(
     fresh: &TextFreshness,
     members: Option<&[[u8; 16]]>,
 ) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
+    // 3.8 W1: one `namidb::search_timing` event per stage (op_timing).
+    use crate::op_timing::SearchStage;
+    let mut stage = SearchStage::start("open_generation");
     let generation = match open_text_generation_with(snapshot, index_name, fresh.is_dirty()).await?
     {
         ActiveSearch::NotActive => return Ok(ActiveSearch::NotActive),
         ActiveSearch::Unavailable => return Ok(ActiveSearch::Unavailable),
         ActiveSearch::Ready(generation) => generation,
     };
+    stage.set_detail(generation.segments.len() as u64);
+    drop(stage);
     // A member search needs a version table in every segment that holds
     // documents, and a bounded result.
     if members.is_some()
@@ -2836,6 +2841,11 @@ async fn text_search_with(
         && !query.is_empty()
         && k != Some(0)
         && crate::cold_path::text_segment_search_concurrent();
+    let stage = SearchStage::start(if overlap {
+        "shadowed_and_df_stats"
+    } else {
+        "shadowed"
+    });
     let (shadowed, mut early_stats) = if overlap {
         let stats = async {
             let expanded = globally_expanded_text_query(&generation, query).await;
@@ -2858,6 +2868,7 @@ async fn text_search_with(
             None,
         )
     };
+    drop(stage);
     let shadowed = match shadowed {
         Ok(Some(shadowed)) => shadowed,
         Ok(None) => return Ok(ActiveSearch::Unavailable),
@@ -2881,10 +2892,12 @@ async fn text_search_with(
     if query.is_empty() || k == Some(0) || (!merging && generation.document_count == 0) {
         return Ok(ActiveSearch::Ready(Vec::new()));
     }
+    let stage = SearchStage::start("expand");
     let (expanded, early_global) = match early_stats.take() {
         Some((expanded, global)) => (expanded, global),
         None => (globally_expanded_text_query(&generation, query).await, None),
     };
+    drop(stage);
     let expanded = match expanded {
         Ok(Some(query)) => query,
         Ok(None) => return Ok(ActiveSearch::Unavailable),
@@ -2901,10 +2914,13 @@ async fn text_search_with(
         }
         return Ok(ActiveSearch::Ready(Vec::new()));
     }
+    let mut stage = SearchStage::start("df_stats");
+    stage.set_detail(expanded.base_terms().len() as u64);
     let global = match early_global {
         Some(global) => global,
         None => global_text_stats(&generation, &expanded).await,
     };
+    drop(stage);
     let global = match global {
         Ok(Some(stats)) => stats,
         Ok(None) => return Ok(ActiveSearch::Unavailable),
@@ -2913,6 +2929,7 @@ async fn text_search_with(
         }
         Err(error) => return Err(error),
     };
+    let _members_stage = members.map(|_| SearchStage::start("member_masks"));
     let member_masks = match members {
         Some(members) => match segment_member_masks(&generation, members).await? {
             Some(masks) => Some(masks),
@@ -2920,8 +2937,10 @@ async fn text_search_with(
         },
         None => None,
     };
+    drop(_members_stage);
     if !merging {
         unbounded_union_within_cap(&expanded, &global, k, &canonical_groups)?;
+        let _stage = SearchStage::start("score");
         return search_text_generation_with(
             &generation,
             index_name,
@@ -2946,6 +2965,7 @@ async fn text_search_with(
     // Every shadowed document the index holds may rank inside the top-k it
     // returns; fetch past them so dropping them leaves k exact hits.
     let fetch = k.map(|k| k.saturating_add(shadowed.live.len()));
+    let score_stage = SearchStage::start("score");
     let mut hits = if generation.document_count == 0 {
         Vec::new()
     } else {
@@ -2964,6 +2984,7 @@ async fn text_search_with(
             other => return Ok(other),
         }
     };
+    drop(score_stage);
     let shadowed_ids = fresh.shadowed.iter().copied().collect::<BTreeSet<_>>();
     hits.retain(|(id, _)| !shadowed_ids.contains(id.0.as_bytes()));
     let current = merge.score_current(fresh, &canonical_groups);
@@ -3077,6 +3098,7 @@ async fn text_segment_round(
     if member_search && member_mask.is_none() {
         return Ok(None);
     }
+    let segment_stage = crate::op_timing::SearchStage::start("segment_search");
     let searched = match &segment.reader {
         // Block-max / MaxScore over this segment's own blocks: the
         // same local top-`segment_limit` as the exhaustive scorer,
@@ -3143,6 +3165,9 @@ async fn text_segment_round(
         }
         Err(error) => return Err(error),
     };
+    drop(segment_stage);
+    let mut reconcile_stage = crate::op_timing::SearchStage::start("reconcile");
+    reconcile_stage.set_detail(candidates.len() as u64);
     match reconcile_text_candidates(generation, &candidates).await {
         Ok(Some(accepted)) => Ok(Some((candidates.len(), accepted))),
         Ok(None) => Ok(None),

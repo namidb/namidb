@@ -1,0 +1,149 @@
+# One-round-trip commit (3.8, opt-in)
+
+`NAMIDB_COMMIT_ACK` picks where a write statement's commit is acknowledged.
+
+| value | acknowledged after | object-store round trips per commit |
+|---|---|---|
+| `pointer` (default) | the manifest pointer create, as in 3.7 | two, in sequence |
+| `body` | the WAL segment and the manifest body | one |
+
+Any other value stops the server at start-up, naming the variable.
+`/v0/version` reports the active mode as `build_commit_ack`, and
+`/v0/metrics` reports it as `namidb_commit_ack_mode{mode}`.
+
+The setting is off by default. The crash and recovery tests pass (see
+[Tests](#tests)), but the mode has not run under a long soak or on a real
+cloud object store yet.
+
+## The 3.7 commit
+
+A commit makes two object-store round trips:
+
+1. the WAL segment `wal/<seq>.wal` and the manifest body `manifest/v<N>.json`
+   are PUT together;
+2. then the pointer `manifest/pointer/p<N>.json` is created (create-only).
+   Creating the pointer is what makes the commit durable and visible.
+
+On S3-class stores each round trip costs about as much as the store's
+latency, so a single connection writing one statement at a time pays about
+two of them per statement.
+
+## The body-acknowledged commit
+
+With `NAMIDB_COMMIT_ACK=body` the commit is acknowledged as soon as round 1
+lands. The pointer is still created, but off the acknowledgement path: it is
+"owed". The next commit's first round waits for it alongside its own two PUTs.
+So a writer that commits back to back still pays one round trip per commit.
+
+Acknowledging at the body is safe for these reasons:
+
+- **The body decides who owns the version.** Manifest bodies are create-only,
+  and the bytes of pointer `p<N>` follow from body `v<N>` alone (version,
+  epoch, path). Once this writer's body for `v<N>` exists, any pointer
+  `p<N>` that is ever written names it.
+- **A claim publishes what a dead writer owed.** A new writer's claim runs
+  the stall repair (3.6). If a body's WAL segment also landed, with a matching
+  checksum, the repair adopts the body and creates the same pointer. It deletes
+  a body only if one of these holds, and none of them can hold for an
+  acknowledged commit:
+  - the body's WAL slot is empty (the repair fences the slot first);
+  - the slot holds different bytes;
+  - an SST the body adds is missing.
+
+  So when a writer dies between the acknowledgement and its pointer, the
+  write is not lost: the next start publishes the pointer.
+- **An owed pointer is never undone.** In 3.7, a pointer create that
+  definitely failed deletes its body and WAL segment. In body mode the owed
+  pointer is retried instead: 8 attempts, with a pause that starts at 50 ms
+  and doubles up to a 2 s cap. If it still cannot land, the session is
+  poisoned: its next write fails with `commit_outcome_unknown` and the writer
+  reopens. The next claim then publishes the pointer.
+- **Zombie writers.** A fenced writer that still won the race to create the
+  body made its commit durable in the same way, and the claimant adopts it.
+  One that lost the race fails to create the body and acknowledges nothing,
+  as in 3.7.
+
+These invariants keep readers, followers and the repair unchanged:
+
+- **One owed pointer per writer at most.** Every pointer create (a commit, a
+  flush, a compaction install, a DDL, a claim) first waits for the owed one,
+  so `p<N+1>` is never created before `p<N>`. The pointer family has no gaps,
+  and the forward probes work as before.
+- **At most two bodies are unpublished.** That is `v<N>` while its pointer is
+  in flight and `v<N+1>` during its own first round. The repair loop of a
+  claim (four passes) and a 3.7-style claim both handle that.
+- **Other processes see a commit about one round trip after its
+  acknowledgement**, when its pointer lands. This includes followers,
+  replicas and a backup. The writer's own process sees it at once.
+- **The janitor keeps unpublished bodies' objects.** Manifest bodies above the
+  current pointer count as live whatever their age, so the WAL segments and
+  SSTs they reference are kept.
+- **Eviction waits for the owed pointer.** When a multi-tenant server evicts
+  a namespace, the owed pointer is settled first, so the next open does not
+  need the repair. After a crash or a kill, the next claim's repair publishes
+  it.
+
+## Storage format 5
+
+While body mode is on, every manifest the writer commits is stamped storage
+format 5. Releases that do not know an acknowledged commit can lack its
+pointer (3.7 and older) refuse such a namespace. Without the stamp, they would
+act on a pointer one commit behind.
+
+Turning the setting off does not leave format 5 behind. A 3.8 writer started
+with `NAMIDB_COMMIT_ACK=pointer` relaxes an exact 5/5/5 stamp back to what the
+namespace's contents need, at its claim. At that point the claim's repair has
+already published every body. `NAMIDB_STORAGE_FORMAT_RELAX=0` keeps the stamp.
+
+### Rolling back to 3.7
+
+1. Start 3.8 once with `NAMIDB_COMMIT_ACK=pointer` (or unset) and wait for
+   `/v0/health`. `/v0/version` then shows a `namespace_storage_format` below 5.
+2. Stop it and start 3.7.
+
+If you skip step 1, 3.7 refuses to open the namespace with a storage-format
+error. Nothing is lost; run step 1 and try again.
+
+## Metrics
+
+| series | meaning |
+|---|---|
+| `namidb_commit_ack_mode{mode="pointer"\|"body"}` | 1 on the active mode |
+| `namidb_commit_body_acks_total` | commits acknowledged after the WAL segment and body alone |
+| `namidb_commit_owed_pointers_total{outcome="published"}` | owed pointers this process created |
+| `namidb_commit_owed_pointers_total{outcome="published_by_peer"}` | owed pointers found already created with the same bytes (a lost answer or a peer's repair) |
+| `namidb_commit_owed_pointers_total{outcome="failed"}` | owed pointers given up on; the session was poisoned and the next claim publishes them |
+| `namidb_commit_owed_pointer_retries_total` | owed pointer attempts after the first |
+| `namidb_commit_owed_pointer_waits_total`, `namidb_commit_owed_pointer_wait_seconds_total` | commits, flushes and claims that found a pointer still owed, and how long they waited. In steady state a commit waits for it alongside its own PUTs, so the wait overlaps round 1. |
+
+In body mode, `namidb_commit_io_seconds{part="pointer_cas"}` keeps measuring
+the pointer creates, which now happen off the acknowledgement path.
+`namidb_write_phase_seconds{phase="commit_wait"}` shows what the client
+actually waited for.
+
+## Measured
+
+The engine ran on 16 cores of the build box. Its store was a local rustfs
+behind a 30 ms netem delay on every response, so each store request took
+about 50 to 60 ms. Group commit used a 5 ms window, as in the paid AWS test.
+Each run is a 30 s closed loop with the `lg` load generator, on 3.8 lane W
+before W10 and on W10 in each mode. The CHANGELOG entry for 3.8.0 has the
+figures; the raw outputs are kept with the 3.8 work notes.
+
+## Tests
+
+`crates/namidb-storage/tests/w10_one_round_trip_commit.rs` covers:
+
+- acknowledgement before the pointer lands;
+- back-to-back commits keep a contiguous pointer family;
+- a writer killed before its pointer lands loses nothing;
+- a chain of two unpublished bodies is published by the claim;
+- a lost pointer answer is retried into success;
+- a pointer that never lands poisons the session and the claim publishes it;
+- a zombie writer's acknowledged commit survives the claim;
+- the janitor keeps the WAL segment of an unpublished commit;
+- format 5 refuses older readers until a pointer-mode claim relaxes it;
+- a crash matrix: the writer dies at every object-store mutation of a run of
+  commits, with the write landed or lost, and is reopened in either mode.
+  Every acknowledged row is recovered, no row appears that was never written,
+  and the pointer family stays contiguous.

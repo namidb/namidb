@@ -13,7 +13,7 @@
 //! compaction basis from retaining a large manifest while it waits.
 
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use namidb_storage::{CompactionOutcome, JanitorReport, SnapshotCell, SweepOptions, WriterSession};
 use tokio::sync::{watch, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -62,6 +62,27 @@ pub(crate) struct CompactionScheduler {
     /// worker, not inside it, and outside `maintenance_gate`.
     #[cfg(feature = "text-index")]
     text_reanalysis: StdMutex<Option<TextReanalysisSlot>>,
+    /// Search indexes some pass of this namespace is building a base for
+    /// (the worker's search pass or the first-build lane's), with the
+    /// segment prefix that base replaces. A search pass leaves them alone.
+    search_in_flight: StdMutex<SearchKeys>,
+    /// 3.8 W3: whether the first-build lane of this namespace is running,
+    /// and whether a DDL asked for it again while it ran.
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "text-index")),
+        allow(dead_code)
+    )]
+    first_build_lane: std::sync::atomic::AtomicBool,
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "text-index")),
+        allow(dead_code)
+    )]
+    first_build_again: std::sync::atomic::AtomicBool,
+    /// 3.8 W4 (ingest-stall fix 8): when the running pass started (until its
+    /// Nodes and edge merges installed), and how long that took in the last
+    /// pass that merged any: the `Retry-After` of an L0-stall refusal.
+    room_pass_started: StdMutex<Option<Instant>>,
+    last_room_pass_ms: std::sync::atomic::AtomicU64,
 }
 
 /// What [`CompactionScheduler::text_reanalysis`] records about the running
@@ -76,11 +97,117 @@ struct TextReanalysisSlot {
     started: Instant,
 }
 
+/// What [`CompactionScheduler::periodic_sweep_guard`] got (3.8 W11).
+pub(crate) struct PeriodicSweepEntry<'a> {
+    /// The sweep guard: no compaction pass runs while it is held.
+    pub(crate) guard: RwLockWriteGuard<'a, ()>,
+    /// The burst had not drained within the idle wait (or a pass was queued
+    /// when the guard came): the sweep runs between two passes.
+    pub(crate) between_passes: bool,
+    /// From the start of the wait to the guard.
+    pub(crate) waited: Duration,
+}
+
+impl PeriodicSweepEntry<'_> {
+    /// Count the entry and log a sweep that runs between passes.
+    pub(crate) fn observe(&self, namespace: &str, metrics: &Metrics) {
+        metrics.observe_periodic_sweep_entry(self.between_passes, self.waited);
+        if self.between_passes {
+            info!(
+                namespace,
+                waited_ms = self.waited.as_millis() as u64,
+                "compaction is still busy; the orphan sweep runs between two passes"
+            );
+        }
+    }
+}
+
+/// Default of `NAMIDB_SWEEP_IDLE_WAIT` (3.8 W11).
+pub(crate) const DEFAULT_SWEEP_IDLE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a periodic sweep waits for the compaction scheduler to go idle
+/// before it runs between two passes instead (`NAMIDB_SWEEP_IDLE_WAIT`, a
+/// duration such as `30s`; default 30 s; `0s` never waits for idle).
+pub(crate) fn sweep_idle_wait() -> Duration {
+    static WAIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        parse_sweep_idle_wait(std::env::var("NAMIDB_SWEEP_IDLE_WAIT").ok().as_deref())
+    })
+}
+
+fn parse_sweep_idle_wait(raw: Option<&str>) -> Duration {
+    match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => DEFAULT_SWEEP_IDLE_WAIT,
+        Some(raw) => humantime::parse_duration(raw).unwrap_or_else(|e| {
+            warn!(
+                value = raw,
+                error = %e,
+                "NAMIDB_SWEEP_IDLE_WAIT is not a duration; using the default"
+            );
+            DEFAULT_SWEEP_IDLE_WAIT
+        }),
+    }
+}
+
 /// Extra age a sweep must leave to objects while a re-analysis runs, beyond
 /// its elapsed time: covers clock skew between this host and the object
 /// store's `last_modified`.
 #[cfg(feature = "text-index")]
 const TEXT_REANALYSIS_SWEEP_MARGIN: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Longest `Retry-After` of an L0-stall refusal (3.8 W4).
+pub(crate) const L0_STALL_RETRY_AFTER_MAX_SECS: u64 = 60;
+
+/// L0 SSTs in one bucket at which a compaction pass treats writes as held
+/// back (3.8 W4, ingest-stall fix 2): the soft write stall, or half the hard
+/// bound without one; `0` = never. Set from the server settings at start.
+static WRITE_PRESSURE_L0: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(24);
+
+/// Set the L0 depth at which compaction passes put the Nodes and edge merges
+/// first ([`run_compaction_pass`]): the soft stall `soft_l0`, or half the
+/// hard bound `hard_l0` when the soft stall is off; `0` when both are off.
+/// `NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST=0` turns it off (3.7 order).
+pub(crate) fn configure_write_pressure_l0(soft_l0: usize, hard_l0: usize) {
+    let threshold = write_pressure_threshold(
+        soft_l0,
+        hard_l0,
+        !namidb_storage::background::env_flag_off("NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST"),
+    );
+    WRITE_PRESSURE_L0.store(threshold, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn write_pressure_threshold(soft_l0: usize, hard_l0: usize, enabled: bool) -> usize {
+    if !enabled {
+        0
+    } else if soft_l0 > 0 {
+        soft_l0
+    } else {
+        (hard_l0 / 2).max(usize::from(hard_l0 > 0))
+    }
+}
+
+/// Deepest L0 bucket of `manifest` (as `CompactionBasis::max_l0_bucket_len`).
+pub(crate) fn max_l0_bucket_len(manifest: &namidb_storage::manifest::Manifest) -> usize {
+    let mut counts: std::collections::HashMap<(namidb_storage::manifest::SstKind, &str), usize> =
+        std::collections::HashMap::new();
+    for sst in &manifest.ssts {
+        if sst.level == namidb_storage::manifest::SstLevel::L0 {
+            *counts.entry((sst.kind, sst.scope.as_str())).or_insert(0) += 1;
+        }
+    }
+    counts.values().copied().max().unwrap_or(0)
+}
+
+/// Whether writes are held back by L0 debt in the published state now.
+fn write_pressure_now(snapshot: &SnapshotCell) -> Option<usize> {
+    let threshold = WRITE_PRESSURE_L0.load(std::sync::atomic::Ordering::Relaxed);
+    if threshold == 0 {
+        return None;
+    }
+    let pinned = snapshot.load();
+    let l0 = max_l0_bucket_len(&pinned.manifest().manifest);
+    (l0 >= threshold).then_some(l0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Admission {
@@ -193,6 +320,44 @@ impl CompactionScheduler {
         self.maintenance_gate.write().await
     }
 
+    /// The sweep guard for a periodic sweep (3.8 W11). Waits at most
+    /// `idle_wait` for the current burst to drain, then takes the guard
+    /// whether or not it drained.
+    ///
+    /// What makes the sweep safe is the guard, not idleness: every pass
+    /// (worker, first-build lane, admin drain) holds the read side of
+    /// `maintenance_gate` from its basis to its install, or to the discard
+    /// of an abandoned prepare's uploads, so while the write side is held no
+    /// pass is between an upload and its install. The gate is fair, so the
+    /// guard comes as soon as the running pass ends and the next pass waits
+    /// only for the sweep itself. Waiting for idle first only spares a short
+    /// burst that pause. Under sustained ingest the scheduler never goes
+    /// idle: 3.7 waited for it without a bound, so the sweep never ran and
+    /// superseded objects piled up in the store (and the restore point
+    /// window refresh and the read-fence probe of the same loop stopped
+    /// with it).
+    pub(crate) async fn periodic_sweep_guard(&self, idle_wait: Duration) -> PeriodicSweepEntry<'_> {
+        let started = Instant::now();
+        let drained = tokio::time::timeout(idle_wait, self.wait_idle())
+            .await
+            .is_ok();
+        let guard = self.sweep_guard().await;
+        let between_passes = !drained || self.worker_active();
+        PeriodicSweepEntry {
+            guard,
+            between_passes,
+            waited: started.elapsed(),
+        }
+    }
+
+    /// Whether a compaction worker of this namespace is running or queued.
+    fn worker_active(&self) -> bool {
+        self.state
+            .lock()
+            .expect("compaction scheduler poisoned")
+            .worker_active
+    }
+
     /// `options` for a sweep of this namespace now. A running re-analysis
     /// uploads its outputs over most of an hour without holding the
     /// maintenance gate (that would stall every compaction pass behind the
@@ -269,6 +434,53 @@ impl CompactionScheduler {
         #[cfg(not(feature = "text-index"))]
         let _ = (basis, namespace);
         keys
+    }
+
+    /// Seconds a write refused at the L0 hard bound should wait before it
+    /// retries (3.8 W4, ingest-stall fix 8): what the running pass is
+    /// expected to need until its Nodes and edge merges install, judged by
+    /// the last such pass, within 1..=[`L0_STALL_RETRY_AFTER_MAX_SECS`]. With
+    /// no pass running, or none measured yet, the overload default.
+    pub(crate) fn l0_stall_retry_after_secs(&self) -> u64 {
+        let started = *self
+            .room_pass_started
+            .lock()
+            .expect("room pass clock poisoned");
+        let last = self
+            .last_room_pass_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        match started {
+            Some(started) if last > 0 => {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                last.saturating_sub(elapsed)
+                    .div_ceil(1000)
+                    .clamp(1, L0_STALL_RETRY_AFTER_MAX_SECS)
+            }
+            _ => crate::OVERLOAD_RETRY_AFTER_SECS,
+        }
+    }
+
+    fn room_pass_begin(&self) {
+        *self
+            .room_pass_started
+            .lock()
+            .expect("room pass clock poisoned") = Some(Instant::now());
+    }
+
+    /// The Nodes and edge step of the running pass ended; `merged` when it
+    /// installed a merge (only those passes measure the time to room).
+    fn room_pass_end(&self, merged: bool) {
+        let started = self
+            .room_pass_started
+            .lock()
+            .expect("room pass clock poisoned")
+            .take();
+        if let (true, Some(started)) = (merged, started) {
+            self.last_room_pass_ms.store(
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
     }
 
     #[cfg(test)]
@@ -892,6 +1104,155 @@ pub(crate) fn request_compaction(
     }))
 }
 
+/// Schedule the base build of a full-text or vector index a DDL just
+/// created (3.8 W3). The DDL already started its Building generation
+/// (when the memtable was empty after its flush), so a search pass can build
+/// the base now instead of at the next flush or maintenance tick.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+pub(crate) fn schedule_new_search_index_build(
+    scheduler: &Arc<CompactionScheduler>,
+    writer: &Arc<Mutex<WriterSession>>,
+    snapshot: &Arc<SnapshotCell>,
+    writer_health: &Arc<WriterHealth>,
+    namespace: &str,
+    metrics: &Arc<Metrics>,
+) {
+    let started = request_compaction(
+        scheduler,
+        CompactionTrigger::Ddl,
+        writer,
+        snapshot,
+        writer_health,
+        namespace,
+        metrics,
+        None,
+    );
+    // An idle worker starts with the search passes: the base is built first.
+    // A busy one (a Nodes merge after a bulk load can take minutes) would
+    // build it only after its pass; the first-build lane builds it now.
+    if started.is_some() || !env_flag_on(FIRST_BUILD_LANE_ENV) {
+        return;
+    }
+    use std::sync::atomic::Ordering;
+    if scheduler.first_build_lane.swap(true, Ordering::AcqRel) {
+        scheduler.first_build_again.store(true, Ordering::Release);
+        return;
+    }
+    let scheduler = Arc::clone(scheduler);
+    let writer = Arc::clone(writer);
+    let snapshot = Arc::clone(snapshot);
+    let writer_health = Arc::clone(writer_health);
+    let metrics = Arc::clone(metrics);
+    let namespace = namespace.to_owned();
+    tokio::spawn(async move {
+        run_first_build_lane(
+            &scheduler,
+            &writer,
+            &snapshot,
+            &writer_health,
+            &namespace,
+            &metrics,
+        )
+        .await;
+    });
+}
+
+/// `NAMIDB_SEARCH_FIRST_BUILD_LANE` (default on): the first base of an index
+/// a DDL created is built beside a busy compaction worker (3.8 W3).
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+const FIRST_BUILD_LANE_ENV: &str = "NAMIDB_SEARCH_FIRST_BUILD_LANE";
+
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn env_flag_on(name: &str) -> bool {
+    !matches!(
+        std::env::var(name)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
+}
+
+/// Most first-build passes one run of the lane makes (each builds the bases
+/// planned when it starts; a DDL during one asks for another).
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+const FIRST_BUILD_LANE_MAX_PASSES: usize = 16;
+
+/// Build the first base of every Building generation, beside the worker
+/// (3.8 W3). Only those bases: opportunistic rebuilds, delta runs and the
+/// Nodes and edge merges stay with the worker, and a base either builds is
+/// registered in [`CompactionScheduler::search_in_flight`], so the two never
+/// build the same one. The install is an ordinary search compaction install:
+/// it rebases over whatever the worker installed meanwhile. A Nodes merge
+/// the worker prepared before the activation is abandoned at its install
+/// (its captured generation changed status) and redone by its next pass.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+async fn run_first_build_lane(
+    scheduler: &Arc<CompactionScheduler>,
+    writer: &Arc<Mutex<WriterSession>>,
+    snapshot: &Arc<SnapshotCell>,
+    writer_health: &Arc<WriterHealth>,
+    namespace: &str,
+    metrics: &Arc<Metrics>,
+) {
+    use std::sync::atomic::Ordering;
+    let started = Instant::now();
+    let mut passes = 0usize;
+    loop {
+        scheduler.first_build_again.store(false, Ordering::Release);
+        let mut progress = false;
+        while passes < FIRST_BUILD_LANE_MAX_PASSES {
+            passes += 1;
+            let _maintenance_guard = scheduler.compaction_guard().await;
+            match run_scoped_pass(
+                scheduler,
+                PassScope::FirstBuilds,
+                CompactionTrigger::Ddl,
+                writer,
+                snapshot,
+                writer_health,
+                namespace,
+                metrics,
+                None,
+                &scheduler.search_in_flight,
+                false,
+            )
+            .await
+            {
+                Ok(CompactionPass::Applied { .. }) => progress = true,
+                Ok(CompactionPass::Noop | CompactionPass::Cancelled) => break,
+                Err(error) => {
+                    // The worker's next search pass plans the same base.
+                    warn!(namespace, %error, "first search base build failed; the compaction worker retries it");
+                    break;
+                }
+            }
+        }
+        // A DDL that found the lane running asked for one more round.
+        if passes < FIRST_BUILD_LANE_MAX_PASSES
+            && scheduler.first_build_again.swap(false, Ordering::AcqRel)
+        {
+            continue;
+        }
+        scheduler.first_build_lane.store(false, Ordering::Release);
+        // One that arrived between the check and the reset runs the lane
+        // again rather than waiting for the worker.
+        if passes < FIRST_BUILD_LANE_MAX_PASSES
+            && scheduler.first_build_again.swap(false, Ordering::AcqRel)
+            && !scheduler.first_build_lane.swap(true, Ordering::AcqRel)
+        {
+            continue;
+        }
+        info!(
+            namespace,
+            passes,
+            progress,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "first search base build lane done"
+        );
+        return;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_worker(
     mut lease: WorkerLease,
@@ -1148,7 +1509,26 @@ async fn run_compaction_pass(
     // an indexed label adds one, and neither a Nodes merge (which reads and
     // rewrites the corpus) nor a base build may hold back the cheap delta
     // consolidations that keep each index below its segment ceiling.
-    let in_flight = StdMutex::new(SearchKeys::new());
+    let in_flight = &scheduler.search_in_flight;
+    // 3.8 W4 (ingest-stall fix 2): with writes held back by L0 debt, the
+    // Nodes and edge merges that make room for them go first. Only the first
+    // base of a Building generation (an index a user just created and waits
+    // for) still runs ahead of them; every other base build or activation
+    // runs after them, and the opportunistic vector rebuilds wait for the
+    // pressure to end (`CompactionBasis::under_write_pressure`). 3.7 ran a
+    // corpus-sized vector rebuild in front of the L0 merge in every pass, and
+    // a stall made the index look idle, which made that rebuild due.
+    let pressure = write_pressure_now(snapshot);
+    let write_pressure = pressure.is_some();
+    if let Some(l0) = pressure {
+        info!(
+            namespace,
+            ?trigger,
+            l0,
+            "write pressure: Nodes and edge merges run before search base builds; \
+             opportunistic vector rebuilds wait"
+        );
+    }
     let mut applied = None;
     match run_scoped_pass(
         scheduler,
@@ -1160,7 +1540,8 @@ async fn run_compaction_pass(
         namespace,
         metrics,
         cancel,
-        &in_flight,
+        in_flight,
+        write_pressure,
     )
     .await
     {
@@ -1179,54 +1560,68 @@ async fn run_compaction_pass(
     // index would change the segment prefix the base replaces.
     let long_done = std::sync::atomic::AtomicBool::new(false);
     let wake = tokio::sync::Notify::new();
+    let steps: &[PassScope] = if write_pressure {
+        &[
+            PassScope::FirstBuilds,
+            PassScope::WithoutSearch,
+            PassScope::SearchOnly,
+        ]
+    } else {
+        &[PassScope::SearchOnly, PassScope::WithoutSearch]
+    };
     let long = async {
         let mut search_applied = None;
-        match run_scoped_pass(
-            scheduler,
-            PassScope::SearchOnly,
-            trigger,
-            writer,
-            snapshot,
-            writer_health,
-            namespace,
-            metrics,
-            cancel,
-            &in_flight,
-        )
-        .await
-        {
-            Ok(CompactionPass::Cancelled) => {
-                long_done.store(true, std::sync::atomic::Ordering::Release);
-                wake.notify_one();
-                return Ok(CompactionPass::Cancelled);
+        let mut full = None;
+        scheduler.room_pass_begin();
+        for &step in steps {
+            let result = run_scoped_pass(
+                scheduler,
+                step,
+                trigger,
+                writer,
+                snapshot,
+                writer_health,
+                namespace,
+                metrics,
+                cancel,
+                in_flight,
+                write_pressure,
+            )
+            .await;
+            if step == PassScope::WithoutSearch {
+                scheduler.room_pass_end(matches!(result, Ok(CompactionPass::Applied { .. })));
+                let cancelled = matches!(result, Ok(CompactionPass::Cancelled));
+                full = Some(result);
+                if cancelled {
+                    break;
+                }
+                continue;
             }
-            Ok(pass @ CompactionPass::Applied { .. }) => search_applied = Some(pass),
-            Ok(CompactionPass::Noop) => {}
-            Err(error) => {
-                // The next pass plans the remaining search work again; a
-                // persistent failure is reported by the periodic passes.
-                warn!(namespace, ?trigger, scope = ?PassScope::SearchOnly, %error, "search compaction pass failed");
+            match result {
+                Ok(CompactionPass::Cancelled) => {
+                    full = Some(Ok(CompactionPass::Cancelled));
+                    break;
+                }
+                Ok(pass @ CompactionPass::Applied { .. }) => {
+                    search_applied.get_or_insert(pass);
+                }
+                Ok(CompactionPass::Noop) => {}
+                Err(error) => {
+                    // The next pass plans the remaining search work again; a
+                    // persistent failure is reported by the periodic passes.
+                    warn!(namespace, ?trigger, scope = ?step, %error, "search compaction pass failed");
+                }
             }
         }
-        let full = run_scoped_pass(
-            scheduler,
-            PassScope::WithoutSearch,
-            trigger,
-            writer,
-            snapshot,
-            writer_health,
-            namespace,
-            metrics,
-            cancel,
-            &in_flight,
-        )
-        .await;
+        // A pass cancelled before its Nodes and edge step leaves the clock.
+        scheduler.room_pass_end(false);
         long_done.store(true, std::sync::atomic::Ordering::Release);
         wake.notify_one();
-        full.map(|full| match (search_applied, full) {
-            (Some(applied), CompactionPass::Noop) => applied,
-            (_, full) => full,
-        })
+        full.unwrap_or(Ok(CompactionPass::Noop))
+            .map(|full| match (search_applied, full) {
+                (Some(applied), CompactionPass::Noop) => applied,
+                (_, full) => full,
+            })
     };
     let deltas = async {
         let mut delta_applied = None;
@@ -1245,7 +1640,8 @@ async fn run_compaction_pass(
                 namespace,
                 metrics,
                 cancel,
-                &in_flight,
+                in_flight,
+                write_pressure,
             )
             .await
             {
@@ -1713,6 +2109,13 @@ enum PassScope {
     /// Nodes and edges (`CompactionBasis::prepare_without_search`); the
     /// search passes above already ran.
     WithoutSearch,
+    /// 3.8 W3: [`Self::SearchOnly`] for the first base of Building
+    /// generations only, run by the first-build lane beside the worker.
+    #[cfg_attr(
+        not(any(feature = "vector-index", feature = "text-index")),
+        allow(dead_code)
+    )]
+    FirstBuilds,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1727,6 +2130,7 @@ async fn run_scoped_pass(
     metrics: &Metrics,
     cancel: Option<&watch::Receiver<bool>>,
     in_flight: &StdMutex<SearchKeys>,
+    write_pressure: bool,
 ) -> namidb_storage::Result<CompactionPass> {
     let basis = {
         let wait_started = Instant::now();
@@ -1736,44 +2140,57 @@ async fn run_scoped_pass(
             wait_started.elapsed(),
             true,
         );
+        let _hold = metrics.writer_hold(WriterLockKind::CompactionBasis);
         if is_cancelled(cancel) {
             metrics.observe_compaction_result(trigger, CompactionStatus::Cancelled, 0, 0, 0, 0);
             return Ok(CompactionPass::Cancelled);
         }
-        writer.compaction_basis()
+        writer
+            .compaction_basis()
+            .under_write_pressure(write_pressure)
     };
     // A search pass leaves alone the segment prefix another in-flight pass is
     // building a base over; a SearchOnly pass registers its own for the delta
     // passes that run while it builds.
-    let basis = match scope {
-        PassScope::WithoutSearch => basis,
-        PassScope::SearchDeltas | PassScope::SearchOnly => {
-            let mut protected = in_flight
-                .lock()
-                .expect("in-flight search set poisoned")
-                .clone();
+    // A base pass protects, plans and registers under one lock of the set,
+    // so two base passes (the worker's and the first-build lane's) never
+    // plan the same base.
+    let (basis, _in_flight_guard) = match scope {
+        PassScope::WithoutSearch => (basis, None),
+        PassScope::SearchDeltas | PassScope::SearchOnly | PassScope::FirstBuilds => {
+            let mut set = in_flight.lock().expect("in-flight search set poisoned");
+            let mut protected = set.clone();
             for (key, prefix) in scheduler.reanalysis_protected(&basis, namespace) {
                 protected.entry(key).or_insert(prefix);
             }
-            basis.protecting_search_prefixes(protected)
+            if scope == PassScope::FirstBuilds {
+                // Only the first base of a Building generation: every
+                // other generation is left to the worker.
+                for state in &basis.base_manifest().search_lsm {
+                    if state.status != namidb_storage::search_lsm::SearchLsmStatus::Building {
+                        protected
+                            .entry((state.kind, state.index_name.clone()))
+                            .or_insert(0);
+                    }
+                }
+            }
+            let basis = basis.protecting_search_prefixes(protected);
+            let guard = (scope != PassScope::SearchDeltas).then(|| {
+                let keys = basis.planned_search_bases();
+                set.extend(keys.iter().cloned());
+                InFlightSearch {
+                    set: in_flight,
+                    keys,
+                }
+            });
+            (basis, guard)
         }
     };
-    let _in_flight_guard = (scope == PassScope::SearchOnly).then(|| {
-        let keys = basis.planned_search_bases();
-        in_flight
-            .lock()
-            .expect("in-flight search set poisoned")
-            .extend(keys.iter().cloned());
-        InFlightSearch {
-            set: in_flight,
-            keys,
-        }
-    });
 
     let l0_before = basis.max_l0_bucket_len();
     let due = match scope {
         PassScope::SearchDeltas => basis.search_delta_compaction_due(),
-        PassScope::SearchOnly => !basis.planned_search_bases().is_empty(),
+        PassScope::SearchOnly | PassScope::FirstBuilds => !basis.planned_search_bases().is_empty(),
         PassScope::WithoutSearch => basis.needs_compaction(),
     };
     if !due {
@@ -1821,7 +2238,7 @@ async fn run_scoped_pass(
         (scope != PassScope::SearchDeltas).then(|| scheduler.enter_long_prepare());
     let prepared = match scope {
         PassScope::SearchDeltas => basis.prepare_search_deltas(&schema).await,
-        PassScope::SearchOnly => basis.prepare_search_bases(&schema).await,
+        PassScope::SearchOnly | PassScope::FirstBuilds => basis.prepare_search_bases(&schema).await,
         PassScope::WithoutSearch => basis.prepare_without_search(&schema).await,
     };
     drop(in_flight_prepare);
@@ -1915,6 +2332,7 @@ async fn run_scoped_pass(
     let install_wait = install_wait_started.elapsed();
     metrics.observe_writer_lock(WriterLockKind::CompactionInstall, install_wait, true);
     metrics.observe_compaction_phase(trigger, CompactionPhase::InstallWait, install_wait);
+    let install_hold = metrics.writer_hold(WriterLockKind::CompactionInstall);
     if is_cancelled(cancel) {
         metrics.observe_compaction_result(
             trigger,
@@ -2027,6 +2445,7 @@ async fn run_scoped_pass(
             Err(error)
         }
     };
+    drop(install_hold);
     drop(writer);
     // Still under this pass's compaction guard, so the janitor is not
     // listing concurrently; the deletes run off the writer lock.
@@ -2548,6 +2967,7 @@ mod tests {
             ttl: Duration::from_secs(3600),
             max_resumes: 3,
             remote_runs: true,
+            min_member_bytes: 0,
             every_ids: Some(15),
             stop_after,
         };
@@ -3173,6 +3593,388 @@ mod tests {
         }
     }
 
+    /// 3.8 W11 (W3 left it to benchmark logs): the first base of a full-text
+    /// index a DDL created is built by the first-build lane while the
+    /// compaction worker is stuck in a long Nodes merge, so the index becomes
+    /// active without waiting for that pass. The worker's pass then still
+    /// installs or is redone; nothing is lost.
+    #[cfg(feature = "text-index")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_text_index_goes_active_beside_a_busy_compaction_worker() {
+        use namidb_storage::manifest::TextIndexDescriptor;
+        use namidb_storage::search_lsm::{SearchLsmKind, SearchLsmStatus};
+
+        let (_unused, paths) = namidb_storage::parse_uri("memory://w11-first-build-lane").unwrap();
+        let blocking = Arc::new(BlockFirstSstGet {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            should_block: AtomicBool::new(false),
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        let store: Arc<dyn ObjectStore> = blocking.clone();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        let state = AppState::new(writer, None, "w11-first-build-lane".into());
+        let mut ids = Vec::new();
+        for flush in 0..2 {
+            let mut writer = state.writer.lock().await;
+            for n in 0..50 {
+                let id = NodeId::new();
+                ids.push(id);
+                writer
+                    .upsert_node(
+                        "Doc",
+                        id,
+                        &NodeWriteRecord {
+                            properties: BTreeMap::from([(
+                                "body".into(),
+                                Value::Str(format!("pension {flush} {n}")),
+                            )]),
+                            schema_version: 0,
+                            labels: vec![],
+                        },
+                    )
+                    .unwrap();
+            }
+            writer.commit_batch().await.unwrap();
+            writer.flush(Schema::empty()).await.unwrap();
+            state.snapshot.store(writer.owned_snapshot());
+        }
+
+        // The worker's Nodes merge stops at its first input GET.
+        let scheduler = Arc::clone(&state.compaction_scheduler);
+        blocking.should_block.store(true, Ordering::SeqCst);
+        let worker = request_for_state(&state, &scheduler, CompactionTrigger::Reactive)
+            .expect("the trigger starts the worker");
+        tokio::time::timeout(Duration::from_secs(10), blocking.started.notified())
+            .await
+            .expect("the worker's merge reaches its first input GET");
+
+        // The DDL, as `apply_create_fulltext_index` runs it.
+        {
+            let mut writer = state.writer.lock().await;
+            writer
+                .register_text_index(
+                    TextIndexDescriptor::new("doc_ft".into(), "Doc".into(), vec!["body".into()]),
+                    false,
+                )
+                .await
+                .unwrap();
+            writer.start_idle_search_generations().await.unwrap();
+            state.snapshot.store(writer.owned_snapshot());
+        }
+        schedule_new_search_index_build(
+            &scheduler,
+            &state.writer,
+            &state.snapshot,
+            &state.writer_health,
+            &state.namespace,
+            &state.metrics,
+        );
+
+        let status = || async {
+            state
+                .writer
+                .lock()
+                .await
+                .current_manifest()
+                .search_lsm
+                .iter()
+                .find(|g| g.kind == SearchLsmKind::Text && g.index_name == "doc_ft")
+                .map(|g| g.status)
+        };
+        let started = Instant::now();
+        while status().await != Some(SearchLsmStatus::Active) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the index must go active beside the busy worker: {:?}",
+                status().await
+            );
+            assert!(!worker.is_finished(), "the worker must still be blocked");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!worker.is_finished(), "the worker must still be blocked");
+
+        blocking.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), worker)
+            .await
+            .expect("the worker ends once released")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), scheduler.wait_idle())
+            .await
+            .expect("the scheduler drains");
+        assert_eq!(status().await, Some(SearchLsmStatus::Active));
+        let pinned = state.snapshot.load();
+        for id in ids {
+            assert!(
+                pinned
+                    .borrow()
+                    .lookup_node("Doc", id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "every node survives both passes"
+            );
+        }
+    }
+
+    /// 3.8 W11: `NAMIDB_SWEEP_IDLE_WAIT` parses durations; anything else
+    /// keeps the default.
+    #[test]
+    fn the_sweep_idle_wait_parses_durations() {
+        assert_eq!(parse_sweep_idle_wait(None), DEFAULT_SWEEP_IDLE_WAIT);
+        assert_eq!(parse_sweep_idle_wait(Some(" ")), DEFAULT_SWEEP_IDLE_WAIT);
+        assert_eq!(parse_sweep_idle_wait(Some("0s")), Duration::ZERO);
+        assert_eq!(parse_sweep_idle_wait(Some("2m")), Duration::from_secs(120));
+        assert_eq!(parse_sweep_idle_wait(Some("soon")), DEFAULT_SWEEP_IDLE_WAIT);
+    }
+
+    /// 3.8 W11: under sustained ingest the scheduler never goes idle. The
+    /// periodic sweep still gets its guard, between two passes: it waits
+    /// for the running pass to end (never starts during one) and keeps the
+    /// next pass out until it is done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_periodic_sweep_runs_between_passes_when_compaction_never_goes_idle() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        let metrics = Metrics::new("test", Duration::ZERO);
+
+        // Idle: the guard comes at once.
+        let entry = tokio::time::timeout(
+            Duration::from_secs(5),
+            scheduler.periodic_sweep_guard(Duration::from_secs(60)),
+        )
+        .await
+        .expect("an idle scheduler gives the guard at once");
+        assert!(!entry.between_passes);
+        entry.observe("ns", &metrics);
+        drop(entry);
+
+        // A worker that always has another pass to run, as under sustained
+        // ingest: the 3.7 wait for idle never ends.
+        assert_eq!(
+            scheduler.admit(CompactionTrigger::Reactive),
+            Admission::StartWorker
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), scheduler.wait_idle())
+                .await
+                .is_err(),
+            "the scheduler must look busy"
+        );
+
+        // A pass runs: it holds the read side from its basis to its install.
+        let (in_pass_tx, in_pass_rx) = tokio::sync::oneshot::channel();
+        let pass_done = Arc::new(AtomicBool::new(false));
+        let pass = {
+            let scheduler = Arc::clone(&scheduler);
+            let pass_done = Arc::clone(&pass_done);
+            tokio::spawn(async move {
+                let _guard = scheduler.compaction_guard().await;
+                in_pass_tx.send(()).unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                pass_done.store(true, Ordering::SeqCst);
+            })
+        };
+        in_pass_rx.await.unwrap();
+        let entry = tokio::time::timeout(
+            Duration::from_secs(10),
+            scheduler.periodic_sweep_guard(Duration::from_millis(50)),
+        )
+        .await
+        .expect("the sweep must not wait for an idle that never comes");
+        assert!(
+            pass_done.load(Ordering::SeqCst),
+            "the sweep started while a pass was between its basis and its install"
+        );
+        assert!(entry.between_passes);
+        assert!(
+            entry.waited >= Duration::from_millis(200),
+            "{:?}",
+            entry.waited
+        );
+        pass.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), scheduler.compaction_guard())
+                .await
+                .is_err(),
+            "the next pass must wait for the sweep"
+        );
+        entry.observe("ns", &metrics);
+        drop(entry);
+        drop(
+            tokio::time::timeout(Duration::from_secs(5), scheduler.compaction_guard())
+                .await
+                .expect("the next pass starts once the sweep ends"),
+        );
+        scheduler.worker_dropped();
+
+        let text = metrics.render();
+        assert!(
+            text.contains("namidb_sweep_periodic_total{entry=\"idle\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("namidb_sweep_periodic_total{entry=\"between_passes\"} 1"),
+            "{text}"
+        );
+        assert!(!text.contains("namidb_sweep_periodic_last_start_seconds 0\n"));
+    }
+
+    /// 3.8 W11, end to end: while compaction stays busy, the periodic sweep
+    /// waits for the running pass to install, keeps what a reader pinned to
+    /// an older manifest still needs, and reclaims the merged-away inputs
+    /// once that reader lets go. The data stays readable throughout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_periodic_sweep_reclaims_merged_inputs_while_compaction_stays_busy() {
+        let (_unused, paths) =
+            namidb_storage::parse_uri("memory://maintenance-sweep-under-load").unwrap();
+        let blocking = Arc::new(BlockFirstSstGet {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            should_block: AtomicBool::new(false),
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        let store: Arc<dyn ObjectStore> = blocking.clone();
+        let writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let state = Arc::new(AppState::new(
+            writer,
+            None,
+            "maintenance-sweep-under-load".into(),
+        ));
+        let ids = [NodeId::new(), NodeId::new()];
+        for (id, name) in ids.iter().zip(["first", "second"]) {
+            tokio::time::timeout(Duration::from_secs(30), commit_and_flush(&state, *id, name))
+                .await
+                .expect("setup flush must not block on the SST barrier");
+        }
+        let inputs =
+            namidb_storage::manifest_object_paths(state.writer.lock().await.current_manifest());
+        assert!(!inputs.is_empty());
+        let listed = || async {
+            use futures::TryStreamExt;
+            store
+                .list(None)
+                .map_ok(|meta| meta.location.to_string())
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        };
+        let present = |all: &[String], rel: &str| all.iter().any(|path| path.ends_with(rel));
+        // A reader that started before the merge.
+        let pinned = state.snapshot.load();
+
+        let scheduler = Arc::clone(&state.compaction_scheduler);
+        blocking.should_block.store(true, Ordering::SeqCst);
+        let worker = request_for_state(&state, &scheduler, CompactionTrigger::Reactive)
+            .expect("the trigger starts the worker");
+        tokio::time::timeout(Duration::from_secs(10), blocking.started.notified())
+            .await
+            .expect("the pass reaches its first input GET");
+
+        let manifest_store = namidb_storage::ManifestStore::new(store.clone(), paths.clone());
+        let settings = SweepSettings {
+            superseded_min_age: Duration::ZERO,
+            ..SweepSettings::default()
+        };
+        let sweep_once = {
+            let state = Arc::clone(&state);
+            let manifest_store = manifest_store.clone();
+            move || {
+                let state = Arc::clone(&state);
+                let manifest_store = manifest_store.clone();
+                async move {
+                    let entry = state
+                        .compaction_scheduler
+                        .periodic_sweep_guard(Duration::from_millis(50))
+                        .await;
+                    let horizon = state.snapshot.retention_horizon();
+                    let report = run_sweep(
+                        &manifest_store,
+                        settings.options(horizon),
+                        &state.namespace,
+                        &state.metrics,
+                    )
+                    .await
+                    .expect("sweep");
+                    (entry.between_passes, report)
+                }
+            }
+        };
+        let first = tokio::spawn(sweep_once());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !first.is_finished(),
+            "the sweep must not run while a pass is between its basis and its install"
+        );
+        blocking.release.notify_one();
+        let (between_passes, report) = tokio::time::timeout(Duration::from_secs(30), first)
+            .await
+            .expect("the sweep runs once the pass has installed")
+            .unwrap();
+        assert!(between_passes, "the worker was still active");
+        // Only what no retained version needs (the flushed WAL segments, the
+        // retired manifest bodies) may go; the inputs are checked below.
+        assert_eq!(report.orphans_deleted, 0, "{report:?}");
+        tokio::time::timeout(Duration::from_secs(30), worker)
+            .await
+            .expect("the worker ends")
+            .unwrap();
+        let merged =
+            namidb_storage::manifest_object_paths(state.writer.lock().await.current_manifest());
+        assert!(
+            inputs.iter().any(|rel| !merged.contains(rel)),
+            "the pass must have merged its inputs away"
+        );
+        let all = listed().await;
+        for rel in &inputs {
+            assert!(
+                present(&all, rel),
+                "{rel} is still needed by the pinned reader"
+            );
+        }
+        for id in ids {
+            assert!(pinned
+                .borrow()
+                .lookup_node("Person", id)
+                .await
+                .unwrap()
+                .is_some());
+        }
+        drop(pinned);
+
+        // Compaction stays busy: the scheduler never goes idle again.
+        assert_eq!(
+            scheduler.admit(CompactionTrigger::Periodic),
+            Admission::StartWorker
+        );
+        let (between_passes, report) = tokio::time::timeout(Duration::from_secs(30), sweep_once())
+            .await
+            .expect("the sweep must not wait for an idle that never comes");
+        assert!(between_passes);
+        assert!(report.superseded_reclaimed > 0, "{report:?}");
+        let all = listed().await;
+        for rel in inputs.iter().filter(|rel| !merged.contains(*rel)) {
+            assert!(
+                !present(&all, rel),
+                "merged-away input {rel} must be reclaimed"
+            );
+        }
+        for rel in &merged {
+            assert!(present(&all, rel), "live object {rel} must stay");
+        }
+        let current = state.snapshot.load();
+        for id in ids {
+            assert!(current
+                .borrow()
+                .lookup_node("Person", id)
+                .await
+                .unwrap()
+                .is_some());
+        }
+        scheduler.worker_dropped();
+    }
+
     async fn run_nodes_pass(state: &AppState) -> namidb_storage::Result<CompactionPass> {
         let in_flight = StdMutex::new(SearchKeys::new());
         run_scoped_pass(
@@ -3186,6 +3988,7 @@ mod tests {
             &state.metrics,
             None,
             &in_flight,
+            false,
         )
         .await
     }
@@ -3329,6 +4132,64 @@ mod tests {
 
     /// G6: the sweep runs on the first tick and then on every Nth; 1 (the
     /// default) and 0 (treated as 1) sweep every tick.
+    /// 3.8 W4 (ingest-stall fix 8): the `Retry-After` of an L0-stall
+    /// refusal is what the running pass still needs, judged by the last
+    /// pass that merged, within 1..=60 s.
+    #[test]
+    fn the_l0_stall_retry_after_follows_the_running_pass() {
+        let scheduler = CompactionScheduler::new();
+        assert_eq!(
+            scheduler.l0_stall_retry_after_secs(),
+            crate::OVERLOAD_RETRY_AFTER_SECS,
+            "nothing measured yet"
+        );
+        scheduler
+            .last_room_pass_ms
+            .store(20_000, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            scheduler.l0_stall_retry_after_secs(),
+            crate::OVERLOAD_RETRY_AFTER_SECS,
+            "no pass running"
+        );
+        scheduler.room_pass_begin();
+        let secs = scheduler.l0_stall_retry_after_secs();
+        assert!((19..=20).contains(&secs), "{secs}");
+        scheduler
+            .last_room_pass_ms
+            .store(3_600_000, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            scheduler.l0_stall_retry_after_secs(),
+            L0_STALL_RETRY_AFTER_MAX_SECS
+        );
+        // A pass that merged nothing does not measure.
+        scheduler.room_pass_end(false);
+        assert_eq!(
+            scheduler
+                .last_room_pass_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3_600_000
+        );
+        scheduler.room_pass_begin();
+        scheduler.room_pass_end(true);
+        assert!(
+            scheduler
+                .last_room_pass_ms
+                .load(std::sync::atomic::Ordering::Relaxed)
+                < 1_000
+        );
+    }
+
+    /// 3.8 W4 (ingest-stall fix 2): the pressure threshold follows the soft
+    /// stall, or half the hard bound without one.
+    #[test]
+    fn the_write_pressure_threshold_follows_the_stall_settings() {
+        assert_eq!(write_pressure_threshold(24, 64, true), 24);
+        assert_eq!(write_pressure_threshold(0, 64, true), 32);
+        assert_eq!(write_pressure_threshold(0, 1, true), 1);
+        assert_eq!(write_pressure_threshold(0, 0, true), 0);
+        assert_eq!(write_pressure_threshold(24, 64, false), 0);
+    }
+
     #[test]
     fn the_sweep_is_due_on_the_first_tick_and_every_nth() {
         let due = |every: u32| -> Vec<u64> {

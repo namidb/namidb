@@ -45,6 +45,8 @@ const RUN_MAGIC: &[u8; 8] = b"NFT4RUN1";
 const RUN_HEADER_LEN: u64 = 8 + 8 + 8 + 4;
 const TERM_SPOOL_HEADER_LEN: u64 = 4 + 4;
 const RECORD_FIXED_BYTES: usize = 1 + 8 + 4 + 4 + 1;
+/// Records up to this size (almost every term) are encoded on the stack.
+const RECORD_SCRATCH_BYTES: usize = 128;
 const FILTER_KEY_PREFIX: &str = "\0filter:";
 const INDEX_BUILD_MEMORY_ENV: &str = "NAMIDB_INDEX_BUILD_MEMORY_BYTES";
 const INDEX_BUILD_SPOOL_DIR_ENV: &str = "NAMIDB_INDEX_BUILD_SPOOL_DIR";
@@ -231,12 +233,6 @@ pub(crate) struct RunUpload {
     pub(crate) payload_xxh3: u64,
 }
 
-/// Smallest sort-buffer growth step, in records.
-const MIN_SORT_BUFFER_RECORDS: usize = 1024;
-/// Term bytes assumed per record when sizing a sort-buffer growth step, so a
-/// grown buffer leaves room for the terms of the records it will hold.
-const EXPECTED_TERM_BYTES: usize = 16;
-
 /// Incremental external-sort FT4 builder.
 pub struct TextV4ExternalBuilder {
     state: SearchLsmState,
@@ -248,8 +244,8 @@ pub struct TextV4ExternalBuilder {
     version_writer: Option<SearchVersionTableWriter<File>>,
     documents: File,
     document_hasher: Xxh3,
-    records: Vec<TermRecord>,
-    record_term_bytes: usize,
+    /// The sort buffer: records not yet spilled, grouped by term.
+    buffer: TermBuffer,
     sort_buffer_bytes: usize,
     /// Spilled runs awaiting the final merge.
     runs: Vec<RunFile>,
@@ -400,8 +396,7 @@ impl TextV4ExternalBuilder {
             version_writer: Some(version_writer),
             documents,
             document_hasher: Xxh3::new(),
-            records: Vec::new(),
-            record_term_bytes: 0,
+            buffer: TermBuffer::default(),
             sort_buffer_bytes: 0,
             runs: Vec::new(),
             last_node_id: None,
@@ -1037,13 +1032,9 @@ impl TextV4ExternalBuilder {
 
         let event = self.effective_count;
         if let Some(before) = &before {
-            let unique = before
-                .tokens
-                .iter()
-                .map(String::as_str)
-                .collect::<BTreeSet<_>>();
+            let unique = unique_terms(&before.tokens);
             for term in unique {
-                self.push_record(TermRecord::df(term.to_owned(), event, -1))?;
+                self.push_term_kind(term, TermRecordKind::Df { event, delta: -1 })?;
             }
         }
         if let Some(after) = &after {
@@ -1058,22 +1049,21 @@ impl TextV4ExternalBuilder {
             let encoded = encode_doc_record(doc_record);
             self.documents.write_all(&encoded)?;
             self.document_hasher.update(&encoded);
-            let unique = after
-                .tokens
-                .iter()
-                .map(String::as_str)
-                .collect::<BTreeSet<_>>();
+            let unique = unique_terms(&after.tokens);
             for term in unique {
-                self.push_record(TermRecord::df(term.to_owned(), event, 1))?;
+                self.push_term_kind(term, TermRecordKind::Df { event, delta: 1 })?;
             }
             for (position, term) in after.tokens.iter().enumerate() {
-                self.push_record(TermRecord::occurrence(
-                    term.clone(),
-                    ordinal,
-                    u32::try_from(position)
-                        .map_err(|_| Error::precondition("text v4 token position exceeds u32"))?,
-                    doc_len,
-                ))?;
+                self.push_term_kind(
+                    term,
+                    TermRecordKind::Occurrence {
+                        doc: ordinal,
+                        position: u32::try_from(position).map_err(|_| {
+                            Error::precondition("text v4 token position exceeds u32")
+                        })?,
+                        doc_len,
+                    },
+                )?;
             }
             self.push_filters(ordinal, &after.filters)?;
             self.live_count = self
@@ -1226,13 +1216,16 @@ impl TextV4ExternalBuilder {
             self.documents.write_all(&encoded)?;
             self.document_hasher.update(&encoded);
             for (position, term) in after.tokens.iter().enumerate() {
-                self.push_record(TermRecord::occurrence(
-                    term.clone(),
-                    ordinal,
-                    u32::try_from(position)
-                        .map_err(|_| Error::precondition("text v4 token position exceeds u32"))?,
-                    doc_len,
-                ))?;
+                self.push_term_kind(
+                    term,
+                    TermRecordKind::Occurrence {
+                        doc: ordinal,
+                        position: u32::try_from(position).map_err(|_| {
+                            Error::precondition("text v4 token position exceeds u32")
+                        })?,
+                        doc_len,
+                    },
+                )?;
             }
             self.push_filters(ordinal, &after.filters)?;
             self.live_count = self
@@ -1352,56 +1345,30 @@ impl TextV4ExternalBuilder {
     }
 
     fn push_record(&mut self, record: TermRecord) -> Result<()> {
+        self.push_term_kind(&record.term, record.kind)
+    }
+
+    /// Add one record to the sort buffer, spilling it first when the record
+    /// would take it past the sort budget. 3.8 W3: the buffer stores each
+    /// distinct term once with its records' bodies (an in-memory inversion)
+    /// instead of one `TermRecord` with its own `String` per term
+    /// occurrence; a spill writes exactly the records, in exactly the order,
+    /// that sorting them one by one did.
+    fn push_term_kind(&mut self, term: &str, kind: TermRecordKind) -> Result<()> {
         crate::background::pace();
         let record_bytes = size_of::<TermRecord>()
-            .checked_add(record.term.capacity())
+            .checked_add(term.len())
             .ok_or_else(|| Error::invariant("text v4 record accounting overflows"))?;
         if record_bytes > self.config.block_budget() {
             return Err(Error::precondition(format!(
                 "one text v4 sort record requires {record_bytes} bytes, above the per-record budget"
             )));
         }
-        let projected = self
-            .records
-            .len()
-            .saturating_add(1)
-            .max(self.records.capacity())
-            .checked_mul(size_of::<TermRecord>())
-            .and_then(|bytes| bytes.checked_add(self.record_term_bytes))
-            .and_then(|bytes| bytes.checked_add(record.term.capacity()))
-            .ok_or_else(|| Error::invariant("text v4 sort buffer accounting overflows"))?;
-        if projected > self.config.sort_budget() {
+        if self.buffer.projected_bytes(term) > self.config.sort_budget() {
             self.flush_records()?;
         }
-        if self.records.len() == self.records.capacity() {
-            // Grow geometrically, never past what the sort budget can account
-            // for. Growing by exactly one record cost a reallocation per term
-            // occurrence: millions per flush of a text-heavy memtable.
-            let room = self
-                .config
-                .sort_budget()
-                .saturating_sub(self.record_term_bytes)
-                / (size_of::<TermRecord>() + EXPECTED_TERM_BYTES);
-            let target = self
-                .records
-                .len()
-                .saturating_mul(2)
-                .max(MIN_SORT_BUFFER_RECORDS)
-                .min(room)
-                .max(self.records.len() + 1);
-            self.records.reserve_exact(target - self.records.len());
-        }
-        self.record_term_bytes = self
-            .record_term_bytes
-            .checked_add(record.term.capacity())
-            .ok_or_else(|| Error::invariant("text v4 sort term bytes overflow"))?;
-        self.records.push(record);
-        self.sort_buffer_bytes = self
-            .records
-            .capacity()
-            .checked_mul(size_of::<TermRecord>())
-            .and_then(|bytes| bytes.checked_add(self.record_term_bytes))
-            .ok_or_else(|| Error::invariant("text v4 sort buffer accounting overflows"))?;
+        self.buffer.push(term, kind);
+        self.sort_buffer_bytes = self.buffer.bytes();
         self.observe_memory()
     }
 
@@ -1438,27 +1405,13 @@ impl TextV4ExternalBuilder {
     }
 
     fn flush_records(&mut self) -> Result<()> {
-        if self.records.is_empty() {
+        if self.buffer.is_empty() {
             return Ok(());
         }
-        self.records.sort_unstable();
-        if self
-            .records
-            .windows(2)
-            .any(|pair| pair[0].same_key(&pair[1]))
-        {
-            return Err(Error::invariant(
-                "text v4 external sort contains duplicate records",
-            ));
-        }
-        let records = std::mem::take(&mut self.records);
-        self.record_term_bytes = 0;
+        let buffer = std::mem::take(&mut self.buffer);
         self.sort_buffer_bytes = 0;
         let mut writer = RunWriter::new(&self.spool)?;
-        for record in &records {
-            writer.push(record)?;
-        }
-        drop(records);
+        buffer.write_sorted(&mut writer)?;
         let run = writer.finish()?;
         self.metrics.initial_run_count = self.metrics.initial_run_count.saturating_add(1);
         self.metrics.initial_run_bytes = self.metrics.initial_run_bytes.saturating_add(run.len);
@@ -1912,6 +1865,171 @@ enum TermRecordKind {
     },
 }
 
+/// The distinct terms of one document (their order does not matter: the
+/// sort buffer orders every record at a spill).
+fn unique_terms(tokens: &[String]) -> Vec<&str> {
+    let mut terms = tokens.iter().map(String::as_str).collect::<Vec<_>>();
+    terms.sort_unstable();
+    terms.dedup();
+    terms
+}
+
+/// Hasher of [`TermBuffer::terms`]: xxh3 of the term with a seed drawn per
+/// buffer, so documents cannot be written to collide.
+#[derive(Clone, Copy)]
+struct TermHashBuilder(u64);
+
+impl Default for TermHashBuilder {
+    fn default() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        let mut seed = std::collections::hash_map::RandomState::new().build_hasher();
+        seed.write_u64(0x5445_524d_4255_4646);
+        Self(seed.finish())
+    }
+}
+
+impl std::hash::BuildHasher for TermHashBuilder {
+    type Hasher = TermHasher;
+
+    fn build_hasher(&self) -> TermHasher {
+        TermHasher(self.0)
+    }
+}
+
+struct TermHasher(u64);
+
+impl std::hash::Hasher for TermHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = xxhash_rust::xxh3::xxh3_64_with_seed(bytes, self.0);
+    }
+
+    fn write_u8(&mut self, byte: u8) {
+        self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// The external sort's in-memory buffer (3.8 W3): every distinct term once,
+/// with the bodies of its records in arrival order.
+#[derive(Default)]
+struct TermBuffer {
+    terms: std::collections::HashMap<String, u32, TermHashBuilder>,
+    kinds: Vec<Vec<TermRecordKind>>,
+    /// Capacity of the term strings.
+    term_bytes: usize,
+    /// Capacity of the per-term record vectors, in records.
+    kind_slots: usize,
+}
+
+/// Accounted bytes of one entry of [`TermBuffer::terms`]: its key and value
+/// plus hash-table control and load-factor slack.
+const TERM_ENTRY_BYTES: usize = size_of::<String>() + size_of::<u32>() + 8;
+
+impl TermBuffer {
+    fn is_empty(&self) -> bool {
+        self.kinds.is_empty()
+    }
+
+    /// Logical bytes the buffer holds now (capacities, not lengths).
+    fn bytes(&self) -> usize {
+        self.terms
+            .capacity()
+            .saturating_mul(TERM_ENTRY_BYTES)
+            .saturating_add(self.term_bytes)
+            .saturating_add(
+                self.kinds
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<TermRecordKind>>()),
+            )
+            .saturating_add(self.kind_slots.saturating_mul(size_of::<TermRecordKind>()))
+    }
+
+    /// [`Self::bytes`] after a push of `term`, counting the growth it may
+    /// cause (both tables of a rehash, the doubled record vector).
+    fn projected_bytes(&self, term: &str) -> usize {
+        let growth = match self.terms.get(term) {
+            Some(&slot) => {
+                let kinds = &self.kinds[slot as usize];
+                if kinds.len() == kinds.capacity() {
+                    kinds.capacity().max(1) * size_of::<TermRecordKind>()
+                } else {
+                    0
+                }
+            }
+            None => {
+                let mut growth = term
+                    .len()
+                    .saturating_add(size_of::<TermRecordKind>())
+                    .saturating_add(size_of::<Vec<TermRecordKind>>());
+                if self.terms.len() == self.terms.capacity() {
+                    growth = growth.saturating_add(
+                        self.terms
+                            .capacity()
+                            .max(16)
+                            .saturating_mul(4)
+                            .saturating_mul(TERM_ENTRY_BYTES),
+                    );
+                }
+                if self.kinds.len() == self.kinds.capacity() {
+                    growth = growth.saturating_add(
+                        self.kinds
+                            .capacity()
+                            .max(16)
+                            .saturating_mul(2)
+                            .saturating_mul(size_of::<Vec<TermRecordKind>>()),
+                    );
+                }
+                growth
+            }
+        };
+        self.bytes().saturating_add(growth)
+    }
+
+    fn push(&mut self, term: &str, kind: TermRecordKind) {
+        if let Some(&slot) = self.terms.get(term) {
+            let kinds = &mut self.kinds[slot as usize];
+            let before = kinds.capacity();
+            kinds.push(kind);
+            self.kind_slots = self.kind_slots + kinds.capacity() - before;
+            return;
+        }
+        let slot = u32::try_from(self.kinds.len()).expect("a sort buffer holds < 2^32 terms");
+        let owned = term.to_owned();
+        self.term_bytes = self.term_bytes.saturating_add(owned.capacity());
+        self.terms.insert(owned, slot);
+        let kinds = vec![kind];
+        self.kind_slots = self.kind_slots.saturating_add(kinds.capacity());
+        self.kinds.push(kinds);
+    }
+
+    /// Write every record to `writer` in [`TermRecord`] order, failing on a
+    /// repeated record as the one-by-one sort did.
+    fn write_sorted(self, writer: &mut RunWriter) -> Result<()> {
+        let Self {
+            terms, mut kinds, ..
+        } = self;
+        let mut order = terms.into_iter().collect::<Vec<_>>();
+        order.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        for (term, slot) in order {
+            let kinds = std::mem::take(&mut kinds[slot as usize]);
+            let mut kinds = kinds;
+            sort_record_kinds(&mut kinds);
+            if kinds.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(Error::invariant(
+                    "text v4 external sort contains duplicate records",
+                ));
+            }
+            for kind in &kinds {
+                writer.push_parts(&term, kind)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct TermRecord {
     term: String,
@@ -1926,13 +2044,6 @@ impl TermRecord {
         }
     }
 
-    fn df(term: String, event: u64, delta: i8) -> Self {
-        Self {
-            term,
-            kind: TermRecordKind::Df { event, delta },
-        }
-    }
-
     fn explicit_df(term: String, delta: i64) -> Self {
         Self {
             term,
@@ -1940,6 +2051,7 @@ impl TermRecord {
         }
     }
 
+    #[cfg(test)]
     fn occurrence(term: String, doc: u64, position: u32, doc_len: u32) -> Self {
         Self {
             term,
@@ -1962,59 +2074,98 @@ impl Ord for TermRecord {
     fn cmp(&self, other: &Self) -> Ordering {
         self.term
             .cmp(&other.term)
-            .then_with(|| match (&self.kind, &other.kind) {
-                (
-                    TermRecordKind::Filter {
-                        ordinal: left_ordinal,
-                    },
-                    TermRecordKind::Filter {
-                        ordinal: right_ordinal,
-                    },
-                ) => left_ordinal.cmp(right_ordinal),
-                (TermRecordKind::Filter { .. }, _) => Ordering::Less,
-                (_, TermRecordKind::Filter { .. }) => Ordering::Greater,
-                (
-                    TermRecordKind::Df {
-                        event: left_event,
-                        delta: left_delta,
-                    },
-                    TermRecordKind::Df {
-                        event: right_event,
-                        delta: right_delta,
-                    },
-                ) => left_event
-                    .cmp(right_event)
-                    .then_with(|| left_delta.cmp(right_delta)),
-                (
-                    TermRecordKind::ExplicitDf { delta: left },
-                    TermRecordKind::ExplicitDf { delta: right },
-                ) => left.cmp(right),
-                (TermRecordKind::Df { .. }, TermRecordKind::ExplicitDf { .. }) => Ordering::Less,
-                (TermRecordKind::ExplicitDf { .. }, TermRecordKind::Df { .. }) => Ordering::Greater,
-                (
-                    TermRecordKind::Df { .. } | TermRecordKind::ExplicitDf { .. },
-                    TermRecordKind::Occurrence { .. },
-                ) => Ordering::Less,
-                (
-                    TermRecordKind::Occurrence { .. },
-                    TermRecordKind::Df { .. } | TermRecordKind::ExplicitDf { .. },
-                ) => Ordering::Greater,
-                (
-                    TermRecordKind::Occurrence {
-                        doc: left_doc,
-                        position: left_position,
-                        doc_len: left_len,
-                    },
-                    TermRecordKind::Occurrence {
-                        doc: right_doc,
-                        position: right_position,
-                        doc_len: right_len,
-                    },
-                ) => left_doc
-                    .cmp(right_doc)
-                    .then_with(|| left_position.cmp(right_position))
-                    .then_with(|| left_len.cmp(right_len)),
-            })
+            .then_with(|| cmp_record_kind(&self.kind, &other.kind))
+    }
+}
+
+/// Rank of a record's kind in [`cmp_record_kind`]: records of a lower rank
+/// sort first whatever their fields.
+fn record_kind_rank(kind: &TermRecordKind) -> usize {
+    match kind {
+        TermRecordKind::Filter { .. } => 0,
+        TermRecordKind::Df { .. } => 1,
+        TermRecordKind::ExplicitDf { .. } => 2,
+        TermRecordKind::Occurrence { .. } => 3,
+    }
+}
+
+/// Sort one term's records into [`cmp_record_kind`] order. A document's
+/// df event and its occurrences arrive interleaved, each kind in order (by
+/// event, by document and position), so a stable split by kind usually
+/// leaves nothing to sort.
+fn sort_record_kinds(kinds: &mut Vec<TermRecordKind>) {
+    let ordered = |slice: &[TermRecordKind]| {
+        slice.is_sorted_by(|left, right| cmp_record_kind(left, right).is_le())
+    };
+    if ordered(kinds) {
+        return;
+    }
+    let mut split: [Vec<TermRecordKind>; 4] = Default::default();
+    for kind in kinds.drain(..) {
+        split[record_kind_rank(&kind)].push(kind);
+    }
+    for mut part in split {
+        if !ordered(&part) {
+            part.sort_unstable_by(cmp_record_kind);
+        }
+        kinds.append(&mut part);
+    }
+}
+
+/// The order of two records of one term.
+fn cmp_record_kind(left: &TermRecordKind, right: &TermRecordKind) -> Ordering {
+    match (left, right) {
+        (
+            TermRecordKind::Filter {
+                ordinal: left_ordinal,
+            },
+            TermRecordKind::Filter {
+                ordinal: right_ordinal,
+            },
+        ) => left_ordinal.cmp(right_ordinal),
+        (TermRecordKind::Filter { .. }, _) => Ordering::Less,
+        (_, TermRecordKind::Filter { .. }) => Ordering::Greater,
+        (
+            TermRecordKind::Df {
+                event: left_event,
+                delta: left_delta,
+            },
+            TermRecordKind::Df {
+                event: right_event,
+                delta: right_delta,
+            },
+        ) => left_event
+            .cmp(right_event)
+            .then_with(|| left_delta.cmp(right_delta)),
+        (
+            TermRecordKind::ExplicitDf { delta: left },
+            TermRecordKind::ExplicitDf { delta: right },
+        ) => left.cmp(right),
+        (TermRecordKind::Df { .. }, TermRecordKind::ExplicitDf { .. }) => Ordering::Less,
+        (TermRecordKind::ExplicitDf { .. }, TermRecordKind::Df { .. }) => Ordering::Greater,
+        (
+            TermRecordKind::Df { .. } | TermRecordKind::ExplicitDf { .. },
+            TermRecordKind::Occurrence { .. },
+        ) => Ordering::Less,
+        (
+            TermRecordKind::Occurrence { .. },
+            TermRecordKind::Df { .. } | TermRecordKind::ExplicitDf { .. },
+        ) => Ordering::Greater,
+        (
+            TermRecordKind::Occurrence {
+                doc: left_doc,
+                position: left_position,
+                doc_len: left_len,
+            },
+            TermRecordKind::Occurrence {
+                doc: right_doc,
+                position: right_position,
+                doc_len: right_len,
+            },
+        ) => left_doc
+            .cmp(right_doc)
+            .then_with(|| left_position.cmp(right_position))
+            .then_with(|| left_len.cmp(right_len)),
     }
 }
 
@@ -2102,44 +2253,45 @@ impl RunWriter {
     }
 
     fn push(&mut self, record: &TermRecord) -> Result<()> {
+        self.push_parts(&record.term, &record.kind)
+    }
+
+    fn push_parts(&mut self, term: &str, kind: &TermRecordKind) -> Result<()> {
         crate::background::pace();
-        let term_len = u32::try_from(record.term.len())
+        let term_len = u32::try_from(term.len())
             .map_err(|_| Error::precondition("text v4 run term exceeds u32"))?;
-        self.write_payload(&term_len.to_le_bytes())?;
-        self.write_payload(record.term.as_bytes())?;
-        match record.kind {
-            TermRecordKind::Filter { ordinal } => {
-                self.write_payload(&[3])?;
-                self.write_payload(&ordinal.to_le_bytes())?;
-                self.write_payload(&0u32.to_le_bytes())?;
-                self.write_payload(&0u32.to_le_bytes())?;
-                self.write_payload(&[0])?;
-            }
-            TermRecordKind::Df { event, delta } => {
-                self.write_payload(&[1])?;
-                self.write_payload(&event.to_le_bytes())?;
-                self.write_payload(&0u32.to_le_bytes())?;
-                self.write_payload(&0u32.to_le_bytes())?;
-                self.write_payload(&delta.to_le_bytes())?;
-            }
+        // 3.8 W3: one record is one write and one checksum update over the
+        // same bytes (3.7 made six of each per term occurrence); the run
+        // bytes are unchanged.
+        let (tag, primary, secondary, tertiary, signed): (u8, u64, u32, u32, u8) = match *kind {
+            TermRecordKind::Filter { ordinal } => (3, ordinal, 0, 0, 0),
+            TermRecordKind::Df { event, delta } => (1, event, 0, 0, delta.to_le_bytes()[0]),
             TermRecordKind::ExplicitDf { delta } => {
-                self.write_payload(&[4])?;
-                self.write_payload(&delta.to_le_bytes())?;
-                self.write_payload(&0u32.to_le_bytes())?;
-                self.write_payload(&0u32.to_le_bytes())?;
-                self.write_payload(&[0])?;
+                (4, u64::from_le_bytes(delta.to_le_bytes()), 0, 0, 0)
             }
             TermRecordKind::Occurrence {
                 doc,
                 position,
                 doc_len,
-            } => {
-                self.write_payload(&[2])?;
-                self.write_payload(&doc.to_le_bytes())?;
-                self.write_payload(&position.to_le_bytes())?;
-                self.write_payload(&doc_len.to_le_bytes())?;
-                self.write_payload(&[0])?;
-            }
+            } => (2, doc, position, doc_len, 0),
+        };
+        let mut fixed = [0u8; RECORD_FIXED_BYTES];
+        fixed[0] = tag;
+        fixed[1..9].copy_from_slice(&primary.to_le_bytes());
+        fixed[9..13].copy_from_slice(&secondary.to_le_bytes());
+        fixed[13..17].copy_from_slice(&tertiary.to_le_bytes());
+        fixed[17] = signed;
+        let total = 4 + term.len() + RECORD_FIXED_BYTES;
+        if total <= RECORD_SCRATCH_BYTES {
+            let mut scratch = [0u8; RECORD_SCRATCH_BYTES];
+            scratch[..4].copy_from_slice(&term_len.to_le_bytes());
+            scratch[4..4 + term.len()].copy_from_slice(term.as_bytes());
+            scratch[4 + term.len()..total].copy_from_slice(&fixed);
+            self.write_payload(&scratch[..total])?;
+        } else {
+            self.write_payload(&term_len.to_le_bytes())?;
+            self.write_payload(term.as_bytes())?;
+            self.write_payload(&fixed)?;
         }
         self.count = self
             .count
@@ -2290,11 +2442,15 @@ impl RunReader {
         self.read_payload_exact(&mut term)?;
         let term = String::from_utf8(term)
             .map_err(|_| Error::invariant("text v4 run term is not UTF-8"))?;
-        let tag = self.read_payload_byte()?;
-        let primary = self.read_payload_u64()?;
-        let secondary = self.read_payload_u32()?;
-        let tertiary = self.read_payload_u32()?;
-        let signed = self.read_payload_byte()? as i8;
+        // 3.8 W3: the fixed part of a record in one read and one checksum
+        // update (3.7: five of each).
+        let mut fixed = [0u8; RECORD_FIXED_BYTES];
+        self.read_payload_exact(&mut fixed)?;
+        let tag = fixed[0];
+        let primary = u64::from_le_bytes(fixed[1..9].try_into().expect("8 bytes"));
+        let secondary = u32::from_le_bytes(fixed[9..13].try_into().expect("4 bytes"));
+        let tertiary = u32::from_le_bytes(fixed[13..17].try_into().expect("4 bytes"));
+        let signed = fixed[17] as i8;
         let kind = match tag {
             3 if secondary == 0 && tertiary == 0 && signed == 0 => {
                 TermRecordKind::Filter { ordinal: primary }
@@ -2319,22 +2475,10 @@ impl RunReader {
         Ok(Some(TermRecord { term, kind }))
     }
 
-    fn read_payload_byte(&mut self) -> Result<u8> {
-        let mut byte = [0];
-        self.read_payload_exact(&mut byte)?;
-        Ok(byte[0])
-    }
-
     fn read_payload_u32(&mut self) -> Result<u32> {
         let mut bytes = [0; 4];
         self.read_payload_exact(&mut bytes)?;
         Ok(u32::from_le_bytes(bytes))
-    }
-
-    fn read_payload_u64(&mut self) -> Result<u64> {
-        let mut bytes = [0; 8];
-        self.read_payload_exact(&mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
     }
 
     fn read_payload_exact(&mut self, bytes: &mut [u8]) -> Result<()> {
@@ -4277,9 +4421,184 @@ mod tests {
         (body, artifact.metrics)
     }
 
+    /// 3.8 W3 measurement, not a check: time an FT4 base build over a real
+    /// corpus (`NAMIDB_W3_CORPUS`: JSON lines with a `text` field, first
+    /// `NAMIDB_W3_DOCS` of them) by phase, with the production build options
+    /// and memory budget. Prints the artifact's xxh3 so two builds can be
+    /// compared byte for byte.
+    #[test]
+    #[ignore = "measurement; needs NAMIDB_W3_CORPUS"]
+    fn w3_corpus_build_timing() {
+        use std::io::BufRead;
+        use std::time::Instant;
+        let path = std::env::var("NAMIDB_W3_CORPUS").expect("NAMIDB_W3_CORPUS");
+        let limit = std::env::var("NAMIDB_W3_DOCS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(200_000);
+        let texts = std::io::BufReader::new(File::open(path).unwrap())
+            .lines()
+            .take(limit)
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                value["text"].as_str().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>();
+        let directory = tempfile::tempdir_in(
+            std::env::var("NAMIDB_W3_SPOOL").unwrap_or_else(|_| "/tmp".into()),
+        )
+        .unwrap();
+        let analyzer = crate::text::TextAnalyzer::default();
+        let context = TextV4BuildContext {
+            analyzer,
+            sst_id: Uuid::from_u128(502),
+            event_ranges: vec![SearchEventRange::new(1, texts.len() as u64)],
+            complete_filter_properties: Vec::new(),
+        };
+        let config = TextV4ExternalBuildConfig {
+            spool_directory: Some(directory.path().into()),
+            ..TextV4ExternalBuildConfig::default()
+        };
+        let started = Instant::now();
+        let prepared = texts
+            .iter()
+            .map(|text| {
+                super::super::TextV4PreparedPayload::new(
+                    &super::super::TextV4Payload {
+                        text: text.clone(),
+                        filters: BTreeMap::new(),
+                    },
+                    analyzer,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let tokenize = started.elapsed();
+        let tokens = prepared.iter().map(|p| p.token_count()).sum::<usize>();
+        let started = Instant::now();
+        let mut builder = TextV4ExternalBuilder::with_config(&state(), context, config).unwrap();
+        for (index, payload) in prepared.into_iter().enumerate() {
+            builder
+                .push_prepared(
+                    node(index as u64 + 1),
+                    index as u64 + 1,
+                    None,
+                    Some(payload),
+                )
+                .unwrap();
+        }
+        let push = started.elapsed();
+        let started = Instant::now();
+        let mut artifact = builder.finish().unwrap().unwrap();
+        let finish = started.elapsed();
+        let mut body = Vec::new();
+        artifact.file.read_to_end(&mut body).unwrap();
+        eprintln!(
+            "W3 corpus build: docs={} tokens={tokens} tokenize_ms={} push_ms={} finish_ms={} \
+             bytes={} xxh3={:016x} metrics={:?}",
+            texts.len(),
+            tokenize.as_millis(),
+            push.as_millis(),
+            finish.as_millis(),
+            body.len(),
+            xxhash_rust::xxh3::xxh3_64(&body),
+            artifact.metrics
+        );
+    }
+
+    /// 3.8 W3: a spill of the term-grouped buffer writes the same run bytes
+    /// as sorting the records one by one (3.7), whatever order the records
+    /// of a term arrived in and whatever their kinds.
+    #[test]
+    fn the_term_grouped_spill_writes_the_one_by_one_sorted_run() {
+        fn run_bytes(write: impl FnOnce(&mut RunWriter)) -> Vec<u8> {
+            let directory = tempfile::tempdir().unwrap();
+            let spool = SpoolFactory::new(Some(directory.path().into()));
+            let mut writer = RunWriter::new(&spool).unwrap();
+            write(&mut writer);
+            let run = writer.finish().unwrap();
+            let mut body = Vec::new();
+            run.file.unwrap().read_to_end(&mut body).unwrap();
+            body
+        }
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut records = Vec::new();
+        let mut seen = BTreeSet::new();
+        for doc in 0..400u64 {
+            let doc_len = 1 + next(12) as u32;
+            for position in 0..doc_len {
+                let term = format!("t{}", next(60));
+                records.push(TermRecord::occurrence(term, doc, position, doc_len));
+            }
+            for _ in 0..next(3) {
+                let term = format!("t{}", next(60));
+                let delta = if next(2) == 0 { -1 } else { 1 };
+                let record = TermRecord {
+                    term,
+                    kind: TermRecordKind::Df {
+                        event: next(50),
+                        delta,
+                    },
+                };
+                if seen.insert((record.term.clone(), format!("{:?}", record.kind))) {
+                    records.push(record);
+                }
+            }
+            if next(4) == 0 {
+                records.push(TermRecord::filter(
+                    format!("{FILTER_KEY_PREFIX}{}", next(5)),
+                    doc,
+                ));
+            }
+        }
+        // Out of arrival order too: the grouped buffer must sort, not trust.
+        let mut shuffled = records.clone();
+        for index in (1..shuffled.len()).rev() {
+            shuffled.swap(index, next(index as u64 + 1) as usize);
+        }
+        let mut sorted = records.clone();
+        sorted.sort_unstable();
+        let expected = run_bytes(|writer| {
+            for record in &sorted {
+                writer.push(record).unwrap();
+            }
+        });
+        for input in [records, shuffled] {
+            let mut buffer = TermBuffer::default();
+            for record in &input {
+                assert!(buffer.projected_bytes(&record.term) >= buffer.bytes());
+                buffer.push(&record.term, record.kind.clone());
+            }
+            let actual = run_bytes(|writer| buffer.write_sorted(writer).unwrap());
+            assert!(
+                actual == expected,
+                "the grouped spill changed the run bytes"
+            );
+        }
+
+        // A repeated record still fails the spill.
+        let mut buffer = TermBuffer::default();
+        let kind = TermRecordKind::Filter { ordinal: 1 };
+        buffer.push("k", kind.clone());
+        buffer.push("k", kind);
+        let directory = tempfile::tempdir().unwrap();
+        let spool = SpoolFactory::new(Some(directory.path().into()));
+        let mut writer = RunWriter::new(&spool).unwrap();
+        assert!(buffer.write_sorted(&mut writer).is_err());
+    }
+
     #[test]
     fn many_tiny_runs_merge_to_the_single_run_artifact() {
-        const DOCUMENTS: u64 = 10_000;
+        // 3.8 W3: the term-grouped sort buffer holds about 1.3x the records
+        // of this corpus per run that 3.7's did, so it takes more documents
+        // to spill past the fan-in.
+        const DOCUMENTS: u64 = 16_000;
         let (expected, single) = build_generic_corpus(256 * 1024 * 1024, DOCUMENTS);
         assert_eq!(single.initial_run_count, 1, "{single:?}");
         assert_eq!(single.run_merge_count, 0, "{single:?}");

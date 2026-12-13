@@ -264,6 +264,34 @@ fn batch_enabled() -> bool {
     })
 }
 
+thread_local! {
+    static SINGLE_HYDRATION_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Override [`single_hydration_enabled`] on the CURRENT thread (`None`
+/// restores `NAMIDB_CORRELATED_SINGLE_HYDRATION`).
+#[doc(hidden)]
+pub fn set_single_hydration_for_tests(on: Option<bool>) {
+    SINGLE_HYDRATION_TEST_OVERRIDE.with(|cell| cell.set(on));
+}
+
+/// `NAMIDB_CORRELATED_SINGLE_HYDRATION=0`: the batched lookup returns ids
+/// and the matches are read again (3.7). Default: the views the equality was
+/// confirmed on are kept (3.8 W2), one node read per endpoint.
+fn single_hydration_enabled() -> bool {
+    if let Some(on) = SINGLE_HYDRATION_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_CORRELATED_SINGLE_HYDRATION").as_deref(),
+            Ok("0" | "false" | "off")
+        )
+    })
+}
+
 /// The nodes [`ProbeMemo::prefetch`] found for a set of looked-up values,
 /// keyed like the scan map: a value's matches are the nodes under its key
 /// whose stored value is Cypher-equal to it.
@@ -319,6 +347,11 @@ impl ProbeMemo {
         if !enabled() || !batch_enabled() || label.is_empty() || self.declined {
             return Ok(prefetched);
         }
+        // 3.8 W1: a write's batched key / endpoint resolution is its
+        // `resolve` phase.
+        let _resolve = namidb_storage::op_timing::PhaseTimer::start(
+            namidb_storage::op_timing::WritePhase::Resolve,
+        );
         let mut keys: Vec<String> = Vec::new();
         let mut cores: Vec<namidb_core::Value> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -342,6 +375,9 @@ impl ProbeMemo {
             return Ok(prefetched);
         }
         let mut ids: Vec<NodeId> = Vec::new();
+        // 3.8 W2 (fix A): the views the lookup confirmed, when kept.
+        let mut found_views: Vec<NodeView> = Vec::new();
+        let single = single_hydration_enabled();
         let mut answered: Vec<String> = Vec::new();
         let mut declined: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (core_chunk, key_chunk) in cores
@@ -349,20 +385,33 @@ impl ProbeMemo {
             .zip(keys.chunks(PREFETCH_VALUES_PER_LOOKUP))
         {
             crate::exec::limits::check_deadline()?;
-            match snapshot
-                .indexed_node_ids_by_property_values_capped_where(
-                    label,
-                    property,
-                    core_chunk,
-                    PREFETCH_MAX_CANDIDATES,
-                    &|_| true,
-                )
-                .await?
-            {
-                Some(found) => {
-                    ids.extend(found);
-                    answered.extend(key_chunk.iter().cloned());
-                }
+            let found = if single {
+                snapshot
+                    .indexed_nodes_by_property_values_capped_where(
+                        label,
+                        property,
+                        core_chunk,
+                        PREFETCH_MAX_CANDIDATES,
+                        &|_| true,
+                    )
+                    .await?
+                    .map(|views| {
+                        found_views.extend(views);
+                    })
+            } else {
+                snapshot
+                    .indexed_node_ids_by_property_values_capped_where(
+                        label,
+                        property,
+                        core_chunk,
+                        PREFETCH_MAX_CANDIDATES,
+                        &|_| true,
+                    )
+                    .await?
+                    .map(|found| ids.extend(found))
+            };
+            match found {
+                Some(()) => answered.extend(key_chunk.iter().cloned()),
                 // The per-row route answers this chunk's values.
                 None => declined.extend(key_chunk.iter().cloned()),
             }
@@ -373,12 +422,19 @@ impl ProbeMemo {
         if answered.is_empty() {
             return Ok(prefetched);
         }
-        ids.sort_unstable();
-        ids.dedup();
-        let views = if ids.is_empty() {
-            Vec::new()
+        let views: Vec<Option<NodeView>> = if single {
+            // Same nodes in the same (id) order as the read below gives.
+            found_views.sort_unstable_by_key(|view| view.id);
+            found_views.dedup_by_key(|view| view.id);
+            found_views.into_iter().map(Some).collect()
         } else {
-            snapshot.batch_lookup_nodes(label, &ids).await?
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.is_empty() {
+                Vec::new()
+            } else {
+                snapshot.batch_lookup_nodes(label, &ids).await?
+            }
         };
         let mut guard = crate::exec::limits::DeadlineProbe::new();
         for view in views.into_iter().flatten() {

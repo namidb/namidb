@@ -51,6 +51,41 @@ const CACHE_KEY_FORMAT: &[u8] = b"namidb-immutable-range-v1";
 const STORAGE_ENTRY_HEADROOM_BYTES: usize = PAGE_BYTES;
 const STORAGE_KEY_BYTES: usize = 102;
 const MAX_PARALLEL_PAGE_FETCHES: usize = 16;
+
+/// A per-object read permit; a read that had to wait for one is counted
+/// (3.8 W1: `namidb_store_object_cap_waits_total`), so whether the 16/128
+/// per-object caps bind is measured.
+async fn object_permit(
+    limit: &Arc<Semaphore>,
+    small: bool,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if let Ok(permit) = limit.clone().try_acquire_owned() {
+        return Some(permit);
+    }
+    let started = std::time::Instant::now();
+    let permit = limit.clone().acquire_owned().await.ok();
+    crate::op_timing::note_object_cap_wait(small, started.elapsed());
+    permit
+}
+
+/// `NAMIDB_STORE_OBJECT_RANGE_READS`: concurrent page-range and span reads
+/// of one pinned object (default [`MAX_PINNED_OBJECT_RANGE_READS`]). Read
+/// once. 3.8 W1 measured 64 against 16 with sixteen cold BM25 queries at
+/// once on 2 CPUs and a 30 ms store: no waits, but slower queries (mean
+/// 10.9 s against 7.7 s), so the default stays.
+pub fn object_range_reads() -> usize {
+    static READS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *READS.get_or_init(
+        || match optional_usize_env("NAMIDB_STORE_OBJECT_RANGE_READS") {
+            Ok(Some(value)) => value.clamp(1, 1024),
+            Ok(None) => MAX_PINNED_OBJECT_RANGE_READS,
+            Err(error) => {
+                tracing::warn!(%error, "ignoring malformed NAMIDB_STORE_OBJECT_RANGE_READS");
+                MAX_PINNED_OBJECT_RANGE_READS
+            }
+        },
+    )
+}
 const MEMORY_CACHE_SHARDS: usize = 8;
 
 /// Maximum number of authoritative range GETs issued concurrently by one
@@ -1881,10 +1916,12 @@ impl ImmutableRangeCache {
                                 }
                                 let _permit = match remote_limit {
                                     Some(limit) => Some(
-                                        limit
-                                            .acquire_owned()
-                                            .await
-                                            .expect("pinned range semaphore is never closed"),
+                                        object_permit(
+                                            &limit,
+                                            granularity != ReadGranularity::Pages,
+                                        )
+                                        .await
+                                        .expect("pinned range semaphore is never closed"),
                                     ),
                                     None => None,
                                 };
@@ -2113,7 +2150,7 @@ impl ImmutableRangeCache {
                 Some(bytes) => bytes,
                 None => {
                     let _permit = match remote_limit {
-                        Some(limit) => Some(limit.acquire_owned().await.ok()?),
+                        Some(limit) => Some(object_permit(&limit, true).await?),
                         None => None,
                     };
                     if let Some(counters) = counters.as_ref() {
@@ -2618,7 +2655,7 @@ impl fmt::Debug for PinnedObjectRangeSource {
             .field("object_size", &self.meta.size)
             .field("generation", &self.generation)
             .field("range_cache", &self.range_cache.is_some())
-            .field("remote_concurrency", &MAX_PINNED_OBJECT_RANGE_READS)
+            .field("remote_concurrency", &object_range_reads())
             .field("stats", &self.stats())
             .finish()
     }
@@ -2751,7 +2788,7 @@ impl PinnedObjectRangeSource {
             meta,
             generation,
             range_cache,
-            remote_limit: Arc::new(Semaphore::new(MAX_PINNED_OBJECT_RANGE_READS)),
+            remote_limit: Arc::new(Semaphore::new(object_range_reads())),
             small_remote_limit: Arc::new(Semaphore::new(MAX_PINNED_OBJECT_SMALL_READS)),
             counters: Arc::new(PinnedObjectRangeCounters::default()),
         })
@@ -2915,7 +2952,7 @@ impl PinnedObjectRangeSource {
         granularity: ReadGranularity,
     ) -> crate::error::Result<Vec<Bytes>> {
         let concurrency = match granularity {
-            ReadGranularity::Pages => MAX_PINNED_OBJECT_RANGE_READS,
+            ReadGranularity::Pages => object_range_reads(),
             ReadGranularity::Block | ReadGranularity::Fine => MAX_PINNED_OBJECT_SMALL_READS,
         };
         stream::iter(ranges.iter().cloned())
@@ -3187,9 +3224,7 @@ impl PinnedObjectRangeSource {
         if let Some(bytes) = self.fresh_read(&range) {
             return Ok(bytes);
         }
-        let _permit = self
-            .small_remote_limit
-            .acquire()
+        let _permit = object_permit(&self.small_remote_limit, true)
             .await
             .expect("pinned range semaphore is never closed");
         self.counters
@@ -3628,9 +3663,7 @@ impl PinnedObjectRangeSource {
         if let Some(bytes) = self.fresh_read(&range) {
             return Ok(bytes);
         }
-        let _permit = self
-            .remote_limit
-            .acquire()
+        let _permit = object_permit(&self.remote_limit, false)
             .await
             .expect("pinned range semaphore is never closed");
         self.counters

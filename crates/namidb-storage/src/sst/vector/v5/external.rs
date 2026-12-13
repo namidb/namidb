@@ -133,6 +133,11 @@ pub struct VectorV5ExternalBuildMetrics {
     pub effective_target_rows_per_page: usize,
     /// Bytes of the RaBitQ section (page blocks, directory and locator).
     pub rabitq_section_bytes: u64,
+    /// 3.8 W5: threads that built subtrees (1 = the serial build). The
+    /// working-memory peaks above are per thread; the thread count is
+    /// chosen so that threads x the per-thread bound stays within the
+    /// budget.
+    pub build_threads: usize,
 }
 
 impl VectorV5ExternalBuildMetrics {
@@ -173,6 +178,15 @@ pub struct VectorV5ExternalCollector {
     max_record_wire_bytes: usize,
     peak_logical_memory_bytes: usize,
     scratch_bytes_written: u64,
+    /// 3.8 W5: threads for `finish` set by the caller (tests, benchmarks);
+    /// `None` reads `NAMIDB_VECTOR_BUILD_THREADS` and takes only free
+    /// build slots.
+    build_threads: Option<usize>,
+    /// 3.8 W5: the first NodeId and the all-zero rows in the spool. With no
+    /// all-zero row (or a metric that keeps them) the spool is the root
+    /// partition as it is, instead of a copy.
+    first_id: Option<[u8; 16]>,
+    zero_rows: u64,
 }
 
 impl std::fmt::Debug for VectorV5ExternalCollector {
@@ -215,7 +229,17 @@ impl VectorV5ExternalCollector {
             max_record_wire_bytes: 0,
             peak_logical_memory_bytes: 0,
             scratch_bytes_written: 0,
+            build_threads: None,
+            first_id: None,
+            zero_rows: 0,
         })
+    }
+
+    /// 3.8 W5: build with exactly `threads` threads (at most what the
+    /// memory budget funds), without taking build slots. The artifact is
+    /// byte-identical for every thread count.
+    pub fn set_build_threads(&mut self, threads: usize) {
+        self.build_threads = Some(threads.max(1));
     }
 
     /// Append one authoritative winner.
@@ -289,6 +313,10 @@ impl VectorV5ExternalCollector {
             )));
         }
         write_record_payload(self.spool.as_file_mut(), &payload)?;
+        self.first_id.get_or_insert(id);
+        if vector.iter().all(|component| *component == 0.0) {
+            self.zero_rows += 1;
+        }
         for property in observed_properties {
             self.filter_properties.insert(property);
         }
@@ -344,14 +372,35 @@ impl VectorV5ExternalCollector {
             scratch_bytes_written: self.scratch_bytes_written,
             ..VectorV5ExternalBuildMetrics::default()
         };
-        let prepared = prepare_root_partition(
-            &mut self.spool,
-            &self.config.scratch_dir,
-            dim,
-            desc.metric,
-            self.config.memory_budget_bytes,
-            &mut metrics,
-        )?;
+        let keeps_every_row = desc.metric != VectorMetric::Cosine || self.zero_rows == 0;
+        let prepared = match (keeps_every_row, self.first_id, self.last_id) {
+            // 3.8 W5: the spool already is the root partition.
+            (true, Some(first), Some(last)) => {
+                validate_spool_header(self.spool.as_file_mut(), dim)?;
+                let bytes = self.spool.as_file_mut().seek(SeekFrom::End(0))?;
+                let spool =
+                    std::mem::replace(&mut self.spool, new_named_spool(&self.config.scratch_dir)?);
+                Some((
+                    Partition {
+                        spool,
+                        rows: self.input_rows,
+                        bytes,
+                        pending: Vec::new(),
+                    },
+                    first,
+                    last,
+                    self.max_record_wire_bytes,
+                ))
+            }
+            _ => prepare_root_partition(
+                &mut self.spool,
+                &self.config.scratch_dir,
+                dim,
+                desc.metric,
+                self.config.memory_budget_bytes,
+                &mut metrics,
+            )?,
+        };
         let Some((root_partition, min_node_id, max_node_id, max_record_wire_bytes)) = prepared
         else {
             return Ok(None);
@@ -365,6 +414,15 @@ impl VectorV5ExternalCollector {
             self.config.memory_budget_bytes,
         )?;
         metrics.effective_target_rows_per_page = effective_target;
+        let threads = resolve_build_threads(
+            self.build_threads,
+            dim,
+            effective_target,
+            max_record_wire_bytes.max(self.max_record_wire_bytes),
+            self.config.memory_budget_bytes,
+            root_partition.rows,
+        );
+        metrics.build_threads = threads.helpers() + 1;
 
         let mut artifact = tempfile::tempfile_in(&self.config.scratch_dir)?;
         artifact.write_all(MAGIC_V5)?;
@@ -389,6 +447,7 @@ impl VectorV5ExternalCollector {
             metadata_bytes: 0,
             metrics: &mut metrics,
             rabitq,
+            threads,
         };
         let root = build_partition(root_partition, 0, &mut context)?;
         let nodes = std::mem::take(&mut context.nodes);
@@ -593,6 +652,8 @@ impl VectorV5ExternalCollector {
         let mut input_rows = 0u64;
         let mut last_id: Option<[u8; 16]> = None;
         let mut max_wire = 0usize;
+        let mut first_id = None;
+        let mut zero_rows = 0u64;
         match expected.dim {
             None => {
                 if len != 0 || expected.input_rows != 0 {
@@ -606,6 +667,10 @@ impl VectorV5ExternalCollector {
                         return Err(mismatch("NodeId order"));
                     }
                     last_id = Some(record.id);
+                    first_id.get_or_insert(record.id);
+                    if record.vector.iter().all(|value| *value == 0.0) {
+                        zero_rows += 1;
+                    }
                     max_wire = max_wire.max(record.wire_bytes());
                     for (property, _) in &record.filters {
                         observed_properties.insert(property.clone());
@@ -653,6 +718,9 @@ impl VectorV5ExternalCollector {
             max_record_wire_bytes: max_wire,
             peak_logical_memory_bytes: expected.peak_logical_memory_bytes,
             scratch_bytes_written: len,
+            build_threads: None,
+            first_id,
+            zero_rows,
         })
     }
 }
@@ -783,12 +851,17 @@ fn encode_record_payload(
     Ok(payload)
 }
 
-fn write_record_payload(file: &mut File, payload: &[u8]) -> Result<(), Error> {
+fn write_record_payload<W: Write>(file: &mut W, payload: &[u8]) -> Result<(), Error> {
+    write_framed(file, payload, crc32fast::hash(payload))
+}
+
+/// Frame `payload` whose CRC32 is `crc`.
+fn write_framed<W: Write>(file: &mut W, payload: &[u8], crc: u32) -> Result<(), Error> {
     let len = u32::try_from(payload.len())
         .map_err(|_| Error::invariant("vector v5 spool row exceeds u32 bytes"))?;
     file.write_all(&len.to_le_bytes())?;
     file.write_all(payload)?;
-    file.write_all(&crc32fast::hash(payload).to_le_bytes())?;
+    file.write_all(&crc.to_le_bytes())?;
     Ok(())
 }
 
@@ -798,6 +871,8 @@ struct SpoolRecord {
     vector: Vec<f32>,
     filters: Vec<(String, String)>,
     payload: Vec<u8>,
+    /// CRC32 of `payload`, as framed in the spool.
+    crc: u32,
 }
 
 impl SpoolRecord {
@@ -823,23 +898,68 @@ impl SpoolRecord {
     }
 }
 
-fn read_record(
-    file: &mut File,
+/// One framed spool record: its payload, CRC-checked, not yet decoded.
+struct SpoolFrame {
+    payload: Vec<u8>,
+    crc: u32,
+}
+
+impl SpoolFrame {
+    fn id(&self) -> [u8; 16] {
+        let mut id = [0u8; 16];
+        // `read_frame` guarantees at least 16 + 4 * dim + 4 bytes.
+        id.copy_from_slice(&self.payload[..16]);
+        id
+    }
+
+    fn wire_bytes(&self) -> usize {
+        self.payload.len().saturating_add(8)
+    }
+}
+
+fn read_record<R: Read>(
+    file: &mut R,
     dim: usize,
     memory_budget: usize,
 ) -> Result<Option<SpoolRecord>, Error> {
-    crate::background::pace();
-    let mut len_bytes = [0u8; 4];
-    match file.read(&mut len_bytes) {
-        Ok(0) => return Ok(None),
-        Ok(4) => {}
-        Ok(read) => {
-            return Err(Error::invariant(format!(
-                "vector v5 spool row length is truncated ({read}/4 bytes)"
-            )));
-        }
-        Err(error) => return Err(Error::from(error)),
+    match read_frame(file, dim, memory_budget)? {
+        Some(frame) => decode_frame(frame, dim).map(Some),
+        None => Ok(None),
     }
+}
+
+/// The 4-byte length prefix of the next record, `None` at a clean end. A
+/// buffered reader may return it in pieces.
+fn read_length_prefix<R: Read>(file: &mut R) -> Result<Option<[u8; 4]>, Error> {
+    let mut len_bytes = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < len_bytes.len() {
+        match file.read(&mut len_bytes[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(Error::from(error)),
+        }
+    }
+    match filled {
+        0 => Ok(None),
+        4 => Ok(Some(len_bytes)),
+        read => Err(Error::invariant(format!(
+            "vector v5 spool row length is truncated ({read}/4 bytes)"
+        ))),
+    }
+}
+
+/// The next record's payload, with its length bounds and CRC checked.
+fn read_frame<R: Read>(
+    file: &mut R,
+    dim: usize,
+    memory_budget: usize,
+) -> Result<Option<SpoolFrame>, Error> {
+    crate::background::pace();
+    let Some(len_bytes) = read_length_prefix(file)? else {
+        return Ok(None);
+    };
     let payload_len = u32::from_le_bytes(len_bytes) as usize;
     let minimum = 16usize
         .checked_add(
@@ -864,17 +984,21 @@ fn read_record(
     if crc32fast::hash(&payload) != expected_crc {
         return Err(Error::invariant("vector v5 spool row checksum mismatch"));
     }
+    Ok(Some(SpoolFrame {
+        payload,
+        crc: expected_crc,
+    }))
+}
 
-    let mut cursor = 0usize;
-    let id: [u8; 16] = take_bytes(&payload, &mut cursor, 16, "node id")?
-        .try_into()
-        .map_err(|_| Error::invariant("vector v5 spool node id is invalid"))?;
+/// The vector of a frame's payload (after its 16-byte id), every component
+/// finite.
+fn decode_vector(payload: &[u8], dim: usize) -> Result<Vec<f32>, Error> {
+    let bytes = payload
+        .get(16..16 + dim * 4)
+        .ok_or_else(|| Error::invariant("vector v5 spool vector component is truncated"))?;
     let mut vector = Vec::with_capacity(dim);
-    for _ in 0..dim {
-        let bytes: [u8; 4] = take_bytes(&payload, &mut cursor, 4, "vector component")?
-            .try_into()
-            .map_err(|_| Error::invariant("vector v5 spool component is invalid"))?;
-        let value = f32::from_le_bytes(bytes);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let value = f32::from_le_bytes(*chunk);
         if !value.is_finite() {
             return Err(Error::invariant(
                 "vector v5 spool contains a non-finite component",
@@ -882,34 +1006,60 @@ fn read_record(
         }
         vector.push(value);
     }
-    let filter_count = read_u32(&payload, &mut cursor, "filter count")? as usize;
+    Ok(vector)
+}
+
+/// Decode and validate a frame read by [`read_frame`].
+fn decode_frame(frame: SpoolFrame, dim: usize) -> Result<SpoolRecord, Error> {
+    let SpoolFrame { payload, crc } = frame;
+    let (id, vector, filters) = decode_payload(&payload, dim)?;
+    Ok(SpoolRecord {
+        id,
+        vector,
+        filters,
+        payload,
+        crc,
+    })
+}
+
+/// The NodeId, vector and filters of a record payload, validated.
+type DecodedPayload = ([u8; 16], Vec<f32>, Vec<(String, String)>);
+
+fn decode_payload(payload: &[u8], dim: usize) -> Result<DecodedPayload, Error> {
+    let mut cursor = 0usize;
+    let id: [u8; 16] = take_bytes(payload, &mut cursor, 16, "node id")?
+        .try_into()
+        .map_err(|_| Error::invariant("vector v5 spool node id is invalid"))?;
+    let vector = decode_vector(payload, dim)?;
+    cursor += dim * 4;
+    let filter_count = read_u32(payload, &mut cursor, "filter count")? as usize;
     if filter_count > MAX_FILTERS_PER_ROW {
         return Err(Error::invariant("vector v5 spool filter count is invalid"));
     }
     let mut filters = Vec::with_capacity(filter_count);
     for _ in 0..filter_count {
-        let property_len = read_u32(&payload, &mut cursor, "filter property length")? as usize;
+        let property_len = read_u32(payload, &mut cursor, "filter property length")? as usize;
         if property_len > MAX_FILTER_COMPONENT_BYTES {
             return Err(Error::invariant(
                 "vector v5 spool filter property is oversized",
             ));
         }
         let property = String::from_utf8(
-            take_bytes(&payload, &mut cursor, property_len, "filter property")?.to_vec(),
+            take_bytes(payload, &mut cursor, property_len, "filter property")?.to_vec(),
         )
         .map_err(|error| {
             Error::invariant(format!(
                 "vector v5 spool filter property is not UTF-8: {error}"
             ))
         })?;
-        let value_len = read_u32(&payload, &mut cursor, "filter value length")? as usize;
+        let value_len = read_u32(payload, &mut cursor, "filter value length")? as usize;
         if value_len > MAX_FILTER_COMPONENT_BYTES {
             return Err(Error::invariant(
                 "vector v5 spool filter value is oversized",
             ));
         }
         let value = String::from_utf8(
-            take_bytes(&payload, &mut cursor, value_len, "filter value")?.to_vec(),
+            take_bytes(payload, &mut cursor, value_len, "filter value")?.to_vec(),
         )
         .map_err(|error| {
             Error::invariant(format!(
@@ -921,12 +1071,7 @@ fn read_record(
     if cursor != payload.len() {
         return Err(Error::invariant("vector v5 spool row has trailing bytes"));
     }
-    Ok(Some(SpoolRecord {
-        id,
-        vector,
-        filters,
-        payload,
-    }))
+    Ok((id, vector, filters))
 }
 
 fn take_bytes<'a>(
@@ -953,11 +1098,18 @@ fn read_u32(payload: &[u8], cursor: &mut usize, label: &str) -> Result<u32, Erro
     ))
 }
 
+/// 3.8 W5: appended records are gathered up to this many bytes before one
+/// write, and passes read through a buffer of the same size (a record used
+/// to cost three read or write calls).
+const PARTITION_IO_BUFFER_BYTES: usize = 64 * 1024;
+
 #[derive(Debug)]
 struct Partition {
     spool: NamedTempFile,
     rows: u64,
     bytes: u64,
+    /// Appended records not yet written to `spool`.
+    pending: Vec<u8>,
 }
 
 impl Partition {
@@ -968,27 +1120,60 @@ impl Partition {
             spool,
             rows: 0,
             bytes: SPOOL_HEADER_LEN,
+            pending: Vec::new(),
         })
     }
 
-    fn rewind(&mut self, dim: usize) -> Result<(), Error> {
-        validate_spool_header(self.spool.as_file_mut(), dim)
+    /// A buffered reader positioned at the first record.
+    fn reader(&mut self, dim: usize) -> Result<std::io::BufReader<&mut File>, Error> {
+        self.write_pending()?;
+        validate_spool_header(self.spool.as_file_mut(), dim)?;
+        Ok(std::io::BufReader::with_capacity(
+            PARTITION_IO_BUFFER_BYTES,
+            self.spool.as_file_mut(),
+        ))
+    }
+
+    fn write_pending(&mut self) -> Result<(), Error> {
+        if !self.pending.is_empty() {
+            self.spool.as_file_mut().write_all(&self.pending)?;
+            self.pending.clear();
+        }
+        Ok(())
     }
 
     fn append(&mut self, record: &SpoolRecord) -> Result<(), Error> {
-        write_record_payload(self.spool.as_file_mut(), &record.payload)?;
+        self.append_parts(&record.payload, record.crc)
+    }
+
+    fn append_frame(&mut self, frame: &SpoolFrame) -> Result<(), Error> {
+        self.append_parts(&frame.payload, frame.crc)
+    }
+
+    fn append_parts(&mut self, payload: &[u8], crc: u32) -> Result<(), Error> {
+        if self.pending.capacity() == 0 {
+            self.pending.reserve(PARTITION_IO_BUFFER_BYTES);
+        }
+        write_framed(&mut self.pending, payload, crc)?;
+        if self.pending.len() >= PARTITION_IO_BUFFER_BYTES {
+            self.write_pending()?;
+        }
         self.rows = self
             .rows
             .checked_add(1)
             .ok_or_else(|| Error::invariant("vector v5 partition row count overflows"))?;
         self.bytes = self
             .bytes
-            .checked_add(record.wire_bytes() as u64)
+            .checked_add(payload.len() as u64 + 8)
             .ok_or_else(|| Error::invariant("vector v5 partition byte count overflows"))?;
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), Error> {
+        self.write_pending()?;
+        // Return the buffer: a parent holds up to a branch factor of
+        // children at once.
+        self.pending = Vec::new();
         self.spool.as_file_mut().flush()?;
         Ok(())
     }
@@ -1007,6 +1192,8 @@ fn prepare_root_partition(
     metrics: &mut VectorV5ExternalBuildMetrics,
 ) -> Result<Option<SpooledPartition>, Error> {
     validate_spool_header(source.as_file_mut(), dim)?;
+    let mut source =
+        std::io::BufReader::with_capacity(PARTITION_IO_BUFFER_BYTES, source.as_file_mut());
     let mut root = Partition::create(scratch_dir, dim)?;
     metrics.scratch_bytes_written = metrics
         .scratch_bytes_written
@@ -1014,7 +1201,7 @@ fn prepare_root_partition(
     let mut min_id = None;
     let mut max_id = None;
     let mut max_wire = 0usize;
-    while let Some(record) = read_record(source.as_file_mut(), dim, memory_budget)? {
+    while let Some(record) = read_record(&mut source, dim, memory_budget)? {
         metrics.observe_working(record.logical_bytes());
         if metric == VectorMetric::Cosine && record.vector.iter().all(|value| *value == 0.0) {
             continue;
@@ -1072,6 +1259,10 @@ struct ExternalBuildContext<'a> {
     metadata_bytes: usize,
     metrics: &'a mut VectorV5ExternalBuildMetrics,
     rabitq: Option<RabitqBuild>,
+    /// 3.8 W5: helper threads for the splits down to the first node with
+    /// children, which hands them its subtrees (a build forks once; the
+    /// subtrees build serially).
+    threads: super::BuildThreads,
 }
 
 /// RaBitQ page blocks are spooled while pages are emitted and appended after
@@ -1115,7 +1306,7 @@ fn scan_partition(
     budget: usize,
     metrics: &mut VectorV5ExternalBuildMetrics,
 ) -> Result<PartitionStats, Error> {
-    partition.rewind(dim)?;
+    let mut reader = partition.reader(dim)?;
     let mut sums = vec![0.0f64; dim];
     let mut sums_sq = vec![0.0f64; dim];
     let accum_bytes = dim
@@ -1127,16 +1318,20 @@ fn scan_partition(
         )));
     }
     let mut seen = 0u64;
-    while let Some(record) = read_record(partition.spool.as_file_mut(), dim, budget)? {
-        for (axis, value) in record.vector.iter().enumerate() {
+    let mut add = |vector: &[f32]| -> Result<(), Error> {
+        for (axis, value) in vector.iter().enumerate() {
             let value = *value as f64;
             sums[axis] += value;
             sums_sq[axis] += value * value;
         }
-        metrics.observe_working(accum_bytes.saturating_add(record.logical_bytes()));
         seen = seen
             .checked_add(1)
             .ok_or_else(|| Error::invariant("vector v5 scan row count overflows"))?;
+        Ok(())
+    };
+    while let Some(record) = read_record(&mut reader, dim, budget)? {
+        add(&record.vector)?;
+        metrics.observe_working(accum_bytes.saturating_add(record.logical_bytes()));
     }
     if seen != partition.rows || seen == 0 {
         return Err(Error::invariant(format!(
@@ -1238,16 +1433,408 @@ fn build_partition(
             "vector v5 external partition failed to make progress",
         ));
     }
-    let mut child_nodes = Vec::with_capacity(children.len());
-    for child in children {
-        child_nodes.push(build_partition(child, depth + 1, context)?);
-    }
+    let threads = std::mem::replace(&mut context.threads, super::BuildThreads::SERIAL);
+    let child_nodes = match threads.helpers() {
+        1.. => build_children_parallel(children, depth + 1, context, threads)?,
+        0 => {
+            let mut child_nodes = Vec::with_capacity(children.len());
+            for child in children {
+                child_nodes.push(build_partition(child, depth + 1, context)?);
+            }
+            child_nodes
+        }
+    };
     context.metadata_bytes = context
         .metadata_bytes
         .saturating_add(child_nodes.capacity().saturating_mul(4));
     context.nodes[node as usize].children = child_nodes;
     context.account_metadata()?;
     Ok(node)
+}
+
+// ── 3.8 W5: parallel subtree builds (ingest-stall fix 9) ────────────────
+//
+// The tree is built depth first: a node is numbered before its children,
+// and every leaf appends its nav and exact blocks (and RaBitQ page blocks)
+// in visit order. A child's subtree therefore occupies one contiguous run
+// of node numbers, page numbers, artifact bytes and RaBitQ section bytes,
+// and nothing in it depends on where that run starts except the absolute
+// numbers and offsets it records. The first node with children hands its
+// children to a few threads; each builds its subtree into scratch files of
+// its own with numbering from zero, and the subtrees are appended in child
+// order with their numbers and offsets moved by the run's start. Above
+// the fork, the k-means steps of the large splits (training assignments,
+// the nearest centroid of every row) run on the same threads, per row, and
+// are put together in row order; sums stay serial. The artifact is
+// byte-identical to the serial build's for every thread count.
+//
+// The serial path also does less I/O than 3.7: the collector's spool is the
+// root partition when no row is dropped (3.7 copied it), partitions are
+// written and read through 64 KiB buffers (3.7 made three system calls per
+// record), and the hash-sampled passes decode only the rows that enter the
+// sample. None of this changes a byte of the output.
+
+/// `NAMIDB_VECTOR_BUILD_THREADS`: threads of one external vector base build
+/// (default: the build slots, at most [`MAX_DEFAULT_BUILD_THREADS`]; `1`
+/// builds serially), at most what the memory budget funds. Each stage that
+/// runs on several threads takes only build slots that are free when it
+/// starts, so a build beside other maintenance gets fewer helpers.
+const BUILD_THREADS_ENV: &str = "NAMIDB_VECTOR_BUILD_THREADS";
+const MAX_DEFAULT_BUILD_THREADS: usize = 8;
+
+fn default_build_threads() -> usize {
+    let fallback = || crate::background::build_threads().min(MAX_DEFAULT_BUILD_THREADS);
+    match std::env::var(BUILD_THREADS_ENV) {
+        Ok(raw) => match raw.trim().parse::<usize>() {
+            Ok(threads) => threads.max(1),
+            Err(_) => {
+                tracing::warn!(
+                    value = %raw,
+                    "{BUILD_THREADS_ENV} is not a thread count; building with the default"
+                );
+                fallback()
+            }
+        },
+        Err(_) => fallback(),
+    }
+}
+
+/// Upper bound of one thread's working set: the k-means training sample
+/// (held twice, plus centroids), one leaf's navigation and RaBitQ pages,
+/// and the fixed per-record allowance of [`effective_target_rows`].
+fn per_thread_working_bytes(
+    dim: usize,
+    effective_target: usize,
+    max_record_wire_bytes: usize,
+    budget: usize,
+) -> usize {
+    let row_bytes = dim.saturating_mul(std::mem::size_of::<f32>() * 2).max(1);
+    let kmeans_rows = super::KMEANS_MAX_SAMPLE.min((budget / 8) / row_bytes);
+    let kmeans = kmeans_rows
+        .saturating_add(super::KMEANS_MAX_GROUPS)
+        .saturating_mul(row_bytes);
+    let leaf = effective_target.saturating_mul(
+        dim.saturating_add(16 + 4 + 192)
+            .saturating_add(max_record_wire_bytes)
+            .saturating_add(dim.div_ceil(8) + 12 + 16),
+    );
+    let fixed = dim
+        .saturating_mul(16)
+        .saturating_add(max_record_wire_bytes.saturating_mul(2));
+    // Append buffers of the children being filled, and one read buffer.
+    let io = (super::KMEANS_MAX_GROUPS + 1).saturating_mul(PARTITION_IO_BUFFER_BYTES);
+    kmeans
+        .saturating_add(leaf)
+        .saturating_add(fixed)
+        .saturating_add(io)
+        .max(1)
+}
+
+/// Helper threads (besides the caller's) of one build: what was asked
+/// (`explicit`, or `NAMIDB_VECTOR_BUILD_THREADS` / the default), at most
+/// what the memory budget funds at [`per_thread_working_bytes`] each.
+fn resolve_build_threads(
+    explicit: Option<usize>,
+    dim: usize,
+    effective_target: usize,
+    max_record_wire_bytes: usize,
+    budget: usize,
+    rows: u64,
+) -> super::BuildThreads {
+    // A root that is a leaf, or splits into a couple of leaves, gains
+    // nothing from threads.
+    if rows <= (effective_target as u64).saturating_mul(2) {
+        return super::BuildThreads::SERIAL;
+    }
+    let wanted = explicit.unwrap_or_else(default_build_threads).max(1);
+    let per_thread = per_thread_working_bytes(dim, effective_target, max_record_wire_bytes, budget);
+    let by_memory = (budget / per_thread).max(1);
+    super::BuildThreads::new(wanted.min(by_memory) - 1, explicit.is_some())
+}
+
+/// What a subtree build shares with its parent build.
+struct SubtreeParams<'a> {
+    config: &'a VectorV5ExternalBuildConfig,
+    desc: &'a VectorIndexDescriptor,
+    options: VectorV5BuildOptions,
+    effective_target: usize,
+    rabitq: Option<(&'a super::rabitq::Encoder, bool)>,
+}
+
+/// One child's subtree, numbered from zero, in scratch files of its own.
+struct Subtree {
+    output: File,
+    output_len: u64,
+    nodes: Vec<CentroidNode>,
+    pages: Vec<PageRef>,
+    rabitq: Option<(File, super::rabitq::SectionBuilder)>,
+    metrics: VectorV5ExternalBuildMetrics,
+    metadata_bytes: usize,
+}
+
+/// Test fail point: subtree builds whose scratch directory is the one set
+/// here fail (`false`) or panic (`true`).
+#[cfg(test)]
+static SUBTREE_FAIL: std::sync::Mutex<Option<(PathBuf, bool)>> = std::sync::Mutex::new(None);
+
+fn build_subtree(
+    partition: Partition,
+    depth: usize,
+    params: &SubtreeParams<'_>,
+) -> Result<Subtree, Error> {
+    #[cfg(test)]
+    {
+        let fail = SUBTREE_FAIL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((directory, panic)) = fail {
+            if directory == params.config.scratch_dir {
+                assert!(!panic, "injected subtree panic");
+                return Err(Error::invariant("injected subtree failure"));
+            }
+        }
+    }
+    let mut output = tempfile::tempfile_in(&params.config.scratch_dir)?;
+    let mut metrics = VectorV5ExternalBuildMetrics::default();
+    let rabitq = match params.rabitq {
+        Some((encoder, has_filters)) => Some(RabitqBuild {
+            encoder: encoder.clone(),
+            section: super::rabitq::SectionBuilder::default(),
+            spool: tempfile::tempfile_in(&params.config.scratch_dir)?,
+            has_filters,
+        }),
+        None => None,
+    };
+    let mut context = ExternalBuildContext {
+        config: params.config,
+        desc: params.desc,
+        options: params.options,
+        effective_target: params.effective_target,
+        output: &mut output,
+        nodes: Vec::new(),
+        pages: Vec::new(),
+        metadata_bytes: 0,
+        metrics: &mut metrics,
+        rabitq,
+        threads: super::BuildThreads::SERIAL,
+    };
+    let root = build_partition(partition, depth, &mut context)?;
+    if root != 0 {
+        return Err(Error::invariant(
+            "vector v5 subtree root is not its first node",
+        ));
+    }
+    let nodes = std::mem::take(&mut context.nodes);
+    let pages = std::mem::take(&mut context.pages);
+    let rabitq = context.rabitq.take();
+    let metadata_bytes = context.metadata_bytes;
+    drop(context);
+    let output_len = output.stream_position()?;
+    Ok(Subtree {
+        output,
+        output_len,
+        nodes,
+        pages,
+        rabitq: rabitq.map(|rabitq| (rabitq.spool, rabitq.section)),
+        metrics,
+        metadata_bytes,
+    })
+}
+
+/// Append `subtree` to `context` where the serial build would have written
+/// it; the subtree root's node number.
+fn append_subtree(
+    context: &mut ExternalBuildContext<'_>,
+    mut subtree: Subtree,
+) -> Result<u32, Error> {
+    let node_base = u32::try_from(context.nodes.len())
+        .map_err(|_| Error::invariant("vector v5 external tree exceeds u32 nodes"))?;
+    let page_base = u32::try_from(context.pages.len())
+        .map_err(|_| Error::invariant("vector v5 external page count exceeds u32"))?;
+    let out_base = context.output.stream_position()?;
+    subtree.output.flush()?;
+    subtree.output.seek(SeekFrom::Start(0))?;
+    let copied = std::io::copy(
+        &mut (&mut subtree.output).take(subtree.output_len),
+        context.output,
+    )?;
+    if copied != subtree.output_len {
+        return Err(Error::invariant(
+            "vector v5 subtree output length changed while appending",
+        ));
+    }
+    drop(subtree.output);
+    context.nodes.reserve(subtree.nodes.len());
+    for mut node in subtree.nodes {
+        for child in &mut node.children {
+            *child = child
+                .checked_add(node_base)
+                .ok_or_else(|| Error::invariant("vector v5 external tree exceeds u32 nodes"))?;
+        }
+        if let Some(page) = node.page.as_mut() {
+            *page = page
+                .checked_add(page_base)
+                .ok_or_else(|| Error::invariant("vector v5 external page count exceeds u32"))?;
+        }
+        context.nodes.push(node);
+    }
+    let shift = |block: &mut BlockRef| -> Result<(), Error> {
+        block.offset = block
+            .offset
+            .checked_add(out_base)
+            .ok_or_else(|| Error::invariant("vector v5 external offset overflows"))?;
+        Ok(())
+    };
+    context.pages.reserve(subtree.pages.len());
+    for mut page in subtree.pages {
+        shift(&mut page.nav)?;
+        shift(&mut page.exact)?;
+        context.pages.push(page);
+    }
+    let mut rabitq_copied = 0u64;
+    match (context.rabitq.as_mut(), subtree.rabitq) {
+        (Some(rabitq), Some((mut spool, section))) => {
+            spool.flush()?;
+            spool.seek(SeekFrom::Start(0))?;
+            let expected = section.blocks_len();
+            rabitq_copied = std::io::copy(&mut (&mut spool).take(expected), &mut rabitq.spool)?;
+            if rabitq_copied != expected {
+                return Err(Error::invariant(
+                    "vector v5 subtree rabitq spool length changed while appending",
+                ));
+            }
+            rabitq.section.append_section(section)?;
+        }
+        (None, None) => {}
+        _ => {
+            return Err(Error::invariant(
+                "vector v5 subtree and its parent disagree on the rabitq section",
+            ))
+        }
+    }
+    let metrics = &subtree.metrics;
+    let parent = &mut *context.metrics;
+    parent.partition_count = parent
+        .partition_count
+        .checked_add(metrics.partition_count)
+        .ok_or_else(|| Error::invariant("vector v5 partition counter overflows"))?;
+    parent.max_partition_depth = parent.max_partition_depth.max(metrics.max_partition_depth);
+    parent.peak_sample_rows = parent.peak_sample_rows.max(metrics.peak_sample_rows);
+    parent.peak_working_memory_bytes = parent
+        .peak_working_memory_bytes
+        .max(metrics.peak_working_memory_bytes);
+    // The subtree's blocks went to its own scratch files first.
+    parent.scratch_bytes_written = parent
+        .scratch_bytes_written
+        .saturating_add(metrics.scratch_bytes_written)
+        .saturating_add(copied)
+        .saturating_add(rabitq_copied);
+    context.metadata_bytes = context
+        .metadata_bytes
+        .saturating_add(subtree.metadata_bytes);
+    context.account_metadata()?;
+    Ok(node_base)
+}
+
+/// Build `children` on the caller's thread plus the helpers `threads` gets and
+/// append each subtree, in child order, as soon as it and every child
+/// before it are done, so scratch holds few finished subtrees at a time.
+fn build_children_parallel(
+    children: Vec<Partition>,
+    depth: usize,
+    context: &mut ExternalBuildContext<'_>,
+    threads: super::BuildThreads,
+) -> Result<Vec<u32>, Error> {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::{Condvar, Mutex};
+
+    let count = children.len();
+    let encoder = context.rabitq.as_ref().map(|rabitq| rabitq.encoder.clone());
+    let has_filters = context
+        .rabitq
+        .as_ref()
+        .is_some_and(|rabitq| rabitq.has_filters);
+    let params = SubtreeParams {
+        config: context.config,
+        desc: context.desc,
+        options: context.options,
+        effective_target: context.effective_target,
+        rabitq: encoder.as_ref().map(|encoder| (encoder, has_filters)),
+    };
+    // Children are taken in order, so when child i is taken every child
+    // before it has been taken and will publish a result.
+    let jobs = Mutex::new(children.into_iter().enumerate());
+    let results: Mutex<Vec<Option<Result<Subtree, Error>>>> =
+        Mutex::new((0..count).map(|_| None).collect());
+    let ready = Condvar::new();
+    let abort = AtomicBool::new(false);
+
+    // Take the next child, build it and publish the result; `false` when no
+    // child is left or a build failed.
+    let work_one = || -> bool {
+        if abort.load(AtomicOrdering::Relaxed) {
+            return false;
+        }
+        let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some((index, partition)) = job else {
+            return false;
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build_subtree(partition, depth, &params)
+        }))
+        .unwrap_or_else(|_| Err(Error::invariant("vector v5 subtree build panicked")));
+        if result.is_err() {
+            abort.store(true, AtomicOrdering::Relaxed);
+        }
+        results.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(result);
+        ready.notify_all();
+        true
+    };
+
+    let mut stage = threads.take(count.saturating_sub(1));
+    let mut child_nodes = Vec::with_capacity(count);
+    std::thread::scope(|scope| -> Result<(), Error> {
+        for _ in 0..stage.count {
+            let holds_slot = stage.hand_out_slot();
+            let work_one = &work_one;
+            let spawned = std::thread::Builder::new()
+                .name("namidb-maint".into())
+                .spawn_scoped(scope, move || {
+                    crate::background::run_as_maintenance_helper(holds_slot, || while work_one() {})
+                });
+            if spawned.is_err() && holds_slot {
+                // No thread: the others build its share.
+                crate::background::release_build_slots(1);
+            }
+        }
+        let outcome = (|| -> Result<(), Error> {
+            for index in 0..count {
+                let subtree = loop {
+                    let taken = results.lock().unwrap_or_else(|e| e.into_inner())[index].take();
+                    if let Some(result) = taken {
+                        break result;
+                    }
+                    // Not done yet: build a child here, or wait for it.
+                    if work_one() {
+                        continue;
+                    }
+                    let mut guard = results.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard[index].is_none() {
+                        guard = ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                child_nodes.push(append_subtree(context, subtree?)?);
+            }
+            Ok(())
+        })();
+        if outcome.is_err() {
+            // Helpers stop after the child they are building.
+            abort.store(true, AtomicOrdering::Relaxed);
+        }
+        outcome
+    })?;
+    Ok(child_nodes)
 }
 
 #[derive(Debug, Clone)]
@@ -1328,12 +1915,8 @@ fn partition_multiway(
         None => vector[stats.split_axis],
     };
     let mut heap = BinaryHeap::with_capacity(sample_limit);
-    partition.rewind(dim)?;
-    while let Some(record) = read_record(
-        partition.spool.as_file_mut(),
-        dim,
-        context.config.memory_budget_bytes,
-    )? {
+    let mut reader = partition.reader(dim)?;
+    while let Some(record) = read_record(&mut reader, dim, context.config.memory_budget_bytes)? {
         let point = SamplePoint {
             sample_hash: stable_hash(&record.id, stats.split_axis, depth, 0x51),
             value: split_value(&record.vector),
@@ -1367,12 +1950,8 @@ fn partition_multiway(
 
     let mut children =
         create_partitions(groups, &context.config.scratch_dir, dim, context.metrics)?;
-    partition.rewind(dim)?;
-    while let Some(record) = read_record(
-        partition.spool.as_file_mut(),
-        dim,
-        context.config.memory_budget_bytes,
-    )? {
+    let mut reader = partition.reader(dim)?;
+    while let Some(record) = read_record(&mut reader, dim, context.config.memory_budget_bytes)? {
         let key = SamplePoint {
             sample_hash: 0,
             value: split_value(&record.vector),
@@ -1422,26 +2001,13 @@ fn partition_kmeans(
     if limit < groups.saturating_mul(2) {
         return Ok(None);
     }
-    let mut heap: BinaryHeap<DirectionSample> = BinaryHeap::with_capacity(limit + 1);
-    partition.rewind(dim)?;
-    while let Some(record) = read_record(
-        partition.spool.as_file_mut(),
+    let sample = hash_sample(
+        partition,
         dim,
         context.config.memory_budget_bytes,
-    )? {
-        let hash = stable_hash(&record.id, stats.split_axis, depth, 0x6B);
-        let sample = DirectionSample {
-            key: (hash, record.id),
-            vector: record.vector,
-        };
-        if heap.len() < limit {
-            heap.push(sample);
-        } else if heap.peek().is_some_and(|largest| sample.key < largest.key) {
-            heap.pop();
-            heap.push(sample);
-        }
-    }
-    let sample = heap.into_sorted_vec();
+        limit,
+        |id| stable_hash(id, stats.split_axis, depth, 0x6B),
+    )?;
     context.metrics.observe_working(
         sample
             .len()
@@ -1456,7 +2022,9 @@ fn partition_kmeans(
         .iter()
         .map(|sample| sample.vector.as_slice())
         .collect::<Vec<_>>();
-    let Some(centroids) = super::kmeans_centroids(&training, groups, metric, seed) else {
+    let threads = context.threads;
+    let (partition_rows, partition_bytes) = (partition.rows, partition.bytes);
+    let Some(centroids) = super::kmeans_centroids(&training, groups, metric, seed, threads) else {
         return Ok(None);
     };
     drop(training);
@@ -1468,19 +2036,67 @@ fn partition_kmeans(
         dim,
         context.metrics,
     )?;
-    partition.rewind(dim)?;
-    while let Some(record) = read_record(
-        partition.spool.as_file_mut(),
-        dim,
-        context.config.memory_budget_bytes,
-    )? {
-        let child = super::nearest_centroid(&record.vector, &centroids, &norms, metric);
-        children[child].append(&record)?;
-        context.metrics.scratch_bytes_written = context
-            .metrics
-            .scratch_bytes_written
-            .saturating_add(record.wire_bytes() as u64);
+    let budget = context.config.memory_budget_bytes;
+    let mut reader = partition.reader(dim)?;
+    if threads.helpers() == 0 {
+        while let Some(record) = read_record(&mut reader, dim, budget)? {
+            let child = super::nearest_centroid(&record.vector, &centroids, &norms, metric);
+            children[child].append(&record)?;
+            context.metrics.scratch_bytes_written = context
+                .metrics
+                .scratch_bytes_written
+                .saturating_add(record.wire_bytes() as u64);
+        }
+    } else {
+        // 3.8 W5: a batch of frames at a time (at most an eighth of the
+        // budget): decode and nearest centroid on several threads, appends
+        // in row order.
+        let row_bytes = (partition_bytes / partition_rows.max(1)).max(1) as usize;
+        let batch_rows =
+            ((budget / 8) / row_bytes.saturating_add(dim * 4)).clamp(1, ASSIGN_BATCH_ROWS);
+        let mut batch: Vec<SpoolFrame> = Vec::with_capacity(batch_rows);
+        loop {
+            let frame = read_frame(&mut reader, dim, budget)?;
+            let done = frame.is_none();
+            batch.extend(frame);
+            if batch.len() < batch_rows && !done {
+                continue;
+            }
+            let nearest = threads.map_chunks(batch.len(), ASSIGN_MIN_CHUNK, |range| {
+                batch[range]
+                    .iter()
+                    .map(|frame| {
+                        let vector = decode_vector(&frame.payload, dim)?;
+                        Ok(super::nearest_centroid(&vector, &centroids, &norms, metric))
+                    })
+                    .collect::<Result<Vec<usize>, Error>>()
+            });
+            context.metrics.observe_working(
+                batch
+                    .iter()
+                    .map(|frame| frame.payload.capacity().saturating_add(dim * 4))
+                    .sum::<usize>(),
+            );
+            let mut frames = batch.drain(..);
+            for chunk in nearest {
+                for child in chunk? {
+                    let frame = frames
+                        .next()
+                        .ok_or_else(|| Error::invariant("vector v5 assignment lost a row"))?;
+                    children[child].append_frame(&frame)?;
+                    context.metrics.scratch_bytes_written = context
+                        .metrics
+                        .scratch_bytes_written
+                        .saturating_add(frame.wire_bytes() as u64);
+                }
+            }
+            drop(frames);
+            if done {
+                break;
+            }
+        }
     }
+
     for child in &mut children {
         child.flush()?;
     }
@@ -1490,6 +2106,11 @@ fn partition_kmeans(
     }
     Ok(Some(children))
 }
+
+/// 3.8 W5: rows per batch of a parallel k-means assignment, and rows per
+/// thread chunk of it.
+const ASSIGN_BATCH_ROWS: usize = 8192;
+const ASSIGN_MIN_CHUNK: usize = 256;
 
 /// Rows hashed into the split-direction sample.
 const DIRECTION_SAMPLE_ROWS: usize = 256;
@@ -1530,38 +2151,55 @@ fn split_direction(
     if limit < 2 {
         return Ok(None);
     }
-    // Max-heap on the hash keeps the `limit` smallest hashes: a deterministic
-    // sample independent of spool order.
-    let mut heap: BinaryHeap<DirectionSample> = BinaryHeap::with_capacity(limit + 1);
-    partition.rewind(dim)?;
-    while let Some(record) = read_record(
-        partition.spool.as_file_mut(),
+    let sample = hash_sample(
+        partition,
         dim,
         context.config.memory_budget_bytes,
-    )? {
-        let hash = stable_hash(&record.id, axis, depth, 0x3C);
-        let sample = DirectionSample {
-            key: (hash, record.id),
-            vector: record.vector,
-        };
-        if heap.len() < limit {
-            heap.push(sample);
-        } else if heap.peek().is_some_and(|largest| sample.key < largest.key) {
-            heap.pop();
-            heap.push(sample);
-        }
-    }
+        limit,
+        |id| stable_hash(id, axis, depth, 0x3C),
+    )?;
     context.metrics.observe_working(
         limit
             .saturating_mul(dim)
             .saturating_mul(std::mem::size_of::<f32>()),
     );
-    let sample = heap.into_sorted_vec();
     let rows = sample
         .iter()
         .map(|sample| sample.vector.as_slice())
         .collect::<Vec<_>>();
     Ok(super::principal_direction(&rows, axis))
+}
+
+/// The rows of `partition` with the `limit` smallest `(hash(id), id)` keys,
+/// in key order: a deterministic sample independent of spool order (a
+/// max-heap on the key keeps the smallest). Only rows that enter the heap
+/// are decoded; the partition's scan already validated every row.
+fn hash_sample(
+    partition: &mut Partition,
+    dim: usize,
+    budget: usize,
+    limit: usize,
+    hash: impl Fn(&[u8; 16]) -> u64,
+) -> Result<Vec<DirectionSample>, Error> {
+    let mut heap: BinaryHeap<DirectionSample> = BinaryHeap::with_capacity(limit + 1);
+    let mut reader = partition.reader(dim)?;
+    while let Some(frame) = read_frame(&mut reader, dim, budget)? {
+        let id = frame.id();
+        let key = (hash(&id), id);
+        let enters = heap.len() < limit || heap.peek().is_some_and(|largest| key < largest.key);
+        if !enters {
+            continue;
+        }
+        let record = decode_frame(frame, dim)?;
+        if heap.len() >= limit {
+            heap.pop();
+        }
+        heap.push(DirectionSample {
+            key,
+            vector: record.vector,
+        });
+    }
+    Ok(heap.into_sorted_vec())
 }
 
 fn split_key_order(left: &SamplePoint, right: &SamplePoint) -> Ordering {
@@ -1604,14 +2242,11 @@ fn partition_by_rank(
 ) -> Result<Vec<Partition>, Error> {
     let mut children =
         create_partitions(groups, &context.config.scratch_dir, dim, context.metrics)?;
-    partition.rewind(dim)?;
+    let rows = partition.rows;
+    let mut reader = partition.reader(dim)?;
     let mut ordinal = 0u64;
-    while let Some(record) = read_record(
-        partition.spool.as_file_mut(),
-        dim,
-        context.config.memory_budget_bytes,
-    )? {
-        let child = ((ordinal as u128 * groups as u128) / partition.rows as u128) as usize;
+    while let Some(record) = read_record(&mut reader, dim, context.config.memory_budget_bytes)? {
+        let child = ((ordinal as u128 * groups as u128) / rows as u128) as usize;
         children[child.min(groups - 1)].append(&record)?;
         context.metrics.scratch_bytes_written = context
             .metrics
@@ -1651,13 +2286,9 @@ fn write_leaf_page(
         let leaf = &context.nodes[node];
         super::rabitq::leaf_center(&leaf.codes, leaf.scale, 1.0, &mut centroid);
     }
-    partition.rewind(dim)?;
+    let mut reader = partition.reader(dim)?;
     let mut ordinal = 0usize;
-    while let Some(record) = read_record(
-        partition.spool.as_file_mut(),
-        dim,
-        context.config.memory_budget_bytes,
-    )? {
+    while let Some(record) = read_record(&mut reader, dim, context.config.memory_budget_bytes)? {
         if context.rabitq.is_some() {
             center_scale.push(metric, &record.vector, &centroid);
         }
@@ -1873,9 +2504,9 @@ fn write_exact_block(
     let writer = CrcCountingWriter::new(output);
     let mut encoder =
         std::io::BufWriter::with_capacity(64 * 1024, RawFrameEncoder::new(writer, raw_len)?);
-    partition.rewind(dim)?;
+    let mut reader = partition.reader(dim)?;
     let mut rows = 0u64;
-    while let Some(record) = read_record(partition.spool.as_file_mut(), dim, memory_budget)? {
+    while let Some(record) = read_record(&mut reader, dim, memory_budget)? {
         for component in &record.vector {
             encoder.write_all(&component.to_le_bytes())?;
         }
@@ -2460,6 +3091,75 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    /// 3.8 W5: a subtree that fails or panics on a helper thread fails the
+    /// build (no hang), and every scratch file is removed.
+    #[test]
+    fn parallel_subtree_failure_fails_the_build_and_cleans_scratch() {
+        for panic in [false, true] {
+            let scratch = tempfile::tempdir().expect("scratch");
+            let desc = descriptor(VectorMetric::Cosine, 8);
+            let members = rows(3_000, 8);
+            let mut collector =
+                VectorV5ExternalCollector::new(config(scratch.path(), 32 * 1024 * 1024))
+                    .expect("collector");
+            collector.set_build_threads(4);
+            for (id, vector) in &members {
+                collector.push(*id, vector, &BTreeMap::new()).expect("push");
+            }
+            *SUBTREE_FAIL.lock().unwrap() = Some((scratch.path().to_path_buf(), panic));
+            let result = collector.finish(&desc, options(32));
+            *SUBTREE_FAIL.lock().unwrap() = None;
+            let error = result.expect_err("an injected subtree failure fails the build");
+            let expected = if panic {
+                "subtree build panicked"
+            } else {
+                "injected subtree failure"
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(
+                std::fs::read_dir(scratch.path())
+                    .expect("list after")
+                    .count(),
+                0
+            );
+        }
+    }
+
+    /// 3.8 W5: the same corpus gives the same bytes on 1 to 6 threads, with
+    /// and without the RaBitQ section and with k-means splits off.
+    #[test]
+    fn thread_count_does_not_change_the_artifact() {
+        let desc = descriptor(VectorMetric::Cosine, 8);
+        let members = rows(2_500, 8);
+        let build = |threads: usize| {
+            let scratch = tempfile::tempdir().expect("scratch");
+            let mut collector =
+                VectorV5ExternalCollector::new(config(scratch.path(), 32 * 1024 * 1024))
+                    .expect("collector");
+            collector.set_build_threads(threads);
+            for (id, vector) in &members {
+                collector.push(*id, vector, &BTreeMap::new()).expect("push");
+            }
+            let mut artifact = collector
+                .finish(&desc, options(24))
+                .expect("finish")
+                .expect("artifact");
+            assert_eq!(artifact.metrics.build_threads, threads);
+            artifact_bytes(&mut artifact)
+        };
+        for with_section in [true, false] {
+            super::super::rabitq::SKIP_SECTION.with(|flag| flag.set(!with_section));
+            let serial = build(1);
+            for threads in 2..=6 {
+                assert!(
+                    build(threads) == serial,
+                    "{threads} threads, section {with_section}"
+                );
+            }
+            super::super::rabitq::SKIP_SECTION.with(|flag| flag.set(false));
+        }
     }
 
     #[test]

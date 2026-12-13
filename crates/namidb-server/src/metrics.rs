@@ -293,6 +293,8 @@ impl ProtoMetrics {
 struct WriterLockMetrics {
     wait: Histogram,
     timeouts: AtomicU64,
+    /// 3.8 W1: how long the writer was held once acquired.
+    hold: Histogram,
 }
 
 impl WriterLockMetrics {
@@ -300,6 +302,7 @@ impl WriterLockMetrics {
         Self {
             wait: Histogram::new(),
             timeouts: AtomicU64::new(0),
+            hold: Histogram::new(),
         }
     }
 }
@@ -387,6 +390,12 @@ struct SweepGuardMetrics {
     thin_deleted: AtomicU64,
     thin_bytes_deleted: AtomicU64,
     thin_skipped_live: AtomicU64,
+    /// 3.8 W11: periodic sweeps by how they entered (`[idle, between_passes]`).
+    periodic_entries: [AtomicU64; 2],
+    /// 3.8 W11: time periodic sweeps waited for their guard, in microseconds.
+    periodic_wait_us: AtomicU64,
+    /// 3.8 W11: when the latest periodic sweep started (Unix seconds).
+    periodic_last_unix: AtomicU64,
 }
 
 /// One namespace's object-store footprint as its last sweep listed it.
@@ -458,6 +467,22 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// 3.8 W11: count one periodic sweep that got its guard after `waited`,
+    /// with the compaction scheduler idle or between two passes of a burst
+    /// that had not drained within `NAMIDB_SWEEP_IDLE_WAIT`.
+    pub fn observe_periodic_sweep_entry(&self, between_passes: bool, waited: Duration) {
+        let g = &self.sweep_guards;
+        g.periodic_entries[usize::from(between_passes)].fetch_add(1, Ordering::Relaxed);
+        g.periodic_wait_us.fetch_add(
+            u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        g.periodic_last_unix.store(now, Ordering::Relaxed);
+    }
+
     /// Cycles skipped for `reason` so far (tests and the admin surface).
     pub fn sweep_skips(&self, reason: SweepSkip) -> u64 {
         self.sweep_guards.skipped[reason as usize].load(Ordering::Relaxed)
@@ -495,6 +520,52 @@ impl Metrics {
         elapsed: Duration,
         query: &str,
     ) {
+        self.observe_query_traced(protocol, kind, ok, elapsed, query, None);
+    }
+
+    /// [`Self::observe_query`] with the statement's trace (3.8 W1): a write
+    /// records its phases (`namidb_write_phase_seconds`, and its staging
+    /// under the writer in `namidb_writer_lock_hold_seconds`), logs them at
+    /// DEBUG (`namidb::write_timing`), and the slow-query line carries them
+    /// and the statement's full-text posting rounds.
+    pub fn observe_query_traced(
+        &self,
+        protocol: Protocol,
+        kind: Option<QueryKind>,
+        ok: bool,
+        elapsed: Duration,
+        query: &str,
+        trace: Option<&namidb_storage::op_timing::StatementTrace>,
+    ) {
+        use namidb_storage::op_timing::{TraceProtocol, WritePhase};
+        let mut phases = String::new();
+        let mut search_rounds = 0;
+        if let Some(trace) = trace {
+            search_rounds = trace.search_rounds();
+            if kind == Some(QueryKind::Write) && trace.has_write_phases() {
+                let (trace_protocol, hold_kind) = match protocol {
+                    Protocol::Http => (TraceProtocol::Http, WriterLockKind::Http),
+                    Protocol::Bolt => (TraceProtocol::Bolt, WriterLockKind::Bolt),
+                };
+                trace.observe_write_phases(trace_protocol);
+                let held = trace.phase(WritePhase::ForkApply).unwrap_or_default()
+                    + trace.phase(WritePhase::Stage).unwrap_or_default();
+                if trace.phase(WritePhase::ForkApply).is_some()
+                    || trace.phase(WritePhase::Stage).is_some()
+                {
+                    self.observe_writer_hold(hold_kind, held);
+                }
+                phases = trace.phase_summary();
+                tracing::debug!(
+                    target: "namidb::write_timing",
+                    protocol = protocol.as_str(),
+                    status = if ok { "ok" } else { "error" },
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    phases = %phases,
+                    "write statement phases"
+                );
+            }
+        }
         let p = self.proto(protocol);
         if ok {
             p.ok.fetch_add(1, Ordering::Relaxed);
@@ -514,6 +585,8 @@ impl Metrics {
                 kind = kind.map(QueryKind::as_str).unwrap_or("unknown"),
                 status = if ok { "ok" } else { "error" },
                 elapsed_ms = elapsed.as_millis() as u64,
+                phases = %phases,
+                search_rounds,
                 query = %sanitize_query(query),
                 "slow query",
             );
@@ -529,6 +602,22 @@ impl Metrics {
         metrics.wait.observe(wait);
         if !acquired {
             metrics.timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 3.8 W1: record how long the writer was held by `kind` once acquired
+    /// (`namidb_writer_lock_hold_seconds`).
+    pub fn observe_writer_hold(&self, kind: WriterLockKind, held: Duration) {
+        self.writer_locks[kind as usize].hold.observe(held);
+    }
+
+    /// 3.8 W1: a timer of one writer hold by `kind`, recorded when dropped
+    /// (drop it where the writer guard is dropped).
+    pub fn writer_hold(&self, kind: WriterLockKind) -> WriterHold<'_> {
+        WriterHold {
+            metrics: self,
+            kind,
+            started: Instant::now(),
         }
     }
 
@@ -820,6 +909,21 @@ impl Metrics {
 
         let _ = writeln!(
             out,
+            "# HELP namidb_writer_lock_hold_seconds Time the namespace writer mutex was held once \
+             acquired: by a write statement, its staging under the writer (fork_apply + stage); \
+             by a flush, its locked sections; by a compaction, its basis capture and its install."
+        );
+        let _ = writeln!(out, "# TYPE namidb_writer_lock_hold_seconds histogram");
+        for kind in WriterLockKind::ALL {
+            self.writer_locks[kind as usize].hold.render_into(
+                &mut out,
+                "namidb_writer_lock_hold_seconds",
+                &format!("purpose=\"{}\"", kind.as_str()),
+            );
+        }
+
+        let _ = writeln!(
+            out,
             "# HELP namidb_writer_lock_timeouts_total Writer-mutex acquisitions that hit their configured bound."
         );
         let _ = writeln!(out, "# TYPE namidb_writer_lock_timeouts_total counter");
@@ -1009,6 +1113,41 @@ impl Metrics {
             let _ = writeln!(out, "# TYPE {name}_total counter");
             let _ = writeln!(out, "{name}_total {}", value.load(Ordering::Relaxed));
         }
+        let _ = writeln!(
+            out,
+            "# HELP namidb_sweep_periodic_total Periodic orphan sweeps by how they started: with the compaction scheduler idle, or between two passes of a burst that did not drain within NAMIDB_SWEEP_IDLE_WAIT."
+        );
+        let _ = writeln!(out, "# TYPE namidb_sweep_periodic_total counter");
+        for (entry, i) in [("idle", 0), ("between_passes", 1)] {
+            let _ = writeln!(
+                out,
+                "namidb_sweep_periodic_total{{entry=\"{entry}\"}} {}",
+                guards.periodic_entries[i].load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP namidb_sweep_periodic_wait_seconds_total Time periodic sweeps waited for the compaction scheduler before they started."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE namidb_sweep_periodic_wait_seconds_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "namidb_sweep_periodic_wait_seconds_total {:.6}",
+            guards.periodic_wait_us.load(Ordering::Relaxed) as f64 / 1e6
+        );
+        let _ = writeln!(
+            out,
+            "# HELP namidb_sweep_periodic_last_start_seconds Unix time the latest periodic orphan sweep started (0 = none yet)."
+        );
+        let _ = writeln!(out, "# TYPE namidb_sweep_periodic_last_start_seconds gauge");
+        let _ = writeln!(
+            out,
+            "namidb_sweep_periodic_last_start_seconds {}",
+            guards.periodic_last_unix.load(Ordering::Relaxed)
+        );
 
         out
     }
@@ -1098,6 +1237,7 @@ impl Metrics {
             "namidb_query_memory_stops_total{{reason=\"process\"}} {}",
             memory.query_memory_process_stops()
         );
+        render_w9_memory_guard(&mut out, memory);
 
         // Reading metrics must not be the operation that initializes an NVMe
         // cache or locks its directory. The storage snapshot is deliberately
@@ -1562,6 +1702,8 @@ impl Metrics {
         render_follower_and_version_tokens(&mut out);
         // 3.6 fw1
         render_commit_path(&mut out);
+        // 3.8 W1
+        render_w1_timing(&mut out);
         // 3.6 fw2
         render_statement_lifecycle(&mut out);
         // 3.6 fd
@@ -2200,6 +2342,173 @@ fn render_load(out: &mut String) {
     );
     let _ = writeln!(out, "# TYPE namidb_load_aware_enabled gauge");
     let _ = writeln!(out, "namidb_load_aware_enabled {}", u8::from(load.enabled));
+    render_w7_admission(out);
+}
+
+/// 3.8 W7: the admission gate's size, queues, refusals, wait time and the
+/// reads that outlived their client or their deadline.
+fn render_w7_admission(out: &mut String) {
+    use std::fmt::Write as _;
+    let (base, extra, owed, max, long) = crate::admission::slot_state();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_slots Read slots: base (configured or 2 x CPUs), extra (added by \
+         the adaptive controller), owed (being taken back), max (what it may grow to), \
+         long_class (permits long statements may hold)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_slots gauge");
+    for (kind, value) in [
+        ("base", base),
+        ("extra", extra),
+        ("owed", owed),
+        ("max", max),
+        ("long_class", long),
+    ] {
+        let _ = writeln!(out, "namidb_read_slots{{kind=\"{kind}\"}} {value}");
+    }
+    let (grows, shrinks) = crate::admission::slot_adjustments();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_slot_adjustments_total Steps the adaptive read-slot controller took."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_slot_adjustments_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_read_slot_adjustments_total{{direction=\"grow\"}} {grows}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_read_slot_adjustments_total{{direction=\"shrink\"}} {shrinks}"
+    );
+    let (slots, long_q, scan_q, lane_q) = crate::admission::queue_depths();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_queue_depth Reads waiting, by gate: read_slots, long (the long-read \
+         class), scan, lane (point/short lanes and namespace gates)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_queue_depth gauge");
+    for (gate, value) in [
+        ("read_slots", slots),
+        ("long", long_q),
+        ("scan", scan_q),
+        ("lane", lane_q),
+    ] {
+        let _ = writeln!(out, "namidb_read_queue_depth{{gate=\"{gate}\"}} {value}");
+    }
+    let (samples, rate) = crate::admission::drain_view();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_drain_per_second Reads per second the read gate drained while \
+         saturated, over the last 10 s (absent while unknown); samples is the completions it \
+         is computed from."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_drain_per_second gauge");
+    if let Some(rate) = rate {
+        let _ = writeln!(out, "namidb_read_drain_per_second {rate:.1}");
+    }
+    let _ = writeln!(out, "# TYPE namidb_read_drain_samples gauge");
+    let _ = writeln!(out, "namidb_read_drain_samples {samples}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_admission_refusals_total Reads refused at admission, by gate and \
+         reason (window: waited the whole window; expected_wait / queue_full: refused before \
+         waiting; live_memory: live memory stayed at its bound)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_admission_refusals_total counter");
+    for (gate, reason, count) in crate::admission::refusals() {
+        let _ = writeln!(
+            out,
+            "namidb_read_admission_refusals_total{{gate=\"{gate}\",reason=\"{reason}\"}} {count}"
+        );
+    }
+    let (buckets, sum) = crate::admission::wait_histogram();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_admission_wait_seconds Time admitted reads waited for admission."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_admission_wait_seconds histogram");
+    let mut cumulative = 0u64;
+    for (i, bound) in crate::admission::WAIT_BUCKETS.iter().enumerate() {
+        cumulative += buckets[i];
+        let _ = writeln!(
+            out,
+            "namidb_read_admission_wait_seconds_bucket{{le=\"{bound}\"}} {cumulative}"
+        );
+    }
+    cumulative += buckets[crate::admission::WAIT_BUCKETS.len()];
+    let _ = writeln!(
+        out,
+        "namidb_read_admission_wait_seconds_bucket{{le=\"+Inf\"}} {cumulative}"
+    );
+    let _ = writeln!(out, "namidb_read_admission_wait_seconds_sum {sum}");
+    let _ = writeln!(out, "namidb_read_admission_wait_seconds_count {cumulative}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_reads_abandoned_total Reads whose client went away (or whose request \
+         timed out) while they were queued for admission or running."
+    );
+    let _ = writeln!(out, "# TYPE namidb_reads_abandoned_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_reads_abandoned_total{{stage=\"queued\"}} {}",
+        crate::admission::abandoned_queued()
+    );
+    let _ = writeln!(
+        out,
+        "namidb_reads_abandoned_total{{stage=\"running\"}} {}",
+        crate::isolate::abandoned_running_total()
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_reads_abandoned_running Reads still running whose client is gone."
+    );
+    let _ = writeln!(out, "# TYPE namidb_reads_abandoned_running gauge");
+    let _ = writeln!(
+        out,
+        "namidb_reads_abandoned_running {}",
+        crate::isolate::abandoned_running_now()
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_reads_overrun_total Reads found still running at twice their time limit \
+         (logged once each)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_reads_overrun_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_reads_overrun_total {}",
+        crate::isolate::overruns_total()
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_reads_isolated Reads running on blocking threads now."
+    );
+    let _ = writeln!(out, "# TYPE namidb_reads_isolated gauge");
+    let _ = writeln!(
+        out,
+        "namidb_reads_isolated {}",
+        crate::isolate::running_isolated_reads()
+    );
+    let (live, limit, over) = crate::admission::live_memory();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_read_live_memory_bytes Resident memory outside the caches (live), the \
+         bound at which new reads wait, and whether it is reached (sampled every second)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_live_memory_bytes gauge");
+    let _ = writeln!(out, "namidb_read_live_memory_bytes{{kind=\"live\"}} {live}");
+    let _ = writeln!(
+        out,
+        "namidb_read_live_memory_bytes{{kind=\"limit\"}} {limit}"
+    );
+    let _ = writeln!(out, "# TYPE namidb_read_live_memory_over gauge");
+    let _ = writeln!(out, "namidb_read_live_memory_over {}", u8::from(over));
+    let _ = writeln!(out, "# TYPE namidb_read_live_memory_waits_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_read_live_memory_waits_total {}",
+        crate::admission::live_memory_waits()
+    );
 }
 
 // 3.6 o: namespace open phases, pointer resolve routes and writer claims.
@@ -2581,6 +2890,8 @@ struct QueryEntry {
     statement: String,
     started: Instant,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// 3.8 W7: the handler is gone but the read still runs.
+    abandoned: bool,
 }
 
 /// A listed in-flight query, as served by `GET /v0/admin/queries`.
@@ -2591,6 +2902,9 @@ pub struct QueryInfo {
     pub namespace: String,
     pub statement: String,
     pub elapsed_ms: u64,
+    /// 3.8 W7: its client or handler is gone and the read has not stopped
+    /// yet (it has no cooperative check where it is).
+    pub abandoned: bool,
 }
 
 /// Registry of in-flight queries (field report 3, item 56). Lives on
@@ -2628,11 +2942,15 @@ impl QueryRegistry {
                 statement: sanitize_query(statement),
                 started: Instant::now(),
                 cancel: Arc::clone(&cancel),
+                abandoned: false,
             },
         );
         RegisteredQuery {
-            registry: Arc::clone(self),
-            id,
+            keeper: Arc::new(EntryKeeper {
+                registry: Arc::clone(self),
+                id,
+            }),
+            trace: namidb_storage::op_timing::register_statement(&cancel),
             cancel,
             _foreground: namidb_storage::background::Foreground::new(),
         }
@@ -2642,6 +2960,15 @@ impl QueryRegistry {
     /// every namespace (the single-tenant admin surface); `Some(ns)` scopes
     /// the view to one tenant so a namespace-scoped token can never read
     /// another tenant's statements.
+    /// 3.8 W9: how many statements are registered now (the memory guard
+    /// purges idle threads only when this is zero).
+    pub fn running_count(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     pub fn list(&self, namespace: Option<&str>) -> Vec<QueryInfo> {
         let entries = self.entries.lock().expect("query registry lock");
         let mut out: Vec<QueryInfo> = entries
@@ -2656,6 +2983,7 @@ impl QueryRegistry {
                 namespace: e.namespace.clone(),
                 statement: e.statement.clone(),
                 elapsed_ms: e.started.elapsed().as_millis() as u64,
+                abandoned: e.abandoned,
             })
             .collect();
         out.sort_by_key(|q| std::cmp::Reverse(q.elapsed_ms));
@@ -2686,9 +3014,13 @@ impl QueryRegistry {
 /// RAII registration: deregisters on Drop; exposes the cancel flag for the
 /// execution scope.
 pub struct RegisteredQuery {
-    registry: Arc<QueryRegistry>,
-    id: u64,
+    /// 3.8 W7: the entry lives as long as this and every isolated read that
+    /// took a share of it ([`RegisteredQuery::scope`]).
+    keeper: Arc<EntryKeeper>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// 3.8 W1: the statement's write phases and search rounds, recorded
+    /// under its cancel flag.
+    trace: namidb_storage::op_timing::TraceGuard,
     /// Background builds yield while a statement runs.
     _foreground: namidb_storage::background::Foreground,
 }
@@ -2697,15 +3029,89 @@ impl RegisteredQuery {
     pub fn cancel_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.cancel)
     }
+
+    /// 3.8 W1: the statement's trace, readable after the registration ends.
+    pub fn trace(&self) -> Arc<namidb_storage::op_timing::StatementTrace> {
+        self.trace.shared()
+    }
+}
+
+impl RegisteredQuery {
+    /// 3.8 W7: run `fut` with this registration as the current one, so an
+    /// isolated read it starts keeps the entry listed until it has stopped.
+    pub async fn scope<F: std::future::Future>(&self, fut: F) -> F::Output {
+        CURRENT_ENTRY.scope(Arc::clone(&self.keeper), fut).await
+    }
 }
 
 impl Drop for RegisteredQuery {
+    fn drop(&mut self) {
+        // An isolated read still holds a share: the statement stays listed,
+        // marked abandoned, until that read ends.
+        if Arc::strong_count(&self.keeper) > 1 {
+            if let Some(entry) = self
+                .keeper
+                .registry
+                .entries
+                .lock()
+                .expect("query registry lock")
+                .get_mut(&self.keeper.id)
+            {
+                entry.abandoned = true;
+            }
+        }
+    }
+}
+
+/// 3.8 W7: removes a query's registry entry when the last share is
+/// dropped (the handler's, then any isolated read's).
+pub struct EntryKeeper {
+    registry: Arc<QueryRegistry>,
+    id: u64,
+}
+
+impl EntryKeeper {
+    /// The listed statement text.
+    pub fn statement(&self) -> Option<String> {
+        self.registry
+            .entries
+            .lock()
+            .expect("query registry lock")
+            .get(&self.id)
+            .map(|entry| entry.statement.clone())
+    }
+}
+
+impl Drop for EntryKeeper {
     fn drop(&mut self) {
         self.registry
             .entries
             .lock()
             .expect("query registry lock")
             .remove(&self.id);
+    }
+}
+
+tokio::task_local! {
+    static CURRENT_ENTRY: Arc<EntryKeeper>;
+}
+
+/// 3.8 W7: a share of the current request's registry entry, if any.
+pub fn current_entry_keeper() -> Option<Arc<EntryKeeper>> {
+    CURRENT_ENTRY.try_with(Arc::clone).ok()
+}
+
+/// 3.8 W1: see [`Metrics::writer_hold`].
+pub struct WriterHold<'m> {
+    metrics: &'m Metrics,
+    kind: WriterLockKind,
+    started: Instant,
+}
+
+impl Drop for WriterHold<'_> {
+    fn drop(&mut self) {
+        self.metrics
+            .observe_writer_hold(self.kind, self.started.elapsed());
     }
 }
 
@@ -2912,6 +3318,123 @@ fn render_cache_tiers(out: &mut String, tiers: &[namidb_storage::CacheTierStats]
             "namidb_cache_tier_part_resident_bytes{{tier=\"projected_reads\",part=\"{part}\"}} {bytes}"
         );
     }
+}
+
+/// 3.8 W9: the memory guard's measures, refusals by basis and the
+/// process-wide allocator purges.
+fn render_w9_memory_guard(out: &mut String, memory: &crate::memory::MemoryGovernor) {
+    use std::fmt::Write as _;
+    let rss = memory.resident_bytes();
+    let in_use = memory.guard_bytes();
+    let basis = memory.basis();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_guard_basis What the memory guard compares with \
+         NAMIDB_MEMORY_MAX_BYTES (1 on the basis in use): in_use (live heap plus shared and \
+         startup resident memory, resident set as backstop) or rss."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_guard_basis gauge");
+    for b in [
+        crate::memory::GuardBasis::InUse,
+        crate::memory::GuardBasis::Rss,
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_memory_guard_basis{{basis=\"{}\"}} {}",
+            b.as_str(),
+            u8::from(b == basis)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_in_use_bytes Memory in use at the last sample (the resident set \
+         on the rss basis)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_in_use_bytes gauge");
+    let _ = writeln!(out, "namidb_memory_in_use_bytes {in_use}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_allocator_retained_bytes Resident minus in-use bytes at the last \
+         sample: free memory the allocator keeps, plus memory outside the counted heap that \
+         appeared after startup (zero on the rss basis)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_allocator_retained_bytes gauge");
+    let retained = match basis {
+        crate::memory::GuardBasis::InUse => rss.saturating_sub(in_use),
+        crate::memory::GuardBasis::Rss => 0,
+    };
+    let _ = writeln!(out, "namidb_memory_allocator_retained_bytes {retained}");
+    if let Some(live) = crate::alloc_count::live_heap_bytes() {
+        let _ = writeln!(
+            out,
+            "# HELP namidb_memory_live_heap_bytes Bytes allocated and not freed, counted by the \
+             server's allocator (up to 16 KiB per thread not yet flushed)."
+        );
+        let _ = writeln!(out, "# TYPE namidb_memory_live_heap_bytes gauge");
+        let _ = writeln!(out, "namidb_memory_live_heap_bytes {live}");
+        let _ = writeln!(
+            out,
+            "# HELP namidb_memory_in_use_baseline_bytes Resident memory outside the counted heap \
+             at startup, part of namidb_memory_in_use_bytes."
+        );
+        let _ = writeln!(out, "# TYPE namidb_memory_in_use_baseline_bytes gauge");
+        let _ = writeln!(
+            out,
+            "namidb_memory_in_use_baseline_bytes {}",
+            crate::memory::in_use_baseline_bytes()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_guard_refusals_total Statements the memory guard refused at \
+         admission (stage=admission) or stopped while running (stage=running), by the limit \
+         reached: in_use (memory in use at the ceiling), rss (resident set at the ceiling, rss \
+         basis), rss_backstop (resident set at 105% of the ceiling, in_use basis)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_guard_refusals_total counter");
+    for (stage, counts) in [
+        ("admission", memory.refusals_by_basis()),
+        ("running", memory.stops_by_basis()),
+    ] {
+        for (b, n) in counts {
+            let _ = writeln!(
+                out,
+                "namidb_memory_guard_refusals_total{{stage=\"{stage}\",basis=\"{}\"}} {n}",
+                b.as_str()
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_purges_total Process-wide allocator purges (every runtime thread \
+         hands its free pages back), by trigger."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_purges_total counter");
+    for (trigger, n) in crate::memory::purges_by_trigger() {
+        let _ = writeln!(
+            out,
+            "namidb_memory_purges_total{{trigger=\"{}\"}} {n}",
+            trigger.as_str()
+        );
+    }
+    let (collects, sweeps) = crate::memory::purge_thread_work();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_purge_thread_collects_total Runtime threads that collected their \
+         free pages because of a purge."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_memory_purge_thread_collects_total counter"
+    );
+    let _ = writeln!(out, "namidb_memory_purge_thread_collects_total {collects}");
+    let _ = writeln!(
+        out,
+        "# HELP namidb_memory_purge_sweep_tasks_total Tasks started to reach idle blocking \
+         threads during idle purges."
+    );
+    let _ = writeln!(out, "# TYPE namidb_memory_purge_sweep_tasks_total counter");
+    let _ = writeln!(out, "namidb_memory_purge_sweep_tasks_total {sweeps}");
 }
 
 /// 3.7: the sampled resident memory split into what the cache tiers charge
@@ -3352,16 +3875,53 @@ fn render_memory_bound_counters(out: &mut String) {
             "namidb_maintenance_memory_gate_total{{event=\"{event}\"}} {value}"
         );
     }
+    // 3.8 W4 (ingest-stall fix 5).
+    let (configured_duty, raised_duty) = namidb_storage::background::duty_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_maintenance_duty_pauses_total Pauses of maintenance threads while a \
+         statement ran, at the configured duty cycle (configured) or at one raised by the CPU \
+         the statements left idle (raised)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_maintenance_duty_pauses_total counter");
+    for (duty, value) in [("configured", configured_duty), ("raised", raised_duty)] {
+        let _ = writeln!(
+            out,
+            "namidb_maintenance_duty_pauses_total{{duty=\"{duty}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_parked_statements Statements waiting for the writer or for memtable or \
+         L0 room now; maintenance does not yield to them."
+    );
+    let _ = writeln!(out, "# TYPE namidb_parked_statements gauge");
+    let _ = writeln!(
+        out,
+        "namidb_parked_statements {}",
+        namidb_storage::background::parked_statements()
+    );
     let (tiered, released) = namidb_storage::compact::compaction_bound_stats();
     let _ = writeln!(
         out,
         "# HELP namidb_compaction_bounded_total Merges of a capped run of L0 SSTs written back \
-         to L0 (tiered_l0_merge), merge inputs released as soon as they were consumed \
-         (input_released), and node row groups closed by their byte bound (row_group_byte_bound)."
+         to L0 (tiered_l0_merge), merges of the oldest L0 run into the levels because L0 held \
+         a tiered output (tiered_l0_drain, opt-in), merges of L0s with only the level SSTs \
+         whose key ranges overlap theirs (key_range_merge, opt-in), merge inputs released as \
+         soon as they were consumed (input_released), and node row groups closed by their \
+         byte bound (row_group_byte_bound)."
     );
     let _ = writeln!(out, "# TYPE namidb_compaction_bounded_total counter");
     for (event, value) in [
         ("tiered_l0_merge", tiered),
+        (
+            "tiered_l0_drain",
+            namidb_storage::compact::tiered_l0_drains(),
+        ),
+        (
+            "key_range_merge",
+            namidb_storage::compact::key_range_merges(),
+        ),
         ("input_released", released),
         (
             "row_group_byte_bound",
@@ -3658,8 +4218,22 @@ mod tests {
         assert!(with_memory.contains("namidb_memory_resident_bytes "));
         assert!(with_memory.contains("namidb_memory_reclaims_total 0"));
         assert!(with_memory.contains("namidb_memory_rejected_queries_total 0"));
-        // auto: half of the ceiling per query, three quarters shared.
-        assert!(with_memory.contains("namidb_query_memory_limit_bytes 61728"));
+        // auto: half of the ceiling per query (3.8 W9: a quarter on a small
+        // plan, which 123,456 bytes is), three quarters shared.
+        let per_query = if crate::memory::small_plan(123_456) {
+            30_864
+        } else {
+            61_728
+        };
+        assert!(with_memory.contains(&format!("namidb_query_memory_limit_bytes {per_query}")));
+        // 3.8 W9: the guard's measures and counters.
+        assert!(with_memory.contains("namidb_memory_guard_basis{basis=\"rss\"} 1"));
+        assert!(with_memory.contains("namidb_memory_in_use_bytes "));
+        assert!(with_memory.contains("namidb_memory_allocator_retained_bytes 0"));
+        assert!(with_memory.contains(
+            "namidb_memory_guard_refusals_total{stage=\"admission\",basis=\"rss_backstop\"} 0"
+        ));
+        assert!(with_memory.contains("namidb_memory_purges_total{trigger=\"idle\"} "));
         assert!(with_memory.contains("namidb_query_memory_pool_bytes{kind=\"capacity\"} 92592"));
         assert!(with_memory.contains("namidb_query_memory_stops_total{reason=\"pool\"} 0"));
         assert!(with_memory.contains("namidb_query_memory_stops_total{reason=\"process\"} 0"));
@@ -3824,6 +4398,69 @@ mod tests {
             .contains("namidb_compaction_ssts_total{trigger=\"reactive\",action=\"removed\"} 21"));
         assert!(text
             .contains("namidb_compaction_ssts_total{trigger=\"reactive\",action=\"written\"} 2"));
+    }
+
+    /// 3.8 W11: the warm-up states of the open namespaces, without a
+    /// namespace label.
+    #[test]
+    fn the_warm_up_state_of_the_open_namespaces_is_rendered() {
+        use namidb_storage::warm_status::{self, WarmStatus};
+        let off = WarmStatus::off();
+        let warming = WarmStatus::started(Duration::from_secs(60));
+        warming.begin(warm_status::PHASE_METADATA);
+        let warm = WarmStatus::started(Duration::from_secs(60));
+        for phase in [
+            warm_status::PHASE_METADATA,
+            warm_status::PHASE_VECTOR_CODES,
+            warm_status::PHASE_TEXT_METADATA,
+            warm_status::PHASE_COUNT_SEEDS,
+        ] {
+            warm.begin(phase);
+            warm.finish(phase, 0, 0);
+        }
+        warm.begin(warm_status::PHASE_SIDECAR_LEAVES);
+        let mut text = String::new();
+        render_warm_state(&mut text, &[off.report(), warming.report(), warm.report()]);
+        for line in [
+            "namidb_warm_namespaces{state=\"off\"} 1",
+            "namidb_warm_namespaces{state=\"warming\"} 1",
+            "namidb_warm_namespaces{state=\"warm\"} 1",
+            "namidb_warm_namespaces{state=\"failed\"} 0",
+            "namidb_warm_namespaces{state=\"timed_out\"} 0",
+            "namidb_warm_ready_namespaces 2",
+            "namidb_warm_background_namespaces 1",
+        ] {
+            assert!(text.contains(line), "{line} missing in\n{text}");
+        }
+        assert!(text.contains("namidb_warm_ready_seconds_max "), "{text}");
+        assert!(text.contains("namidb_warm_warming_seconds_max "), "{text}");
+        assert!(!text.contains("namespace="), "no namespace label: {text}");
+    }
+
+    #[test]
+    fn the_commit_acknowledgement_mode_and_its_counters_are_rendered() {
+        let mut text = String::new();
+        render_w10_commit_ack(&mut text);
+        // Server tests never set NAMIDB_COMMIT_ACK: the 3.7 commit is active.
+        assert!(
+            text.contains("namidb_commit_ack_mode{mode=\"pointer\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("namidb_commit_ack_mode{mode=\"body\"} 0"),
+            "{text}"
+        );
+        for series in [
+            "namidb_commit_body_acks_total ",
+            "namidb_commit_owed_pointer_retries_total ",
+            "namidb_commit_owed_pointer_waits_total ",
+            "namidb_commit_owed_pointers_total{outcome=\"published\"} ",
+            "namidb_commit_owed_pointers_total{outcome=\"published_by_peer\"} ",
+            "namidb_commit_owed_pointers_total{outcome=\"failed\"} ",
+            "namidb_commit_owed_pointer_wait_seconds_total ",
+        ] {
+            assert!(text.contains(series), "{series} missing: {text}");
+        }
     }
 
     #[test]
@@ -4167,6 +4804,175 @@ fn render_follower_and_version_tokens(out: &mut String) {
 
 // 3.6 fw1
 /// Commit pipeline, unique point seeds and concurrent sidecar probes.
+/// 3.8 W1: commit I/O, object-store request, write-phase, compaction-bucket
+/// and search-build latency histograms, and the equality confirmations.
+fn render_w1_timing(out: &mut String) {
+    use namidb_storage::op_timing as t;
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_commit_io_seconds Each object-store request of a commit's durable round \
+         trips: the WAL segment PUT and the manifest body PUT (in parallel), then the pointer CAS."
+    );
+    let _ = writeln!(out, "# TYPE namidb_commit_io_seconds histogram");
+    for part in t::CommitIoPart::ALL {
+        t::commit_io(part).render_into(
+            out,
+            "namidb_commit_io_seconds",
+            &format!("part=\"{}\"", part.as_str()),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_store_request_seconds Remote object-store requests, from the request \
+         (after any limiter wait) to the end of its body. size: small <= 64 KiB, medium <= 1 MiB, \
+         large, unsized (whole-object GETs, HEADs, copies, deletes, multipart completion)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_store_request_seconds histogram");
+    for (read, class) in [(true, "read"), (false, "write")] {
+        for size in t::RequestSize::ALL {
+            t::store_request(read, size).render_into(
+                out,
+                "namidb_store_request_seconds",
+                &format!("class=\"{class}\",size=\"{}\"", size.as_str()),
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_write_phase_seconds Where write statements spend their time: resolve (batched \
+         key and endpoint lookups, part of execute or stage), execute (the plan on a fork, without \
+         the writer), fork_apply and stage (under the writer), commit_wait (durability)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_write_phase_seconds histogram");
+    for protocol in t::TraceProtocol::ALL {
+        for phase in t::WritePhase::ALL {
+            t::write_phase(protocol, phase).render_into(
+                out,
+                "namidb_write_phase_seconds",
+                &format!(
+                    "protocol=\"{}\",phase=\"{}\"",
+                    protocol.as_str(),
+                    phase.as_str()
+                ),
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_compaction_bucket_seconds One compaction bucket merge, by step: input GETs, \
+         the merge, the search rebuild from merged rows (Nodes), output PUTs."
+    );
+    let _ = writeln!(out, "# TYPE namidb_compaction_bucket_seconds histogram");
+    for kind in t::BucketKind::ALL {
+        for step in t::BucketStep::ALL {
+            t::compaction_bucket(kind, step).render_into(
+                out,
+                "namidb_compaction_bucket_seconds",
+                &format!("kind=\"{}\",step=\"{}\"", kind.as_str(), step.as_str()),
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_search_build_start_delay_seconds From CREATE FULLTEXT / VECTOR INDEX to \
+         the start of its first base build in this process."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_search_build_start_delay_seconds histogram"
+    );
+    t::search_build_start_delay().render_into(
+        out,
+        "namidb_search_build_start_delay_seconds",
+        "scope=\"process\"",
+    );
+    let _ = writeln!(
+        out,
+        "# HELP namidb_store_object_cap_waits_total Reads that waited for a per-object permit \
+         of a pinned SST source: cap=range (NAMIDB_STORE_OBJECT_RANGE_READS page ranges and \
+         coalesced spans) or cap=small (128 small reads)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_store_object_cap_waits_total counter");
+    for (cap, small) in [("range", false), ("small", true)] {
+        let _ = writeln!(
+            out,
+            "namidb_store_object_cap_waits_total{{cap=\"{cap}\"}} {}",
+            t::object_cap_waits(small).0
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_store_object_cap_wait_seconds_total Time reads waited for a per-object permit."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_store_object_cap_wait_seconds_total counter"
+    );
+    for (cap, small) in [("range", false), ("small", true)] {
+        let _ = writeln!(
+            out,
+            "namidb_store_object_cap_wait_seconds_total{{cap=\"{cap}\"}} {:.6}",
+            t::object_cap_waits(small).1
+        );
+    }
+    let eq = t::equality_confirmations();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_equality_confirmations_total Candidates labelled equality lookups read \
+         back to confirm: confirmed, other_label (no live node of the label: the value belongs \
+         to another label), other_value (another value or a filter), label_filtered (dropped by the \
+         label sidecars before any record read; not counted in candidates)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_equality_confirmations_total counter");
+    for (outcome, value) in [
+        ("candidates", eq.candidates),
+        ("confirmed", eq.confirmed),
+        ("other_label", eq.other_label),
+        ("other_value", eq.other_value),
+        ("label_filtered", eq.label_filtered),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_equality_confirmations_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let prefilter = namidb_storage::equality_label_prefilter_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_equality_label_prefilter_total How the label prefilter of equality \
+         candidates answered per SST: resident (label ids in memory), paged (label sidecar pages \
+         read), skipped (not resident and too few candidates to read pages for)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_equality_label_prefilter_total counter");
+    for (answer, value) in [
+        ("resident", prefilter.resident),
+        ("paged", prefilter.paged),
+        ("skipped", prefilter.skipped),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_equality_label_prefilter_total{{answer=\"{answer}\"}} {value}"
+        );
+    }
+    let (memo_hits, memo_kept) = namidb_storage::snapshot_bloom_memo_stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_snapshot_bloom_memo_total Bloom side-cars a statement's snapshot kept \
+         itself because the shared cache would not (kept: an input of a compaction installed \
+         after the snapshot was taken, or no cache), and lookups that memo answered (hit)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_snapshot_bloom_memo_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_snapshot_bloom_memo_total{{outcome=\"hit\"}} {memo_hits}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_snapshot_bloom_memo_total{{outcome=\"kept\"}} {memo_kept}"
+    );
+}
+
 fn render_commit_path(out: &mut String) {
     use std::fmt::Write as _;
     let counters: [(&str, &str, u64); 6] = [
@@ -4206,6 +5012,149 @@ fn render_commit_path(out: &mut String) {
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
     }
+    render_w10_commit_ack(out);
+}
+
+/// Warm-up states of `/v0/health`'s `warm` object, in exposition order.
+const WARM_STATES: [&str; 5] = ["off", "warming", "warm", "failed", "timed_out"];
+
+/// 3.8 W11 (W8's missing metric): the open-time warm-up of the open
+/// namespaces (one in single-tenant mode). No namespace label, so no
+/// user-controlled cardinality: namespaces counted by `warm` state, how
+/// many answer `?ready=warm` with 200, and the longest time to readiness and
+/// longest running warm-up among them.
+pub(crate) fn render_warm_state(
+    out: &mut String,
+    reports: &[namidb_storage::warm_status::WarmReport],
+) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_namespaces Open namespaces by warm-up state (the `warm.state` of /v0/health)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_namespaces gauge");
+    for state in WARM_STATES {
+        let n = reports.iter().filter(|r| r.state == state).count();
+        let _ = writeln!(out, "namidb_warm_namespaces{{state=\"{state}\"}} {n}");
+    }
+    let ready = reports.iter().filter(|r| r.ready).count();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_ready_namespaces Open namespaces whose /v0/health?ready=warm answers 200."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_ready_namespaces gauge");
+    let _ = writeln!(out, "namidb_warm_ready_namespaces {ready}");
+    let ready_max = reports.iter().filter_map(|r| r.ready_ms).max().unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_ready_seconds_max Longest time from open to readiness among the open namespaces that are ready."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_ready_seconds_max gauge");
+    let _ = writeln!(
+        out,
+        "namidb_warm_ready_seconds_max {:.3}",
+        ready_max as f64 / 1e3
+    );
+    let warming_max = reports
+        .iter()
+        .filter(|r| !r.ready)
+        .map(|r| r.elapsed_ms)
+        .max()
+        .unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_warming_seconds_max Longest time an open namespace that is not ready yet has been warming."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_warming_seconds_max gauge");
+    let _ = writeln!(
+        out,
+        "namidb_warm_warming_seconds_max {:.3}",
+        warming_max as f64 / 1e3
+    );
+    let background = reports.iter().filter(|r| r.background == "running").count();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_warm_background_namespaces Open namespaces with a background warm-up phase still running."
+    );
+    let _ = writeln!(out, "# TYPE namidb_warm_background_namespaces gauge");
+    let _ = writeln!(out, "namidb_warm_background_namespaces {background}");
+}
+
+/// 3.8 W10: the body-acknowledged commit (`NAMIDB_COMMIT_ACK=body`).
+fn render_w10_commit_ack(out: &mut String) {
+    use std::fmt::Write as _;
+    let ack = namidb_storage::commit_ack::commit_ack();
+    let stats = namidb_storage::commit_ack::stats();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_commit_ack_mode Where write commits are acknowledged (1 on the active mode): \
+         pointer = after the pointer create (two round trips), body = after the WAL segment and \
+         manifest body (one round trip)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_commit_ack_mode gauge");
+    for mode in [
+        namidb_storage::commit_ack::CommitAck::Pointer,
+        namidb_storage::commit_ack::CommitAck::Body,
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_commit_ack_mode{{mode=\"{}\"}} {}",
+            mode.as_str(),
+            u8::from(mode == ack)
+        );
+    }
+    let counters: [(&str, &str, u64); 3] = [
+        (
+            "namidb_commit_body_acks_total",
+            "Write commits acknowledged after the WAL segment and manifest body alone.",
+            stats.body_acks,
+        ),
+        (
+            "namidb_commit_owed_pointer_retries_total",
+            "Owed pointer creates retried after a store error.",
+            stats.owed_retries,
+        ),
+        (
+            "namidb_commit_owed_pointer_waits_total",
+            "Commits, flushes or claims that found a pointer still owed and waited for it.",
+            stats.owed_waits,
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_commit_owed_pointers_total Owed pointers of body-acknowledged commits, by \
+         outcome: published by this process, found published with the same bytes (a peer's repair \
+         or a lost answer), or given up on (the session was poisoned; the next claim publishes it)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_commit_owed_pointers_total counter");
+    for (outcome, value) in [
+        ("published", stats.owed_published),
+        ("published_by_peer", stats.owed_published_by_peer),
+        ("failed", stats.owed_failures),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_commit_owed_pointers_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_commit_owed_pointer_wait_seconds_total Time spent waiting for owed pointers."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE namidb_commit_owed_pointer_wait_seconds_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_commit_owed_pointer_wait_seconds_total {}",
+        stats.owed_wait_seconds
+    );
 }
 
 // 3.6 fd

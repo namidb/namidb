@@ -371,51 +371,38 @@ impl Refusal {
     /// `replica_stale`, each with `X-NamiDB-Role: replica`.
     pub(crate) fn into_response(self) -> Response {
         self.count();
+        // 3.8 W6: built from the refusal contract (retryable, Retry-After
+        // only on the two retryable codes: 1 s behind, 2 s stale).
         let mut response = match self {
-            Refusal::NotPrimary => (
-                StatusCode::MISDIRECTED_REQUEST,
-                Json(serde_json::json!({
-                    "error": NOT_PRIMARY_MESSAGE,
-                    "code": "not_primary",
-                })),
-            )
-                .into_response(),
+            Refusal::NotPrimary => {
+                crate::refusal::Refusal::new("not_primary", NOT_PRIMARY_MESSAGE).into_response()
+            }
             Refusal::Behind { version, wanted } => {
-                let mut response = crate::with_retry_after(
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(serde_json::json!({
-                            "error": format!(
-                                "this read replica is at version {version}, below the requested \
-                                 minimum {wanted}; retry, or read from the primary"
-                            ),
-                            "code": "replica_behind",
-                            "version": version,
-                            "min_version": wanted,
-                        })),
-                    )
-                        .into_response(),
-                );
+                let mut response = crate::refusal::Refusal::new(
+                    "replica_behind",
+                    format!(
+                        "this read replica is at version {version}, below the requested \
+                         minimum {wanted}; retry, or read from the primary"
+                    ),
+                )
+                .field("version", version)
+                .field("min_version", wanted)
+                .into_response();
                 response.headers_mut().insert(
                     crate::version_token::VERSION_HEADER,
                     HeaderValue::from(version),
                 );
                 response
             }
-            Refusal::Stale { lag_ms } => crate::with_retry_after(
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({
-                        "error": format!(
-                            "this read replica could not confirm the latest version for \
-                             {lag_ms} ms; retry, or read from the primary"
-                        ),
-                        "code": "replica_stale",
-                        "lag_ms": lag_ms,
-                    })),
-                )
-                    .into_response(),
-            ),
+            Refusal::Stale { lag_ms } => crate::refusal::Refusal::new(
+                "replica_stale",
+                format!(
+                    "this read replica could not confirm the latest version for \
+                     {lag_ms} ms; retry, or read from the primary"
+                ),
+            )
+            .field("lag_ms", lag_ms)
+            .into_response(),
         };
         response
             .headers_mut()
@@ -969,6 +956,8 @@ pub(crate) fn stale_at_response_enabled() -> bool {
 pub(crate) async fn health_response(
     link: &Arc<ReplicaLink>,
     memory: &crate::memory::MemoryGovernor,
+    warm: &namidb_storage::warm_status::WarmStatus,
+    wants_warm: bool,
 ) -> Response {
     let _ = memory.sample();
     // 3.6 cf-replica (REP-3): single-flight, with a non-zero budget.
@@ -984,6 +973,13 @@ pub(crate) async fn health_response(
     };
     let memory_pressure = memory.over_limit();
     let ready = fresh && !memory_pressure;
+    // 3.8 W8: a replica that has not warmed up yet answers `warming` to
+    // `?ready=warm` (a stale or memory-pressed one answers its own 503).
+    if ready {
+        if let Some(warming) = crate::warming_refusal(&link.namespace, warm, wants_warm) {
+            return stamp(warming, Some(link));
+        }
+    }
     // 3.7: the stamp of the version this replica serves.
     let storage_format =
         crate::StorageFormatStamp::of(&link.follower.snapshot().manifest().manifest);
@@ -999,6 +995,7 @@ pub(crate) async fn health_response(
         "memory_max_bytes": memory.max_bytes(),
         "memory_pressure": memory_pressure,
         "namespace_storage_format": storage_format,
+        "warm": warm.report(),
     });
     let code = if ready {
         StatusCode::OK
