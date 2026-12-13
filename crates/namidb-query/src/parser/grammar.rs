@@ -387,10 +387,24 @@ impl<'src> Parser<'src> {
             Some(Token::Optional) => {
                 let opt_span = self.peek_span();
                 self.bump();
+                // 3.8: `OPTIONAL CALL` (Neo4j 5.24) — a procedure or a
+                // subquery whose empty answer keeps the row with NULLs.
+                if matches!(self.peek(), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("CALL")) {
+                    if matches!(self.peek_at(1), Some(Token::LBrace | Token::LParen)) {
+                        let mut call = self.parse_call_subquery()?;
+                        call.optional = true;
+                        call.span = SourceSpan::new(opt_span.start, call.span.end);
+                        return Ok(Clause::CallSubquery(call));
+                    }
+                    let mut call = self.parse_call_clause()?;
+                    call.optional = true;
+                    call.span = SourceSpan::new(opt_span.start, call.span.end);
+                    return Ok(Clause::Call(call));
+                }
                 if !self.check(&Token::Match) {
                     return Err(ParseError::new(
                         ErrorCode::UnexpectedToken,
-                        "expected `MATCH` after `OPTIONAL`",
+                        "expected `MATCH` or `CALL` after `OPTIONAL`",
                         self.peek_span(),
                     ));
                 }
@@ -453,6 +467,11 @@ impl<'src> Parser<'src> {
             Some(Token::Ident(name)) if name.eq_ignore_ascii_case("SHOW") => {
                 self.parse_show_schema().map(Clause::ShowSchema)
             }
+            // 3.8: `ALTER FULLTEXT INDEX <name> SET OPTIONS {…}`. `ALTER` is a
+            // soft keyword like `DROP`.
+            Some(Token::Ident(name)) if name.eq_ignore_ascii_case("ALTER") => self
+                .parse_alter_fulltext_index()
+                .map(Clause::AlterFulltextIndex),
             // `DROP …` is schema DDL only (there is no graph `DROP`). Like
             // `CALL`/`SHOW`, `DROP` is a soft keyword: route off the second
             // token — `VECTOR` → vector index, `INDEX`/`FULLTEXT` → fulltext.
@@ -982,6 +1001,66 @@ impl<'src> Parser<'src> {
             })?);
         }
         Ok(analyzer)
+    }
+
+    /// `ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: …, stopwords: …}`
+    /// (3.8). The options map is parsed exactly like `CREATE FULLTEXT
+    /// INDEX`'s (same keys, the Neo4j `indexConfig` nesting, same errors); at
+    /// least one of `analyzer` / `stopwords` is required. Never reaches the
+    /// lowerer; the server intercepts it via `Query::as_alter_fulltext_index`.
+    fn parse_alter_fulltext_index(&mut self) -> Result<AlterFulltextIndexClause, ParseError> {
+        let start = self.peek_span().start;
+        self.expect_soft_keyword("ALTER")?;
+        if !matches!(self.peek(), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("FULLTEXT")) {
+            return Err(ParseError::new(
+                ErrorCode::UnexpectedToken,
+                "expected `FULLTEXT INDEX` after `ALTER` (only full-text indexes can be \
+                 altered: `ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: …}`)",
+                self.peek_span(),
+            ));
+        }
+        self.expect_soft_keyword("FULLTEXT")?;
+        self.expect_soft_keyword("INDEX")?;
+        let name = self.expect_identifier()?;
+        self.expect_in(&Token::Set, "ALTER FULLTEXT INDEX")?;
+        if !matches!(self.peek(), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("OPTIONS")) {
+            return Err(ParseError::new(
+                ErrorCode::UnexpectedToken,
+                "expected `OPTIONS {…}` after `SET`",
+                self.peek_span(),
+            ));
+        }
+        let options_span = self.peek_span();
+        self.bump(); // OPTIONS
+        let mut analyzer = None;
+        let mut stopwords = None;
+        self.parse_fulltext_options_map(&mut analyzer, &mut stopwords, 0)?;
+        if analyzer.is_none() && stopwords.is_none() {
+            return Err(ParseError::new(
+                ErrorCode::UnexpectedToken,
+                "ALTER FULLTEXT INDEX … SET OPTIONS needs `analyzer` or `stopwords`",
+                options_span,
+            ));
+        }
+        if stopwords == Some(true) && analyzer.is_some_and(|a: TextAnalyzer| !a.is_language()) {
+            return Err(ParseError::new(
+                ErrorCode::UnexpectedToken,
+                "full-text option `stopwords` needs a language analyzer \
+                 ('spanish' or 'english')",
+                options_span,
+            ));
+        }
+        let end = self
+            .tokens
+            .get(self.pos.wrapping_sub(1))
+            .map(|s| s.span.end)
+            .unwrap_or(start);
+        Ok(AlterFulltextIndexClause {
+            name,
+            analyzer,
+            stopwords,
+            span: SourceSpan::new(start, end),
+        })
     }
 
     fn parse_fulltext_options_map(
@@ -1598,18 +1677,14 @@ impl<'src> Parser<'src> {
         self.expect_soft_keyword("CALL")?;
         // Variable scope clause (Neo4j 5): `CALL (a, b) { … }` imports `a`
         // and `b` exactly like a leading `WITH a, b` inside the body;
-        // `CALL () { … }` imports nothing.
+        // `CALL () { … }` imports nothing; `CALL (*) { … }` (3.8) sees the
+        // whole outer scope.
+        let mut import_all = false;
         let scope = if self.eat(&Token::LParen).is_some() {
             let mut vars = Vec::new();
-            if let Some(star) = self.eat(&Token::Star) {
-                return Err(ParseError::new(
-                    ErrorCode::UnexpectedToken,
-                    "CALL (*) { … } is not supported; list the imported variables, \
-                     e.g. `CALL (a, b) { … }`",
-                    star.span,
-                ));
-            }
-            if !self.check(&Token::RParen) {
+            if self.eat(&Token::Star).is_some() {
+                import_all = true;
+            } else if !self.check(&Token::RParen) {
                 vars.push(self.expect_identifier()?);
                 while self.eat(&Token::Comma).is_some() {
                     vars.push(self.expect_identifier()?);
@@ -1716,6 +1791,8 @@ impl<'src> Parser<'src> {
                 span: qspan,
             },
             in_transactions,
+            optional: false,
+            import_all,
             span: SourceSpan::new(start, end),
         })
     }
@@ -1846,6 +1923,7 @@ impl<'src> Parser<'src> {
             args,
             yield_items,
             where_,
+            optional: false,
             span: SourceSpan::new(start, end),
         })
     }
@@ -4357,6 +4435,126 @@ mod tests {
     }
 
     #[test]
+    fn alter_fulltext_index_set_options_parses() {
+        let alter = |src: &str| {
+            let q = ok(src);
+            assert!(q.as_alter_fulltext_index().is_some(), "{src}");
+            match &q.head.clauses[0] {
+                Clause::AlterFulltextIndex(c) => c.clone(),
+                other => panic!("expected AlterFulltextIndex, got {other:?}"),
+            }
+        };
+        let c = alter("ALTER FULLTEXT INDEX doc_ft SET OPTIONS {analyzer: 'folded'}");
+        assert_eq!(c.name.name, "doc_ft");
+        assert_eq!(c.analyzer, Some(TextAnalyzer::Folded));
+        assert_eq!(c.stopwords, None);
+        let c =
+            alter("alter fulltext index doc_ft set options {analyzer: 'Spanish', stopwords: true}");
+        assert_eq!(c.analyzer, Some(TextAnalyzer::Spanish));
+        assert_eq!(c.stopwords, Some(true));
+        // The Neo4j nesting and option spellings of CREATE.
+        let c = alter(
+            "ALTER FULLTEXT INDEX doc_ft SET OPTIONS {indexConfig: \
+             {`fulltext.analyzer`: 'english', `fulltext.stopwords`: false}}",
+        );
+        assert_eq!(c.analyzer, Some(TextAnalyzer::English));
+        assert_eq!(c.stopwords, Some(false));
+        let c = alter("ALTER FULLTEXT INDEX doc_ft SET OPTIONS {stopwords: true}");
+        assert_eq!(c.analyzer, None);
+        assert_eq!(c.stopwords, Some(true));
+        // Display round-trips.
+        for src in [
+            "ALTER FULLTEXT INDEX doc_ft SET OPTIONS {analyzer: 'exact'}",
+            "ALTER FULLTEXT INDEX doc_ft SET OPTIONS {analyzer: 'spanish', stopwords: true}",
+            "ALTER FULLTEXT INDEX doc_ft SET OPTIONS {stopwords: false}",
+        ] {
+            let c = alter(src);
+            assert_eq!(c.to_string(), src);
+            assert_eq!(alter(&c.to_string()), c);
+        }
+    }
+
+    #[test]
+    fn alter_fulltext_index_rejects_bad_options() {
+        for (src, needle) in [
+            (
+                "ALTER FULLTEXT INDEX doc_ft SET OPTIONS {}",
+                "needs `analyzer` or `stopwords`",
+            ),
+            (
+                "ALTER FULLTEXT INDEX doc_ft SET OPTIONS {analyzer: 'klingon'}",
+                "unknown full-text analyzer",
+            ),
+            (
+                "ALTER FULLTEXT INDEX doc_ft SET OPTIONS {analyser: 'folded'}",
+                "unknown full-text index option",
+            ),
+            (
+                "ALTER FULLTEXT INDEX doc_ft SET OPTIONS {analyzer: 'folded', stopwords: true}",
+                "needs a language analyzer",
+            ),
+            (
+                "ALTER INDEX doc_ft SET OPTIONS {analyzer: 'folded'}",
+                "FULLTEXT INDEX",
+            ),
+            (
+                "ALTER FULLTEXT INDEX doc_ft SET {analyzer: 'folded'}",
+                "OPTIONS",
+            ),
+        ] {
+            let errors = crate::parser::parse(src).expect_err(src);
+            let text = format!("{errors:?}");
+            assert!(text.contains(needle), "{src}: {text}");
+        }
+    }
+
+    #[test]
+    fn alter_fulltext_index_resolves_against_the_current_analyzer() {
+        use crate::parser::ast::AlterFulltextIndexClause;
+        let clause =
+            |analyzer: Option<TextAnalyzer>, stopwords: Option<bool>| AlterFulltextIndexClause {
+                name: Identifier::new("doc_ft", SourceSpan::point(0)),
+                analyzer,
+                stopwords,
+                span: SourceSpan::point(0),
+            };
+        use TextAnalyzer::*;
+        let gaps = |a: TextAnalyzer| a.with_stopwords(true).unwrap();
+        // The named analyzer, no stop words unless the current one drops them.
+        assert_eq!(clause(Some(Folded), None).resolve(Exact), Ok(Folded));
+        assert_eq!(clause(Some(Spanish), None).resolve(Folded), Ok(Spanish));
+        assert_eq!(
+            clause(Some(English), None).resolve(SpanishStopwords),
+            Ok(gaps(English))
+        );
+        assert_eq!(
+            clause(Some(Folded), None).resolve(SpanishStopwordGaps),
+            Ok(Folded)
+        );
+        // Stop words alone change the current language analyzer.
+        assert_eq!(clause(None, Some(true)).resolve(Spanish), Ok(gaps(Spanish)));
+        assert_eq!(
+            clause(None, Some(false)).resolve(EnglishStopwordGaps),
+            Ok(English)
+        );
+        assert!(clause(None, Some(true))
+            .resolve(Folded)
+            .unwrap_err()
+            .contains("needs a language analyzer"));
+        // The same language and stop-word choice is the current analyzer,
+        // even the 3.6-rc variant without position gaps.
+        assert_eq!(
+            clause(Some(Spanish), Some(true)).resolve(SpanishStopwords),
+            Ok(SpanishStopwords)
+        );
+        assert_eq!(
+            clause(None, Some(true)).resolve(SpanishStopwords),
+            Ok(SpanishStopwords)
+        );
+        assert_eq!(clause(Some(Exact), None).resolve(Exact), Ok(Exact));
+    }
+
+    #[test]
     fn create_fulltext_index_language_analyzer_options() {
         let analyzer = |src: &str| match &ok(src).head.clauses[0] {
             Clause::CreateFulltextIndex(c) => c.analyzer,
@@ -4653,6 +4851,91 @@ mod tests {
                 assert_eq!(c.yield_items[1].binding_name(), "comp");
             }
             _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn optional_call_procedure_and_subquery_parse() {
+        // 3.8: OPTIONAL CALL (Neo4j 5.24).
+        let q = ok(
+            "UNWIND [1] AS x OPTIONAL CALL search.bm25({query: 'a'}) YIELD node \
+                    WHERE node.k > 1 RETURN node",
+        );
+        match &q.head.clauses[1] {
+            Clause::Call(c) => {
+                assert!(c.optional);
+                assert_eq!(c.yield_items.len(), 1);
+                assert!(c.where_.is_some());
+            }
+            other => panic!("expected CALL, got {other:?}"),
+        }
+        for src in [
+            "MATCH (a) OPTIONAL CALL { WITH a MATCH (a)-->(b) RETURN b } RETURN b",
+            "MATCH (a) OPTIONAL CALL (a) { MATCH (a)-->(b) RETURN b } RETURN b",
+            "MATCH (a) OPTIONAL CALL (*) { MATCH (a)-->(b) RETURN b } RETURN b",
+            "MATCH (a) OPTIONAL CALL () { MATCH (b) RETURN b } RETURN b",
+        ] {
+            let q = ok(src);
+            match &q.head.clauses[1] {
+                Clause::CallSubquery(c) => {
+                    assert!(c.optional, "{src}");
+                    assert_eq!(c.import_all, src.contains("(*)"), "{src}");
+                }
+                other => panic!("{src}: expected CALL {{}}, got {other:?}"),
+            }
+        }
+        // Not optional unless written so.
+        match &ok("MATCH (a) CALL (a) { RETURN 1 AS one } RETURN one")
+            .head
+            .clauses[1]
+        {
+            Clause::CallSubquery(c) => assert!(!c.optional && !c.import_all),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn call_scope_forms_parse() {
+        // `(*)` is accepted (3.8) and imports the whole scope; `(a, b)` is a
+        // leading WITH; `()` imports nothing.
+        let q = ok("MATCH (a), (b) CALL (*) { RETURN a.x AS ax } RETURN ax");
+        match &q.head.clauses[1] {
+            Clause::CallSubquery(c) => {
+                assert!(c.import_all);
+                assert!(matches!(c.query.head.clauses[0], Clause::Return(_)));
+            }
+            other => panic!("{other:?}"),
+        }
+        let q = ok("MATCH (a), (b) CALL (a, b) { RETURN a.x AS ax } RETURN ax");
+        match &q.head.clauses[1] {
+            Clause::CallSubquery(c) => {
+                assert!(!c.import_all);
+                assert!(matches!(&c.query.head.clauses[0], Clause::With(w) if w.items.len() == 2));
+            }
+            other => panic!("{other:?}"),
+        }
+        let q = ok("CALL () { RETURN 1 AS one } RETURN one");
+        match &q.head.clauses[0] {
+            Clause::CallSubquery(c) => {
+                assert!(!c.import_all);
+                assert!(matches!(c.query.head.clauses[0], Clause::Return(_)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn optional_must_be_followed_by_match_or_call() {
+        for src in ["OPTIONAL WITH 1 AS x RETURN x", "OPTIONAL RETURN 1"] {
+            let errs = parse(src).expect_err("expected an error");
+            assert_eq!(errs[0].code, ErrorCode::UnexpectedToken, "{src}");
+            assert!(
+                errs[0]
+                    .message
+                    .contains("expected `MATCH` or `CALL` after `OPTIONAL`"),
+                "{src}: {}",
+                errs[0].message
+            );
         }
     }
 

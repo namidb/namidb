@@ -4228,6 +4228,151 @@ impl WriterSession {
         Ok(version)
     }
 
+    /// `ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: …}` (3.8): switch a
+    /// full-text index to `target` without dropping it.
+    ///
+    /// - `target` already serves and nothing is pending: no commit
+    ///   ([`TextAnalyzerChange::Unchanged`]).
+    /// - `target` already serves but the index is legacy (no analyzer was
+    ///   ever chosen; it serves `exact`) or has another change pending: a
+    ///   metadata-only commit records `target` as chosen and cancels the
+    ///   pending change, which also stops the background migration of a
+    ///   legacy index ([`TextAnalyzerChange::Recorded`]).
+    /// - The index serves natively (an Active generation with segments): the
+    ///   descriptor records `target` as its `pending_analyzer`, and a
+    ///   background re-analysis ([`crate::PreparedTextReanalysis`]) rebuilds
+    ///   it and switches it in one commit; it keeps serving with the old
+    ///   analyzer until then ([`TextAnalyzerChange::Pending`]).
+    /// - The index does not serve natively yet (still building, or empty):
+    ///   it switches at once and its build starts over with `target`, which
+    ///   is what a `DROP` + `CREATE` would do ([`TextAnalyzerChange::Switched`]).
+    ///
+    /// A language analyzer raises the namespace's storage format when the
+    /// index starts using it (the switch or the re-analysis install), never
+    /// while it is only pending. A missing name is the error `DROP INDEX`
+    /// gives. Returns the manifest version and what happened.
+    #[cfg(feature = "text-index")]
+    pub async fn alter_text_index_analyzer(
+        &mut self,
+        name: &str,
+        target: crate::text::TextAnalyzer,
+    ) -> Result<(u64, TextAnalyzerChange)> {
+        self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
+        self.fence.assert_alive(self.current.manifest.epoch)?;
+        let Some(current) = self
+            .current
+            .manifest
+            .text_indexes
+            .iter()
+            .find(|d| d.name == name)
+            .cloned()
+        else {
+            return Err(Error::precondition(format!(
+                "no text index named `{name}` exists"
+            )));
+        };
+        if target.is_language() && !crate::text::language_analyzers_enabled() {
+            return Err(Error::precondition(format!(
+                "the `{}` full-text analyzer is disabled on this server \
+                 (NAMIDB_TEXT_LANGUAGE_ANALYZERS=0); use 'folded' or 'exact'",
+                target.as_str()
+            )));
+        }
+        let version = self.current.manifest.version;
+        let serving = current.effective_analyzer();
+        let serves_natively = self.current.manifest.search_lsm.iter().any(|state| {
+            state.kind == crate::search_lsm::SearchLsmKind::Text
+                && state.index_name == name
+                && state.status == crate::search_lsm::SearchLsmStatus::Active
+                && !state.segments.is_empty()
+        });
+        let mut altered = current.clone();
+        let change = if target == serving {
+            altered.analyzer = Some(target);
+            altered.pending_analyzer = None;
+            if altered == current {
+                return Ok((version, TextAnalyzerChange::Unchanged));
+            }
+            TextAnalyzerChange::Recorded
+        } else if current.pending_analyzer == Some(target) {
+            return Ok((version, TextAnalyzerChange::Pending));
+        } else if serves_natively {
+            altered.pending_analyzer = Some(target);
+            TextAnalyzerChange::Pending
+        } else {
+            altered.analyzer = Some(target);
+            altered.pending_analyzer = None;
+            TextAnalyzerChange::Switched
+        };
+
+        let mut next = self.current.manifest.next_version(self.fence.writer_id);
+        for descriptor in &mut next.text_indexes {
+            if descriptor.name == name {
+                *descriptor = altered.clone();
+            }
+        }
+        if change == TextAnalyzerChange::Switched {
+            // The index never served natively: restart its build with the
+            // new analyzer, exactly as DROP + CREATE would.
+            next.search_index_builds
+                .retain(|state| state.kind != SstKind::TextIndex || state.name != name);
+            next.search_lsm.retain(|state| {
+                state.kind != crate::search_lsm::SearchLsmKind::Text || state.index_name != name
+            });
+            next.ssts
+                .retain(|d| !(d.kind == SstKind::TextIndex && d.scope == name));
+            if serving.is_language() && !target.is_language() {
+                crate::format::relax_after_language_index_drop(&mut next);
+            }
+        }
+        crate::format::stamp_feature_formats(&mut next);
+        let committed = self
+            .manifest_store
+            .commit(&self.fence, &self.current, next)
+            .await?;
+        let version = committed.manifest.version;
+        self.install_current(committed);
+        if change == TextAnalyzerChange::Switched {
+            self.prune_sst_cache();
+        }
+        self.refresh_published();
+        self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
+        Ok((version, change))
+    }
+
+    /// Run the re-analysis of text index `name` now, in the caller, holding
+    /// this session: prepare, install. For an embedded session that runs no
+    /// background maintenance (the server runs it beside compaction
+    /// instead). `Ok(false)` when the index has no re-analysis due or cannot
+    /// have one yet (no Active generation).
+    #[cfg(feature = "text-index")]
+    pub async fn reanalyze_text_index_now(&mut self, name: &str) -> Result<bool> {
+        self.ensure_claimed().await?;
+        let basis = self.compaction_basis();
+        let Some(prepared) = basis.prepare_text_reanalysis(name).await? else {
+            return Ok(false);
+        };
+        drop(basis);
+        let build_job = prepared.build_job();
+        // Nothing can land between the prepare and the install: this
+        // session is the only writer and `&mut self` holds it.
+        match self.install_text_reanalysis(prepared).await {
+            Ok(_) => {
+                self.refresh_published();
+                Ok(true)
+            }
+            Err(error) => {
+                if let Some(job) = build_job {
+                    job.discard().await;
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// `CREATE CONSTRAINT … IS UNIQUE`: declare `(label, property)` unique so the
     /// write path rejects duplicate values (`CREATE`/`MERGE`/`SET` and the bulk
     /// API all consult `PropertyDef::unique`). Validates the existing data first
@@ -5631,6 +5776,37 @@ impl PropertyTypeHint {
     /// The inferred type, if any (tests and logs).
     pub fn inferred(&self) -> Option<&DataType> {
         self.inferred.as_ref()
+    }
+}
+
+/// What [`WriterSession::alter_text_index_analyzer`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAnalyzerChange {
+    /// The index already uses the analyzer and nothing was pending: no
+    /// commit.
+    Unchanged,
+    /// Metadata only: the serving analyzer is now recorded as chosen (a
+    /// legacy index asked to stay `exact`), and any pending change is
+    /// cancelled.
+    Recorded,
+    /// The index was not serving natively yet: it uses the new analyzer at
+    /// once and its build starts over.
+    Switched,
+    /// A background re-analysis will rebuild the index with the new
+    /// analyzer; it serves with the old one until that installs.
+    Pending,
+}
+
+impl TextAnalyzerChange {
+    /// Stable lower-case name (`unchanged`, `recorded`, `switched`,
+    /// `pending`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TextAnalyzerChange::Unchanged => "unchanged",
+            TextAnalyzerChange::Recorded => "recorded",
+            TextAnalyzerChange::Switched => "switched",
+            TextAnalyzerChange::Pending => "pending",
+        }
     }
 }
 

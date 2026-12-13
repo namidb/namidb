@@ -579,6 +579,10 @@ type SeedClasses = (HashMap<String, u32>, Option<(u32, u32)>);
 
 /// Per-hop execution state.
 struct HopState<'r> {
+    /// 3.8 (`exec::rel_prefilter`): the relationship read of a hop that
+    /// binds its relationship variable: the projected properties and the
+    /// leading Filters decided on each relationship as it is read.
+    rel_read: Option<crate::exec::rel_prefilter::RelRead<'r>>,
     skip: bool,
     projection: Option<&'r BTreeSet<String>>,
     /// The hop's filters over the endpoint's own properties, run on the
@@ -595,8 +599,13 @@ struct HopState<'r> {
     /// scan decision extrapolates from).
     ran: usize,
     handed: usize,
-    /// What `values` holds, as charged.
+    /// What `values` holds, every node counted in full: what the memo's
+    /// bound is checked against (3.8: as in 3.7).
     memo_bytes: usize,
+    /// What `values` holds, as charged to the budget (3.8: node values are
+    /// charged once to the statement's node ledger, so they count only
+    /// their reference here).
+    memo_charged: usize,
     /// Endpoints the hop reached, and those of them not in its memo.
     probes: u64,
     misses: u64,
@@ -762,6 +771,19 @@ impl<'a> Run<'a> {
                 let predicates: Vec<&'a Expression> =
                     hop.filters.iter().map(|f| f.predicate).collect();
                 HopState {
+                    rel_read: if hop.rel_alias.is_some() {
+                        crate::exec::rel_prefilter::RelRead::build(
+                            hop.rel_alias,
+                            true,
+                            hop.optional,
+                            hop.read_mode,
+                            routing.rel_projection(hop.rel_alias, None),
+                            &predicates,
+                            params,
+                        )
+                    } else {
+                        None
+                    },
                     skip,
                     projection,
                     prefilter: if skip || hop.optional {
@@ -779,6 +801,7 @@ impl<'a> Run<'a> {
                     ran: 0,
                     handed: 0,
                     memo_bytes: 0,
+                    memo_charged: 0,
                     probes: 0,
                     misses: 0,
                     stub_labels: hop.target_labels.iter().cloned().collect(),
@@ -979,7 +1002,8 @@ impl<'a> Run<'a> {
         {
             let state = &mut self.states[hop];
             state.values = crate::exec::id_hash::id_map(0);
-            let bytes = std::mem::take(&mut state.memo_bytes);
+            state.memo_bytes = 0;
+            let bytes = std::mem::take(&mut state.memo_charged);
             self.discharge(bytes)?;
         }
         Ok(())
@@ -1108,16 +1132,20 @@ impl<'a> Run<'a> {
                     }
                 }
             }
-            let mut bytes = 0usize;
+            let (mut bytes, mut held) = (0usize, 0usize);
             for (id, value) in resolved {
-                bytes = bytes.saturating_add(ENTRY_BYTES).saturating_add(
-                    value
-                        .as_ref()
-                        .map_or(0, crate::exec::memory::estimate_value_bytes),
-                );
+                if let Some(value) = &value {
+                    bytes = bytes.saturating_add(crate::exec::memory::estimate_value_bytes(value));
+                    held = held.saturating_add(
+                        crate::exec::memory::estimate_value_bytes_per_holder(value),
+                    );
+                }
+                bytes = bytes.saturating_add(ENTRY_BYTES);
+                held = held.saturating_add(ENTRY_BYTES);
                 self.states[hop].values.insert(id, value);
             }
-            self.states[hop].memo_bytes += bytes;
+            self.states[hop].memo_bytes += held;
+            self.states[hop].memo_charged += bytes;
             crate::exec::memory::release_storage_since(mark);
             self.charge(bytes)?;
         }
@@ -1161,15 +1189,26 @@ impl<'a> Run<'a> {
             };
             let mut ids = NeighbourIds::with_keys(keys.len());
             let mut edges: Vec<EdgeView> = Vec::new();
+            let rel_read = self.states[hop].rel_read.as_ref();
             for chunk in keys.chunks(EDGE_READ_CHUNK) {
                 crate::exec::limits::check_deadline()?;
                 for (list, key) in snapshot
-                    .batch_edge_lookup_via_sst(spec.edge_type, chunk, direction)
+                    .batch_edge_lookup_via_sst_projected(
+                        spec.edge_type,
+                        chunk,
+                        direction,
+                        rel_read.and_then(|rel| rel.projection()),
+                    )
                     .await?
                     .into_iter()
                     .zip(chunk)
                 {
                     for edge in list.edges {
+                        // 3.8: a relationship the hop's leading Filters
+                        // refuse never reaches its endpoint's resolution.
+                        if rel_read.is_some_and(|rel| !rel.keeps(&edge)) {
+                            continue;
+                        }
                         ids.ids
                             .push(if edge.src == *key { edge.dst } else { edge.src });
                         edges.push(edge);

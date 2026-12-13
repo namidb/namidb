@@ -133,6 +133,126 @@ crates.io release will establish and document that API explicitly.
   `namidb_warm_background_namespaces` report the open namespaces' warm-up
   with no namespace label. See `docs/readiness.md`.
 
+- **`OPTIONAL CALL` (Q3).** `OPTIONAL CALL proc(...) YIELD ...` and
+  `OPTIONAL CALL { ... }` / `OPTIONAL CALL (x) { ... }` / `OPTIONAL CALL (*)
+  { ... }` (Neo4j 5.24): an input row the call answers with no row is kept
+  once with the call's columns NULL, so it no longer has to be emulated
+  with `OPTIONAL MATCH` or `UNION`. The `YIELD ... WHERE` of an optional
+  procedure call is part of the optional call (a row whose records it all
+  rejects is kept with NULLs, as with `OPTIONAL MATCH ... WHERE`). Rows with
+  equal procedure arguments share one invocation, and constant arguments
+  run the procedure once per statement. A body that aggregates answers 0,
+  not NULL, as in Neo4j. Refused with 400: an optional body that writes, an
+  optional body without `RETURN`, `OPTIONAL CALL { } IN TRANSACTIONS`, an
+  `OPTIONAL CALL` without `YIELD`. The parse error for `OPTIONAL` followed
+  by anything else now reads "expected `MATCH` or `CALL` after `OPTIONAL`".
+- **`CALL (*) { ... }` (Q3).** The Neo4j 5 scope clause that makes the whole
+  outer scope visible to the subquery (3.7 answered 400). Only the outer
+  variables the body names are imported, so a large list in scope that the
+  body never reads is not copied for every row, and internal names never
+  leak in. A `RETURN` column named like an outer variable is refused, as in
+  Neo4j. Works with `IN TRANSACTIONS` too.
+- **Pattern comprehensions and `COUNT` / `COLLECT` / `EXISTS` subqueries in
+  the remaining clause positions (Q3):** procedure arguments
+  (`CALL search.bm25({query: head([(d)-[:T]->(x) | x.title])}) YIELD ...`),
+  `CREATE` and `MERGE` property maps, `MERGE ... ON CREATE / ON MATCH SET`,
+  inline `MATCH` property maps (`MATCH (a {n: size([(l)-->(x) | x])})`) and
+  `FOREACH` lists. These answered 400 "pattern comprehensions are only
+  supported as top-level projection items" before. In `CREATE` and `MERGE`
+  the value is computed before the clause writes and may read only
+  variables bound before it (a value that reads one the clause introduces
+  is refused with a message that says so). The one position left (a
+  `reduce()` body, a `FOREACH` body, a `DELETE` target) is named in the
+  error. See `docs/architecture/correlated-subqueries.md`.
+- Metrics for the correlated-subquery routes (they were not exported):
+  `namidb_apply_join_total{event="rows"|"build_evaluations"|"probe_evaluations"}`,
+  `namidb_subquery_memo_total{event="hits"|"stores"|"end_sets"|"end_skips"|"batched_rows"}`,
+  `namidb_id_chain_total{event="walked"|"reused"|"semi_rows"|"optional_rows"|"tail_rows"|"declined"}`
+  and `namidb_apply_subplan_runs_total{path="concurrent"|"serial",outcome="run"|"reused"}`.
+  See `docs/architecture/correlated-subqueries.md`.
+- **`SHOW INDEXES` reports each full-text index's analyzer (Q4).** Three
+  columns are appended after `migrationPercent` (positional clients keep
+  working): `analyzer` (`exact`, `folded`, `spanish` or `english` for a
+  `FULLTEXT` index, null otherwise), `analyzerState` (`CHOSEN`; `LEGACY` for
+  an index created before 3.5.2 with no analyzer chosen, which serves
+  `exact` until the background migration to `folded`; `PENDING` while an
+  `ALTER` waits for its rebuild; and, on the server that runs the
+  migration, `MIGRATING`, `MIGRATION_FAILED` after five failed attempts, or
+  `MIGRATION_OFF` under `NAMIDB_TEXT_REANALYSIS=0`), and `options` in
+  Neo4j's shape (`{indexProvider, indexConfig}` with
+  `fulltext.analyzer` / `fulltext.stopwords` / `fulltext.stopword_gaps`,
+  `vector.dimensions` / `vector.similarity_function`, or `{}` for a range
+  index). Neo4j lists `options` only under `YIELD *`; here it is a default
+  column. Before, an index created before 3.5.2 could not be told from one
+  created with `analyzer: 'exact'`, and a migration that had stopped was
+  invisible.
+- **`ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: ..., stopwords: ...}`
+  (Q4)** changes a full-text index's analyzer without dropping it. The
+  options take the keys and spellings of `CREATE FULLTEXT INDEX` (including
+  `indexConfig: {`fulltext.analyzer`: ...}`); a key left out keeps its
+  current value. An index that serves natively keeps serving with its old
+  analyzer while a background rebuild (the legacy migration's machinery,
+  one at a time per process, under the index-build memory budget) builds it
+  with the new one, and switches in one commit together with a catch-up of
+  the writes made meanwhile: there is no window of flat-scan answers, unlike
+  `DROP` + `CREATE`. An index that does not serve natively yet switches at
+  once and its build starts over. Asking for the analyzer it already uses
+  changes nothing, or cancels a pending change; `analyzer: 'exact'` on a
+  pre-3.5.2 index records the choice and stops its migration (metadata
+  only). The requested analyzer is stored in the manifest as the new
+  optional `pending_analyzer` field of the full-text descriptor, so a
+  restart resumes the rebuild (from its durable checkpoint when it wrote
+  one). Releases before 3.8 ignore the field and drop it when they rewrite
+  the manifest, which only cancels the pending change; no storage format
+  change. A language analyzer raises the namespace's storage format when
+  the index starts using it (at the switch), never while it is pending.
+  Refused with 400: an unknown index (the `DROP INDEX` error), an unknown
+  option or analyzer, `stopwords` without a language analyzer, and a
+  change of analyzer while `NAMIDB_TEXT_REANALYSIS=0` keeps the rebuild
+  from running. Also over Bolt and in the embedded Python client (which
+  rebuilds before the call returns). New metric
+  `namidb_text_reanalysis_total{outcome="started"|"done"|"failed"|"gave_up"}`
+  covers both the legacy migration and ALTER rebuilds.
+- Metrics `namidb_rel_prefilter_edges_total{outcome="kept"|"dropped"}`
+  (relationships decided on the adjacency read) and
+  `namidb_rel_projection_expands_total` (expansions that read their
+  relationships projected) (Q5).
+- Metrics `namidb_endpoint_distinct_total{route="bfs"|"bfs_filtered"|"chain_bfs"|"chain_exact2"}`
+  (statements whose `DISTINCT` over a variable-length hop walked each
+  endpoint once) and `namidb_pushdown_computed_copies_total` (tolerant
+  copies of filters on computed aliases planned) (Q6).
+- Metrics `namidb_batched_list_total{event="rows"|"windows"|"fallback"}`
+  (rows answered by the batched list comprehension, its batched runs,
+  windows handed back to the row-by-row loop) and
+  `namidb_id_chain_late_proof_total` (id-only chain walks with the late
+  proof) (Q7).
+- Metric `namidb_late_bind_total{event="hydrations"|"nodes"|"rows"|"pruned"|"fallbacks"}`
+  (late-binding hydrations run, distinct nodes they read, rows they
+  rewrote, rows a top-k left out before hydrating, top-ks that went back to
+  their 3.7 routes) (Q8).
+
+- Metric `namidb_statement_overhead_seconds{phase="intake"|"parse"|"params"|"plan"|"admit"|"hop"|"exec"|"body"}`
+  (Q9): a histogram (5 us to 1 s buckets) of where every HTTP read's time
+  goes, from its arrival to its response bytes: the body read and JSON
+  decoding, parsing, parameter conversion, planning (with the catalog, the
+  caches and the authorization hook), the read admission (waits included),
+  the move to its own thread and back (0 when it runs on the connection's
+  worker), the executor, and the response.
+  `NAMIDB_STATEMENT_OVERHEAD_METRICS=0` stops recording (recording measured
+  within noise of off). Counter `namidb_http_trivial_inline_reads_total`:
+  storage-free statements that ran on the connection's worker (also
+  counted in `namidb_http_inline_reads_total`).
+- `namidb-bench http-load --scenario fixed-cost` (Q9): `RETURN 1`, the same
+  with a `--dim`-float list parameter, and a point read of a `Doc` by id
+  (`--setup` loads `--count` of them), `--queries` times each at
+  `--concurrency` connections; prints statements/s, p50 and p99 and, from a
+  3.8 server, the mean of each `namidb_statement_overhead_seconds` phase.
+
+- Gauge `namidb_node_view_cache_entries` (Q10): node views and cached
+  absences the shared node-view cache keeps, so
+  `namidb_cache_tier_resident_bytes{tier="node_views"}` can be read per
+  entry.
+
 ### Changed
 
 - **A malformed `NAMIDB_SEARCH_LSM_*` value stops the start-up, naming the
@@ -963,6 +1083,290 @@ crates.io release will establish and document that API explicitly.
   the leaf table). The search workspace was never contended at 64
   connections (`namidb_search_workspace_reservations_total{outcome="contended"}`
   0 in every run).
+
+- **Correlated subqueries and `OPTIONAL MATCH` do repeated work once (Q1).**
+  - The hash join that answers a whole-pattern `OPTIONAL MATCH` evaluates
+    the leading `WHERE` predicates that read only the pattern's own
+    variables (and parameters) once per matched row on its build side,
+    instead of once per (input row x matched row) pair. Two chained
+    `OPTIONAL MATCH` over the same 700 neighbours with a filtered second
+    one (`... OPTIONAL MATCH (l)-[:T]->(b) WHERE b.num <= 2`) no longer
+    evaluates the filter 490,000 times. A predicate that errors on a
+    matched row still raises the error of the row-by-row path.
+  - Correlated `CALL (x) { ... }` subqueries, `COUNT { }`, `COLLECT { }`,
+    pattern comprehensions moved out of expressions and whole-pattern
+    `OPTIONAL MATCH` subplans that run concurrently
+    (`NAMIDB_APPLY_CONCURRENCY` > 1, the default) now run once per distinct
+    value of the variables they import and reuse that answer for the other
+    rows, as the one-at-a-time loop already did through the statement memo
+    (`NAMIDB_SUBQUERY_MEMO=0` turns the reuse off). Rows are returned in
+    the same order, and a row past a `LIMIT` never raises an error.
+  - A whole-pattern `OPTIONAL MATCH` imports only the outer variables its
+    pattern and `WHERE` name, so rows that differ only in a variable the
+    pattern never reads share one answer.
+  - The hash join and the id-only chain walk of `OPTIONAL MATCH` also run
+    under a `LIMIT` (they stop at the limit, like the row-by-row path).
+
+- **Node values are charged once to the per-query memory budget (Q2).**
+  A node value shared by many rows (an expansion's input node, the same
+  node in every row after an `UNWIND`, a `collect()` list or a cross
+  product) was charged in full to every row that held it, so statements
+  far below the real memory they used were refused with 413
+  `query_memory_limit` or 503 `memory_pressure`. Now each node is charged
+  once, when the statement first sizes it, and credited when its last
+  holder drops it; the holders count only their reference. The cross
+  product's up-front check also counts one binding map per output row
+  instead of a whole left row plus a whole right row. Measured on a local
+  build with a 1 GiB per-query budget: `MATCH (a:E),(b:E) RETURN count(*)`
+  over 200 nodes with 1,024-float lists went from 413 (2.7 GB estimated)
+  to an answer with a 44 MB estimated peak; 10,000 rows holding one node
+  with a 1 MiB property (sorted or collected) from 413 to 3-9 MB; the
+  900 x 1,100 node cross product from 413 (2.6 GB) to an answer (734 MB
+  estimated, 268 MB resident growth). The HTTP response still charges
+  every row's copy of a node, since the JSON body copies it, and the
+  statement memo, the columnar aggregate's endpoint memo and
+  `NodeSimilarity`'s byte cap keep their per-holder sizes.
+  `NAMIDB_NODE_CHARGE=holder` restores the 3.7 rule.
+
+- **`size()` of a pattern comprehension or of `COLLECT { }` counts the
+  matches instead of building the list (Q3).** `size([(l)-[:T]->(a) | a.num])`
+  and `size(COLLECT { ... RETURN e })` are planned as `COUNT { ... }` over the
+  same body (`e` is still evaluated for every match, so its errors stay).
+  Measured on a local build, file store: `RETURN l.nombre, size([(l)-[:TIENE]->(a)
+  | a.num])` over 700 rows sharing one `l` with 700 neighbours went from
+  146 ms to 8 ms.
+
+- **Relationship predicates are decided as each relationship is read, and
+  relationships are read with only the properties the statement uses (Q5).**
+  The `WHERE` predicates right after a single-hop, non-`OPTIONAL`
+  relationship pattern that read only the relationship's properties
+  (`MATCH (friend)<-[m:HAS_MEMBER]-(forum) WHERE m.joinDate > $minDate`) are
+  evaluated on each relationship before its far node is looked up, so the
+  nodes of relationships the filter refuses are no longer read, bound and
+  dropped. The filter stays in the plan; a predicate that raises an error
+  keeps the row, so the error is raised as before. A relationship variable
+  read only as `r.key` is read with only those keys (declared property
+  streams it does not use are not fetched); any use of the whole
+  relationship (`RETURN r`, `properties(r)`, `keys(r)`, `r{.*}`, `type(r)`,
+  `startNode(r)`, `WITH r`, a write) reads it whole. Applies to the row
+  expansion, the streamed pipeline and both expand aggregates. Measured on a
+  local build with an LDBC SF1 subset (persons, forums, posts, `KNOWS`,
+  `HAS_MEMBER` and others; first 6 official parameters, median): LDBC
+  Interactive 5 from 5.9 s to 1.4 s warm on a file store (expansion
+  endpoints read as whole nodes from 14.4 M to 0.8 M), and from 20.2 s to
+  7.0 s cold on an S3-compatible store with 10 ms added per request (store
+  reads from about 6,600 to 300); Interactive 11 from 78 ms to 71 ms warm and
+  unchanged cold; Interactive 7 and Short 3 unchanged. Answers are identical.
+  `NAMIDB_REL_PREFILTER=0` and `NAMIDB_REL_PROJECTION=0` restore 3.7. See
+  `docs/architecture/relationship-reads.md`.
+
+- **`DISTINCT` over a variable-length hop walks each endpoint once in more
+  shapes (Q6).** The endpoint walk of 2.2 (one visit per endpoint and seed
+  instead of every path) now also serves (a) `WHERE` predicates between the
+  hop and the `DISTINCT` that read only the endpoint, the seed row,
+  parameters and literals (LDBC Interactive 5 and 11:
+  `WHERE NOT person = friend`), decided once per (seed, endpoint) before
+  the cross-seed deduplication; and (b) row-local, deterministic operators
+  between them (single hops, `[NOT] EXISTS`, projections, filters) with
+  `DISTINCT` keys that read the seed or what those operators bind (LDBC
+  Interactive 10): the operators above get one row per (seed, endpoint) in
+  the order the path enumeration first reaches it, so the answer and its
+  order are the same. An exact length of two (`*2..2`) enumerates trails
+  by relationship identity and binds only the distinct endpoints. An
+  undirected range past two hops takes the new routes only when a filter
+  drops the seed as its own endpoint (a 3.7 limitation, see
+  `docs/architecture/traversal-shapes.md`). `NAMIDB_ENDPOINT_BFS_FILTERS=0`
+  and `NAMIDB_ENDPOINT_DISTINCT_CHAIN=0` restore 3.7.
+- **A `WHERE` on an alias a `WITH` computes is also tried below the
+  projection (Q6).** `WITH friend, datetime({epochMillis: friend.birthday})
+  AS birthday WHERE birthday.month = $month ...` gets a copy with the
+  definition substituted, pushed down like any filter (EXPLAIN:
+  `(prefilter)`); the copy keeps a row on which it raises and the original
+  filter stays above, so answers and errors are unchanged. Only
+  deterministic definitions. `NAMIDB_PUSHDOWN_COMPUTED=0` restores 3.7.
+- **`DISTINCT` and the streamed grouping key rows by bytes (Q6).** One
+  reused buffer per operator with the raw 128-bit node id, the 8 bytes of an
+  integer, one byte for a boolean, and the old string form only for other
+  values, hashed with xxh3; same equality, same group order.
+  `NAMIDB_ID_FINGERPRINTS=0` restores 3.7.
+- Measured for the three entries above on a local build with the LDBC SF1
+  subset (file store, warm, first 20 official parameters, base = the Q5
+  build, medians over alternated server runs; the machine was shared with
+  other builds, load 17-23 on 16 cores, so differences under about 15% are
+  noise): Interactive 10's friend stage (`*2..2`, city, anti-join,
+  birthday filter, `DISTINCT`) from 76 ms to 46 ms, its bare
+  `*2..2` + `DISTINCT` from 29 ms to 24 ms; Interactive 10, 5 and 11 whole,
+  and their `*1..2` + filter + `DISTINCT` stage, within noise (Interactive
+  10's time is above the `DISTINCT`). Answers identical on all 200
+  statement x parameter pairs.
+- **A list comprehension whose predicate reads the graph runs batched (Q7).**
+  `size([p IN posts WHERE (p)-[:HAS_TAG]->()<-[:HAS_INTEREST]-(person)])`
+  (LDBC Interactive 10) is hoisted as a subquery holding an `UNWIND`, which
+  ran one row at a time, each with its own `[NOT] EXISTS` batch. Now up to
+  1,024 rows (16,384 elements) are unwound together, the predicate runs once
+  over all their elements, and each row's survivors are aggregated in
+  order. A window whose batched run fails is answered row by row again, so
+  errors are unchanged. `NAMIDB_BATCHED_LIST_PATTERNS=0` restores 3.7.
+- **Collected lists read only by identity are not hydrated (Q7).** An
+  expansion target gathered by `collect()` whose lists are read only by
+  `size()`, `IS NULL`, `IN`, `=`, as the source of a further hop or through
+  a comprehension that reads its elements the same way (Interactive 10's
+  `collect(post) AS posts`) binds as the id-only stub, labels still proved,
+  instead of reading every property of every element. Any other read keeps
+  it hydrated. `NAMIDB_ID_LISTS=0` restores 3.7.
+- **Late proof in the id-only chain walk (Q7).** `OPTIONAL MATCH
+  (friend)<-[:HAS_CREATOR]-(post)<-[:CONTAINER_OF]-(forum) WHERE friend IN
+  friends` (Interactive 5) proved the label of every post of every forum
+  while walking. With an `IN` test on the last node, the walk now keeps only
+  the paths ending on a listed node and proves only their nodes once the
+  last hop is read; same paths, same order. A correlated `[NOT] EXISTS`
+  ending on a bound node walks the same way. `NAMIDB_ID_CHAIN_LATE_PROOF=0`
+  restores 3.7. A meet-in-the-middle walk (reading the last hop backwards
+  from the listed nodes) was tried and measured 1.4x slower on the heaviest
+  parameter, so it is not in.
+- Measured for the three entries above on a local build with the LDBC SF1
+  subset with posts (file store, warm, first 10 official parameters x 2
+  passes x 3 rounds of alternated server runs, base = the lane head before
+  Q7; load 16-30 on 16 cores, so differences under about 20% are noise):
+  Interactive 10 from 704 ms to 310 ms, Interactive 5 from 2,474 ms to
+  2,042 ms and its `OPTIONAL MATCH ... WHERE friend IN friends` stage from
+  2,411 ms to 1,915 ms; per Interactive 10 statement, posts hydrated from
+  29,052 to 2,800. With the three switches off, within noise of the base.
+  Answers identical on all 50 statement x parameter pairs. On an S3 store
+  with 10 ms added per request (first 3 parameters, a fresh server per
+  run): Interactive 10's first run from 7.6-8.9 s to 5.7-5.8 s with object
+  reads from about 1,700 to about 870, Interactive 5's from 21.3 s to
+  16.8 s (reads 5,090 to 2,254) on the second parameter, and on the third
+  from a 30 s timeout to 25.4 s; warm runs on that store, Interactive 10
+  from 361 ms to 322 ms (within noise) and Interactive 5's `OPTIONAL MATCH`
+  stage from 2,215 ms to 1,785 ms.
+- **Nodes read below a grouping or a top-k only by identity or a few
+  properties are hydrated where the statement reads them (Q8).** An
+  expansion bound its target with every property the whole statement reads,
+  on every row. Now a target that, below a grouping (as its key or inside a
+  `FirstBy` fold) or a `LIMIT`ed `ORDER BY`, is compared, counted, grouped,
+  deduplicated, expanded from or read through a few properties is bound
+  there with only those properties (an id-only stub when none, labels still
+  proved) and hydrated, in one batched read of the distinct nodes, in the
+  rows that operator hands up; when the `ORDER BY` itself reads the node,
+  in the rows it ranks, after leaving out those behind the window by its
+  leading keys when the keys after them cannot raise (`ORDER BY postCount
+  DESC, forum.id`). The value then held is the one the plain path binds, so
+  answers, order and errors are unchanged. LDBC Interactive 7's liker and
+  message, 11's friend and company, 5's forum, 4's tag and 10's city and
+  friend are bound late. A top-k whose materialised input would pass the
+  row cap or the memory budget goes back to its 3.7 routes. Not with
+  `NAMIDB_FACTORIZE=1`, nor in writing statements, UNION, procedures or
+  vector search. EXPLAIN adds a `# late binding:` line per alias.
+  `NAMIDB_LATE_BIND=0` restores 3.7. See
+  `docs/architecture/late-binding.md`.
+- Measured for the entry above on the LDBC SF1 subset with posts and
+  comments (3.18 M nodes, 9.03 M relationships), release builds, server
+  pinned to 30 cores of a shared 96-core arm64 host, first 10
+  official parameters; base = the build before this change. Warm, local
+  file store (3 rounds x 3 passes, median): Interactive 2 from 144 ms to
+  106 ms, 7 from 31.1 to 25.2 ms, 10 from 124 to 120 ms, 11 from 23.6 to
+  17.5 ms; 1, 4, 5, 6, 12 and 14 unchanged (within 2%), and with
+  `NAMIDB_LATE_BIND=0` every statement within noise of the base. Nodes
+  hydrated over the measured passes of those ten statements: 2.77 M to
+  1.72 M. Answers identical
+  for all 210 statement x parameter pairs of Interactive 1-14 and Short
+  1-7. Against an S3-compatible store with 20 ms added per request (first 5
+  parameters, a fresh server per run): the first run of each statement,
+  Interactive 5 from 86.8 s to 64.8 s in all, 7 from 15.8 to 13.7 s, 11
+  from 1.19 to 0.81 s, 2, 4 and 10 within 5%; repeated runs (median),
+  Interactive 7 from 136 to 76 ms, 10 from 531 to 270 ms, 11 from 18.6 to
+  14.1 ms, 5 from 1,243 to 1,304 ms (the late read of the twenty ranked
+  forums is one more dependent store request), 2 and 4 within 5%.
+
+- **The fixed cost of an HTTP statement is lower (Q9).**
+  - A storage-free statement (`RETURN 1`, `RETURN $p`, the admission's
+    trivial class) runs on the connection's runtime worker straight away,
+    instead of hopping to a thread of its own and back, when its parameters
+    are at most 64 KiB. It uses the same bounded inline slots as the 3.7
+    inline reads (at most half the workers at once), and
+    `NAMIDB_HTTP_INLINE_READ_US=0` still runs every read on its own thread.
+    Anchored reads keep the 3.7 rule (four fast runs in a row first).
+  - The read path no longer copies the whole server state three times per
+    request (the memory admission and auth middlewares now take only what
+    they read; the handler shares one copy), the futures of the HTTP
+    handler are 10 KB instead of 137 KB (the executor and the rare schema
+    and `IN TRANSACTIONS` branches are boxed), and the in-flight query
+    registry behind `/v0/admin/queries` is split in 16 shards and keeps a
+    1,200-byte prefix of the statement, sanitized when it is listed rather
+    than on every request. A statement longer than that is listed cut, with
+    `...`.
+  - Measured on a shared 96-core arm64 host, server pinned to 24 cores, load
+    generator to 8 (closed loop, 3 rounds, median of rounds), 200,000
+    1,024-dim vectors on the local file store; base = the build before this
+    change: `RETURN 1` from 183,853 to 411,578 statements/s at 64
+    connections (p99 0.96 to 0.42 ms, server CPU 124 to 51 us per
+    statement), from 133,269 to 242,158 at 16, from 11,970 to 19,804 at 1
+    (p50 82 to 50 us); a point read by an indexed key from 192,191 to
+    292,933 at 64 connections (CPU 117 to 72 us per statement), 141,899 to
+    193,388 at 16 and 12,202 to 14,328 at 1; a vector search (5 ms of
+    execution) unchanged. With `NAMIDB_HTTP_INLINE_READ_US=0` (no inline
+    reads at all) `RETURN 1` still went from about 181,000 to 281,000
+    statements/s at 64 connections. Answers are byte for byte the same.
+
+- **Node views take a third less memory, and the node-view cache weighs
+  them by what they really hold (Q10).** A decoded node view's properties
+  were an `Arc<BTreeMap<String, Value>>`: an owned `String` per key and a
+  B-tree leaf with room for eleven entries however few the node has, for
+  every node the node-view cache keeps. They are now one reference-counted
+  vector of entries sorted by key and trimmed to its length, with keys from
+  the process-wide property-name interner the query's node values already
+  used (moved to `namidb-core`; a key is two words, so an entry is 48
+  bytes), built straight from the SST and property-page columns; a query
+  value made from a view copies the key pointers instead of interning
+  again. The cache weighed every entry with a 96-byte allowance per
+  property and per label (labels are interned and cost nothing per view)
+  plus a flat 256 bytes, about 1.8 times what it held; it now weighs the
+  layout it keeps (the map slot with the hash table's slack, the queue and
+  ghost share, the key's scope, the property vector and the values' own
+  heap) and keeps each entry's sizes in 32 bits. New gauge
+  `namidb_node_view_cache_entries`. Answers are unchanged. Measured on a
+  shared 96-core arm64 host (server pinned to 30 cores, the local file
+  store), all 3.18 M LDBC SNB SF1 nodes with their full properties
+  (3,208,873 views, every one read by id twice per pass, base = the build
+  before this change): resident memory with every view cached from 5.37 to
+  4.10 GB; the views' own heap (resident memory with the cache on minus with
+  it off) from 1,016 to 643 bytes per view; their charge on the tier from
+  1,846 to 895 bytes per view (5.92 to 2.87 GB), so a 1 GiB node-view tier
+  holds 1.15 M views instead of about 0.58 M; passes answered from the
+  cache within run-to-run noise (median 35.4 s before, 36.3 s after), and
+  passes that decode every node (cache off) 2-8% faster (medians of 2-4
+  runs; other work on the host made single runs vary by up to 10%).
+- **Lower per-row cost in relationship expansion (Q11).** The expansion's
+  visited, emitted, per-level and neighbour-memo sets use the executor's
+  node-id hasher instead of SipHash; the binding names a hop sets on every
+  row are interned once per hop instead of once per edge; the cooperative
+  memory check reads the clock on every 64th call instead of every call (a
+  due process probe still runs within 64 checks); aggregation group keys
+  write node and relationship ids without `format!` (same text, so group
+  order is unchanged); the edge decode limit
+  (`NAMIDB_EDGE_DECODE_MAX_BYTES`) is read once per process instead of once
+  per decoded block. Answers are unchanged. Measured warm on LDBC SNB SF1
+  (3.18 M nodes, 17.26 M relationships, the local file store, server pinned
+  to 30 cores of a shared 96-core arm64 host), 20 official parameter rows
+  per query, 3 rounds of 3 passes alternating the two builds, p50 ms before
+  and after: ic3 396.8 to 388.5, ic5 420.0 to 409.5, ic6 390.1 to 374.5,
+  ic7 15.8 to 14.7, ic9 404.1 to 389.1, ic11 15.4 to 13.7, ic14 47.5 to
+  44.0; every answer of IS1-IS7 and IC1-IC14 equals 3.7.0's.
+
+### Fixed
+
+- **The endpoint walk of `DISTINCT` over an undirected variable-length hop
+  missed the seed reached back through a second relationship (Q6).** With
+  two relationships between `a` and `b`, `MATCH (a)-[:R*1..2]-(f) RETURN
+  DISTINCT f` dropped `a` (or returned it late, for another seed): the walk
+  back along the first relationship, refused by the trail rule, had taken
+  the seed's slot in the level. The slot is now taken after the trail
+  check.
+- **The endpoint walk under a pushed `LIMIT` could return fewer distinct
+  rows than asked for (Q6).** It counted an endpoint once per seed that
+  reached it; emission is now deduplicated across seeds when the
+  `DISTINCT` reads only the endpoint.
 
 ## [3.7.0] - 2026-12-08
 

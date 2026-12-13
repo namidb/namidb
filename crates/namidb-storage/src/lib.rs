@@ -50,6 +50,7 @@ pub mod mem_estimate;
 pub mod memtable;
 pub mod ndv_fold; // 3.6 c-write
 pub mod node_cache;
+pub mod node_properties; // 3.8 (Q10)
 pub mod op_timing; // 3.8 W1
 pub mod parallel_edges;
 pub mod parallel_meta; // 3.6 c-edges
@@ -159,7 +160,7 @@ pub use ingest::DropConstraintTarget;
 pub use ingest::{
     clear_shared_caches, prune_shared_caches, AutoIndexOutcome, BackgroundFlush,
     BackgroundFlushInstall, BuiltBackgroundFlush, CommitOutcome, HintedDdlOutcome,
-    PropertyTypeHint, SessionCaches, StageMark, StagedValue, WriterSession,
+    PropertyTypeHint, SessionCaches, StageMark, StagedValue, TextAnalyzerChange, WriterSession,
 };
 // 3.6 fw1: commit pipeline and unique point seeds.
 pub use ingest::{
@@ -244,10 +245,10 @@ pub use read::{
     snapshot_bloom_memo_stats, EqualityLabelPrefilterStats,
 };
 pub use read::{
-    equality_sidecar_probe_stats, property_index_population, EdgeListView, EdgeScanCursor,
-    EdgeView, IndexedNodeFilter, LabelSet, NodeDataIdentity, NodeDataLineage, NodeScanCursor,
-    NodeSstSpan, NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary, Snapshot, SnapshotCell,
-    VersionPin, PREFETCH_NODE_SST_LIMIT,
+    equality_sidecar_probe_stats, property_index_population, EdgeListView, EdgeProjection,
+    EdgeScanCursor, EdgeView, IndexedNodeFilter, LabelSet, NodeDataIdentity, NodeDataLineage,
+    NodeScanCursor, NodeSstSpan, NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary,
+    Snapshot, SnapshotCell, VersionPin, PREFETCH_NODE_SST_LIMIT,
 };
 // 3.6 l
 pub use read::{

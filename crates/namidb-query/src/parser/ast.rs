@@ -94,6 +94,11 @@ pub enum Clause {
     /// schema DDL, the undo of `CREATE FULLTEXT INDEX`. Never lowered; the
     /// server intercepts it via [`Query::as_drop_fulltext_index`].
     DropFulltextIndex(DropFulltextIndexClause),
+    /// `ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: …, stopwords: …}`
+    /// (3.8) — schema DDL that switches a full-text index's analyzer without
+    /// dropping it. Never lowered; the server intercepts it via
+    /// [`Query::as_alter_fulltext_index`].
+    AlterFulltextIndex(AlterFulltextIndexClause),
     /// `CREATE CONSTRAINT … IS UNIQUE` — schema DDL declaring a uniqueness
     /// constraint. Always a variant; intercepted out-of-band by the server via
     /// [`Query::as_create_constraint`] (never lowered).
@@ -140,6 +145,7 @@ impl Clause {
             Clause::CreateFulltextIndex(c) => c.span,
             Clause::DropVectorIndex(c) => c.span,
             Clause::DropFulltextIndex(c) => c.span,
+            Clause::AlterFulltextIndex(c) => c.span,
             Clause::CreateConstraint(c) => c.span,
             Clause::DropConstraint(c) => c.span,
             Clause::CreateIndex(c) => c.span,
@@ -200,6 +206,17 @@ impl Query {
     pub fn as_drop_fulltext_index(&self) -> Option<&DropFulltextIndexClause> {
         if self.tail.is_empty() && !self.explain && self.head.clauses.len() == 1 {
             if let Clause::DropFulltextIndex(c) = &self.head.clauses[0] {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// `ALTER FULLTEXT INDEX` interception hook: `Some` only when the DDL is
+    /// the sole statement.
+    pub fn as_alter_fulltext_index(&self) -> Option<&AlterFulltextIndexClause> {
+        if self.tail.is_empty() && !self.explain && self.head.clauses.len() == 1 {
+            if let Clause::AlterFulltextIndex(c) = &self.head.clauses[0] {
                 return Some(c);
             }
         }
@@ -494,6 +511,66 @@ pub struct DropFulltextIndexClause {
     pub span: SourceSpan,
 }
 
+/// `ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: …, stopwords: …}` (3.8).
+///
+/// The options accept the same keys and spellings as
+/// [`CreateFulltextIndexClause`]'s (`analyzer`, `stopwords`, the Neo4j
+/// `indexConfig: {`fulltext.analyzer`: …}` nesting), and at least one of
+/// `analyzer` / `stopwords`. A key left out keeps the index's current value
+/// (see [`Self::resolve`]). A standalone schema command the server executes
+/// out-of-band (see [`Query::as_alter_fulltext_index`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AlterFulltextIndexClause {
+    pub name: Identifier,
+    /// The analyzer named in the options (`None` keeps the current one).
+    /// Never a stop-word variant: `stopwords` carries that choice.
+    pub analyzer: Option<namidb_storage::text::TextAnalyzer>,
+    /// `stopwords: true | false` (`None` keeps the current choice).
+    pub stopwords: Option<bool>,
+    pub span: SourceSpan,
+}
+
+impl AlterFulltextIndexClause {
+    /// The analyzer this ALTER asks for, given the one the index uses now.
+    ///
+    /// A key the options leave out keeps the current value: `{stopwords:
+    /// true}` adds stop-word removal to the current language analyzer, and
+    /// `{analyzer: 'english'}` keeps the current stop-word choice when
+    /// moving between language analyzers. When the result is the current
+    /// analyzer's language and stop-word choice, the current analyzer itself
+    /// is returned (an index built with the 3.6-rc stop-word analyzer
+    /// without position gaps keeps it), so such an ALTER changes nothing.
+    /// `Err` with a message when the options ask for stop words on an
+    /// analyzer without a language.
+    pub fn resolve(
+        &self,
+        current: namidb_storage::text::TextAnalyzer,
+    ) -> Result<namidb_storage::text::TextAnalyzer, String> {
+        let base = self.analyzer.unwrap_or(current);
+        let stopwords = match self.stopwords {
+            Some(on) => on,
+            None => current.stopwords() && base.is_language(),
+        };
+        let target = if base.is_language() {
+            base.with_stopwords(stopwords)
+                .expect("a language analyzer has stop-word variants")
+        } else if stopwords {
+            return Err(format!(
+                "full-text option `stopwords` needs a language analyzer ('spanish' or \
+                 'english'); index `{}` would use '{}'",
+                self.name.name,
+                base.as_str()
+            ));
+        } else {
+            base
+        };
+        if target.as_str() == current.as_str() && target.stopwords() == current.stopwords() {
+            return Ok(current);
+        }
+        Ok(target)
+    }
+}
+
 /// `CREATE CONSTRAINT [name] [IF NOT EXISTS] FOR (n:Label) REQUIRE (n.p, …) IS
 /// UNIQUE` (and the legacy `ON (n:Label) ASSERT …` form). A standalone schema
 /// command executed out-of-band by the server (see
@@ -586,6 +663,15 @@ pub struct CallSubqueryClause {
     /// `CALL { … }`.
     #[serde(default)]
     pub in_transactions: Option<InTransactions>,
+    /// `OPTIONAL CALL { … }` (3.8): an outer row whose subquery yields no
+    /// row is kept once, with the subquery's RETURN columns set to NULL.
+    #[serde(default)]
+    pub optional: bool,
+    /// `CALL (*) { … }` (3.8): the body sees every variable of the outer
+    /// scope. Only the ones it names are imported. (`CALL (a, b) { … }` is
+    /// held as a body that starts with `WITH a, b`.)
+    #[serde(default)]
+    pub import_all: bool,
     pub span: SourceSpan,
 }
 
@@ -617,6 +703,11 @@ pub struct CallClause {
     /// `YIELD … WHERE <pred>` (3.6): a filter over the yielded rows.
     #[serde(default)]
     pub where_: Option<Expression>,
+    /// `OPTIONAL CALL` (3.8): an input row the procedure yields no record
+    /// for (or none that passes `YIELD … WHERE`) is kept once, with the
+    /// YIELD columns set to NULL.
+    #[serde(default)]
+    pub optional: bool,
     pub span: SourceSpan,
 }
 

@@ -338,3 +338,61 @@ async fn id_chains_answer_as_the_row_paths_on_random_graphs() {
         "no chain declined (repeated relationship)"
     );
 }
+
+/// OPTIONAL chains with a list test on the last node (3.8, LDBC ic5): the
+/// late proof (only the paths ending on a listed node, only their nodes
+/// proved) answers as the proving walk and as the row path, with deleted
+/// nodes whose relationships remain, label changes and repeated
+/// relationships in the corpus.
+const LATE_PROOF_QUERIES: &[&str] = &[
+    "MATCH (g:G) WITH g, [(g)-[:HM]->(p:P) | p][0..1] AS fs \
+     OPTIONAL MATCH (g)-[:CO]->(m)-[:HC]->(f) WHERE f IN fs RETURN g.id AS g, count(m) AS n",
+    "MATCH (g:G) WITH g, [(g)-[:HM]->(p:P) | p][0..2] AS fs \
+     OPTIONAL MATCH (g)-[:CO]->(m)-[:HC]->(f) WHERE f IN fs \
+     RETURN g.id AS g, count(m) AS n, count(DISTINCT m) AS d, count(DISTINCT f) AS e",
+    "MATCH (g:G) WITH g, [(g)-[:HM]->(p:P) | p][0..2] + [null, 3] AS fs \
+     OPTIONAL MATCH (g)-[:CO]->(m:M)-[:HC]->(f:P) WHERE f IN fs \
+     RETURN g.id AS g, count(m) AS n",
+    "MATCH (g:G) WITH g, [(g)-[:HM]->(p:P) | p][0..1] AS fs \
+     OPTIONAL MATCH (g)-[:CO]->(m)-[:HC]-(f) WHERE f IN fs RETURN g.id AS g, count(m) AS n",
+    "MATCH (me:P {id: 2})-[:K]-(f:P) WITH DISTINCT f \
+     MATCH (f)<-[h:HM]-(g:G) WITH g, collect(f) AS fs \
+     OPTIONAL MATCH (g)-[:CO]->(m)-[:HC]->(f) WHERE f IN fs \
+     RETURN g.id AS g, count(m) AS n ORDER BY n DESC, g",
+    "MATCH (g:G) WITH g, [(g)-[:HM]->(p:P) | p][0..1] AS fs \
+     OPTIONAL MATCH (g)-[:CO]->(m)-[:HC]->(f) WHERE f IN fs \
+     WITH g, m, f RETURN g.id AS g, count(*) AS n, count(DISTINCT id(f)) AS d",
+    "MATCH (g:G) WITH g, [(g)-[:HM]->(p:P) | p][0..1] AS fs \
+     OPTIONAL MATCH (c:C)-[:RO]->(m)-[:HC]->(f) WHERE f IN fs AND c.id % 2 = 0 \
+     RETURN count(m) AS n",
+    "MATCH (p:P) WITH p, [(p)-[:K]-(q:P) | q] AS qs \
+     OPTIONAL MATCH (p)<-[:HC]-(c:C)-[:RO]->(m:M)-[:HC]->(f:P) WHERE f IN qs \
+     RETURN p.id AS p, count(c) AS n, count(DISTINCT m) AS d",
+    "MATCH (p:P) WITH p, [(p)-[:K]-(q) | q] AS qs \
+     OPTIONAL MATCH (p)<-[:HC]-(c)-[:RO]->(m)-[:HC]->(f) WHERE f IN qs AND m IN [] \
+     RETURN p.id AS p, count(c) AS n",
+];
+
+#[tokio::test]
+async fn late_proof_answers_as_the_proving_walk() {
+    let before = id_chain::late_proof_counter();
+    for seed in 1..=8u64 {
+        let writer = corpus(seed).await;
+        for query in LATE_PROOF_QUERIES.iter().chain(QUERIES) {
+            id_chain::set_for_tests(Some(false));
+            let rows = run(&writer, query).await;
+            id_chain::set_for_tests(Some(true));
+            id_chain::set_late_proof_for_tests(Some(false));
+            let proving = run(&writer, query).await;
+            id_chain::set_late_proof_for_tests(Some(true));
+            let late = run(&writer, query).await;
+            id_chain::set_late_proof_for_tests(None);
+            id_chain::set_for_tests(None);
+            assert!(!rows.starts_with("error"), "seed {seed}: `{query}`: {rows}");
+            assert_eq!(rows, proving, "seed {seed} proving: `{query}`");
+            assert_eq!(rows, late, "seed {seed} late proof: `{query}`");
+        }
+    }
+    let after = id_chain::late_proof_counter();
+    assert!(after > before, "the late proof never served");
+}

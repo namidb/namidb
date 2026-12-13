@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use namidb_core::{NodeId, Value};
+use namidb_core::NodeId;
 
 use crate::cache_budget::{legacy_budget_bytes, shared_cache_capacities};
 use crate::read::NodeView;
@@ -644,11 +644,13 @@ struct CacheStats {
 struct Entry {
     scope: NodeKeyScope,
     view: CachedNodeView,
-    weight: usize,
+    /// 3.8 (Q10): the three sizes are kept in 32 bits (saturated; a view
+    /// past 4 GiB is charged 4 GiB), so the map slot is 16 bytes smaller.
+    weight: u32,
     /// [`WeighedView::size`] and [`WeighedView::retained`] of `view`, kept
     /// so a hit hands them back without weighing the view again.
-    size: usize,
-    retained: usize,
+    size: u32,
+    retained: u32,
     /// Hits since insertion or since the last eviction pass, capped at
     /// [`MAX_FREQ`]. Atomic so a hit only needs the shard's read lock.
     freq: AtomicU8,
@@ -716,9 +718,9 @@ impl ShardState {
     fn remove(&mut self, slot: &SlotKey) -> Option<Entry> {
         let entry = self.map.remove(slot)?;
         if entry.main {
-            self.main_bytes = self.main_bytes.saturating_sub(entry.weight);
+            self.main_bytes = self.main_bytes.saturating_sub(entry.weight as usize);
         } else {
-            self.small_bytes = self.small_bytes.saturating_sub(entry.weight);
+            self.small_bytes = self.small_bytes.saturating_sub(entry.weight as usize);
         }
         Some(entry)
     }
@@ -733,12 +735,15 @@ impl ShardState {
     ) {
         let seq = self.next_seq;
         self.next_seq += 1;
+        // The entry keeps the weight in 32 bits; account what it keeps, so
+        // a removal subtracts exactly what this insert added.
+        let weight = saturate_u32(weight);
         if main {
             self.main.push_back((slot, seq));
-            self.main_bytes = self.main_bytes.saturating_add(weight);
+            self.main_bytes = self.main_bytes.saturating_add(weight as usize);
         } else {
             self.small.push_back((slot, seq));
-            self.small_bytes = self.small_bytes.saturating_add(weight);
+            self.small_bytes = self.small_bytes.saturating_add(weight as usize);
         }
         self.map.insert(
             slot,
@@ -746,8 +751,8 @@ impl ShardState {
                 scope,
                 view: weighed.view,
                 weight,
-                size: weighed.size,
-                retained: weighed.retained,
+                size: saturate_u32(weighed.size),
+                retained: saturate_u32(weighed.retained),
                 freq: AtomicU8::new(0),
                 seq,
                 main,
@@ -799,7 +804,7 @@ impl ShardState {
                 if policy == EvictionPolicy::S3Fifo && *entry.freq.get_mut() > 0 {
                     *entry.freq.get_mut() = 0;
                     entry.main = true;
-                    let weight = entry.weight;
+                    let weight = entry.weight as usize;
                     self.small_bytes = self.small_bytes.saturating_sub(weight);
                     self.main_bytes = self.main_bytes.saturating_add(weight);
                     self.main.push_back((slot, seq));
@@ -1202,8 +1207,8 @@ impl NodeViewCache {
                 }
                 Some(WeighedView {
                     view: entry.view.clone(),
-                    size: entry.size,
-                    retained: entry.retained,
+                    size: entry.size as usize,
+                    retained: entry.retained as usize,
                 })
             }
             _ => None,
@@ -1389,9 +1394,9 @@ impl NodeViewCache {
                     return true;
                 }
                 if entry.main {
-                    freed_main = freed_main.saturating_add(entry.weight);
+                    freed_main = freed_main.saturating_add(entry.weight as usize);
                 } else {
-                    freed_small = freed_small.saturating_add(entry.weight);
+                    freed_small = freed_small.saturating_add(entry.weight as usize);
                 }
                 false
             });
@@ -1440,13 +1445,22 @@ impl NodeViewCache {
             let state = &mut *Self::write(shard);
             state.compact_queues(true);
             out.0 += state.map.capacity();
-            out.1 += state.map.values().map(|entry| entry.weight).sum::<usize>();
+            out.1 += state
+                .map
+                .values()
+                .map(|entry| entry.weight as usize)
+                .sum::<usize>();
             out.2 += state.used_bytes();
             out.3 += state.small.len() + state.main.len();
             out.4 += state.map.len();
         }
         out
     }
+}
+
+#[inline]
+fn saturate_u32(bytes: usize) -> u32 {
+    u32::try_from(bytes).unwrap_or(u32::MAX)
 }
 
 /// Budget weight of one cache entry: the view estimate plus the key's own
@@ -1465,73 +1479,43 @@ fn weighed_entry_weight(key: &NodeCacheKey, view: &WeighedView) -> usize {
 }
 
 fn key_weight(key: &NodeCacheKey, view_size: usize) -> usize {
-    const INDEX_OVERHEAD_BYTES: usize = 256;
+    // 3.8 (Q10): the layout the shard really keeps per entry, instead of a
+    // flat 256-byte allowance on top of payload estimates.
+    //
+    // The map slot: the key and the entry (the view's inline part, its
+    // weights and queue state) plus one control byte, times two: a hash
+    // table keeps at most 7/8 of its buckets full and doubles when it grows,
+    // so between 8/7 and 16/7 buckets per entry.
+    let slot = std::mem::size_of::<(SlotKey, Entry)>().saturating_add(1);
+    // One probation/main queue pair (deques double too), one ghost hash in
+    // the ghost deque and the ghost set.
+    let queues = std::mem::size_of::<(SlotKey, u64)>()
+        .saturating_mul(2)
+        .saturating_add(std::mem::size_of::<u64>().saturating_mul(4));
+    // The entry keeps the key's scope (namespace, label, hash) alive. A
+    // scope is shared by the keys of one snapshot but charged per entry:
+    // that overcount bounds adversarial multi-tenant churn where every
+    // entry arrives with its own, long namespace allocation.
+    let scope = std::mem::size_of::<ScopeInner>()
+        .saturating_add(2 * std::mem::size_of::<usize>())
+        .saturating_add(key.label().len())
+        .saturating_add(key.namespace().len());
     view_size
-        // The entry keeps the key's scope (namespace, label, hash) alive; a
-        // scope is shared by the keys of one snapshot, charged per entry.
-        .saturating_add(key.label().len().saturating_mul(2))
-        .saturating_add(key.namespace().len())
-        .saturating_add(std::mem::size_of::<ScopeInner>())
-        // The map slot (key + entry), one queue pair and one ghost hash.
-        .saturating_add(std::mem::size_of::<SlotKey>().saturating_mul(2))
-        .saturating_add(std::mem::size_of::<Entry>())
-        .saturating_add(std::mem::size_of::<(SlotKey, u64)>())
-        .saturating_add(std::mem::size_of::<u64>().saturating_mul(3))
-        // Load-factor slack and allocator headers. Deliberately higher than
-        // payload-only estimates.
-        .saturating_add(INDEX_OVERHEAD_BYTES)
+        .saturating_add(slot.saturating_mul(2))
+        .saturating_add(queues)
+        .saturating_add(scope)
 }
 
-/// Conservative size estimate for a [`CachedNodeView`]. Counts labels +
-/// property names and recursively-owned property values.
+/// Heap a cached view holds outside its entry (whose inline part, the
+/// [`NodeView`] or the absence, the map slot already counts): its
+/// properties ([`crate::node_properties::NodeProperties::heap_bytes`]) and,
+/// when not interned, its label set. A cached absence holds nothing more.
 fn approx_size(view: &CachedNodeView) -> usize {
-    const BTREE_ENTRY_OVERHEAD: usize = 96;
     match view {
-        None => 32, // overhead allowance for cached-miss
-        Some(v) => {
-            let labels = v.labels.iter().fold(0usize, |sum, label| {
-                sum.saturating_add(label.capacity())
-                    .saturating_add(BTREE_ENTRY_OVERHEAD)
-            });
-            let properties = v.properties.iter().fold(0usize, |sum, (key, value)| {
-                sum.saturating_add(key.capacity())
-                    .saturating_add(value_deep_size(value))
-                    .saturating_add(BTREE_ENTRY_OVERHEAD)
-            });
-            std::mem::size_of::<NodeView>()
-                .saturating_add(labels)
-                .saturating_add(properties)
-                .saturating_add(128)
-        }
+        None => 0,
+        Some(v) => crate::mem_estimate::label_handle_bytes(&v.labels)
+            .saturating_add(v.properties.heap_bytes()),
     }
-}
-
-fn value_deep_size(value: &Value) -> usize {
-    const BTREE_ENTRY_OVERHEAD: usize = 96;
-    let owned = match value {
-        Value::Null
-        | Value::Bool(_)
-        | Value::I64(_)
-        | Value::F64(_)
-        | Value::Date(_)
-        | Value::DateTime(_) => 0,
-        Value::Str(value) => value.capacity(),
-        Value::Bytes(value) => value.capacity(),
-        Value::Vec(value) => value.capacity().saturating_mul(std::mem::size_of::<f32>()),
-        Value::VecI8 { codes, .. } => codes.capacity().saturating_mul(std::mem::size_of::<i8>()),
-        Value::List(values) => values
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Value>())
-            .saturating_add(values.iter().fold(0usize, |sum, value| {
-                sum.saturating_add(value_deep_size(value))
-            })),
-        Value::Map(values) => values.iter().fold(0usize, |sum, (key, value)| {
-            sum.saturating_add(key.capacity())
-                .saturating_add(value_deep_size(value))
-                .saturating_add(BTREE_ENTRY_OVERHEAD)
-        }),
-    };
-    std::mem::size_of::<Value>().saturating_add(owned)
 }
 
 #[cfg(test)]
@@ -1562,6 +1546,28 @@ mod tests {
     }
 
     const NS: &str = "tenants/acme";
+
+    #[test]
+    fn entry_sizes_saturate_at_32_bits() {
+        assert_eq!(saturate_u32(17), 17);
+        assert_eq!(saturate_u32(u32::MAX as usize), u32::MAX);
+        assert_eq!(saturate_u32(usize::MAX), u32::MAX);
+    }
+
+    /// 3.8 (Q10): a cached view is weighed by what it holds outside its
+    /// entry: an interned label set adds nothing, a cached absence nothing,
+    /// and a property map its vector, Arc block and values.
+    #[test]
+    fn view_weight_counts_the_compact_layout() {
+        assert_eq!(approx_size(&None), 0);
+        let view = make_view("Alice");
+        assert!(view.labels.is_interned());
+        let size = approx_size(&Some(view.clone()));
+        assert_eq!(size, view.properties.heap_bytes());
+        // One entry of 48 bytes plus the Arc block plus a 5-byte string:
+        // far below the 3.7 estimate (96 bytes per property and label).
+        assert!(size < 200, "{size}");
+    }
 
     #[test]
     fn miss_returns_none_increments_misses() {
@@ -1738,7 +1744,9 @@ mod tests {
         let c = NodeViewCache::new(4 * 1024);
         let k = NodeCacheKey::new(NS, 1, "Document", nid(1));
         let mut view = make_view("large");
-        Arc::make_mut(&mut view.properties).insert("embedding".into(), Value::Vec(vec![0.5; 2048]));
+        view.properties
+            .make_mut()
+            .insert("embedding".into(), Value::Vec(vec![0.5; 2048]));
 
         c.insert(k.clone(), Some(view));
 
@@ -1762,7 +1770,8 @@ mod tests {
         let padded_view = || {
             let mut view = make_view("padding-padding-padding-padding-padding");
             for i in 0..8 {
-                Arc::make_mut(&mut view.properties)
+                view.properties
+                    .make_mut()
                     .insert(format!("k_{i}"), Value::Str("v".repeat(32)));
             }
             view

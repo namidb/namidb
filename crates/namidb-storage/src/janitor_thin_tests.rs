@@ -93,7 +93,7 @@ async fn state_of(snapshot: &Snapshot<'_>) -> State {
             let props = n
                 .properties
                 .iter()
-                .map(|(k, v)| (k.clone(), format!("{v:?}")))
+                .map(|(k, v)| (k.to_string(), format!("{v:?}")))
                 .collect();
             (n.id, props)
         })

@@ -1812,6 +1812,14 @@ impl Metrics {
         render_ftxt(&mut out);
         // 3.6 fpl
         render_plan_routes(&mut out);
+        // 3.8 Q1
+        render_correlated_reuse(&mut out);
+        render_rel_read(&mut out);
+        render_traversal_shapes(&mut out);
+        render_ic_routes(&mut out);
+        render_late_bind(&mut out);
+        // 3.8 Q9
+        crate::statement_overhead::render(&mut out);
         // 3.6 ftrav
         render_traversal_work(&mut out);
         render_label_members(&mut out);
@@ -2580,6 +2588,23 @@ fn render_ftxt(out: &mut String) {
         "namidb_text_language_analyzer_queries_total {}",
         namidb_storage::text::language_analyzer_queries()
     );
+    // 3.8 Q4: background full-text re-analyses (legacy migration and ALTER).
+    #[cfg(feature = "text-index")]
+    {
+        let _ = writeln!(
+            out,
+            "# HELP namidb_text_reanalysis_total Full-text index re-analyses (a legacy index \
+             migrating to the folded analyzer, or an ALTER FULLTEXT INDEX) started, installed, \
+             failed, and failures after which this process stopped trying the index."
+        );
+        let _ = writeln!(out, "# TYPE namidb_text_reanalysis_total counter");
+        for (outcome, count) in crate::maintenance::text_reanalysis_counters() {
+            let _ = writeln!(
+                out,
+                "namidb_text_reanalysis_total{{outcome=\"{outcome}\"}} {count}"
+            );
+        }
+    }
     let (calls, memory_stops) = namidb_query::exec::walker::node_similarity::counters();
     let _ = writeln!(
         out,
@@ -3209,11 +3234,47 @@ fn render_storage_tier(out: &mut String) {
 struct QueryEntry {
     protocol: Protocol,
     namespace: String,
-    statement: String,
+    /// The start of the statement text, as sent; sanitized when listed
+    /// (3.8: not on every statement's way in).
+    statement: Box<str>,
+    /// The text went on past `statement`.
+    cut: bool,
     started: Instant,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     /// 3.8 W7: the handler is gone but the read still runs.
     abandoned: bool,
+}
+
+impl QueryEntry {
+    /// The statement as `GET /v0/admin/queries` shows it.
+    fn listed_statement(&self) -> String {
+        let mut shown = sanitize_query(&self.statement);
+        if self.cut && !shown.ends_with("...") {
+            shown.push_str("...");
+        }
+        shown
+    }
+}
+
+/// Shards of the in-flight query registry (3.8): every statement registers
+/// and deregisters itself, so one map behind one lock was a point every
+/// concurrent statement met twice.
+const QUERY_REGISTRY_SHARDS: usize = 16;
+
+/// Statement bytes an entry keeps: enough for the [`sanitize_query`] limit
+/// after whitespace collapses (in all but pathological texts).
+const REGISTERED_STATEMENT_BYTES: usize = 4 * 300;
+
+/// The first `max` bytes of `text`, cut at a character boundary.
+fn text_prefix(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// A listed in-flight query, as served by `GET /v0/admin/queries`.
@@ -3236,7 +3297,7 @@ pub struct QueryInfo {
 #[derive(Default)]
 pub struct QueryRegistry {
     next_id: AtomicU64,
-    entries: std::sync::Mutex<std::collections::HashMap<u64, QueryEntry>>,
+    shards: [std::sync::Mutex<std::collections::HashMap<u64, QueryEntry>>; QUERY_REGISTRY_SHARDS],
 }
 
 impl std::fmt::Debug for QueryRegistry {
@@ -3246,6 +3307,15 @@ impl std::fmt::Debug for QueryRegistry {
 }
 
 impl QueryRegistry {
+    fn shard(
+        &self,
+        id: u64,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<u64, QueryEntry>> {
+        self.shards[(id % QUERY_REGISTRY_SHARDS as u64) as usize]
+            .lock()
+            .expect("query registry lock")
+    }
+
     /// Register one query; the returned guard deregisters on Drop and
     /// carries the cancel flag to scope over the execution.
     pub fn register(
@@ -3256,17 +3326,16 @@ impl QueryRegistry {
     ) -> RegisteredQuery {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.entries.lock().expect("query registry lock").insert(
-            id,
-            QueryEntry {
-                protocol,
-                namespace: namespace.to_string(),
-                statement: sanitize_query(statement),
-                started: Instant::now(),
-                cancel: Arc::clone(&cancel),
-                abandoned: false,
-            },
-        );
+        let entry = QueryEntry {
+            protocol,
+            namespace: namespace.to_string(),
+            statement: text_prefix(statement, REGISTERED_STATEMENT_BYTES).into(),
+            cut: statement.len() > REGISTERED_STATEMENT_BYTES,
+            started: Instant::now(),
+            cancel: Arc::clone(&cancel),
+            abandoned: false,
+        };
+        self.shard(id).insert(id, entry);
         RegisteredQuery {
             keeper: Arc::new(EntryKeeper {
                 registry: Arc::clone(self),
@@ -3278,36 +3347,45 @@ impl QueryRegistry {
         }
     }
 
+    /// 3.8 W9: how many statements are registered now (the memory guard
+    /// purges idle threads only when this is zero).
+    pub fn running_count(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len()
+            })
+            .sum()
+    }
+
     /// Snapshot of in-flight queries, longest-running first. `None` lists
     /// every namespace (the single-tenant admin surface); `Some(ns)` scopes
     /// the view to one tenant so a namespace-scoped token can never read
     /// another tenant's statements.
-    /// 3.8 W9: how many statements are registered now (the memory guard
-    /// purges idle threads only when this is zero).
-    pub fn running_count(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-    }
-
     pub fn list(&self, namespace: Option<&str>) -> Vec<QueryInfo> {
-        let entries = self.entries.lock().expect("query registry lock");
-        let mut out: Vec<QueryInfo> = entries
-            .iter()
-            .filter(|(_, e)| namespace.is_none_or(|ns| e.namespace == ns))
-            .map(|(id, e)| QueryInfo {
-                id: *id,
-                protocol: match e.protocol {
-                    Protocol::Http => "http",
-                    Protocol::Bolt => "bolt",
-                },
-                namespace: e.namespace.clone(),
-                statement: e.statement.clone(),
-                elapsed_ms: e.started.elapsed().as_millis() as u64,
-                abandoned: e.abandoned,
-            })
-            .collect();
+        let mut out: Vec<QueryInfo> = Vec::new();
+        for shard in &self.shards {
+            let entries = shard.lock().expect("query registry lock");
+            out.extend(
+                entries
+                    .iter()
+                    .filter(|(_, e)| namespace.is_none_or(|ns| e.namespace == ns))
+                    .map(|(id, e)| QueryInfo {
+                        id: *id,
+                        protocol: match e.protocol {
+                            Protocol::Http => "http",
+                            Protocol::Bolt => "bolt",
+                        },
+                        namespace: e.namespace.clone(),
+                        statement: e.listed_statement(),
+                        elapsed_ms: e.started.elapsed().as_millis() as u64,
+                        abandoned: e.abandoned,
+                    }),
+            );
+        }
         out.sort_by_key(|q| std::cmp::Reverse(q.elapsed_ms));
         out
     }
@@ -3317,7 +3395,7 @@ impl QueryRegistry {
     /// another query by construction: the flag lives on the entry's own Arc
     /// and the entry leaves the map when the query completes.
     pub fn cancel(&self, id: u64, namespace: Option<&str>) -> bool {
-        let entries = self.entries.lock().expect("query registry lock");
+        let entries = self.shard(id);
         match entries
             .get(&id)
             .filter(|e| namespace.is_none_or(|ns| e.namespace == ns))
@@ -3374,9 +3452,7 @@ impl Drop for RegisteredQuery {
             if let Some(entry) = self
                 .keeper
                 .registry
-                .entries
-                .lock()
-                .expect("query registry lock")
+                .shard(self.keeper.id)
                 .get_mut(&self.keeper.id)
             {
                 entry.abandoned = true;
@@ -3396,21 +3472,15 @@ impl EntryKeeper {
     /// The listed statement text.
     pub fn statement(&self) -> Option<String> {
         self.registry
-            .entries
-            .lock()
-            .expect("query registry lock")
+            .shard(self.id)
             .get(&self.id)
-            .map(|entry| entry.statement.clone())
+            .map(QueryEntry::listed_statement)
     }
 }
 
 impl Drop for EntryKeeper {
     fn drop(&mut self) {
-        self.registry
-            .entries
-            .lock()
-            .expect("query registry lock")
-            .remove(&self.id);
+        self.registry.shard(self.id).remove(&self.id);
     }
 }
 
@@ -3688,6 +3758,19 @@ fn render_cache_tiers(out: &mut String, tiers: &[namidb_storage::CacheTierStats]
             "namidb_cache_tier_part_resident_bytes{{tier=\"projected_reads\",part=\"{part}\"}} {bytes}"
         );
     }
+    // 3.8 (Q10): how many views the shared node-view tier keeps, so its
+    // resident bytes can be read per entry.
+    let _ = writeln!(
+        out,
+        "# HELP namidb_node_view_cache_entries Node views (and cached absences) the shared \
+         node-view cache keeps now."
+    );
+    let _ = writeln!(out, "# TYPE namidb_node_view_cache_entries gauge");
+    let _ = writeln!(
+        out,
+        "namidb_node_view_cache_entries {}",
+        namidb_storage::shared_node_cache().map_or(0, |cache| cache.entries())
+    );
     render_cache_governor(out);
 }
 
@@ -4060,6 +4143,7 @@ mod cache_tier_tests {
         assert!(text.contains(
             "namidb_cache_tier_resident_bytes{tier=\"node_views\",budget=\"cache_max\"} "
         ));
+        assert!(text.contains("\nnamidb_node_view_cache_entries "));
         let caches = sample(&text, "namidb_memory_resident_parts_bytes{part=\"caches\"}");
         let rendered: u64 = text
             .lines()
@@ -4613,6 +4697,54 @@ fn render_cold_path(out: &mut String) {
 mod tests {
     use super::*;
 
+    /// 3.8 (Q9): the sharded registry lists, scopes, cancels and forgets
+    /// entries exactly as the single map did, and shows the statement
+    /// sanitized when listed.
+    #[test]
+    fn the_sharded_query_registry_lists_cancels_and_forgets() {
+        let registry = Arc::new(QueryRegistry::default());
+        let held: Vec<RegisteredQuery> = (0..40)
+            .map(|i| {
+                registry.register(
+                    Protocol::Http,
+                    if i % 2 == 0 { "a" } else { "b" },
+                    &format!("MATCH (n)\n\n   WHERE n.k = {i}\tRETURN n"),
+                )
+            })
+            .collect();
+        let all = registry.list(None);
+        assert_eq!(all.len(), 40);
+        assert_eq!(registry.list(Some("a")).len(), 20);
+        assert!(all
+            .iter()
+            .any(|q| q.statement == "MATCH (n) WHERE n.k = 7 RETURN n"));
+        // A cancel reaches the flag of that id only, and only in its namespace.
+        let target = held[7].id;
+        assert!(!registry.cancel(target, Some("a")));
+        assert!(registry.cancel(target, Some("b")));
+        for (i, query) in held.iter().enumerate() {
+            assert_eq!(
+                query
+                    .cancel_flag()
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                i == 7
+            );
+        }
+        drop(held);
+        assert!(registry.list(None).is_empty());
+        assert!(!registry.cancel(target, None));
+
+        // A long statement keeps only its start, and is still shown cut.
+        let long = format!("RETURN {}", "x ".repeat(10_000));
+        let _guard = registry.register(Protocol::Bolt, "a", &long);
+        let shown = &registry.list(None)[0].statement;
+        assert_eq!(*shown, sanitize_query(&long));
+        let spaced = format!("RETURN 1{}AS x", " ".repeat(5_000));
+        let _spaced = registry.register(Protocol::Http, "c", &spaced);
+        let shown = &registry.list(Some("c"))[0].statement;
+        assert_eq!(shown, "RETURN 1...");
+    }
+
     #[test]
     fn histogram_buckets_are_cumulative_with_sum_and_count() {
         let h = Histogram::new();
@@ -5104,6 +5236,198 @@ fn render_plan_routes(out: &mut String) {
         ("correlated_batched", c.correlated_batched),
     ] {
         let _ = writeln!(out, "namidb_plan_route_total{{route=\"{route}\"}} {value}");
+    }
+}
+
+// 3.8 Q1
+/// Which batch route answered correlated subqueries and OPTIONAL MATCH
+/// (the 3.7 hash join, id-chain walks and statement memo), and how many
+/// correlated `Apply` rows ran their subplan or reused an earlier answer.
+/// 3.8 (`exec::rel_prefilter`): relationship predicates decided on the
+/// adjacency read, and Expands that read their relationships projected.
+fn render_rel_read(out: &mut String) {
+    use std::fmt::Write as _;
+    let (kept, dropped) = namidb_query::exec::rel_prefilter::rel_prefilter_counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_rel_prefilter_edges_total Relationships whose Filters were decided as \
+         they were read, before their far node was resolved (3.8): kept / dropped."
+    );
+    let _ = writeln!(out, "# TYPE namidb_rel_prefilter_edges_total counter");
+    for (outcome, value) in [("kept", kept), ("dropped", dropped)] {
+        let _ = writeln!(
+            out,
+            "namidb_rel_prefilter_edges_total{{outcome=\"{outcome}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_rel_projection_expands_total Expands that read their relationships \
+         with only the properties the statement reads (3.8)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_rel_projection_expands_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_rel_projection_expands_total {}",
+        namidb_query::exec::rel_prefilter::rel_projection_expands()
+    );
+}
+
+fn render_traversal_shapes(out: &mut String) {
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "# HELP namidb_endpoint_distinct_total Statements whose DISTINCT over a variable-length \
+         hop walked each endpoint once per seed instead of every path (3.8): bfs = the 3.7 \
+         endpoint BFS; bfs_filtered = with the Filters between as its emission check; \
+         chain_bfs / chain_exact2 = row-local operators between, over the BFS or the \
+         exact-length-two walk."
+    );
+    let _ = writeln!(out, "# TYPE namidb_endpoint_distinct_total counter");
+    for (route, value) in namidb_query::exec::traversal_shapes::route_counters() {
+        let _ = writeln!(
+            out,
+            "namidb_endpoint_distinct_total{{route=\"{}\"}} {value}",
+            route.label()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_pushdown_computed_copies_total Tolerant copies of filters on computed \
+         aliases the optimizer pushed below their projection (3.8; planning, a cached plan \
+         counts once)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_pushdown_computed_copies_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_pushdown_computed_copies_total {}",
+        namidb_query::optimize::pushdown::tolerant_copies_planned()
+    );
+}
+
+/// 3.8 Q7 routes: batched list comprehensions and the late proof of the
+/// OPTIONAL chain walk.
+fn render_ic_routes(out: &mut String) {
+    use std::fmt::Write as _;
+    let (rows, windows, fallback) = namidb_query::exec::batched_list::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_batched_list_total Graph-reading list comprehensions answered a window \
+         of rows at a time (3.8): rows = outer rows answered; windows = batched runs; \
+         fallback = windows handed back to the per-row loop after a failed batched run."
+    );
+    let _ = writeln!(out, "# TYPE namidb_batched_list_total counter");
+    for (event, value) in [("rows", rows), ("windows", windows), ("fallback", fallback)] {
+        let _ = writeln!(
+            out,
+            "namidb_batched_list_total{{event=\"{event}\"}} {value}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_id_chain_late_proof_total Id-only chain walks (a window of OPTIONAL MATCH \
+         rows with a list test on the last node, or a batch of [NOT] EXISTS rows ending on a \
+         bound node) that kept only the paths whose last node can match and proved only their \
+         nodes (3.8)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_id_chain_late_proof_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_id_chain_late_proof_total {}",
+        namidb_query::exec::id_chain::late_proof_counter()
+    );
+}
+
+fn render_late_bind(out: &mut String) {
+    use std::fmt::Write as _;
+    let c = namidb_query::exec::late_bind::late_bind_counts();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_late_bind_total Expand targets bound below a grouping or a top-k with \
+         only what is read there and hydrated where they are read (3.8): hydrations = \
+         (alias, operator) hydrations run; nodes = distinct nodes they read; rows = rows they \
+         rewrote; pruned = rows a top-k left out by its leading keys before hydrating; \
+         fallbacks = top-ks that went back to their plain routes (input past the row cap or \
+         the memory budget)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_late_bind_total counter");
+    for (event, value) in [
+        ("hydrations", c.hydrations),
+        ("nodes", c.nodes),
+        ("rows", c.rows),
+        ("pruned", c.pruned),
+        ("fallbacks", c.fallbacks),
+    ] {
+        let _ = writeln!(out, "namidb_late_bind_total{{event=\"{event}\"}} {value}");
+    }
+}
+
+fn render_correlated_reuse(out: &mut String) {
+    use std::fmt::Write as _;
+    let (rows, build, probe) = namidb_query::exec::apply_join::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_apply_join_total Correlated Apply hash join (3.7): rows = input rows          answered through the join; build_evaluations = WHERE predicates evaluated once per          chain row on the build side; probe_evaluations = WHERE predicates evaluated per          probed (input row, chain row) pair."
+    );
+    let _ = writeln!(out, "# TYPE namidb_apply_join_total counter");
+    for (event, value) in [
+        ("rows", rows),
+        ("build_evaluations", build),
+        ("probe_evaluations", probe),
+    ] {
+        let _ = writeln!(out, "namidb_apply_join_total{{event=\"{event}\"}} {value}");
+    }
+    let (hits, stores, end_sets, end_skips, batched) =
+        namidb_query::exec::subquery_memo::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_subquery_memo_total Statement-scoped reuse (3.7): hits / stores =          correlated subquery answers reused / kept; end_sets / end_skips = bound-end          partner sets read / pair probes answered from them; batched_rows = outer rows          answered by a batched [NOT] EXISTS run."
+    );
+    let _ = writeln!(out, "# TYPE namidb_subquery_memo_total counter");
+    for (event, value) in [
+        ("hits", hits),
+        ("stores", stores),
+        ("end_sets", end_sets),
+        ("end_skips", end_skips),
+        ("batched_rows", batched),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_subquery_memo_total{{event=\"{event}\"}} {value}"
+        );
+    }
+    let (walked, reused, semi, optional, tail, declined) = namidb_query::exec::id_chain::counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_id_chain_total Id-only chain walks (3.7): walked / reused = start          nodes walked / walks reused from the statement memo; semi_rows, optional_rows,          tail_rows = outer rows answered by the [NOT] EXISTS, OPTIONAL MATCH and streamed          tail routes; declined = chains the id route declined."
+    );
+    let _ = writeln!(out, "# TYPE namidb_id_chain_total counter");
+    for (event, value) in [
+        ("walked", walked),
+        ("reused", reused),
+        ("semi_rows", semi),
+        ("optional_rows", optional),
+        ("tail_rows", tail),
+        ("declined", declined),
+    ] {
+        let _ = writeln!(out, "namidb_id_chain_total{{event=\"{event}\"}} {value}");
+    }
+    let runs = namidb_query::exec::subquery_memo::apply_run_counters();
+    let _ = writeln!(
+        out,
+        "# HELP namidb_apply_subplan_runs_total Input rows of correlated Apply subplans          (CALL subqueries, COUNT/COLLECT, hoisted pattern comprehensions, OPTIONAL MATCH)          answered by the per-row loops: outcome run = the row ran the subplan, reused = it          took the answer of an earlier row with equal imported values (3.8)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_apply_subplan_runs_total counter");
+    for (path, outcome, value) in [
+        ("concurrent", "run", runs[0]),
+        ("concurrent", "reused", runs[1]),
+        ("serial", "run", runs[2]),
+        ("serial", "reused", runs[3]),
+    ] {
+        let _ = writeln!(
+            out,
+            "namidb_apply_subplan_runs_total{{path=\"{path}\",outcome=\"{outcome}\"}} {value}"
+        );
     }
 }
 
@@ -5851,7 +6175,7 @@ fn render_concurrent_writes(out: &mut String) {
 // ([`crate::statement`]).
 fn render_statement_lifecycle(out: &mut String) {
     use std::fmt::Write as _;
-    let counters: [(&str, &str, u64); 8] = [
+    let counters: [(&str, &str, u64); 9] = [
         (
             "namidb_writes_cancelled_on_disconnect_total",
             "HTTP writes cancelled because their client left before they finished; none of \
@@ -5892,6 +6216,13 @@ fn render_statement_lifecycle(out: &mut String) {
             "HTTP reads whose recent runs were very short, run on the connection's runtime worker \
              instead of a thread of their own (NAMIDB_HTTP_INLINE_READ_US).",
             crate::inline_reads::inline_reads(),
+        ),
+        (
+            "namidb_http_trivial_inline_reads_total",
+            "HTTP trivial reads (storage-free, bounded expressions, small parameters) run on the \
+             connection's runtime worker from their first run (3.8; also counted in \
+             namidb_http_inline_reads_total).",
+            crate::inline_reads::trivial_inline_reads(),
         ),
         (
             "namidb_packed_vector_params_total",

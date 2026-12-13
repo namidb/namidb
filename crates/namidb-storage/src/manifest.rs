@@ -969,6 +969,13 @@ pub struct TextIndexDescriptor {
     /// manifest and refuse it by its storage-format stamp, never by a parse
     /// error.
     pub analyzer: Option<TextAnalyzer>,
+    /// 3.8: the analyzer an `ALTER FULLTEXT INDEX … SET OPTIONS` asked for,
+    /// while the background re-analysis that switches the index to it has
+    /// not installed yet. The index keeps serving with [`Self::analyzer`]
+    /// meanwhile; the install commit moves this value into `analyzer` and
+    /// clears it. Releases before 3.8 ignore the field and drop it when they
+    /// rewrite the manifest, which only cancels the pending change.
+    pub pending_analyzer: Option<TextAnalyzer>,
 }
 
 /// On-disk shape of a [`TextIndexDescriptor`].
@@ -999,6 +1006,11 @@ struct TextIndexDescriptorWire {
     /// any language index raises the storage format past it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopword_gaps: bool,
+    /// 3.8: see [`TextIndexDescriptor::pending_analyzer`]. Written in the
+    /// analyzer's own variant name (`spanish_stopword_gaps`, …): only 3.8+
+    /// reads it, and older releases ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_analyzer: Option<TextAnalyzer>,
 }
 
 /// The stemming language of a full-text index, as stored.
@@ -1029,6 +1041,7 @@ impl From<TextIndexDescriptorWire> for TextIndexDescriptor {
             label: wire.label,
             properties: wire.properties,
             analyzer,
+            pending_analyzer: wire.pending_analyzer,
         }
     }
 }
@@ -1058,6 +1071,7 @@ impl From<TextIndexDescriptor> for TextIndexDescriptorWire {
             language,
             stopwords: descriptor.analyzer.is_some_and(TextAnalyzer::stopwords),
             stopword_gaps: descriptor.analyzer.is_some_and(TextAnalyzer::stopword_gaps),
+            pending_analyzer: descriptor.pending_analyzer,
         }
     }
 }
@@ -1085,6 +1099,7 @@ impl TextIndexDescriptor {
             label,
             properties,
             analyzer: Some(analyzer),
+            pending_analyzer: None,
         }
     }
 
@@ -1100,6 +1115,24 @@ impl TextIndexDescriptor {
     /// background analyzer migration may rebuild it with the folded one.
     pub fn is_legacy_analyzer(&self) -> bool {
         self.analyzer.is_none()
+    }
+
+    /// The analyzer a background re-analysis should rebuild this index with,
+    /// if one is due: the one an `ALTER FULLTEXT INDEX` asked for
+    /// ([`Self::pending_analyzer`]), or the folded analyzer for a legacy
+    /// index nobody chose an analyzer for.
+    pub fn reanalysis_target(&self) -> Option<TextAnalyzer> {
+        match self.pending_analyzer {
+            Some(target) => Some(target),
+            None if self.is_legacy_analyzer() => Some(TextAnalyzer::Folded),
+            None => None,
+        }
+    }
+
+    /// Whether a background re-analysis is due for this index (see
+    /// [`Self::reanalysis_target`]).
+    pub fn needs_reanalysis(&self) -> bool {
+        self.reanalysis_target().is_some()
     }
 
     /// `true` iff this index covers `label` over exactly the `properties` set

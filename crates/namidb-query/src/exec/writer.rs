@@ -178,7 +178,7 @@ pub async fn execute_write_staged_reporting(
     // must retain write-parent context: in particular, an Expand under bare
     // `DELETE r` needs the sparse identity route instead of looking like an
     // unreferenced topology-only Expand and rebuilding a whole-type CSR.
-    let routing = PlanRouting::analyze(plan);
+    let routing = PlanRouting::analyze_without_late(plan);
     let rows = crate::exec::limits::with_limits(
         deadline,
         None,

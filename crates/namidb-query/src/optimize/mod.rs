@@ -366,6 +366,138 @@ pub(crate) fn visit_query_aliases(q: &crate::parser::ast::Query, out: &mut BTree
     }
 }
 
+/// Every name a query mentions, in every clause kind (3.8, for `CALL (*)
+/// { … }`): what [`visit_query_aliases`] collects, plus the names in
+/// CREATE / MERGE patterns and actions, SET, REMOVE, DELETE, FOREACH,
+/// procedure arguments and nested CALL subqueries. A `*` projection or a
+/// schema clause adds [`OPAQUE_ALIAS`]. Over-approximates: a name the body
+/// binds itself is collected too, which only imports a variable the body
+/// shadows.
+pub(crate) fn visit_query_names(q: &crate::parser::ast::Query, out: &mut BTreeSet<String>) {
+    let clauses = q
+        .head
+        .clauses
+        .iter()
+        .chain(q.tail.iter().flat_map(|p| p.query.clauses.iter()));
+    visit_clause_names(clauses, out);
+}
+
+fn visit_clause_names<'a>(
+    clauses: impl Iterator<Item = &'a crate::parser::ast::Clause>,
+    out: &mut BTreeSet<String>,
+) {
+    use crate::parser::ast::{Clause, RemoveItem, SetItem};
+    fn star(items: &[crate::parser::ast::ProjectionItem], out: &mut BTreeSet<String>) {
+        if items
+            .iter()
+            .any(|it| matches!(it.expression.kind, ExpressionKind::Star))
+        {
+            out.insert(OPAQUE_ALIAS.to_string());
+        }
+    }
+    fn set_item(item: &SetItem, out: &mut BTreeSet<String>) {
+        match item {
+            SetItem::Property { target, value, .. } => {
+                visit_expression(&target.target, out);
+                visit_expression(value, out);
+            }
+            SetItem::Replace { target, value, .. } | SetItem::Merge { target, value, .. } => {
+                out.insert(target.name.clone());
+                visit_expression(value, out);
+            }
+            SetItem::Labels { target, .. } => {
+                out.insert(target.name.clone());
+            }
+        }
+    }
+    for clause in clauses {
+        match clause {
+            Clause::Match(m) => {
+                out.extend(match_clause_aliases(&m.patterns, m.where_.as_ref()));
+            }
+            Clause::With(w) => {
+                star(&w.items, out);
+                for item in &w.items {
+                    visit_expression(&item.expression, out);
+                }
+                for key in &w.order_by {
+                    visit_expression(&key.expression, out);
+                }
+                for e in [&w.where_, &w.skip, &w.limit].into_iter().flatten() {
+                    visit_expression(e, out);
+                }
+            }
+            Clause::Return(r) => {
+                star(&r.items, out);
+                for item in &r.items {
+                    visit_expression(&item.expression, out);
+                }
+                for key in &r.order_by {
+                    visit_expression(&key.expression, out);
+                }
+                for e in [&r.skip, &r.limit].into_iter().flatten() {
+                    visit_expression(e, out);
+                }
+            }
+            Clause::Unwind(u) => {
+                visit_expression(&u.list, out);
+                out.insert(u.alias.name.clone());
+            }
+            Clause::Create(c) => {
+                out.extend(match_clause_aliases(&c.patterns, None));
+            }
+            Clause::Merge(m) => {
+                out.extend(match_clause_aliases(std::slice::from_ref(&m.pattern), None));
+                for action in &m.actions {
+                    for item in &action.sets {
+                        set_item(item, out);
+                    }
+                }
+            }
+            Clause::Set(s) => {
+                for item in &s.items {
+                    set_item(item, out);
+                }
+            }
+            Clause::Remove(r) => {
+                for item in &r.items {
+                    match item {
+                        RemoveItem::Property(p) => visit_expression(&p.target, out),
+                        RemoveItem::Labels { target, .. } => {
+                            out.insert(target.name.clone());
+                        }
+                    }
+                }
+            }
+            Clause::Delete(d) => {
+                for e in &d.targets {
+                    visit_expression(e, out);
+                }
+            }
+            Clause::Foreach(f) => {
+                visit_expression(&f.list, out);
+                out.insert(f.variable.name.clone());
+                visit_clause_names(f.body.iter(), out);
+            }
+            Clause::Call(c) => {
+                for a in &c.args {
+                    visit_expression(a, out);
+                }
+                if let Some(w) = &c.where_ {
+                    visit_expression(w, out);
+                }
+                for y in &c.yield_items {
+                    out.insert(y.binding_name().to_string());
+                }
+            }
+            Clause::CallSubquery(cs) => visit_query_names(&cs.query, out),
+            _ => {
+                out.insert(OPAQUE_ALIAS.to_string());
+            }
+        }
+    }
+}
+
 /// Every alias a MATCH clause names: its pattern bindings, the variables in
 /// inline properties and the WHERE. Over-approximates like
 /// [`expression_aliases`].

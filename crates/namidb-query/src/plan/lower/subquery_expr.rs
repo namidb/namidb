@@ -429,6 +429,13 @@ pub(super) fn hoist_subqueries(
 ) -> Result<LogicalPlan, LowerError> {
     use ExpressionKind as K;
     let span = expr.span;
+    // 3.8: `size([pattern | e])` / `size(COLLECT { … RETURN e })` is the
+    // number of rows the body yields: count them instead of building a list
+    // per outer row only to measure it (`e` is still evaluated per row by
+    // the COUNT body, so its errors stay).
+    if let Some(count) = size_as_count(expr, ctx) {
+        *expr = count;
+    }
     let as_subquery = match &expr.kind {
         K::Subquery(sq) => Some((**sq).clone()),
         // `EXISTS(pattern)`, a bare pattern predicate and `EXISTS { … }`
@@ -626,6 +633,50 @@ pub(super) fn hoist_subqueries(
         }
     }
     Ok(plan)
+}
+
+/// `size(<pattern comprehension>)` or `size(COLLECT { … RETURN e })` as
+/// the equivalent `COUNT { … }` (see [`hoist_subqueries`]); `None` for
+/// anything else. A COLLECT whose RETURN is not one column keeps its own
+/// error.
+fn size_as_count(expr: &Expression, ctx: &mut LowerCtx) -> Option<Expression> {
+    use ExpressionKind as K;
+    let K::FunctionCall {
+        name,
+        args,
+        distinct: false,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if !name.joined().eq_ignore_ascii_case("size") {
+        return None;
+    }
+    let [arg] = args.as_slice() else {
+        return None;
+    };
+    let query = match &arg.kind {
+        K::PatternComprehension(pc) => pattern_comprehension_as_collect(pc, ctx).query,
+        K::Subquery(sq) if sq.kind == ast::SubqueryKind::Collect => {
+            let one_column = sq.query.tail.is_empty()
+                && matches!(sq.query.head.clauses.last(), Some(Clause::Return(r))
+                    if r.items.len() == 1
+                        && !matches!(r.items[0].expression.kind, K::Star));
+            if !one_column {
+                return None;
+            }
+            sq.query.clone()
+        }
+        _ => return None,
+    };
+    Some(Expression {
+        kind: K::Subquery(Box::new(ast::SubqueryExpression {
+            kind: ast::SubqueryKind::Count,
+            query,
+            span: arg.span,
+        })),
+        span: expr.span,
+    })
 }
 
 /// A fresh internal name. The leading space never appears in a user
@@ -1128,6 +1179,393 @@ pub(super) fn lower_set_hoisting(
     Ok(plan)
 }
 
+// ───────────── 3.8: the remaining positions of subquery expressions ─────────────
+
+/// The pattern property-map values of `element` (node and relationship
+/// maps written inline), mutable.
+fn element_property_values(element: &mut PatternElement) -> Vec<&mut Expression> {
+    fn map_values(props: &mut Option<PatternProperties>) -> Vec<&mut Expression> {
+        match props {
+            Some(PatternProperties::Literal(m)) => m.entries.iter_mut().map(|(_, v)| v).collect(),
+            _ => Vec::new(),
+        }
+    }
+    let mut out = map_values(&mut element.head.properties);
+    for (rel, node) in element.chain.iter_mut() {
+        out.extend(map_values(&mut rel.properties));
+        out.extend(map_values(&mut node.properties));
+    }
+    out
+}
+
+/// The variables a pattern binds that are not in scope yet.
+fn new_pattern_bindings(parts: &[PatternPart], ctx: &LowerCtx) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for part in parts {
+        let element = &part.element;
+        let names = std::iter::once(&part.binding)
+            .chain(std::iter::once(&element.head.binding))
+            .chain(
+                element
+                    .chain
+                    .iter()
+                    .flat_map(|(rel, node)| [&rel.binding, &node.binding]),
+            );
+        for name in names.flatten() {
+            if !ctx.bindings.contains(&name.name) {
+                out.insert(name.name.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Hoist the subqueries of `value` over `plan` (as [`hoist_subqueries`]),
+/// refusing a value that reads one of `new`, the variables the clause
+/// itself introduces: they do not exist yet where the subquery runs.
+fn hoist_clause_value(
+    value: &mut Expression,
+    plan: LogicalPlan,
+    ctx: &mut LowerCtx,
+    introduced: &mut Vec<String>,
+    new: &BTreeSet<String>,
+    what: &str,
+) -> Result<LogicalPlan, LowerError> {
+    if !contains_hoistable_subquery(value) {
+        return Ok(plan);
+    }
+    if let Some(name) = crate::optimize::expression_aliases(value)
+        .into_iter()
+        .find(|name| new.contains(name))
+    {
+        return Err(LowerError::new(
+            LowerErrorKind::UnsupportedFeature,
+            format!(
+                "a pattern comprehension or COUNT / COLLECT / EXISTS subquery in {what} \
+                 cannot read `{name}`, which the same clause introduces; compute the value \
+                 in a WITH after the clause and SET it"
+            ),
+            value.span,
+        ));
+    }
+    hoist_subqueries(value, plan, ctx, introduced)
+}
+
+/// 3.8: CREATE whose property maps hold pattern comprehensions or
+/// COUNT / COLLECT / EXISTS subqueries: they run over the input, before
+/// the CREATE writes (a clause does not see its own writes).
+pub(super) fn lower_create_hoisting(
+    c: &ast::CreateClause,
+    input: LogicalPlan,
+    ctx: &mut LowerCtx,
+) -> Result<LogicalPlan, LowerError> {
+    let has = c.patterns.iter().any(|part| {
+        let mut element = part.element.clone();
+        element_property_values(&mut element)
+            .into_iter()
+            .any(|v| contains_hoistable_subquery(v))
+    });
+    if !has {
+        return lower_create(c, input, ctx);
+    }
+    let new = new_pattern_bindings(&c.patterns, ctx);
+    let mut c = c.clone();
+    let mut introduced = Vec::new();
+    let mut plan = input;
+    for part in c.patterns.iter_mut() {
+        for value in element_property_values(&mut part.element) {
+            plan = hoist_clause_value(
+                value,
+                plan,
+                ctx,
+                &mut introduced,
+                &new,
+                "a CREATE property map",
+            )?;
+        }
+    }
+    let plan = lower_create(&c, plan, ctx)?;
+    for name in introduced {
+        ctx.bindings.remove(&name);
+    }
+    Ok(plan)
+}
+
+/// 3.8: MERGE whose pattern property maps or ON CREATE / ON MATCH SET
+/// values hold pattern comprehensions or subqueries: they run over the
+/// input, before the MERGE (so they may read only variables bound before
+/// it).
+pub(super) fn lower_merge_hoisting(
+    m: &ast::MergeClause,
+    input: LogicalPlan,
+    ctx: &mut LowerCtx,
+) -> Result<LogicalPlan, LowerError> {
+    let mut probe = m.pattern.element.clone();
+    let in_pattern = element_property_values(&mut probe)
+        .into_iter()
+        .any(|v| contains_hoistable_subquery(v));
+    let in_actions = m
+        .actions
+        .iter()
+        .flat_map(|a| a.sets.iter())
+        .any(|item| match item {
+            ast::SetItem::Property { value, .. }
+            | ast::SetItem::Replace { value, .. }
+            | ast::SetItem::Merge { value, .. } => contains_hoistable_subquery(value),
+            ast::SetItem::Labels { .. } => false,
+        });
+    if !in_pattern && !in_actions {
+        return lower_merge(m, input, ctx);
+    }
+    let new = new_pattern_bindings(std::slice::from_ref(&m.pattern), ctx);
+    let mut m = m.clone();
+    let mut introduced = Vec::new();
+    let mut plan = input;
+    for value in element_property_values(&mut m.pattern.element) {
+        plan = hoist_clause_value(
+            value,
+            plan,
+            ctx,
+            &mut introduced,
+            &new,
+            "a MERGE property map",
+        )?;
+    }
+    for action in m.actions.iter_mut() {
+        for item in action.sets.iter_mut() {
+            match item {
+                ast::SetItem::Property { value, .. }
+                | ast::SetItem::Replace { value, .. }
+                | ast::SetItem::Merge { value, .. } => {
+                    plan = hoist_clause_value(
+                        value,
+                        plan,
+                        ctx,
+                        &mut introduced,
+                        &new,
+                        "MERGE ON CREATE / ON MATCH SET",
+                    )?;
+                }
+                ast::SetItem::Labels { .. } => {}
+            }
+        }
+    }
+    let plan = lower_merge(&m, plan, ctx)?;
+    for name in introduced {
+        ctx.bindings.remove(&name);
+    }
+    Ok(plan)
+}
+
+/// 3.8: the list of a FOREACH holding a pattern comprehension or a
+/// subquery.
+pub(super) fn lower_foreach_hoisting(
+    fe: &ast::ForeachClause,
+    input: LogicalPlan,
+    ctx: &mut LowerCtx,
+) -> Result<LogicalPlan, LowerError> {
+    if !contains_hoistable_subquery(&fe.list) {
+        return lower_foreach(fe, input, ctx);
+    }
+    let mut fe = fe.clone();
+    let mut introduced = Vec::new();
+    let input = hoist_subqueries(&mut fe.list, input, ctx, &mut introduced)?;
+    let plan = lower_foreach(&fe, input, ctx)?;
+    for name in introduced {
+        ctx.bindings.remove(&name);
+    }
+    Ok(plan)
+}
+
+/// Whether a CALL's arguments need hoisting (3.8).
+pub(super) fn call_args_hoistable(c: &ast::CallClause) -> bool {
+    c.args.iter().any(contains_hoistable_subquery)
+}
+
+/// 3.8: `CALL proc(<args holding a pattern comprehension or subquery>)
+/// YIELD …`. The subqueries run over `input` (the one empty row for a
+/// leading CALL), the procedure then runs once per distinct argument tuple
+/// (`exec::procedure_apply`), and a projection drops the hoisted columns
+/// again (a CALL can end the statement).
+pub(super) fn lower_call_hoisting(
+    c: &ast::CallClause,
+    input: Option<LogicalPlan>,
+    ctx: &mut LowerCtx,
+) -> Result<LogicalPlan, LowerError> {
+    if c.yield_items.is_empty() {
+        return Err(LowerError::new(
+            LowerErrorKind::InvalidPattern,
+            "a CALL whose arguments hold a pattern comprehension or a subquery must \
+             name its columns with YIELD",
+            c.span,
+        ));
+    }
+    let outer: Vec<String> = ctx.bindings.iter().cloned().collect();
+    let mut c = c.clone();
+    let mut introduced = Vec::new();
+    let mut plan = input.unwrap_or(LogicalPlan::Empty);
+    for arg in c.args.iter_mut() {
+        if contains_hoistable_subquery(arg) {
+            plan = hoist_subqueries(arg, plan, ctx, &mut introduced)?;
+        }
+    }
+    for arg in &c.args {
+        check_expression_bindings(arg, ctx)?;
+    }
+    let call = lower_call_procedure(&c, ctx)?;
+    let applied = LogicalPlan::Apply {
+        input: Box::new(plan),
+        subplan: Box::new(call),
+        optional: None,
+    };
+    let mut plan = yield_where(&c, applied, ctx)?;
+    for name in &introduced {
+        ctx.bindings.remove(name);
+    }
+    // Keep what was in scope before the CALL, then the YIELD columns in
+    // clause order.
+    let mut keep: Vec<String> = outer
+        .into_iter()
+        .filter(|b| !introduced.contains(b))
+        .collect();
+    for y in &c.yield_items {
+        let name = y.binding_name().to_string();
+        if !keep.contains(&name) {
+            keep.push(name);
+        }
+    }
+    plan = LogicalPlan::Project {
+        input: Box::new(plan),
+        items: keep
+            .into_iter()
+            .map(|name| ProjectionItem {
+                expression: var(&name, c.span),
+                alias: name,
+            })
+            .collect(),
+        distinct: false,
+        discard_input_bindings: true,
+    };
+    Ok(plan)
+}
+
+/// 3.8: an inline MATCH property map whose value holds a pattern
+/// comprehension or a subquery, `(n {k: <value>})`, is the conjunct
+/// `n.k = <value>` of the clause's WHERE (an anonymous element gets an
+/// internal name). The WHERE hoists it like any other conjunct, after the
+/// pattern, so the value may read variables the pattern binds. A
+/// variable-length relationship's map constrains every hop and stays.
+/// `None` when nothing needs to move.
+pub(super) fn move_hoistable_inline_properties(
+    m: &MatchClause,
+    ctx: &mut LowerCtx,
+) -> Option<MatchClause> {
+    fn takes(props: &Option<PatternProperties>) -> bool {
+        matches!(props, Some(PatternProperties::Literal(map))
+            if map.entries.iter().any(|(_, v)| contains_hoistable_subquery(v)))
+    }
+    let wanted = m.patterns.iter().any(|part| {
+        part.shortest_path.is_none()
+            && (takes(&part.element.head.properties)
+                || part.element.chain.iter().any(|(rel, node)| {
+                    (rel.length.is_none() && takes(&rel.properties)) || takes(&node.properties)
+                }))
+    });
+    if !wanted {
+        return None;
+    }
+    let mut m = m.clone();
+    let mut terms: Vec<Expression> = Vec::new();
+    fn move_out(
+        binding: &mut Option<ast::Identifier>,
+        props: &mut Option<PatternProperties>,
+        span: SourceSpan,
+        ctx: &mut LowerCtx,
+        terms: &mut Vec<Expression>,
+    ) {
+        let Some(PatternProperties::Literal(map)) = props else {
+            return;
+        };
+        if !map
+            .entries
+            .iter()
+            .any(|(_, v)| contains_hoistable_subquery(v))
+        {
+            return;
+        }
+        if binding.is_none() {
+            // `__anon…` names stay out of `RETURN *` and `CALL (*)`.
+            let name = loop {
+                let n = ctx.anon_counter;
+                ctx.anon_counter += 1;
+                let name = format!("__anonm{n}");
+                if !ctx.bindings.contains(&name) {
+                    break name;
+                }
+            };
+            *binding = Some(ast::Identifier::new(name, span));
+        }
+        let name = binding.clone().expect("named above");
+        let (moved, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut map.entries)
+            .into_iter()
+            .partition(|(_, v)| contains_hoistable_subquery(v));
+        map.entries = kept;
+        for (key, value) in moved {
+            terms.push(Expression {
+                span: value.span,
+                kind: ExpressionKind::Binary {
+                    op: BinaryOp::Eq,
+                    left: Box::new(Expression {
+                        span: key.span,
+                        kind: ExpressionKind::Property(Box::new(ast::PropertyAccess {
+                            target: var(&name.name, key.span),
+                            key: key.clone(),
+                            span: key.span,
+                        })),
+                    }),
+                    right: Box::new(value),
+                },
+            });
+        }
+        if map.entries.is_empty() {
+            *props = None;
+        }
+    }
+    for part in m.patterns.iter_mut().filter(|p| p.shortest_path.is_none()) {
+        let head = &mut part.element.head;
+        move_out(
+            &mut head.binding,
+            &mut head.properties,
+            head.span,
+            ctx,
+            &mut terms,
+        );
+        for (rel, node) in part.element.chain.iter_mut() {
+            if rel.length.is_none() {
+                move_out(
+                    &mut rel.binding,
+                    &mut rel.properties,
+                    rel.span,
+                    ctx,
+                    &mut terms,
+                );
+            }
+            move_out(
+                &mut node.binding,
+                &mut node.properties,
+                node.span,
+                ctx,
+                &mut terms,
+            );
+        }
+    }
+    if let Some(w) = m.where_.take() {
+        terms.insert(0, w);
+    }
+    m.where_ = rebuild_and_chain(terms);
+    Some(m)
+}
+
 /// Hoist the subqueries of RETURN / WITH items (and, when the projection
 /// does not aggregate, of its ORDER BY keys) over `input`.
 pub(super) fn hoist_in_projection(
@@ -1279,6 +1717,20 @@ pub fn in_transactions_imports(call: &ast::CallSubqueryClause) -> Vec<String> {
     }
 }
 
+/// [`in_transactions_imports`] that also knows the statement's prefix (the
+/// clauses before the CALL): `CALL (*) { … } IN TRANSACTIONS` (3.8) imports
+/// the prefix's variables that its body names.
+pub fn in_transactions_imports_in(
+    prefix: &[Clause],
+    call: &ast::CallSubqueryClause,
+) -> Result<Vec<String>, LowerError> {
+    if !call.import_all {
+        return Ok(in_transactions_imports(call));
+    }
+    let outer = bindings_after_clauses(prefix)?;
+    Ok(call_all_imports_after(&call.query, &outer))
+}
+
 /// Lower one batch of `CALL { body } IN TRANSACTIONS`: the outer rows arrive
 /// as the list parameter [`IN_TRANSACTIONS_ROWS_PARAM`], one map per row
 /// keyed by import name (a node as its element id); node imports are
@@ -1372,6 +1824,8 @@ pub fn lower_in_transactions_batch(
     let plain = ast::CallSubqueryClause {
         query: call.query.clone(),
         in_transactions: None,
+        optional: false,
+        import_all: call.import_all,
         span,
     };
     let (subplan, _, correlated) = lower_call_subquery(&plain, &ctx)?;

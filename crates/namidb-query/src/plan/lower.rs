@@ -26,8 +26,8 @@ use crate::parser::{
 mod subquery_expr;
 pub use subquery_expr::set_endpoint_value_hoist_for_tests;
 pub use subquery_expr::{
-    in_transactions_imports, lower_in_transactions_batch, InTransactionsImport,
-    IN_TRANSACTIONS_ROWS_PARAM,
+    in_transactions_imports, in_transactions_imports_in, lower_in_transactions_batch,
+    InTransactionsImport, IN_TRANSACTIONS_ROWS_PARAM,
 };
 
 /// Error returned by [`lower`].
@@ -228,11 +228,11 @@ fn lower_clause_seq(
             }
             Clause::Create(c) => {
                 let base = plan.take().unwrap_or(LogicalPlan::Empty);
-                plan = Some(lower_create(c, base, ctx)?);
+                plan = Some(subquery_expr::lower_create_hoisting(c, base, ctx)?);
             }
             Clause::Merge(m) => {
                 let base = plan.take().unwrap_or(LogicalPlan::Empty);
-                plan = Some(lower_merge(m, base, ctx)?);
+                plan = Some(subquery_expr::lower_merge_hoisting(m, base, ctx)?);
             }
             Clause::Set(s) => {
                 let base = require_input(plan.take(), clause.span())?;
@@ -250,7 +250,7 @@ fn lower_clause_seq(
                 // Standalone FOREACH (no preceding clause) drives off one empty
                 // row, like a bare CREATE.
                 let base = plan.take().unwrap_or(LogicalPlan::Empty);
-                plan = Some(lower_foreach(fe, base, ctx)?);
+                plan = Some(subquery_expr::lower_foreach_hoisting(fe, base, ctx)?);
             }
             // `CREATE VECTOR INDEX` is schema DDL, not a query operator: the
             // server intercepts a standalone one before lowering (see
@@ -317,6 +317,20 @@ fn lower_clause_seq(
                     clause.span(),
                 ));
             }
+            Clause::AlterFulltextIndex(_) => {
+                return Err(LowerError::new(
+                    LowerErrorKind::UnsupportedFeature,
+                    if cfg!(feature = "text-index") {
+                        "ALTER FULLTEXT INDEX is a schema command and must be the sole \
+                         statement; it cannot be lowered to a query plan"
+                    } else {
+                        "this server was built without the text-index feature; \
+                         the official Docker image and release binaries include \
+                         it — rebuild with --features text-index"
+                    },
+                    clause.span(),
+                ));
+            }
             Clause::CreateConstraint(_) => {
                 return Err(LowerError::new(
                     LowerErrorKind::UnsupportedFeature,
@@ -348,6 +362,34 @@ fn lower_clause_seq(
                      be the sole statement; it cannot be lowered to a query plan",
                     clause.span(),
                 ));
+            }
+            // 3.8: `OPTIONAL CALL proc(...) YIELD ...` — a left outer join
+            // of every input row with the procedure's records.
+            Clause::Call(c) if c.optional => {
+                let base = plan.take();
+                plan = Some(lower_optional_call(c, base, ctx, clause.span())?);
+            }
+            // 3.8: a pattern comprehension or a COUNT / COLLECT / EXISTS
+            // subquery in the procedure's arguments.
+            Clause::Call(c)
+                if subquery_expr::call_args_hoistable(c)
+                    && (plan.is_none()
+                        || crate::exec::plan_routes::enabled(
+                            crate::exec::plan_routes::Route::CallAfterClauses,
+                        )) =>
+            {
+                if let Some(base) = &plan {
+                    if base.contains_write() {
+                        return Err(LowerError::new(
+                            LowerErrorKind::UnsupportedFeature,
+                            "a CALL after a write clause cannot hold a pattern comprehension \
+                             or a subquery in its arguments; compute it in a WITH first",
+                            clause.span(),
+                        ));
+                    }
+                }
+                let base = plan.take();
+                plan = Some(subquery_expr::lower_call_hoisting(c, base, ctx)?);
             }
             Clause::Call(c) => {
                 // CALL is a source clause (like MATCH). As the first clause it
@@ -421,6 +463,22 @@ fn lower_clause_seq(
             Clause::CallSubquery(cs) => {
                 let base = plan.take();
                 let (subplan, produced, correlated) = lower_call_subquery(cs, ctx)?;
+                if cs.optional {
+                    // 3.8 `OPTIONAL CALL { … }`: a row the body answers with
+                    // no row is kept once, its RETURN columns NULL. An
+                    // uncorrelated body (no Argument) runs once and its
+                    // answer is reused for every row.
+                    check_optional_call_body(cs, &subplan)?;
+                    for a in &produced {
+                        ctx.bindings.insert(a.clone());
+                    }
+                    plan = Some(LogicalPlan::Apply {
+                        input: Box::new(base.unwrap_or(LogicalPlan::Empty)),
+                        subplan: Box::new(subplan),
+                        optional: Some(produced),
+                    });
+                    continue;
+                }
                 // The subquery's RETURN columns become outer bindings; its
                 // internal bindings stay local.
                 for a in produced {
@@ -475,6 +533,36 @@ fn lower_call_subquery(
     cs: &ast::CallSubqueryClause,
     outer_ctx: &LowerCtx,
 ) -> Result<(LogicalPlan, Vec<String>, bool), LowerError> {
+    if cs.import_all {
+        // 3.8 `CALL (*) { … }`: every outer variable is in the body's scope,
+        // so a RETURN column may not reuse one of their names (Neo4j's
+        // rule). Only the variables the body names are imported: the
+        // Argument copies each imported value for every run, and a large
+        // list the body never reads would be copied for nothing.
+        check_returns_not_outer(cs, outer_ctx)?;
+        let imports = call_all_imports(&cs.query, &outer_ctx.bindings);
+        if !imports.is_empty() {
+            if !cs.query.tail.is_empty() {
+                return Err(LowerError::new(
+                    LowerErrorKind::UnsupportedFeature,
+                    "a correlated CALL subquery (CALL (x), CALL (*) or an importing WITH) \
+                     cannot use UNION yet",
+                    cs.span,
+                ));
+            }
+            let mut sub = LowerCtx::new();
+            for name in &imports {
+                sub.bindings.insert(name.clone());
+            }
+            let base = LogicalPlan::Argument {
+                bindings: imports.clone(),
+            };
+            let subplan = lower_clause_seq(&cs.query.head.clauses, &mut sub, Some(base), cs.span)?;
+            let produced = subquery_produced(&cs.query.head, &subplan);
+            return Ok((subplan, produced, true));
+        }
+        // Names no outer variable: an uncorrelated body (below).
+    }
     if let Some(Clause::With(w)) = cs.query.head.clauses.first() {
         let imports_outer = w.items.iter().any(|it| {
             matches!(&it.expression.kind, ExpressionKind::Variable(v)
@@ -484,7 +572,8 @@ fn lower_call_subquery(
             if !cs.query.tail.is_empty() {
                 return Err(LowerError::new(
                     LowerErrorKind::UnsupportedFeature,
-                    "a correlated CALL subquery (importing WITH) cannot use UNION yet",
+                    "a correlated CALL subquery (CALL (x), CALL (*) or an importing WITH) \
+                     cannot use UNION yet",
                     cs.span,
                 ));
             }
@@ -553,6 +642,204 @@ fn subquery_produced(query: &SingleQuery, subplan: &LogicalPlan) -> Vec<String> 
     } else {
         Vec::new()
     }
+}
+
+/// Whether `name` is one of lowering's own bindings (anonymous pattern
+/// elements, hoisted subquery columns, aggregate slots), which a user never
+/// wrote and `CALL (*)` must not import.
+fn is_internal_binding(name: &str) -> bool {
+    if name.starts_with(' ') {
+        return true;
+    }
+    ["__anonr", "__anonm", "__anon", "__pc", "__agg"]
+        .iter()
+        .any(|stem| {
+            name.strip_prefix(stem)
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// The outer variables a `CALL (*) { … }` body imports: the user-visible
+/// ones it names, or all of them when the body holds something the name
+/// walk does not see into (a `*` projection, a schema clause).
+fn call_all_imports(body: &Query, outer: &BTreeSet<String>) -> Vec<String> {
+    let mut named = BTreeSet::new();
+    crate::optimize::visit_query_names(body, &mut named);
+    let all = named.contains(crate::optimize::OPAQUE_ALIAS);
+    outer
+        .iter()
+        .filter(|b| !is_internal_binding(b))
+        .filter(|b| all || named.contains(*b))
+        .cloned()
+        .collect()
+}
+
+/// The variables a `CALL (*) { … } IN TRANSACTIONS` body imports, given
+/// the variables bound before it.
+pub(crate) fn call_all_imports_after(body: &Query, outer: &BTreeSet<String>) -> Vec<String> {
+    call_all_imports(body, outer)
+}
+
+/// The user-visible bindings in scope after `clauses` (a statement prefix),
+/// or the lowering error those clauses raise.
+pub fn bindings_after_clauses(clauses: &[Clause]) -> Result<BTreeSet<String>, LowerError> {
+    let mut ctx = LowerCtx::new();
+    if !clauses.is_empty() {
+        let span = clauses[0].span();
+        lower_clause_seq(clauses, &mut ctx, None, span)?;
+    }
+    Ok(ctx
+        .bindings
+        .into_iter()
+        .filter(|b| !is_internal_binding(b))
+        .collect())
+}
+
+/// `CALL (*) { … RETURN x }` with `x` an outer variable: Neo4j refuses the
+/// RETURN, since the body already sees `x`.
+fn check_returns_not_outer(
+    cs: &ast::CallSubqueryClause,
+    outer_ctx: &LowerCtx,
+) -> Result<(), LowerError> {
+    let parts = std::iter::once(&cs.query.head).chain(cs.query.tail.iter().map(|p| &p.query));
+    for part in parts {
+        let Some(Clause::Return(r)) = part.clauses.last() else {
+            continue;
+        };
+        for item in &r.items {
+            let name = match (&item.alias, &item.expression.kind) {
+                (Some(alias), _) => alias.name.clone(),
+                (None, ExpressionKind::Star) => continue,
+                (None, _) => canonical_alias(&item.expression),
+            };
+            if outer_ctx.bindings.contains(&name) && !is_internal_binding(&name) {
+                return Err(LowerError::new(
+                    LowerErrorKind::DoubleBinding,
+                    format!(
+                        "variable `{name}` is already declared in the outer scope; \
+                         CALL (*) imports it, so the subquery cannot RETURN it again \
+                         (rename the column)"
+                    ),
+                    item.span,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What `OPTIONAL CALL { … }` refuses: a body that writes (the row it
+/// would pad has no write to undo) and `IN TRANSACTIONS`, and a body with
+/// no RETURN (nothing to pad: Neo4j requires one for a read-only body).
+fn check_optional_call_body(
+    cs: &ast::CallSubqueryClause,
+    subplan: &LogicalPlan,
+) -> Result<(), LowerError> {
+    if cs.in_transactions.is_some() {
+        return Err(LowerError::new(
+            LowerErrorKind::UnsupportedFeature,
+            "OPTIONAL CALL { … } IN TRANSACTIONS is not supported; drop OPTIONAL",
+            cs.span,
+        ));
+    }
+    if subplan.contains_write() {
+        return Err(LowerError::new(
+            LowerErrorKind::UnsupportedFeature,
+            "an OPTIONAL CALL { … } subquery cannot write; use CALL { … } for a \
+             subquery that writes",
+            cs.span,
+        ));
+    }
+    if !query_exposes_rows(&cs.query) {
+        return Err(LowerError::new(
+            LowerErrorKind::InvalidPattern,
+            "an OPTIONAL CALL { … } subquery must end with RETURN",
+            cs.span,
+        ));
+    }
+    Ok(())
+}
+
+/// 3.8 `OPTIONAL CALL proc(...) YIELD ... [WHERE ...]`: `Apply { input,
+/// Filter?(CallProcedure), optional: YIELD names }`. The YIELD WHERE sits
+/// inside the optional part, as an OPTIONAL MATCH's WHERE does: a row whose
+/// records it all rejects is kept once with NULLs. As the first clause the
+/// input is the one empty row, so an empty answer is one NULL row.
+fn lower_optional_call(
+    c: &ast::CallClause,
+    base: Option<LogicalPlan>,
+    ctx: &mut LowerCtx,
+    span: SourceSpan,
+) -> Result<LogicalPlan, LowerError> {
+    if c.yield_items.is_empty() {
+        return Err(LowerError::new(
+            LowerErrorKind::InvalidPattern,
+            "OPTIONAL CALL must name the procedure's columns with YIELD",
+            span,
+        ));
+    }
+    if let Some(base) = &base {
+        if !crate::exec::plan_routes::enabled(crate::exec::plan_routes::Route::CallAfterClauses)
+            || (base.contains_write()
+                && !crate::exec::plan_routes::enabled(
+                    crate::exec::plan_routes::Route::CallAfterWrite,
+                ))
+        {
+            return Err(LowerError::new(
+                LowerErrorKind::InvalidPattern,
+                "CALL must be the first clause in a query",
+                span,
+            ));
+        }
+        if base.contains_write()
+            && !crate::exec::procedure_writes::describable(c.namespace.as_deref(), &c.name)
+        {
+            return Err(LowerError::new(
+                LowerErrorKind::UnsupportedFeature,
+                "only search.* and algo.* procedures can follow a write \
+                 clause; run this CALL as its own statement",
+                span,
+            ));
+        }
+    }
+    for arg in &c.args {
+        check_expression_bindings(arg, ctx)?;
+    }
+    if c.args
+        .iter()
+        .any(subquery_expr::contains_hoistable_subquery)
+        || c.where_
+            .as_ref()
+            .is_some_and(subquery_expr::contains_hoistable_subquery)
+    {
+        return Err(LowerError::new(
+            LowerErrorKind::UnsupportedFeature,
+            "OPTIONAL CALL cannot hold a subquery, pattern predicate or pattern \
+             comprehension in its arguments or YIELD … WHERE; compute it in a WITH \
+             before the call",
+            span,
+        ));
+    }
+    let outer: BTreeSet<String> = ctx.bindings.clone();
+    let mut subplan = lower_call_procedure(c, ctx)?;
+    if let Some(pred) = &c.where_ {
+        check_expression_bindings(pred, ctx)?;
+        subplan = LogicalPlan::Filter {
+            input: Box::new(subplan),
+            predicate: pred.clone(),
+        };
+    }
+    let pad = ctx
+        .bindings
+        .iter()
+        .filter(|b| !outer.contains(*b))
+        .cloned()
+        .collect();
+    Ok(LogicalPlan::Apply {
+        input: Box::new(base.unwrap_or(LogicalPlan::Empty)),
+        subplan: Box::new(subplan),
+        optional: Some(pad),
+    })
 }
 
 /// Lower a `CALL` source clause to a `CallProcedure` leaf. Normalises the
@@ -754,6 +1041,10 @@ fn lower_match(
     // driven by an UNWIND `row`) are lifted ABOVE the join and stay bound.
     // A part whose head re-uses an already-bound alias reuses that binding
     // instead of emitting a new scan (see `lower_node_pattern_head`).
+    // 3.8: inline property values holding a pattern comprehension or a
+    // subquery move to the WHERE, which hoists them.
+    let moved = subquery_expr::move_hoistable_inline_properties(m, ctx);
+    let m = moved.as_ref().unwrap_or(m);
     let patterns = split_shortest_path_endpoints(&m.patterns, ctx);
     let patterns = ctx.name_unique_rels(&patterns);
     if m.optional && !optional_per_hop(m, &patterns, ctx) {
@@ -762,11 +1053,22 @@ fn lower_match(
         // yields nothing.
         let outer: Vec<String> = ctx.bindings.iter().cloned().collect();
         // A pattern that names no outer variable gets an empty Argument,
-        // which `apply_rows` reads as "run once for every row".
+        // which `apply_rows` reads as "run once for every row". 3.8: the
+        // Argument imports only the outer variables the pattern and its
+        // WHERE name (all of them when a subquery body there is not
+        // analysed), so rows that differ only in a variable the pattern
+        // never reads share one subplan answer (the statement memo keys on
+        // the imported values).
         let named = crate::optimize::match_clause_aliases(&patterns, m.where_.as_ref());
+        let opaque = named.contains(crate::optimize::OPAQUE_ALIAS);
+        let imported: Vec<String> = outer
+            .iter()
+            .filter(|b| opaque || named.contains(*b))
+            .cloned()
+            .collect();
         let argument = LogicalPlan::Argument {
             bindings: if outer.iter().any(|b| named.contains(b)) {
-                outer.clone()
+                imported
             } else {
                 Vec::new()
             },

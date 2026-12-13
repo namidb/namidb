@@ -4597,15 +4597,15 @@ fn observe_winner(
     Ok(())
 }
 
-fn native_filter_payload(
-    properties: &BTreeMap<String, Value>,
+fn native_filter_payload<P: namidb_core::prop_map::PropLookup<Value> + ?Sized>(
+    properties: &P,
     filters: &[String],
 ) -> BTreeMap<String, SearchFilterValue> {
     filters
         .iter()
         .filter_map(|property| {
             properties
-                .get(property)
+                .lookup(property)
                 .and_then(SearchFilterValue::from_value)
                 .map(|value| (property.clone(), value))
         })

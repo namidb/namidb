@@ -35,7 +35,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use namidb_query::parser::ast::{self, Clause, Expression, ExpressionKind, Literal, Query};
 use namidb_query::plan::lower::{
-    in_transactions_imports, lower_in_transactions_batch, InTransactionsImport,
+    in_transactions_imports_in, lower_in_transactions_batch, InTransactionsImport,
     IN_TRANSACTIONS_ROWS_PARAM,
 };
 use namidb_query::{LogicalPlan, Params, Row, RuntimeValue, StatsCatalog, WriteOutcome};
@@ -125,7 +125,7 @@ fn prepare_call(
         None => DEFAULT_BATCH_ROWS,
         Some(expr) => batch_size(expr, params)?,
     };
-    let imports = in_transactions_imports(call);
+    let imports = in_transactions_imports_in(prefix, call).map_err(|e| e.message.clone())?;
     let outer = (!prefix.is_empty()).then(|| {
         let span = parsed.head.span;
         let items = if imports.is_empty() {

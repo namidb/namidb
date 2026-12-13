@@ -371,7 +371,8 @@ impl Snapshot<'_> {
         }
         if let Some(requested) = projection {
             for view in &mut out {
-                Arc::make_mut(&mut view.properties)
+                view.properties
+                    .make_mut()
                     .retain(|property, _| requested.iter().any(|r| r == property));
             }
         }
@@ -503,7 +504,8 @@ impl Snapshot<'_> {
                 continue;
             }
             if let Some(requested) = projection {
-                Arc::make_mut(&mut view.properties)
+                view.properties
+                    .make_mut()
                     .retain(|property, _| requested.iter().any(|r| r == property));
             }
             out.push(view);

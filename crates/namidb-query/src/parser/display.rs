@@ -61,6 +61,7 @@ impl fmt::Display for Clause {
             Clause::CreateFulltextIndex(c) => fmt::Display::fmt(c, f),
             Clause::DropVectorIndex(c) => fmt::Display::fmt(c, f),
             Clause::DropFulltextIndex(c) => fmt::Display::fmt(c, f),
+            Clause::AlterFulltextIndex(c) => fmt::Display::fmt(c, f),
             Clause::CreateConstraint(c) => fmt::Display::fmt(c, f),
             Clause::DropConstraint(c) => fmt::Display::fmt(c, f),
             Clause::CreateIndex(c) => fmt::Display::fmt(c, f),
@@ -192,6 +193,20 @@ impl fmt::Display for CreateFulltextIndexClause {
     }
 }
 
+impl fmt::Display for AlterFulltextIndexClause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ALTER FULLTEXT INDEX {} SET OPTIONS {{", self.name)?;
+        let mut parts = Vec::new();
+        if let Some(analyzer) = self.analyzer {
+            parts.push(format!("analyzer: '{}'", analyzer.as_str()));
+        }
+        if let Some(on) = self.stopwords {
+            parts.push(format!("stopwords: {on}"));
+        }
+        write!(f, "{}}}", parts.join(", "))
+    }
+}
+
 impl fmt::Display for DropVectorIndexClause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "DROP VECTOR INDEX {}", self.name)?;
@@ -312,7 +327,14 @@ impl fmt::Display for ForeachClause {
 
 impl fmt::Display for CallSubqueryClause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CALL {{ {} }}", self.query)?;
+        if self.optional {
+            f.write_str("OPTIONAL ")?;
+        }
+        if self.import_all {
+            write!(f, "CALL (*) {{ {} }}", self.query)?;
+        } else {
+            write!(f, "CALL {{ {} }}", self.query)?;
+        }
         if let Some(itx) = &self.in_transactions {
             f.write_str(" IN TRANSACTIONS")?;
             if let Some(n) = &itx.batch_rows {
@@ -325,6 +347,9 @@ impl fmt::Display for CallSubqueryClause {
 
 impl fmt::Display for CallClause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.optional {
+            f.write_str("OPTIONAL ")?;
+        }
         f.write_str("CALL ")?;
         if let Some(ns) = &self.namespace {
             write!(f, "{ns}.")?;
@@ -872,6 +897,17 @@ mod tests {
     #[test]
     fn unwind_round_trip() {
         round_trip("UNWIND [1, 2, 3] AS x RETURN x");
+    }
+
+    #[test]
+    fn optional_call_and_call_scope_round_trip() {
+        // 3.8.
+        round_trip("UNWIND [1] AS q OPTIONAL CALL search.bm25({query: q}) YIELD node WHERE node.x > 1 RETURN node");
+        round_trip("MATCH (a) OPTIONAL CALL (a) { MATCH (a)-->(b) RETURN b } RETURN b");
+        round_trip("MATCH (a) CALL (*) { MATCH (a)-->(b) RETURN b } RETURN b");
+        round_trip("MATCH (a) OPTIONAL CALL (*) { RETURN a.x AS x } RETURN x");
+        let q = parse("MATCH (a) OPTIONAL CALL (*) { RETURN a.x AS x } RETURN x").unwrap();
+        assert!(q.to_string().contains("OPTIONAL CALL (*) {"), "{q}");
     }
 
     #[test]

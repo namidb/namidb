@@ -267,6 +267,12 @@ pub async fn execute_factor_path(
     params: &Params,
 ) -> Result<Vec<Row>, ExecError> {
     let routing = crate::exec::routing_cache::routing(plan);
+    // 3.8: the factorised operators do not run late-binding hydrations.
+    let routing = if routing.late.is_empty() {
+        routing
+    } else {
+        Arc::new(PlanRouting::analyze_without_late(plan))
+    };
     let mem_base = crate::exec::memory::frame_base();
     let set = execute_factor_inner_with_routing(plan, snapshot, params, None, &routing).await?;
     crate::exec::limits::check_row_cap(set.cardinality())?;
@@ -303,9 +309,16 @@ pub(crate) fn execute_inner_with_routing<'a>(
         // boundary; only what this operator hands over as it returns.
         crate::exec::memory::clear_handed();
         // 3.6 fpl: a memory stop names the operator it happened in.
-        let result = execute_operator(plan, snapshot, params, outer, routing)
+        let mut result = execute_operator(plan, snapshot, params, outer, routing)
             .await
             .map_err(|e| crate::exec::memory::attribute(e, plan.operator_name(), None));
+        // 3.8 (`exec::late_bind`): the nodes bound late below this operator
+        // are hydrated in the rows it hands up.
+        if let Some(hydrations) = routing.late.hook(plan) {
+            if let Ok(rows) = result {
+                result = crate::exec::late_bind::hydrate(rows, hydrations, snapshot).await;
+            }
+        }
         // Row-cap guard: bound the rows any single operator hands up. This
         // covers every operator uniformly (NodeScan, Expand, CrossProduct,
         // HashJoin, Unwind, ...); the most explosive producers also fail
@@ -391,6 +404,19 @@ fn execute_operator<'a>(
     routing: &'a PlanRouting,
 ) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
     async move {
+        // 3.8: a variable-length Expand whose distinct endpoint walk already
+        // ran hands its rows up (see `try_execute_endpoint_distinct_project`).
+        if matches!(
+            plan,
+            LogicalPlan::Expand {
+                length: Some(_),
+                ..
+            }
+        ) {
+            if let Some(rows) = take_endpoint_rows(plan) {
+                return Ok(rows);
+            }
+        }
         match plan {
             LogicalPlan::Empty => Ok(vec![Row::new()]),
 
@@ -416,65 +442,7 @@ fn execute_operator<'a>(
             } => {
                 let rows =
                     execute_inner_with_routing(input, snapshot, params, outer, routing).await?;
-                if rows.len() > 1
-                    && crate::exec::subquery_memo::batch_enabled()
-                    && semi_batchable(subplan)
-                {
-                    return semi_apply_batched(rows, subplan, *negated, snapshot, params, routing)
-                        .await;
-                }
-                if crate::exec::graph_routes::enabled(
-                    crate::exec::graph_routes::Switch::SemiApplyCapped,
-                ) {
-                    return semi_apply_capped(rows, subplan, *negated, snapshot, params, routing)
-                        .await;
-                }
-                let mut out = Vec::with_capacity(rows.len());
-                let mark = crate::exec::memory::frame_base();
-                for row in rows {
-                    let key = crate::exec::subquery_memo::key_for(
-                        snapshot,
-                        subplan,
-                        crate::exec::subquery_memo::MemoKind::Exists,
-                        &row,
-                        None,
-                    );
-                    let memoised = key
-                        .as_ref()
-                        .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
-                    let matched =
-                        if let Some(crate::exec::subquery_memo::Memoised::Exists(matched)) =
-                            memoised
-                        {
-                            matched
-                        } else {
-                            let sub_rows = execute_inner_with_routing(
-                                subplan,
-                                snapshot,
-                                params,
-                                Some(&row),
-                                routing,
-                            )
-                            .await?;
-                            let matched = !sub_rows.is_empty();
-                            // The per-row subquery output is dropped right here.
-                            drop(sub_rows);
-                            if let Some(key) = key {
-                                crate::exec::subquery_memo::store(
-                                    snapshot,
-                                    key,
-                                    crate::exec::subquery_memo::Memoised::Exists(matched),
-                                );
-                            }
-                            matched
-                        };
-                    crate::exec::memory::restore(mark);
-                    let keep = if *negated { !matched } else { matched };
-                    if keep {
-                        out.push(row);
-                    }
-                }
-                Ok(out)
+                semi_apply_rows(rows, subplan, *negated, snapshot, params, routing).await
             }
 
             LogicalPlan::Apply {
@@ -1405,6 +1373,22 @@ fn execute_operator<'a>(
                 // 3.7: the expansion's meter hands its tally of the rows to
                 // this operator's boundary.
                 let mut tally = None;
+                // 3.8 (`exec::rel_prefilter`): the relationship properties
+                // the statement reads, and the Filters right above decided
+                // on each relationship as it is read.
+                let edge_read_mode =
+                    routing.edge_read_mode(rel_alias.as_deref(), path_binding.as_deref());
+                let rel_read = crate::exec::rel_prefilter::RelRead::build(
+                    rel_alias.as_deref(),
+                    length.is_none()
+                        && path_binding.is_none()
+                        && *shortest == crate::plan::ShortestMode::None,
+                    *optional,
+                    edge_read_mode,
+                    routing.rel_projection(rel_alias.as_deref(), path_binding.as_deref()),
+                    &routing.rel_filters(plan),
+                    params,
+                );
                 let rows = execute_expand_projected_into(
                     rows,
                     source,
@@ -1420,7 +1404,7 @@ fn execute_operator<'a>(
                     path_binding.as_deref(),
                     unique_rels,
                     snapshot,
-                    routing.edge_read_mode(rel_alias.as_deref(), path_binding.as_deref()),
+                    edge_read_mode,
                     should_skip_target_materialize(
                         routing,
                         target_alias,
@@ -1435,6 +1419,8 @@ fn execute_operator<'a>(
                     None,
                     None,
                     Some(&mut tally),
+                    rel_read.as_ref(),
+                    None,
                 )
                 .await?;
                 crate::exec::memory::hand_off(
@@ -1582,6 +1568,32 @@ pub(crate) fn execute_topn_window<'a>(
     routing: &'a PlanRouting,
 ) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
     async move {
+        // 3.8 (`exec::late_bind`): keys that read nodes bound late below
+        // rank the materialised input after those nodes are hydrated.
+        if let Some(hydrations) = routing.late_plan().pre_hook(input) {
+            match execute_inner_with_routing(input, snapshot, params, outer, routing).await {
+                Ok(rows) => {
+                    let rows = crate::exec::late_bind::prune_for_window(
+                        rows, keys, skip, limit, hydrations, params,
+                    )?;
+                    let rows = crate::exec::late_bind::hydrate(rows, hydrations, snapshot).await?;
+                    return topn_sort_window(rows, keys, skip, limit, params);
+                }
+                // Too large to hold: the 3.7 routes (streamed, paged) with
+                // the plain bindings.
+                Err(ExecError::RowCap(_) | ExecError::MemoryLimit(_))
+                    if routing.late_fallback().is_some() =>
+                {
+                    crate::exec::late_bind::record_fallback();
+                    let fallback = routing.late_fallback().expect("checked above");
+                    return execute_topn_window(
+                        input, keys, skip, limit, snapshot, params, outer, fallback,
+                    )
+                    .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         // LIMIT-pushdown: with no ORDER BY (keys empty) and a finite
         // limit, the child only needs its first `skip + limit` rows.
         // Run it under a row budget (`execute_capped`) so an
@@ -1683,12 +1695,26 @@ pub(crate) fn execute_topn_window<'a>(
                 return Ok(rows);
             }
         }
-        let mut rows = if keys.is_empty() && limit != u64::MAX {
+        let rows = if keys.is_empty() && limit != u64::MAX {
             let cap = row_window_bound(skip, limit);
             execute_capped(input, snapshot, params, outer, routing, cap).await?
         } else {
             execute_inner_with_routing(input, snapshot, params, outer, routing).await?
         };
+        topn_sort_window(rows, keys, skip, limit, params)
+    }
+    .boxed()
+}
+
+/// The window `skip`/`limit` (`u64::MAX`: none) of `rows` in `keys` order.
+fn topn_sort_window(
+    mut rows: Vec<Row>,
+    keys: &[OrderKey],
+    skip: u64,
+    limit: u64,
+    params: &Params,
+) -> Result<Vec<Row>, ExecError> {
+    {
         if !keys.is_empty() {
             // Bounded top-k when a finite LIMIT keeps fewer rows than the
             // input has: O(n log k) heap instead of a full O(n log n)
@@ -1723,7 +1749,6 @@ pub(crate) fn execute_topn_window<'a>(
         }
         Ok(out)
     }
-    .boxed()
 }
 
 /// Execute `plan` under an order-insensitive row budget `cap`, used ONLY
@@ -2035,6 +2060,15 @@ pub(crate) async fn apply_rows(
     .await
 }
 
+/// Which batch routes an Apply may take (3.8): the id-only chain walk and
+/// the hash join. The join's own per-row fallback takes neither, so it
+/// cannot re-enter the join on the window it hands back.
+#[derive(Clone, Copy)]
+struct ApplyRoutes {
+    id_chain: bool,
+    join: bool,
+}
+
 /// [`apply_rows`] whose output rows carry only `keep` (the bindings read
 /// above the Apply, see `PlanRouting::carry_keep`; `None` = every binding).
 #[allow(clippy::too_many_arguments)]
@@ -2048,37 +2082,144 @@ pub(crate) async fn apply_rows_keep(
     cap: Option<usize>,
     keep: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Row>, ExecError> {
-    // 3.6 fpl: rows with equal procedure arguments share one invocation.
-    if optional.is_none() && crate::exec::procedure_apply::is_row_procedure(subplan) {
-        return crate::exec::procedure_apply::apply_procedure_rows(
-            rows, subplan, snapshot, params, routing, cap,
-        )
-        .await;
-    }
-    // 3.7 (`exec::id_chain`): an OPTIONAL chain read above by identity
-    // only is walked by id.
-    let rows = match optional {
-        Some(pad) if cap.is_none() => {
-            match crate::exec::id_chain::optional_apply(
-                rows, subplan, pad, snapshot, params, routing, keep,
-            )
-            .await?
-            {
-                Ok(out) => return Ok(out),
-                Err(rows) => rows,
-            }
-        }
-        _ => rows,
-    };
-    // 3.7: a chain of hops answers many rows as one hash join.
-    if cap.is_none() && rows.len() > 1 && crate::exec::apply_join::enabled() {
-        if let Some(shape) = crate::exec::apply_join::shape(subplan) {
-            return crate::exec::apply_join::apply_hash_join(
-                rows, subplan, &shape, optional, snapshot, params, routing, keep,
+    apply_rows_routed(
+        rows,
+        subplan,
+        optional,
+        snapshot,
+        params,
+        routing,
+        cap,
+        keep,
+        ApplyRoutes {
+            id_chain: true,
+            join: true,
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_rows_routed<'a>(
+    rows: Vec<Row>,
+    subplan: &'a LogicalPlan,
+    optional: Option<&'a [String]>,
+    snapshot: &'a Snapshot<'_>,
+    params: &'a Params,
+    routing: &'a PlanRouting,
+    cap: Option<usize>,
+    keep: Option<&'a BTreeSet<String>>,
+    routes: ApplyRoutes,
+) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
+    async move {
+        // 3.6 fpl: rows with equal procedure arguments share one invocation.
+        // 3.8: so do the rows of an `OPTIONAL CALL proc(...)`, constant
+        // arguments included (its YIELD WHERE may read the row).
+        let procedure = match optional {
+            None => crate::exec::procedure_apply::is_row_procedure(subplan),
+            Some(_) => crate::exec::procedure_apply::is_optional_procedure(subplan),
+        };
+        if procedure {
+            return crate::exec::procedure_apply::apply_procedure_rows(
+                rows, subplan, optional, snapshot, params, routing, cap,
             )
             .await;
         }
+        // 3.7 (`exec::id_chain`): an OPTIONAL chain read above by identity
+        // only is walked by id (3.8: under a LIMIT too).
+        let rows = match optional {
+            Some(pad) if routes.id_chain => {
+                use crate::exec::id_chain::OptionalOutcome;
+                match crate::exec::id_chain::optional_apply(
+                    rows, subplan, pad, snapshot, params, routing, keep, cap,
+                )
+                .await?
+                {
+                    OptionalOutcome::Answered(out) => return Ok(out),
+                    OptionalOutcome::Declined(rows) => rows,
+                    OptionalOutcome::Partial { mut out, rest } => {
+                        // A later window declined: the rest goes the other
+                        // ways, under the cap that is left.
+                        let left = cap.map(|cap| cap.saturating_sub(out.len()));
+                        let more = apply_rows_routed(
+                            rest,
+                            subplan,
+                            optional,
+                            snapshot,
+                            params,
+                            routing,
+                            left,
+                            keep,
+                            ApplyRoutes {
+                                id_chain: false,
+                                ..routes
+                            },
+                        )
+                        .await?;
+                        out.extend(more);
+                        return Ok(out);
+                    }
+                }
+            }
+            _ => rows,
+        };
+        // 3.7: a chain of hops answers many rows as one hash join (3.8:
+        // under a LIMIT too).
+        if routes.join && rows.len() > 1 && crate::exec::apply_join::enabled() {
+            if let Some(shape) = crate::exec::apply_join::shape(subplan) {
+                return crate::exec::apply_join::apply_hash_join(
+                    rows, subplan, &shape, optional, snapshot, params, routing, keep, cap,
+                )
+                .await;
+            }
+        }
+        // 3.8: a hoisted graph-reading list comprehension runs its stages
+        // for a window of rows at once (`exec::batched_list`).
+        let rows = if optional.is_none() && crate::exec::batched_list::applies(subplan) {
+            use crate::exec::batched_list::Outcome;
+            match crate::exec::batched_list::try_apply(
+                rows,
+                subplan,
+                snapshot,
+                params,
+                routing,
+                cap,
+                keep,
+                |window| {
+                    apply_rows_loops(window, subplan, None, snapshot, params, routing, None, keep)
+                        .boxed()
+                },
+            )
+            .await?
+            {
+                Outcome::Answered(out) => return Ok(out),
+                Outcome::Declined(rows) => rows,
+            }
+        } else {
+            rows
+        };
+        apply_rows_loops(
+            rows, subplan, optional, snapshot, params, routing, cap, keep,
+        )
+        .await
     }
+    .boxed()
+}
+
+/// The per-row loops of an Apply: concurrent runs for a bounded correlated
+/// subplan, else one run after the other (both reuse the answer of rows
+/// whose imported values repeat, through the statement memo).
+#[allow(clippy::too_many_arguments)]
+async fn apply_rows_loops(
+    rows: Vec<Row>,
+    subplan: &LogicalPlan,
+    optional: Option<&[String]>,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    routing: &PlanRouting,
+    cap: Option<usize>,
+    keep: Option<&BTreeSet<String>>,
+) -> Result<Vec<Row>, ExecError> {
     let correlated = reads_outer_row(subplan);
     let concurrency = apply_concurrency();
     if correlated && concurrency > 1 && rows.len() > 1 && bounded_per_row(subplan) {
@@ -2124,8 +2265,16 @@ pub(crate) async fn apply_rows_keep(
                 .as_ref()
                 .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
             fresh = if let Some(crate::exec::subquery_memo::Memoised::Rows(rows)) = memoised {
+                crate::exec::subquery_memo::record_apply_row(
+                    crate::exec::subquery_memo::ApplyPath::Serial,
+                    true,
+                );
                 rows
             } else {
+                crate::exec::subquery_memo::record_apply_row(
+                    crate::exec::subquery_memo::ApplyPath::Serial,
+                    false,
+                );
                 let rows = Arc::new(
                     execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing)
                         .await?,
@@ -2176,9 +2325,9 @@ pub(crate) async fn apply_rows_keep(
     Ok(out)
 }
 
-/// [`apply_rows`] with one subplan run per row (never the 3.7 hash join):
-/// the answer for a window the join hands back. A cap no output reaches
-/// keeps the join out.
+/// [`apply_rows`] with one subplan run per row (never the 3.7 hash join or
+/// the id-chain walk): the answer for a window the join hands back, under
+/// the cap that is left (`None`: no cap).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_rows_per_row<'a>(
     rows: Vec<Row>,
@@ -2188,18 +2337,22 @@ pub(crate) fn apply_rows_per_row<'a>(
     params: &'a Params,
     routing: &'a PlanRouting,
     keep: Option<&'a BTreeSet<String>>,
+    cap: Option<usize>,
 ) -> BoxFuture<'a, Result<Vec<Row>, ExecError>> {
-    apply_rows_keep(
+    apply_rows_routed(
         rows,
         subplan,
         optional,
         snapshot,
         params,
         routing,
-        Some(usize::MAX),
+        cap,
         keep,
+        ApplyRoutes {
+            id_chain: false,
+            join: false,
+        },
     )
-    .boxed()
 }
 
 /// Whether an Apply or Expand output keeps binding `name`: everything
@@ -2347,6 +2500,64 @@ async fn semi_join_build(
     .await?;
     crate::exec::graph_routes::record_semi_join_semi_build();
     Ok(Some(out))
+}
+
+/// The rows of `rows` a correlated `[NOT] EXISTS` keeps (the `SemiApply`
+/// operator over input it already has): the batched route for a
+/// [`semi_batchable`] subplan, the capped concurrent probes, or the per-row
+/// loop. Output keeps the input order.
+pub(crate) async fn semi_apply_rows(
+    rows: Vec<Row>,
+    subplan: &LogicalPlan,
+    negated: bool,
+    snapshot: &Snapshot<'_>,
+    params: &Params,
+    routing: &PlanRouting,
+) -> Result<Vec<Row>, ExecError> {
+    if rows.len() > 1 && crate::exec::subquery_memo::batch_enabled() && semi_batchable(subplan) {
+        return semi_apply_batched(rows, subplan, negated, snapshot, params, routing).await;
+    }
+    if crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::SemiApplyCapped) {
+        return semi_apply_capped(rows, subplan, negated, snapshot, params, routing).await;
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mark = crate::exec::memory::frame_base();
+    for row in rows {
+        let key = crate::exec::subquery_memo::key_for(
+            snapshot,
+            subplan,
+            crate::exec::subquery_memo::MemoKind::Exists,
+            &row,
+            None,
+        );
+        let memoised = key
+            .as_ref()
+            .and_then(|key| crate::exec::subquery_memo::lookup(snapshot, key));
+        let matched = if let Some(crate::exec::subquery_memo::Memoised::Exists(matched)) = memoised
+        {
+            matched
+        } else {
+            let sub_rows =
+                execute_inner_with_routing(subplan, snapshot, params, Some(&row), routing).await?;
+            let matched = !sub_rows.is_empty();
+            // The per-row subquery output is dropped right here.
+            drop(sub_rows);
+            if let Some(key) = key {
+                crate::exec::subquery_memo::store(
+                    snapshot,
+                    key,
+                    crate::exec::subquery_memo::Memoised::Exists(matched),
+                );
+            }
+            matched
+        };
+        crate::exec::memory::restore(mark);
+        let keep = if negated { !matched } else { matched };
+        if keep {
+            out.push(row);
+        }
+    }
+    Ok(out)
 }
 
 /// Correlated `[NOT] EXISTS`: keep each outer row whose subplan has (or,
@@ -2841,6 +3052,16 @@ fn bounded_per_row(plan: &LogicalPlan) -> bool {
 /// CALL { WITH n MATCH (n)-[r]->(m) ... LIMIT k }` paid every row's reads in
 /// sequence). Output order is the input order, exactly as the serial loop
 /// produces it.
+///
+/// 3.8: rows whose imported values repeat share one run, as in the serial
+/// loop. Each row's statement-memo key is looked up first; a row whose key
+/// equals one already started in this segment takes that run's answer; only
+/// the remaining rows start a run, and a finished run's answer is stored in
+/// the memo for later segments. The answers are consumed in input order and
+/// the cap is checked before each row, so a row past the cap never surfaces
+/// its error, and the first row of a key (the one whose run it is) is
+/// consumed before any row that shares it, so an error surfaces at the row
+/// where the per-row path would raise it.
 #[allow(clippy::too_many_arguments)]
 async fn apply_rows_concurrent(
     rows: Vec<Row>,
@@ -2853,13 +3074,22 @@ async fn apply_rows_concurrent(
     concurrency: usize,
     keep: Option<&BTreeSet<String>>,
 ) -> Result<Vec<Row>, ExecError> {
+    use crate::exec::subquery_memo::{self as memo, ApplyPath, MemoKey, MemoKind, Memoised};
     use futures::stream::{FuturesOrdered, StreamExt};
+
+    /// Where one input row's answer comes from.
+    enum Source {
+        /// A memoised answer.
+        Memo(Arc<Vec<Row>>),
+        /// The run with this index (in start order) within the segment.
+        Run(usize),
+    }
 
     let mut out = Vec::with_capacity(rows.len());
     let mark = crate::exec::memory::frame_base();
     let mut meter = crate::exec::memory::GrowthMeter::new();
     let mut guard = crate::exec::limits::DeadlineProbe::new();
-    // A sliding window: a finished row's slot is refilled at once, so one
+    // A sliding window: a finished run's slot is refilled at once, so one
     // slow row (a cold read chain) does not hold the other slots idle the
     // way a fixed chunk does. The rows are merged in input order. Every
     // `segment` rows the window drains and the transient memory charges of
@@ -2876,11 +3106,44 @@ async fn apply_rows_concurrent(
         let end = next.saturating_add(segment).min(rows.len());
         let mut window: FuturesOrdered<BoxFuture<'_, Result<Vec<Row>, ExecError>>> =
             FuturesOrdered::new();
+        // Per row of the segment (by offset from `next`) its answer's source.
+        let mut sources: Vec<Source> = Vec::with_capacity(end - next);
+        // The memo key of each run started in this segment (by run index),
+        // and the runs started per key hash.
+        let mut run_keys: Vec<Option<MemoKey>> = Vec::new();
+        let mut runs_by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+        // Finished runs' answers (by run index): `Err` holds a run's error
+        // until the row that owns the run is consumed.
+        let mut answers: Vec<Option<Result<Arc<Vec<Row>>, ExecError>>> = Vec::new();
+        let mut awaited = 0usize;
         let mut started = next;
         let mut consumed = next;
         while consumed < end {
             let capped = cap.is_some_and(|cap| out.len() >= cap);
-            while !capped && started < end && started - consumed < concurrency {
+            // Assign sources ahead of consumption while run slots are free.
+            while !capped && started < end && run_keys.len() - awaited < concurrency {
+                let row = &rows[started];
+                let key = memo::key_for(snapshot, subplan, MemoKind::Rows, row, None);
+                if let Some(key) = &key {
+                    if let Some(Memoised::Rows(answer)) = memo::lookup(snapshot, key) {
+                        memo::record_apply_row(ApplyPath::Concurrent, true);
+                        sources.push(Source::Memo(answer));
+                        started += 1;
+                        continue;
+                    }
+                    let shared = runs_by_hash.get(&key.hash()).and_then(|runs| {
+                        runs.iter()
+                            .copied()
+                            .find(|&run| run_keys[run].as_ref().is_some_and(|k| k.same(key)))
+                    });
+                    if let Some(run) = shared {
+                        memo::record_shared(snapshot, key);
+                        memo::record_apply_row(ApplyPath::Concurrent, true);
+                        sources.push(Source::Run(run));
+                        started += 1;
+                        continue;
+                    }
+                }
                 // 3.6 c-plan (PCSB-5): the runs share the budget's storage
                 // counter; a streamed wave in one must not release another's.
                 window.push_back(
@@ -2888,22 +3151,62 @@ async fn apply_rows_concurrent(
                         subplan,
                         snapshot,
                         params,
-                        Some(&rows[started]),
+                        Some(row),
                         routing,
                     ))
                     .boxed(),
                 );
+                memo::record_apply_row(ApplyPath::Concurrent, false);
+                let run = run_keys.len();
+                if let Some(key) = &key {
+                    runs_by_hash.entry(key.hash()).or_default().push(run);
+                }
+                run_keys.push(key);
+                answers.push(None);
+                sources.push(Source::Run(run));
                 started += 1;
             }
-            let Some(sub_rows) = window.next().await else {
+            if consumed == started {
+                // Capped before this row got a source: nothing more to emit.
                 break;
-            };
+            }
             let row = &rows[consumed];
+            let source = &sources[consumed - next];
             consumed += 1;
             if cap.is_some_and(|cap| out.len() >= cap) {
                 continue;
             }
-            let sub_rows = sub_rows?;
+            let sub_rows: Arc<Vec<Row>> = match source {
+                Source::Memo(answer) => Arc::clone(answer),
+                Source::Run(run) => {
+                    // Runs finish in start order; a row's run started no
+                    // later than the row, so it is the next one or done.
+                    while awaited <= *run {
+                        let Some(result) = window.next().await else {
+                            return Err(ExecError::Runtime(
+                                "a correlated subquery run went missing".into(),
+                            ));
+                        };
+                        let result = result.map(Arc::new);
+                        if let (Ok(answer), Some(key)) = (&result, run_keys[awaited].take()) {
+                            memo::store(snapshot, key, Memoised::Rows(Arc::clone(answer)));
+                        }
+                        answers[awaited] = Some(result);
+                        awaited += 1;
+                    }
+                    if let Some(Ok(answer)) = &answers[*run] {
+                        Arc::clone(answer)
+                    } else {
+                        // The row that owns the run: its error is this row's.
+                        return Err(match answers[*run].take() {
+                            Some(Err(e)) => e,
+                            _ => ExecError::Runtime(
+                                "a correlated subquery answer went missing".into(),
+                            ),
+                        });
+                    }
+                }
+            };
             if sub_rows.is_empty() {
                 if let Some(pad) = optional {
                     let mut padded = carry_clone(row, keep);
@@ -2914,11 +3217,14 @@ async fn apply_rows_concurrent(
                 }
                 continue;
             }
-            for s in &sub_rows {
+            for s in sub_rows.iter() {
                 guard.tick()?;
                 out.push(carry_merge(row, s, keep));
             }
         }
+        // Runs still in flight belong to rows past the cap: let them finish
+        // (their answers and errors are dropped), as before 3.8.
+        while window.next().await.is_some() {}
         next = end;
     }
     Ok(out)
@@ -3215,6 +3521,12 @@ async fn scan_node_views_inner(
 /// by a visited-set BFS that emits each endpoint once (see `endpoint_bfs`
 /// in [`execute_expand`]). Returns `None` when the shape does not apply;
 /// the caller falls back to the ordinary path.
+///
+/// 3.8 (`exec::traversal_shapes`): Filters between the DISTINCT and the
+/// Expand become the BFS's emission check, and a chain of row-local
+/// operators there (with DISTINCT keys that may read the seed and what the
+/// chain binds) runs over a per-seed distinct endpoint walk, including an
+/// exact length of two.
 #[allow(clippy::too_many_arguments)]
 async fn try_execute_endpoint_distinct_project(
     input: &LogicalPlan,
@@ -3226,6 +3538,7 @@ async fn try_execute_endpoint_distinct_project(
     routing: &PlanRouting,
     cap: Option<usize>,
 ) -> Result<Option<Vec<Row>>, ExecError> {
+    use crate::exec::traversal_shapes as shapes;
     // The bare-ORDER-BY lowering places `TopN{keys}` BETWEEN the distinct
     // projection and the Expand (project → order → dedupe; dedup_rows is
     // order-preserving so the sort survives). Look through it when its keys
@@ -3245,6 +3558,11 @@ async fn try_execute_endpoint_distinct_project(
     if !sort_keys.is_empty() && cap.is_some() {
         return Ok(None);
     }
+    // 3.8: the operators between the DISTINCT (or the looked-through sort)
+    // and the first variable-length Expand below it.
+    let Some((chain, expand)) = shapes::chain_to_var_length(input) else {
+        return Ok(None);
+    };
     let LogicalPlan::Expand {
         input: expand_input,
         source,
@@ -3259,7 +3577,7 @@ async fn try_execute_endpoint_distinct_project(
         shortest: crate::plan::ShortestMode::None,
         path_binding: None,
         unique_rels,
-    } = input
+    } = expand
     else {
         return Ok(None);
     };
@@ -3277,47 +3595,494 @@ async fn try_execute_endpoint_distinct_project(
     for key in sort_keys {
         collect_referenced_variables(&key.expression, &mut referenced);
     }
-    if referenced.is_empty() || !referenced.iter().all(|name| name == target_alias) {
-        return Ok(None);
-    }
+    let endpoint_only =
+        !referenced.is_empty() && referenced.iter().all(|name| name == target_alias);
+    let filters: Option<Vec<&Expression>> = chain
+        .iter()
+        .map(|op| match op {
+            LogicalPlan::Filter { predicate, .. } => Some(predicate),
+            _ => None,
+        })
+        .collect();
     let resolved = resolve_length(length, params)?;
     let (min, max) = resolved.as_ref().map(|l| (l.min, l.max)).unwrap_or((1, 1));
-    if min > 1 || max <= 1 {
-        // A larger minimum needs longer-than-first-visit walks (first-visit
-        // dedup would under-return); a single hop has no multiplicity to
-        // erase.
+    if max <= 1 {
+        // A single hop has no multiplicity to erase.
+        return Ok(None);
+    }
+    let edge_read_mode = routing.edge_read_mode(rel_alias.as_deref(), None);
+    let skip_target =
+        should_skip_target_materialize(routing, target_alias, None, resolved.clone(), false);
+    let projection = routing.target_projection(target_alias, None);
+
+    // Route A (NDB-04, and 3.8 Filters as the emission check): the
+    // DISTINCT reads only the endpoint, a range from 0 or 1.
+    if let Some(mut filters) = filters.filter(|_| endpoint_only && min <= 1) {
+        if !filters.is_empty()
+            && !(shapes::bfs_filters_enabled()
+                && shapes::emission_filters_ok(&filters, rel_alias.as_deref(), None)
+                && shapes::walk_ok(*direction, max, &filters, source, target_alias))
+        {
+            return Ok(None);
+        }
+        // Stacked Filters apply bottom-up.
+        filters.reverse();
+        let route = if filters.is_empty() {
+            shapes::EndpointRoute::Bfs
+        } else {
+            shapes::EndpointRoute::BfsFiltered
+        };
+        let emit = EndpointEmit {
+            filters,
+            params,
+            global: true,
+        };
+        let rows =
+            execute_inner_with_routing(expand_input, snapshot, params, outer, routing).await?;
+        let mut expanded = execute_expand_projected_into(
+            rows,
+            source,
+            edge_type.as_deref(),
+            *direction,
+            rel_alias.as_deref(),
+            target_alias,
+            target_labels,
+            resolved.clone(),
+            false,
+            false,
+            crate::plan::ShortestMode::None,
+            None,
+            unique_rels,
+            snapshot,
+            edge_read_mode,
+            skip_target,
+            cap,
+            true,
+            projection,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&emit),
+        )
+        .await?;
+        shapes::record(route);
+        if !sort_keys.is_empty() {
+            sort_rows(&mut expanded, sort_keys, params)?;
+        }
+        let projected = project_rows(&expanded, items, discard_input_bindings, params)?;
+        return Ok(Some(dedup_rows(projected)?));
+    }
+
+    // Route B (3.8): a chain of row-local operators over a per-seed distinct
+    // endpoint walk. The relationship list must be anonymous (nothing above
+    // can read it), the DISTINCT must drop every other binding, and the
+    // walk must be one this route knows: a range from 0 or 1 (the BFS) or
+    // exactly two.
+    let exact2 = min == 2 && max == 2;
+    if !shapes::chain_enabled()
+        || cap.is_some()
+        || !sort_keys.is_empty()
+        || !discard_input_bindings
+        || rel_alias.is_some()
+        || !(min <= 1 || exact2)
+        || !shapes::walk_ok(
+            *direction,
+            max,
+            &chain_filters(&chain),
+            source,
+            target_alias,
+        )
+        || !shapes::chain_ok(&chain)
+        || !items
+            .iter()
+            .all(|item| shapes::deterministic(&item.expression))
+    {
         return Ok(None);
     }
     let rows = execute_inner_with_routing(expand_input, snapshot, params, outer, routing).await?;
-    let expanded = execute_expand_projected(
-        rows,
-        source,
-        edge_type.as_deref(),
-        *direction,
-        rel_alias.as_deref(),
-        target_alias,
-        target_labels,
-        resolved.clone(),
-        false,
-        false,
-        crate::plan::ShortestMode::None,
-        None,
-        unique_rels,
-        snapshot,
-        routing.edge_read_mode(rel_alias.as_deref(), None),
-        should_skip_target_materialize(routing, target_alias, None, resolved, false),
-        cap,
-        true,
-        routing.target_projection(target_alias, None),
-        None,
-    )
-    .await?;
-    let mut expanded = expanded;
-    if !sort_keys.is_empty() {
-        sort_rows(&mut expanded, sort_keys, params)?;
-    }
-    let projected = project_rows(&expanded, items, discard_input_bindings, params)?;
+    let edge_types = resolve_edge_types(snapshot, edge_type.as_deref());
+    let (walked, route) = if exact2 {
+        (
+            endpoint_exact2_rows(
+                rows,
+                source,
+                &edge_types,
+                *direction,
+                target_alias,
+                target_labels,
+                unique_rels,
+                snapshot,
+                edge_read_mode,
+                skip_target,
+                projection,
+            )
+            .await?,
+            shapes::EndpointRoute::ChainExact2,
+        )
+    } else {
+        let emit = EndpointEmit {
+            filters: Vec::new(),
+            params,
+            global: false,
+        };
+        let walked = execute_expand_projected_into(
+            rows,
+            source,
+            edge_type.as_deref(),
+            *direction,
+            None,
+            target_alias,
+            target_labels,
+            resolved.clone(),
+            false,
+            false,
+            crate::plan::ShortestMode::None,
+            None,
+            unique_rels,
+            snapshot,
+            edge_read_mode,
+            skip_target,
+            None,
+            true,
+            projection,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&emit),
+        )
+        .await?;
+        (walked, shapes::EndpointRoute::ChainBfs)
+    };
+    shapes::record(route);
+    let produced = if chain.is_empty() {
+        walked
+    } else {
+        // The operators above run unchanged; the Expand hands them the walk.
+        ENDPOINT_ROWS
+            .scope(
+                (
+                    expand as *const LogicalPlan as usize,
+                    std::sync::Mutex::new(Some(walked)),
+                ),
+                execute_inner_with_routing(input, snapshot, params, outer, routing),
+            )
+            .await?
+    };
+    let projected = project_rows(&produced, items, discard_input_bindings, params)?;
     Ok(Some(dedup_rows(projected)?))
+}
+
+/// The predicates of the Filters in a look-through chain.
+fn chain_filters<'a>(chain: &[&'a LogicalPlan]) -> Vec<&'a Expression> {
+    chain
+        .iter()
+        .filter_map(|op| match op {
+            LogicalPlan::Filter { predicate, .. } => Some(predicate),
+            _ => None,
+        })
+        .collect()
+}
+
+tokio::task_local! {
+    /// The rows a variable-length Expand hands up instead of walking (3.8,
+    /// see [`try_execute_endpoint_distinct_project`]), keyed by that
+    /// Expand's plan node; taken once.
+    static ENDPOINT_ROWS: (usize, std::sync::Mutex<Option<Vec<Row>>>);
+}
+
+/// The rows [`ENDPOINT_ROWS`] holds for `plan`, taken.
+fn take_endpoint_rows(plan: &LogicalPlan) -> Option<Vec<Row>> {
+    let key = plan as *const LogicalPlan as usize;
+    ENDPOINT_ROWS
+        .try_with(|(expand, rows)| {
+            if *expand == key {
+                rows.lock().ok().and_then(|mut rows| rows.take())
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+/// Seeds whose exact-length-two endpoints [`endpoint_exact2_rows`] walks
+/// together.
+const EXACT2_SEED_WINDOW: usize = 256;
+
+/// The distinct endpoints of `(source)-[:types*2..2]-(target)` per seed row
+/// (3.8, `exec::traversal_shapes`), in the order the plain trail
+/// enumeration first reaches each of them from that seed: one row per
+/// (seed row, endpoint), the seed row with the endpoint bound as the plain
+/// path binds it (projected, or an identity stub when nothing reads it).
+///
+/// A trail of length two is `a -e1- y -e2- z` with `e1 != e2` (and neither
+/// a relationship the row's `unique_rels` bind). Both hops read the same
+/// adjacency as the plain path (`read_level_neighbours`, same order and
+/// multiplicity) and, as there, pass only through nodes that exist; only the
+/// distinct endpoints are resolved. Seeds go [`EXACT2_SEED_WINDOW`] at a
+/// time.
+#[allow(clippy::too_many_arguments)]
+async fn endpoint_exact2_rows(
+    rows: Vec<Row>,
+    source: &str,
+    edge_types: &[String],
+    direction: RelationshipDirection,
+    target_alias: &str,
+    target_labels: &[String],
+    unique_rels: &[String],
+    snapshot: &Snapshot<'_>,
+    edge_read_mode: EdgeReadMode,
+    skip_target_materialize: bool,
+    projection: Option<&BTreeSet<String>>,
+) -> Result<Vec<Row>, ExecError> {
+    use crate::exec::id_hash::{id_map, IdMap, IdSet};
+    let stub_labels: namidb_storage::LabelSet = target_labels.iter().cloned().collect();
+    let key_of = |edge: &EdgeView| (edge.src, edge.dst, edge.ordinal);
+    let mut out: Vec<Row> = Vec::new();
+    let mut meter = crate::exec::memory::GrowthMeter::new();
+    let mut probe = crate::exec::limits::DeadlineProbe::new();
+    let mut rows = rows.into_iter().peekable();
+    while rows.peek().is_some() {
+        crate::exec::limits::check_deadline()?;
+        let window: Vec<Row> = rows.by_ref().take(EXACT2_SEED_WINDOW).collect();
+        let mut seeds: Vec<Option<NodeId>> = Vec::with_capacity(window.len());
+        for row in &window {
+            seeds.push(match row.get(source) {
+                Some(RuntimeValue::Node(n)) => Some(n.id),
+                // A NULL source matches nothing.
+                Some(RuntimeValue::Null) => None,
+                _ => {
+                    return Err(ExecError::Runtime(format!(
+                        "Expand source `{}` is not a Node",
+                        source
+                    )))
+                }
+            });
+        }
+        // Hop one: the seeds' adjacency.
+        let mut first_ids: Vec<NodeId> = Vec::new();
+        let mut seen: IdSet = Default::default();
+        for id in seeds.iter().flatten() {
+            if seen.insert(*id) {
+                first_ids.push(*id);
+            }
+        }
+        let first_lists =
+            read_level_neighbours(snapshot, edge_types, direction, &first_ids, edge_read_mode)
+                .await?;
+        let mut adjacency: IdMap<Vec<EdgeView>> = id_map(first_ids.len());
+        let mut adjacency_bytes = 0usize;
+        for (id, list) in first_ids.into_iter().zip(first_lists) {
+            adjacency_bytes = adjacency_bytes.saturating_add(estimate_edges_bytes(&list));
+            adjacency.insert(id, list);
+        }
+        meter.add(adjacency_bytes)?;
+        // The middle nodes: the trail passes only through nodes that exist.
+        let mut middle: Vec<NodeId> = Vec::new();
+        let mut seen: IdSet = Default::default();
+        for (seed, row) in seeds.iter().zip(&window) {
+            let Some(seed) = seed else { continue };
+            let bound = bound_rel_keys(unique_rels.iter().map(|name| row.get(name)));
+            for edge in &adjacency[seed] {
+                if reuses_bound_rel(&bound, edge) {
+                    continue;
+                }
+                let partner = partner_id(edge, direction, *seed);
+                if seen.insert(partner) {
+                    middle.push(partner);
+                }
+            }
+        }
+        let middle_live: IdSet =
+            match prepare_expand_targets(snapshot, &[], &middle, true, true, true, None).await? {
+                ExpandTargets::Traversal(state) => middle
+                    .iter()
+                    .copied()
+                    .filter(|id| state.get(id).is_some_and(|(exists, _)| *exists))
+                    .collect(),
+                ExpandTargets::Membership(present) => middle
+                    .iter()
+                    .copied()
+                    .filter(|id| present.get(id).copied().unwrap_or(false))
+                    .collect(),
+                _ => {
+                    // Not a shape this walk proves; resolve one by one.
+                    let mut live: IdSet = Default::default();
+                    for id in &middle {
+                        if expand_point_read(snapshot, *id).await?.is_some() {
+                            live.insert(*id);
+                        }
+                    }
+                    live
+                }
+            };
+        // Hop two: the live middle nodes' adjacency (a seed may be a middle
+        // node too, its list is read once).
+        let second_ids: Vec<NodeId> = middle
+            .iter()
+            .copied()
+            .filter(|id| middle_live.contains(id) && !adjacency.contains_key(id))
+            .collect();
+        let second_lists =
+            read_level_neighbours(snapshot, edge_types, direction, &second_ids, edge_read_mode)
+                .await?;
+        let mut second_bytes = 0usize;
+        for (id, list) in second_ids.into_iter().zip(second_lists) {
+            second_bytes = second_bytes.saturating_add(estimate_edges_bytes(&list));
+            adjacency.insert(id, list);
+        }
+        meter.add(second_bytes)?;
+        // Enumerate the trails, keeping each seed's first arrival at an
+        // endpoint, in the plain path's order (e1 in the seed's order, then
+        // e2 in the middle node's order).
+        let mut per_seed: Vec<Vec<NodeId>> = Vec::with_capacity(window.len());
+        let mut endpoints: Vec<NodeId> = Vec::new();
+        let mut endpoint_seen: IdSet = Default::default();
+        let mut pairs = 0usize;
+        for (seed, row) in seeds.iter().zip(&window) {
+            let mut reached: Vec<NodeId> = Vec::new();
+            if let Some(seed) = seed {
+                let bound = bound_rel_keys(unique_rels.iter().map(|name| row.get(name)));
+                let mut once: IdSet = Default::default();
+                for e1 in &adjacency[seed] {
+                    if reuses_bound_rel(&bound, e1) {
+                        continue;
+                    }
+                    let y = partner_id(e1, direction, *seed);
+                    if !middle_live.contains(&y) {
+                        continue;
+                    }
+                    let first = key_of(e1);
+                    for e2 in adjacency.get(&y).map(Vec::as_slice).unwrap_or(&[]) {
+                        probe.tick()?;
+                        if key_of(e2) == first && e2.edge_type == e1.edge_type {
+                            continue;
+                        }
+                        if reuses_bound_rel(&bound, e2) {
+                            continue;
+                        }
+                        let z = partner_id(e2, direction, y);
+                        if once.insert(z) {
+                            reached.push(z);
+                            if endpoint_seen.insert(z) {
+                                endpoints.push(z);
+                            }
+                        }
+                    }
+                }
+            }
+            pairs = pairs.saturating_add(reached.len());
+            crate::exec::limits::check_row_cap(out.len().saturating_add(pairs))?;
+            per_seed.push(reached);
+        }
+        meter.add(
+            pairs
+                .saturating_add(endpoints.len())
+                .saturating_mul(std::mem::size_of::<NodeId>() * 2),
+        )?;
+        // Resolve the distinct endpoints: existence, the target labels, and
+        // the bound value.
+        let mut values: IdMap<RuntimeValue> = id_map(endpoints.len());
+        if skip_target_materialize {
+            match prepare_expand_targets(
+                snapshot,
+                target_labels,
+                &endpoints,
+                true,
+                true,
+                true,
+                None,
+            )
+            .await?
+            {
+                ExpandTargets::Traversal(state) => {
+                    for id in &endpoints {
+                        if state
+                            .get(id)
+                            .is_some_and(|(exists, result)| *exists && *result)
+                        {
+                            values.insert(
+                                *id,
+                                RuntimeValue::Node(Arc::new(NodeValue {
+                                    heap: Default::default(),
+                                    id: *id,
+                                    labels: stub_labels.clone(),
+                                    properties: Default::default(),
+                                })),
+                            );
+                        }
+                    }
+                }
+                ExpandTargets::Membership(present) => {
+                    for id in &endpoints {
+                        if present.get(id).copied().unwrap_or(false) {
+                            values.insert(
+                                *id,
+                                RuntimeValue::Node(Arc::new(NodeValue {
+                                    heap: Default::default(),
+                                    id: *id,
+                                    labels: stub_labels.clone(),
+                                    properties: Default::default(),
+                                })),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    for id in &endpoints {
+                        if let Some(view) = expand_point_read(snapshot, *id).await? {
+                            if target_labels.iter().all(|l| view.labels.contains(l)) {
+                                values.insert(*id, projected_node(view, projection));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let fetched = match projection {
+                Some(keep) if namidb_storage::read::projected_node_reads_enabled() => {
+                    snapshot
+                        .try_batch_lookup_nodes_projected_filtered(&endpoints, keep, None)
+                        .await?
+                }
+                _ => None,
+            };
+            let fetched = match fetched {
+                Some(fetched) => fetched,
+                None => snapshot.batch_lookup_nodes("", &endpoints).await?,
+            };
+            crate::exec::graph_routes::record_expand_hydration(endpoints.len());
+            if fetched.len() != endpoints.len() {
+                return Err(ExecError::Runtime(
+                    "batched endpoint lookup returned a misaligned result".into(),
+                ));
+            }
+            for (id, view) in endpoints.iter().copied().zip(fetched) {
+                if let Some(view) = view {
+                    if target_labels.iter().all(|l| view.labels.contains(l)) {
+                        values.insert(id, projected_node(view, projection));
+                    }
+                }
+            }
+        }
+        for (row, reached) in window.into_iter().zip(per_seed) {
+            for z in reached {
+                probe.tick()?;
+                if let Some(value) = values.get(&z) {
+                    let mut hit = row.clone();
+                    hit.set(target_alias.to_string(), value.clone());
+                    out.push(hit);
+                }
+            }
+            meter.observe(&out)?;
+        }
+        meter.release(adjacency_bytes.saturating_add(second_bytes));
+    }
+    Ok(out)
 }
 
 /// Clamp an open-ended variable-length upper bound (`max == u32::MAX`, from a
@@ -3383,6 +4148,28 @@ pub(crate) struct SemiProbe<'a> {
 }
 
 impl SemiProbe<'_> {
+    fn passes(&self, row: &Row) -> Result<bool, ExecError> {
+        for filter in &self.filters {
+            if evaluate(filter, row, self.params)?.as_bool() != Some(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The emission check of the endpoint BFS (3.8, `exec::traversal_shapes`):
+/// the Filters stacked between a `DISTINCT` and its variable-length Expand,
+/// applied bottom-up to each (seed, endpoint) row before it is emitted, and
+/// whether emission is deduplicated across seeds by endpoint id (the
+/// `DISTINCT` reads only the endpoint).
+pub(crate) struct EndpointEmit<'a> {
+    filters: Vec<&'a Expression>,
+    params: &'a Params,
+    global: bool,
+}
+
+impl EndpointEmit<'_> {
     fn passes(&self, row: &Row) -> Result<bool, ExecError> {
         for filter in &self.filters {
             if evaluate(filter, row, self.params)?.as_bool() != Some(true) {
@@ -3490,6 +4277,8 @@ pub(crate) async fn execute_expand_projected(
         None,
         None,
         None,
+        None,
+        None,
     )
     .await
 }
@@ -3565,11 +4354,23 @@ pub(crate) async fn execute_expand_projected_into(
     mut sink: Option<ExpandEmit<'_, '_>>,
     prefilter: Option<&dyn namidb_storage::read::ProjectedNodeFilter>,
     tally_out: Option<&mut Option<crate::exec::memory::RowsTally>>,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
+    emit: Option<&EndpointEmit<'_>>,
 ) -> Result<Vec<Row>, ExecError> {
     namidb_core::profile_scope!("walker::execute_expand");
+    // 3.8 (`exec::rel_prefilter`): the relationship read applies to one
+    // plain hop only (its builder checks the same).
+    let rel = rel.filter(|_| {
+        length.is_none() && path_binding.is_none() && shortest == crate::plan::ShortestMode::None
+    });
     // The label set every id-only endpoint stub of this hop carries,
     // built once and shared.
     let stub_labels: namidb_storage::LabelSet = target_labels.iter().cloned().collect();
+    // 3.8 (Q11): the binding names this hop sets on every row it builds,
+    // interned once here instead of once per edge (an allocation and an
+    // intern-table probe each, about 2% of LDBC ic11).
+    let target_name = crate::exec::row::Name::new(target_alias);
+    let rel_name = rel_alias.map(crate::exec::row::Name::new);
     let edge_types = resolve_edge_types(snapshot, edge_type);
     let min = length.as_ref().map(|l| l.min).unwrap_or(1);
     let raw_max = length.as_ref().map(|l| l.max).unwrap_or(1);
@@ -3600,7 +4401,7 @@ pub(crate) async fn execute_expand_projected_into(
     // Cross-seed emission dedup for the endpoint BFS. It is what makes a
     // pushed LIMIT budget (`cap`) exact: the capped prefix of a
     // globally-deduped stream is a prefix of the uncapped DISTINCT result.
-    let mut emitted: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    let mut emitted: crate::exec::id_hash::IdSet = crate::exec::id_hash::id_set(0);
     // In-seed budget exit (3.6). Not for shortest-path modes, whose
     // emission is decided per level.
     let cap_exit = cap.is_some()
@@ -3668,7 +4469,8 @@ pub(crate) async fn execute_expand_projected_into(
     // total memoized edges so a scan across millions of DISTINCT tails
     // cannot hold the whole graph resident.
     const NEIGHBOUR_MEMO_MAX_EDGES: usize = 1_000_000;
-    let mut neighbour_memo: HashMap<NodeId, Arc<Vec<EdgeView>>> = HashMap::new();
+    let mut neighbour_memo: crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>> =
+        crate::exec::id_hash::id_map(0);
     let mut neighbour_memo_edges: usize = 0;
     // Each adjacency read or Expand-Into probe is a few dependent range reads
     // of the edge SST; one seed after the other they add up to a
@@ -3859,6 +4661,7 @@ pub(crate) async fn execute_expand_projected_into(
                     &mut meter,
                     hub_read_ahead || memtable_edges,
                     degree_bound.filter(|_| hub_read_ahead),
+                    rel,
                 )
                 .await?;
                 if seed_prefetch && max == 1 && !back_reference && scanned_targets.is_none() {
@@ -4011,7 +4814,16 @@ pub(crate) async fn execute_expand_projected_into(
                     Some(semi) => semi.passes(&zero_row)?,
                     None => true,
                 };
-            if zero_keeps && (!endpoint_bfs || emitted.insert(starting)) {
+            // 3.8: the emission check decides before the cross-seed set, so
+            // an endpoint one seed's row rejects can still be emitted for
+            // another; without a global dedup each seed emits its own.
+            let zero_keeps = zero_keeps
+                && match emit {
+                    Some(emit) if endpoint_bfs => emit.passes(&zero_row)?,
+                    _ => true,
+                };
+            let global_dedup = emit.is_none_or(|emit| emit.global);
+            if zero_keeps && (!endpoint_bfs || !global_dedup || emitted.insert(starting)) {
                 hop_results.push(zero_row);
                 matched_any = true;
                 zero_decides = semi.is_some();
@@ -4061,11 +4873,10 @@ pub(crate) async fn execute_expand_projected_into(
         // Shortest-mode pruning pre-visits the seed (a path back to it is
         // never shortest); the endpoint BFS must NOT — the seed can be its
         // own endpoint through a cycle within [min..max].
-        let mut visited: std::collections::HashSet<NodeId> = if bfs_prune {
-            std::collections::HashSet::from([starting])
-        } else {
-            std::collections::HashSet::new()
-        };
+        let mut visited: crate::exec::id_hash::IdSet = crate::exec::id_hash::id_set(0);
+        if bfs_prune {
+            visited.insert(starting);
+        }
         // `*2..N` shortestPath needs walks longer than the shortest, which
         // node-visited pruning would drop; dedup the frontier on (node, hop)
         // instead so it stays O(V) per level rather than deg^hop. First-mode
@@ -4145,8 +4956,7 @@ pub(crate) async fn execute_expand_projected_into(
             let mut taken_step: Option<usize> = None;
             let mut next_frontier = Vec::new();
             let mut probe_len: Option<u32> = None;
-            let mut level_seen: std::collections::HashSet<NodeId> =
-                std::collections::HashSet::new();
+            let mut level_seen: crate::exec::id_hash::IdSet = crate::exec::id_hash::id_set(0);
             // Phase 1: pre-collect neighbours for every step so we can
             // batch-prewarm `Snapshot::lookup_node` once per hop (Fix #3b).
             // Without this, each (step, edge) pair issues its own
@@ -4165,21 +4975,23 @@ pub(crate) async fn execute_expand_projected_into(
             // endpoint BFS of `RETURN DISTINCT` and under a LIMIT). Read the
             // tails the memo lacks as one concurrent, type-major pass first;
             // the loop below consumes them in frontier order as before.
-            let mut level_lists: HashMap<NodeId, Arc<Vec<EdgeView>>> = HashMap::new();
+            let mut level_lists: crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>> =
+                crate::exec::id_hash::id_map(0);
             if traversal_batch && !(back_reference && max == 1) && frontier.len() > 1 {
-                let mut seen_tails = std::collections::HashSet::new();
+                let mut seen_tails = crate::exec::id_hash::id_set(frontier.len());
                 let missing: Vec<NodeId> = frontier
                     .iter()
                     .map(|step| step.tail)
                     .filter(|tail| !neighbour_memo.contains_key(tail) && seen_tails.insert(*tail))
                     .collect();
                 if missing.len() > 1 {
-                    let lists = read_level_neighbours(
+                    let lists = read_level_neighbours_rel(
                         snapshot,
                         &edge_types,
                         direction,
                         &missing,
                         edge_read_mode,
+                        rel,
                     )
                     .await?;
                     for (tail, list) in missing.into_iter().zip(lists) {
@@ -4201,7 +5013,7 @@ pub(crate) async fn execute_expand_projected_into(
             for step in frontier.drain(..) {
                 probe.tick()?;
                 let neighbours: Arc<Vec<EdgeView>> = if back_reference && max == 1 {
-                    Arc::new(match existing_target_id {
+                    let mut exact = match existing_target_id {
                         Some(target) if exact_memo.contains_key(&(step.tail, target)) => {
                             exact_memo[&(step.tail, target)].clone()
                         }
@@ -4217,7 +5029,11 @@ pub(crate) async fn execute_expand_projected_into(
                             .await?
                         }
                         None => Vec::new(),
-                    })
+                    };
+                    if let Some(rel) = rel {
+                        rel.refine(&mut exact);
+                    }
+                    Arc::new(exact)
                 } else if let Some(hit) = neighbour_memo.get(&step.tail) {
                     Arc::clone(hit)
                 } else if let Some(hit) = level_lists.get(&step.tail) {
@@ -4230,6 +5046,7 @@ pub(crate) async fn execute_expand_projected_into(
                             direction,
                             step.tail,
                             edge_read_mode,
+                            rel,
                         )
                         .await?,
                     );
@@ -4423,8 +5240,10 @@ pub(crate) async fn execute_expand_projected_into(
                             }
                             // One walk per node per level suffices for `First` and
                             // for the endpoint BFS; `All` keeps every same-level
-                            // arrival (each is a distinct shortest path).
-                            if (shortest == crate::plan::ShortestMode::First || endpoint_bfs)
+                            // arrival (each is a distinct shortest path). The
+                            // endpoint BFS claims the slot after the trail check
+                            // below (3.8).
+                            if shortest == crate::plan::ShortestMode::First
                                 && !level_seen.insert(target_id)
                             {
                                 continue;
@@ -4451,6 +5270,15 @@ pub(crate) async fn execute_expand_projected_into(
                                 }
                                 continue;
                             }
+                        }
+                        // 3.8: the endpoint BFS's one walk per node and level,
+                        // AFTER the trail check. Before it, the walk back to the
+                        // seed along the relationship it left by claimed the
+                        // seed's slot and the valid return through a second
+                        // relationship was dropped, so the seed was missing as
+                        // its own endpoint (or emitted late, for another seed).
+                        if endpoint_bfs && !level_seen.insert(target_id) {
+                            continue;
                         }
                         // (node, hop) dedup AFTER the trail check, so a walk the
                         // trail rule rejects cannot consume the slot a valid
@@ -4634,7 +5462,7 @@ pub(crate) async fn execute_expand_projected_into(
                             if rel_alias.is_some() {
                                 new_rel_values.extend(rel_value.clone());
                             }
-                        } else if let Some(name) = rel_alias {
+                        } else if let Some(name) = &rel_name {
                             // A fixed single relationship (`[r:KNOWS]`, no `*`)
                             // binds the scalar relationship.
                             if let Some(rel_value) = &rel_value {
@@ -4682,10 +5510,10 @@ pub(crate) async fn execute_expand_projected_into(
                             };
 
                         if let Some(value) = target_bound {
-                            new_row.set(target_alias.to_string(), value.clone());
+                            new_row.set(&target_name, value.clone());
                         } else if let Some(view) = target_view_opt {
                             new_row.set(
-                                target_alias.to_string(),
+                                &target_name,
                                 match view {
                                     // 3.7: one row value per endpoint, shared
                                     // by the rows that reach it.
@@ -4717,10 +5545,7 @@ pub(crate) async fn execute_expand_projected_into(
                             // `.id`; `label` is preserved so RuntimeValue::Node
                             // still type-checks for downstream Expand source reads.
                             if let Some(nv) = &target_node_value {
-                                new_row.set(
-                                    target_alias.to_string(),
-                                    RuntimeValue::Node(Arc::new(nv.clone())),
-                                );
+                                new_row.set(&target_name, RuntimeValue::Node(Arc::new(nv.clone())));
                             }
                         }
                         // Back-reference: the binding stays at the
@@ -4804,6 +5629,20 @@ pub(crate) async fn execute_expand_projected_into(
                                 if let Some(semi) = semi {
                                     if !semi.passes(&hit_row)? {
                                         continue;
+                                    }
+                                }
+                                // 3.8: the endpoint BFS's emission check,
+                                // then (a DISTINCT reading only the endpoint)
+                                // one emission per endpoint across seeds, so
+                                // a pushed budget counts distinct endpoints.
+                                if endpoint_bfs {
+                                    if let Some(emit) = emit {
+                                        if !emit.passes(&hit_row)? {
+                                            continue;
+                                        }
+                                        if emit.global && !emitted.insert(target_id) {
+                                            continue;
+                                        }
                                     }
                                 }
                                 matched_any = true;
@@ -11833,7 +12672,8 @@ async fn vector_search_rows_routed(
                     }
                     for mut view in batch.drain(..) {
                         if let Some(requested) = &projection {
-                            Arc::make_mut(&mut view.properties)
+                            view.properties
+                                .make_mut()
                                 .retain(|name, _| requested.iter().any(|r| r == name));
                         }
                         consider(view)?;
@@ -12789,8 +13629,8 @@ async fn seek_filter_membership(
             labels: view.labels.clone(),
             properties: properties
                 .iter()
-                .filter_map(|p| view.properties.get(p).map(|v| (p.clone(), v.clone())))
-                .collect::<std::collections::BTreeMap<_, _>>()
+                .filter_map(|p| view.properties.get_entry(p).cloned())
+                .collect::<namidb_core::PropMap<_>>()
                 .into(),
             lsn: view.lsn,
             schema_version: view.schema_version,
@@ -15909,6 +16749,20 @@ async fn read_level_neighbours(
     nodes: &[NodeId],
     mode: EdgeReadMode,
 ) -> Result<Vec<Vec<EdgeView>>, ExecError> {
+    read_level_neighbours_rel(snapshot, edge_types, direction, nodes, mode, None).await
+}
+
+/// [`read_level_neighbours`] with the Expand's relationship read
+/// (`exec::rel_prefilter`): the projected properties, and the relationships
+/// its pushed predicates refuse dropped.
+async fn read_level_neighbours_rel(
+    snapshot: &Snapshot<'_>,
+    edge_types: &[String],
+    direction: RelationshipDirection,
+    nodes: &[NodeId],
+    mode: EdgeReadMode,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
+) -> Result<Vec<Vec<EdgeView>>, ExecError> {
     use futures::stream::{self, StreamExt};
     let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); nodes.len()];
     let concurrency = crate::exec::traversal_work::read_concurrency(SEED_PREFETCH_CONCURRENCY);
@@ -15917,7 +16771,8 @@ async fn read_level_neighbours(
             let mut offset = 0;
             for chunk in nodes.chunks(EDGE_BATCH_KEYS) {
                 crate::exec::limits::check_deadline()?;
-                let read = neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                let read = neighbours_of_many_rel(snapshot, edge_type, direction, chunk, mode, rel)
+                    .await?;
                 for (index, edges) in read.into_iter().enumerate() {
                     lists[offset + index].extend(edges);
                 }
@@ -15927,7 +16782,7 @@ async fn read_level_neighbours(
         }
         let mut reads = stream::iter(nodes.iter().copied().enumerate())
             .map(|(index, node)| async move {
-                neighbours_of(snapshot, edge_type, direction, node, mode)
+                neighbours_of_rel(snapshot, edge_type, direction, node, mode, rel)
                     .await
                     .map(|edges| (index, edges))
             })
@@ -15941,11 +16796,11 @@ async fn read_level_neighbours(
     Ok(lists)
 }
 
-/// Keys one batched adjacency read ([`neighbours_of_many`]) asks for at once.
+/// Keys one batched adjacency read ([`neighbours_of_many_rel`]) asks for at once.
 const EDGE_BATCH_KEYS: usize = 256;
 
 /// Whether `count` nodes' adjacency along `edge_type` in `mode` is read with
-/// one batched storage call ([`neighbours_of_many`]) instead of one read per
+/// one batched storage call ([`neighbours_of_many_rel`]) instead of one read per
 /// node. Identity reads of types with parallel rows stay per node;
 /// `NAMIDB_EDGE_BATCH=0` turns it off.
 fn batched_neighbours(
@@ -15967,13 +16822,18 @@ fn batched_neighbours(
 /// read with one batched storage call per direction: a resident CSR answers
 /// every node, otherwise each edge SST page is read once for the batch. Only
 /// for the modes [`batched_neighbours`] admits.
-async fn neighbours_of_many(
+/// With the Expand's relationship read `rel` (3.8, `exec::rel_prefilter`;
+/// property reads only): the projected properties, and the relationships its
+/// pushed predicates refuse dropped.
+async fn neighbours_of_many_rel(
     snapshot: &Snapshot<'_>,
     edge_type: &str,
     direction: RelationshipDirection,
     nodes: &[NodeId],
     mode: EdgeReadMode,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
 ) -> Result<Vec<Vec<EdgeView>>, ExecError> {
+    let projection = rel.and_then(|rel| rel.projection());
     let read = |dir: EdgeDirection| async move {
         let lists: Vec<Vec<EdgeView>> = if mode == EdgeReadMode::SparseIdentity {
             snapshot
@@ -16003,10 +16863,14 @@ async fn neighbours_of_many(
                 .collect()
         } else if mode == EdgeReadMode::Properties {
             snapshot
-                .batch_edge_lookup_via_sst(edge_type, nodes, dir)
+                .batch_edge_lookup_via_sst_projected(edge_type, nodes, dir, projection)
                 .await?
                 .into_iter()
-                .map(|view| view.edges)
+                .map(|view| {
+                    let mut edges = view.edges;
+                    crate::exec::rel_prefilter::retain(rel, &mut edges);
+                    edges
+                })
                 .collect()
         } else {
             snapshot
@@ -16112,7 +16976,7 @@ pub(crate) async fn read_level_neighbour_ids(
     Ok(out)
 }
 
-/// 3.7: [`neighbours_of_many`] as partner ids ([`partner_from`] of each
+/// 3.7: [`neighbours_of_many_rel`] as partner ids ([`partner_from`] of each
 /// relationship, same order and multiplicity), for the modes
 /// [`batched_neighbours`] admits.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -16157,7 +17021,7 @@ async fn neighbour_ids_of_many(
     match direction {
         RelationshipDirection::Right => read(EdgeDirection::Forward).await,
         RelationshipDirection::Left => read(EdgeDirection::Inverse).await,
-        // Self-loops are dropped from the in half, as in `neighbours_of_many`.
+        // Self-loops are dropped from the in half, as in `neighbours_of_many_rel`.
         RelationshipDirection::Both => {
             let (outgoing, incoming) = if crate::exec::traversal_work::enabled(
                 crate::exec::traversal_work::Switch::TraversalBatch,
@@ -16186,9 +17050,10 @@ async fn neighbours_of_any(
     direction: RelationshipDirection,
     node: NodeId,
     mode: EdgeReadMode,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
 ) -> Result<Vec<EdgeView>, ExecError> {
     if edge_types.len() == 1 {
-        return neighbours_of(snapshot, &edge_types[0], direction, node, mode).await;
+        return neighbours_of_rel(snapshot, &edge_types[0], direction, node, mode, rel).await;
     }
     // An untyped pattern reads every relationship type of the namespace:
     // issue the per-type reads together (in type order, so the result order
@@ -16199,7 +17064,7 @@ async fn neighbours_of_any(
         let mut reads: Vec<BoxFuture<'_, Result<Vec<EdgeView>, ExecError>>> =
             Vec::with_capacity(chunk.len());
         for et in chunk {
-            reads.push(neighbours_of(snapshot, et, direction, node, mode).boxed());
+            reads.push(neighbours_of_rel(snapshot, et, direction, node, mode, rel).boxed());
         }
         for edges in futures::future::try_join_all(reads).await? {
             all.extend(edges);
@@ -16277,12 +17142,13 @@ async fn prefetch_seed_neighbours(
     direction: RelationshipDirection,
     snapshot: &Snapshot<'_>,
     mode: EdgeReadMode,
-    memo: &mut HashMap<NodeId, Arc<Vec<EdgeView>>>,
+    memo: &mut crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>>,
     memo_edges: &mut usize,
     max_memo_edges: usize,
     meter: &mut crate::exec::memory::GrowthMeter,
     hubs: bool,
     hub_degree_bound: Option<u64>,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
 ) -> Result<bool, ExecError> {
     use futures::stream::{self, StreamExt};
     // With hubs in the edge type, fewer lists are in flight at once and the
@@ -16298,7 +17164,7 @@ async fn prefetch_seed_neighbours(
         )
     };
     let mut window_edges = 0usize;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::exec::id_hash::id_set(rows.len());
     let seeds: Vec<NodeId> = rows
         .iter()
         .filter_map(|row| match row.get(source) {
@@ -16321,7 +17187,8 @@ async fn prefetch_seed_neighbours(
             crate::exec::limits::check_deadline()?;
             let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); chunk.len()];
             for edge_type in edge_types {
-                let read = neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                let read = neighbours_of_many_rel(snapshot, edge_type, direction, chunk, mode, rel)
+                    .await?;
                 for (list, edges) in lists.iter_mut().zip(read) {
                     list.extend(edges);
                 }
@@ -16358,7 +17225,8 @@ async fn prefetch_seed_neighbours(
                 let mut lists: Vec<Vec<EdgeView>> = vec![Vec::new(); chunk.len()];
                 for edge_type in edge_types {
                     let read =
-                        neighbours_of_many(snapshot, edge_type, direction, chunk, mode).await?;
+                        neighbours_of_many_rel(snapshot, edge_type, direction, chunk, mode, rel)
+                            .await?;
                     for (list, edges) in lists.iter_mut().zip(read) {
                         list.extend(edges);
                     }
@@ -16383,7 +17251,7 @@ async fn prefetch_seed_neighbours(
     }
     let mut reads = stream::iter(seeds)
         .map(|id| async move {
-            neighbours_of_any(snapshot, edge_types, direction, id, mode)
+            neighbours_of_any(snapshot, edge_types, direction, id, mode, rel)
                 .await
                 .map(|edges| (id, edges))
         })
@@ -16531,7 +17399,7 @@ async fn window_expand_targets(
     source: &str,
     direction: RelationshipDirection,
     snapshot: &Snapshot<'_>,
-    memo: &HashMap<NodeId, Arc<Vec<EdgeView>>>,
+    memo: &crate::exec::id_hash::IdMap<Arc<Vec<EdgeView>>>,
     target_labels: &[String],
     skip_target_materialize: bool,
     target_budget: Option<usize>,
@@ -16848,6 +17716,19 @@ async fn neighbours_of(
     node: NodeId,
     mode: EdgeReadMode,
 ) -> Result<Vec<EdgeView>, ExecError> {
+    neighbours_of_rel(snapshot, edge_type, direction, node, mode, None).await
+}
+
+/// [`neighbours_of`] with the Expand's relationship read
+/// (`exec::rel_prefilter`; property reads only).
+async fn neighbours_of_rel(
+    snapshot: &Snapshot<'_>,
+    edge_type: &str,
+    direction: RelationshipDirection,
+    node: NodeId,
+    mode: EdgeReadMode,
+    rel: Option<&crate::exec::rel_prefilter::RelRead<'_>>,
+) -> Result<Vec<EdgeView>, ExecError> {
     // Plan-aware routing (RFC-018 §4): when the rel binding the Expand
     // produces is consumed downstream as a whole value or as `r.prop`, we
     // force the SST path so `EdgeView.properties` is populated. A bare
@@ -16856,12 +17737,19 @@ async fn neighbours_of(
     // manifest-changing delete batch would be O(total edges) per batch.
     // Unreferenced topology-only expands retain the default CSR dispatch.
     if mode == EdgeReadMode::Properties {
-        return match direction {
+        let projection = rel.and_then(|rel| rel.projection());
+        let mut edges = match direction {
             RelationshipDirection::Right => {
-                Ok(snapshot.out_edges_via_sst(edge_type, node).await?.edges)
+                snapshot
+                    .out_edges_via_sst_projected(edge_type, node, projection)
+                    .await?
+                    .edges
             }
             RelationshipDirection::Left => {
-                Ok(snapshot.in_edges_via_sst(edge_type, node).await?.edges)
+                snapshot
+                    .in_edges_via_sst_projected(edge_type, node, projection)
+                    .await?
+                    .edges
             }
             // A self-loop (src == dst == node) is in BOTH out and in edges;
             // out_edges already yielded it, so `both_halves` drops it from the
@@ -16869,15 +17757,27 @@ async fn neighbours_of(
             RelationshipDirection::Both => {
                 both_halves(
                     async {
-                        Ok::<_, ExecError>(snapshot.out_edges_via_sst(edge_type, node).await?.edges)
+                        Ok::<_, ExecError>(
+                            snapshot
+                                .out_edges_via_sst_projected(edge_type, node, projection)
+                                .await?
+                                .edges,
+                        )
                     },
                     async {
-                        Ok::<_, ExecError>(snapshot.in_edges_via_sst(edge_type, node).await?.edges)
+                        Ok::<_, ExecError>(
+                            snapshot
+                                .in_edges_via_sst_projected(edge_type, node, projection)
+                                .await?
+                                .edges,
+                        )
                     },
                 )
-                .await
+                .await?
             }
         };
+        crate::exec::rel_prefilter::retain(rel, &mut edges);
+        return Ok(edges);
     }
     if mode == EdgeReadMode::SparseIdentity {
         return match direction {
@@ -18286,7 +19186,7 @@ pub(crate) fn sort_rows(
     Ok(())
 }
 
-fn compare_keys(a: &[RuntimeValue], b: &[RuntimeValue], keys: &[OrderKey]) -> Ordering {
+pub(crate) fn compare_keys(a: &[RuntimeValue], b: &[RuntimeValue], keys: &[OrderKey]) -> Ordering {
     for (i, k) in keys.iter().enumerate() {
         let desc = matches!(k.direction, crate::parser::OrderDirection::Desc);
         let o = order_for_sort(&a[i], &b[i], desc);
@@ -18417,17 +19317,15 @@ pub(crate) fn cross_product(left: Vec<Row>, right: Vec<Row>) -> Result<Vec<Row>,
     if left.is_empty() || right.is_empty() {
         return Ok(Vec::new());
     }
-    // Every output row clones one left and one right row, so the product
-    // costs about |R| copies of the left side plus |L| copies of the right.
-    // Check that before allocating it (#203).
+    // Every output row copies one left row's and one right row's entries
+    // into one row, so the product costs about |R| copies of the left
+    // side's entries plus |L| copies of the right's, plus a row map per
+    // pair. Check that before allocating it (#203; 3.8 Q2: one map per
+    // output row, not one per side).
     if crate::exec::memory::memory_scoped() {
-        let left_bytes = crate::exec::memory::estimate_row_vec_bytes(&left);
-        let right_bytes = crate::exec::memory::estimate_row_vec_bytes(&right);
-        crate::exec::memory::check_transient(
-            left_bytes
-                .saturating_mul(right.len())
-                .saturating_add(right_bytes.saturating_mul(left.len())),
-        )?;
+        crate::exec::memory::check_transient(crate::exec::memory::estimate_cross_product_bytes(
+            &left, &right,
+        ))?;
     }
     // `|L| x |R|` can exceed what the process can ever allocate (two
     // 100k-row sides make 10^10 rows): reserving it up front aborted the
@@ -18494,6 +19392,9 @@ pub(crate) fn dedup_rows(rows: Vec<Row>) -> Result<Vec<Row>, ExecError> {
     // because "I10;" < "I2;" lexicographically. Deduping on a fingerprint
     // set keeps the incoming (deterministic) order and the same equality
     // relation.
+    if crate::exec::fast_keys::enabled() {
+        return dedup_rows_keyed(rows);
+    }
     let mut seen: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(rows.len());
     // The fingerprint set is transient state the size of the input (#203).
@@ -18511,6 +19412,34 @@ pub(crate) fn dedup_rows(rows: Vec<Row>) -> Result<Vec<Row>, ExecError> {
         if seen.insert(fingerprint) {
             out.push(row);
         }
+    }
+    Ok(out)
+}
+
+/// [`dedup_rows`] on binary keys (3.8, `exec::fast_keys`): the same
+/// first-occurrence order and equality relation, with each row's key
+/// written into one reused buffer, so a row already seen allocates nothing.
+fn dedup_rows_keyed(rows: Vec<Row>) -> Result<Vec<Row>, ExecError> {
+    use crate::exec::fast_keys::{KeySet, KeyWriter, KEY_OVERHEAD_BYTES};
+    let mut seen = KeySet::with_capacity_and_hasher(
+        rows.len().min(MAX_EAGER_QUERY_CAPACITY),
+        Default::default(),
+    );
+    let mut meter = crate::exec::memory::GrowthMeter::new();
+    meter.add(seen.capacity().saturating_mul(KEY_OVERHEAD_BYTES))?;
+    let mut out = Vec::with_capacity(rows.len().min(MAX_EAGER_QUERY_CAPACITY));
+    let mut guard = crate::exec::limits::DeadlineProbe::new();
+    let mut key = KeyWriter::default();
+    for row in rows {
+        guard.tick()?;
+        key.clear();
+        key.row(&row);
+        if seen.contains(key.key()) {
+            continue;
+        }
+        meter.add(key.key().len().saturating_add(32))?;
+        seen.insert(key.key().into());
+        out.push(row);
     }
     Ok(out)
 }
@@ -18538,6 +19467,13 @@ fn fingerprint_value(v: &RuntimeValue) -> String {
     let mut out = String::new();
     fingerprint_into(&mut out, v);
     out
+}
+
+/// `id` as `Display` writes it (lowercase hyphenated uuid text).
+#[inline]
+fn push_node_id(out: &mut String, id: &NodeId) {
+    let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+    out.push_str(id.0.hyphenated().encode_lower(&mut buf));
 }
 
 pub(crate) fn fingerprint_into(out: &mut String, v: &RuntimeValue) {
@@ -18599,18 +19535,20 @@ pub(crate) fn fingerprint_into(out: &mut String, v: &RuntimeValue) {
         }
         // A node's id is its identity; an edge's identity is (type, src, dst)
         // — the storage key for edges — with the type length-prefixed.
+        // 3.8 (Q11): the id text is written with the uuid encoder instead of
+        // `Display` through `fmt` (the same lowercase hyphenated text, so
+        // the fingerprint, and the group order it defines, are unchanged).
         RuntimeValue::Node(n) => {
-            let _ = write!(out, "N{};", n.id);
+            out.push('N');
+            push_node_id(out, &n.id);
+            out.push(';');
         }
         RuntimeValue::Rel(r) => {
-            let _ = write!(
-                out,
-                "R{}:{}{}>{};",
-                r.edge_type.len(),
-                r.edge_type,
-                r.src,
-                r.dst
-            );
+            let _ = write!(out, "R{}:{}", r.edge_type.len(), r.edge_type);
+            push_node_id(out, &r.src);
+            out.push('>');
+            push_node_id(out, &r.dst);
+            out.push(';');
             // A parallel relationship differs from the first of its pair
             // only by ordinal; the first keeps the 3.5.5 fingerprint.
             if r.ordinal != 0 {
@@ -19172,6 +20110,40 @@ pub(crate) struct StreamFold<'a> {
     /// row to row so a row of a known group allocates neither.
     scratch_key: String,
     scratch_vals: Vec<RuntimeValue>,
+    /// 3.8 (`exec::fast_keys`): groups found by a binary key; `groups`
+    /// stays empty. Handed out in the `String` fingerprint order all the
+    /// same (see [`KeyedGroups::finish_order`]).
+    keyed: Option<KeyedGroups>,
+}
+
+/// The groups of a [`StreamFold`] on binary keys (3.8).
+#[derive(Default)]
+struct KeyedGroups {
+    index: crate::exec::fast_keys::KeyMap<usize>,
+    slots: Vec<(Vec<RuntimeValue>, Vec<StreamAcc>)>,
+    key: crate::exec::fast_keys::KeyWriter,
+}
+
+impl KeyedGroups {
+    /// The slots in ascending `String` fingerprint order: the order the
+    /// fingerprint-keyed map handed its groups out in.
+    fn finish_order(&self) -> Vec<usize> {
+        let mut keyed: Vec<(String, usize)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(slot, (key_vals, _))| {
+                let mut fingerprint = String::new();
+                for v in key_vals {
+                    fingerprint_into(&mut fingerprint, v);
+                    fingerprint.push('|');
+                }
+                (fingerprint, slot)
+            })
+            .collect();
+        keyed.sort_unstable();
+        keyed.into_iter().map(|(_, slot)| slot).collect()
+    }
 }
 
 impl<'a> StreamFold<'a> {
@@ -19189,17 +20161,68 @@ impl<'a> StreamFold<'a> {
             guard: crate::exec::limits::DeadlineProbe::new(),
             scratch_key: String::new(),
             scratch_vals: Vec::new(),
+            keyed: crate::exec::fast_keys::enabled().then(KeyedGroups::default),
         }
     }
 
     /// Groups held so far.
     pub(crate) fn group_count(&self) -> usize {
-        self.groups.len()
+        match &self.keyed {
+            Some(keyed) => keyed.slots.len(),
+            None => self.groups.len(),
+        }
     }
 
     pub(crate) fn fold(&mut self, row: &Row) -> Result<(), ExecError> {
         self.guard.tick()?;
         let params = self.params;
+        if let Some(keyed) = self.keyed.as_mut() {
+            // 3.8: a binary key in a reused buffer; a known group is found
+            // without formatting or allocating.
+            keyed.key.clear();
+            self.scratch_vals.clear();
+            for (expr, _) in self.group_by {
+                let v = evaluate(expr, row, params)?;
+                keyed.key.value(&v);
+                self.scratch_vals.push(v);
+            }
+            let slot = match keyed.index.get(keyed.key.key()) {
+                Some(&slot) => slot,
+                None => {
+                    let key_vals: Vec<RuntimeValue> = std::mem::take(&mut self.scratch_vals);
+                    if self.meter.active() {
+                        self.meter.add(
+                            keyed
+                                .key
+                                .key()
+                                .len()
+                                .saturating_add(crate::exec::fast_keys::KEY_OVERHEAD_BYTES)
+                                .saturating_add(crate::exec::memory::estimate_values_bytes(
+                                    &key_vals,
+                                ))
+                                .saturating_add(AGGREGATE_GROUP_OVERHEAD_BYTES),
+                        )?;
+                    }
+                    let accs = self
+                        .aggregations
+                        .iter()
+                        .map(|(_, a)| StreamAcc::new(a))
+                        .collect();
+                    let slot = keyed.slots.len();
+                    keyed.slots.push((key_vals, accs));
+                    keyed.index.insert(keyed.key.key().into(), slot);
+                    slot
+                }
+            };
+            let mut grown = 0usize;
+            for (acc, (_, agg)) in keyed.slots[slot].1.iter_mut().zip(self.aggregations) {
+                grown = grown.saturating_add(acc.update(agg, row, params)?);
+            }
+            if grown > 0 {
+                self.meter.add(grown)?;
+            }
+            return Ok(());
+        }
         if crate::exec::memory::meter_carry_enabled() {
             // 3.7: the fingerprint is built in a reused buffer and a known
             // group is found by it without allocating; only a new group
@@ -19290,15 +20313,27 @@ impl<'a> StreamFold<'a> {
     pub(crate) fn finish_tallied(
         mut self,
     ) -> Result<(Vec<Row>, Option<crate::exec::memory::RowsTally>), ExecError> {
-        if self.groups.is_empty() && self.group_by.is_empty() {
+        if self.group_count() == 0 && self.group_by.is_empty() {
             let mut row = Row::new();
             for (alias, agg) in self.aggregations {
                 row.set(alias.clone(), aggregate_over(&[], agg, self.params)?);
             }
             return Ok((vec![row], None));
         }
-        let mut out = Vec::with_capacity(self.groups.len());
-        for (_, (key_vals, accs)) in std::mem::take(&mut self.groups) {
+        let groups: Vec<(Vec<RuntimeValue>, Vec<StreamAcc>)> = match self.keyed.take() {
+            Some(keyed) => {
+                let order = keyed.finish_order();
+                let mut slots: Vec<Option<(Vec<RuntimeValue>, Vec<StreamAcc>)>> =
+                    keyed.slots.into_iter().map(Some).collect();
+                order
+                    .into_iter()
+                    .filter_map(|slot| slots[slot].take())
+                    .collect()
+            }
+            None => std::mem::take(&mut self.groups).into_values().collect(),
+        };
+        let mut out = Vec::with_capacity(groups.len());
+        for (key_vals, accs) in groups {
             self.guard.tick()?;
             let mut row = Row::new();
             for ((_, alias), v) in self.group_by.iter().zip(key_vals) {
@@ -19517,6 +20552,18 @@ async fn try_fused_expand_aggregate(
             params,
         )
     };
+    // 3.8 (`exec::rel_prefilter`): the relationship's read, with the
+    // leading Filters over it decided on each relationship as it is read.
+    let edge_read_mode = routing.edge_read_mode(rel_alias.as_deref(), None);
+    let rel_read = crate::exec::rel_prefilter::RelRead::build(
+        rel_alias.as_deref(),
+        true,
+        *optional,
+        edge_read_mode,
+        routing.rel_projection(rel_alias.as_deref(), None),
+        &filters,
+        params,
+    );
     let borrowed = crate::exec::id_pipe::enabled();
     if borrowed {
         crate::exec::id_pipe::record_borrowed_run();
@@ -19546,7 +20593,7 @@ async fn try_fused_expand_aggregate(
             None,
             unique_rels,
             snapshot,
-            routing.edge_read_mode(rel_alias.as_deref(), None),
+            edge_read_mode,
             skip_materialize,
             None,
             false,
@@ -19556,6 +20603,8 @@ async fn try_fused_expand_aggregate(
             prefilter
                 .as_ref()
                 .map(|filter| filter as &dyn namidb_storage::read::ProjectedNodeFilter),
+            None,
+            rel_read.as_ref(),
             None,
         )
         .await
@@ -21727,7 +22776,7 @@ async fn execute_expand_factor(
                         None => Vec::new(),
                     }
                 } else {
-                    neighbours_of_any(snapshot, &edge_types, direction, tail, edge_read_mode)
+                    neighbours_of_any(snapshot, &edge_types, direction, tail, edge_read_mode, None)
                         .await?
                 };
                 if !back_reference {
@@ -22843,17 +23892,72 @@ pub(crate) struct PlanRouting {
     /// 3.7: path bindings the statement reads only through `length()`
     /// (`exec::path_length`): their hops read topology, not properties.
     length_only_paths: BTreeSet<String>,
+    /// 3.8 (`exec::rel_prefilter`): per single-hop Expand that binds a
+    /// relationship variable (keyed by its address in the analysed plan),
+    /// the predicates of the Filters right above it, innermost first.
+    rel_filters: HashMap<usize, Vec<Expression>>,
+    /// 3.8 (`exec::late_bind`): Expand targets bound below a grouping or a
+    /// top-k with only what is read there, and hydrated in the rows that
+    /// operator hands up.
+    late: crate::exec::late_bind::LatePlan,
+    /// 3.8: the same analysis without late binding, when a top-k hydrates
+    /// the rows it ranks: that top-k reads its input materialised, and goes
+    /// back to its 3.7 routes with this analysis if the materialised input
+    /// would pass the row cap or the memory budget.
+    late_fallback: Option<Arc<PlanRouting>>,
 }
 
 impl PlanRouting {
     pub(crate) fn analyze(plan: &LogicalPlan) -> Self {
+        Self::analyze_with(plan, true)
+    }
+
+    /// [`Self::analyze`] without late binding, for executors that do not
+    /// run its hydrations (the factorised path, the write executor).
+    pub(crate) fn analyze_without_late(plan: &LogicalPlan) -> Self {
+        Self::analyze_with(plan, false)
+    }
+
+    /// 3.8: the late bindings of the analysed plan (`exec::late_bind`).
+    pub(crate) fn late_plan(&self) -> &crate::exec::late_bind::LatePlan {
+        &self.late
+    }
+
+    /// 3.8: see `late_fallback`.
+    pub(crate) fn late_fallback(&self) -> Option<&PlanRouting> {
+        self.late_fallback.as_deref()
+    }
+
+    fn analyze_with(plan: &LogicalPlan, late: bool) -> Self {
         let mut refs: BTreeSet<String> = BTreeSet::new();
         collect_plan_referenced_variables(plan, &mut refs);
         let mut value_refs: BTreeSet<String> = BTreeSet::new();
         collect_plan_value_referenced_variables(plan, &mut value_refs);
         let mut row_label_aliases: BTreeSet<String> = BTreeSet::new();
         collect_row_label_aliases(plan, &mut row_label_aliases);
-        let identity_only_aliases = collect_identity_only_aliases(plan, &refs);
+        let mut identity_only_aliases = collect_identity_only_aliases(plan, &refs);
+        // 3.8: targets collected into lists read only by identity.
+        identity_only_aliases.extend(crate::exec::id_lists::identity_list_aliases(plan));
+        let target_projection =
+            crate::exec::graph_routes::enabled(crate::exec::graph_routes::Switch::TargetProjection);
+        let mut node_projection = if target_projection {
+            crate::optimize::projection_pushdown::required_node_properties(plan)
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        // 3.8: a late alias is bound below its operator with what is read
+        // there only (an id-only stub when nothing is).
+        let late = if late && target_projection {
+            crate::exec::late_bind::analyze(plan, &node_projection, &row_label_aliases)
+        } else {
+            Default::default()
+        };
+        for (alias, below) in &late.below {
+            if below.is_empty() {
+                identity_only_aliases.insert(alias.clone());
+            }
+            node_projection.insert(alias.clone(), Some(below.clone()));
+        }
         Self {
             identity_only_aliases,
             referenced_aliases: refs,
@@ -22862,15 +23966,42 @@ impl PlanRouting {
             transactional_property_reads: plan_requires_transactional_property_reads(plan),
             dead_unwind_sources: collect_dead_unwind_sources(plan),
             unwind_keep: collect_unwind_keep(plan),
-            node_projection: if crate::exec::graph_routes::enabled(
-                crate::exec::graph_routes::Switch::TargetProjection,
-            ) {
-                crate::optimize::projection_pushdown::required_node_properties(plan)
-            } else {
-                std::collections::BTreeMap::new()
-            },
+            node_projection,
+            late_fallback: (!late.pre_hooks.is_empty())
+                .then(|| Arc::new(Self::analyze_with(plan, false))),
+            late,
             length_only_paths: crate::exec::path_length::length_only_paths(plan),
+            rel_filters: {
+                let mut out = HashMap::new();
+                collect_rel_filters(plan, &mut out);
+                out
+            },
         }
+    }
+
+    /// 3.8: the predicates of the Filters right above the Expand node
+    /// `plan`, innermost first, when it is a single hop binding a
+    /// relationship variable (see `exec::rel_prefilter`).
+    pub(crate) fn rel_filters(&self, plan: &LogicalPlan) -> Vec<&Expression> {
+        self.rel_filters
+            .get(&(plan as *const LogicalPlan as usize))
+            .map(|predicates| predicates.iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// 3.8: the properties the statement reads of relationship variable
+    /// `alias` (`None`: all of them), from the same analysis as
+    /// [`Self::target_projection`]. A path binding owns its relationships
+    /// whole.
+    pub(crate) fn rel_projection(
+        &self,
+        alias: Option<&str>,
+        path_binding: Option<&str>,
+    ) -> Option<&BTreeSet<String>> {
+        if path_binding.is_some() {
+            return None;
+        }
+        self.node_projection.get(alias?)?.as_ref()
     }
 
     // 3.6 ftrav
@@ -22968,6 +24099,33 @@ impl PlanRouting {
         } else {
             EdgeReadMode::Topology
         }
+    }
+}
+
+/// 3.8: [`PlanRouting::rel_filters`] of every Expand in `plan`.
+fn collect_rel_filters(plan: &LogicalPlan, out: &mut HashMap<usize, Vec<Expression>>) {
+    if let LogicalPlan::Filter { .. } = plan {
+        let mut predicates = Vec::new();
+        let mut cursor = plan;
+        while let LogicalPlan::Filter { input, predicate } = cursor {
+            predicates.push(predicate.clone());
+            cursor = input;
+        }
+        if let LogicalPlan::Expand {
+            rel_alias: Some(_),
+            length: None,
+            path_binding: None,
+            shortest: crate::plan::ShortestMode::None,
+            ..
+        } = cursor
+        {
+            predicates.reverse();
+            out.entry(cursor as *const LogicalPlan as usize)
+                .or_insert(predicates);
+        }
+    }
+    for child in plan.children() {
+        collect_rel_filters(child, out);
     }
 }
 
@@ -23867,6 +25025,42 @@ mod tests {
             properties: Default::default(),
         }));
         assert_ne!(fingerprint_value(&slim), fingerprint_value(&other));
+    }
+
+    #[test]
+    /// 3.8 (Q11): node and relationship ids are written with the uuid
+    /// encoder; the text must stay the `Display` text, because the
+    /// fingerprint order is the group order of an aggregation.
+    fn identity_fingerprint_text_is_the_display_text() {
+        for _ in 0..64 {
+            let id = namidb_core::id::NodeId::new();
+            let node = RuntimeValue::Node(Arc::new(NodeValue {
+                heap: Default::default(),
+                id,
+                labels: std::collections::BTreeSet::new().into(),
+                properties: Default::default(),
+            }));
+            let mut text = String::new();
+            fingerprint_into(&mut text, &node);
+            assert_eq!(text, format!("N{id};"));
+            let dst = namidb_core::id::NodeId::new();
+            for ordinal in [0u32, 3] {
+                let rel = RuntimeValue::Rel(Box::new(crate::exec::value::RelValue {
+                    edge_type: "KNOWS".to_string(),
+                    src: id,
+                    dst,
+                    properties: BTreeMap::new(),
+                    ordinal,
+                }));
+                let mut text = String::new();
+                fingerprint_into(&mut text, &rel);
+                let mut old = format!("R5:KNOWS{id}>{dst};");
+                if ordinal != 0 {
+                    old.push_str(&format!("#{ordinal};"));
+                }
+                assert_eq!(text, old);
+            }
+        }
     }
 
     #[test]

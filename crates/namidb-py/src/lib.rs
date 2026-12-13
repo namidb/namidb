@@ -1254,7 +1254,7 @@ impl Client {
         let mut prop_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for v in &views {
             for k in v.properties.keys() {
-                prop_keys.insert(k.clone());
+                prop_keys.insert(k.to_string());
             }
         }
         let prop_keys: Vec<String> = prop_keys.into_iter().collect();
@@ -1609,7 +1609,7 @@ impl Client {
                                 let (labels, base) = match stored.remove(&id) {
                                     Some(n) => (
                                         n.labels.iter().cloned().collect(),
-                                        std::sync::Arc::unwrap_or_clone(n.properties),
+                                        BTreeMap::from(n.properties),
                                     ),
                                     None => (Vec::new(), BTreeMap::new()),
                                 };
@@ -2065,6 +2065,7 @@ fn is_schema_ddl(parsed: &Query) -> bool {
         || parsed.as_create_fulltext_index().is_some()
         || parsed.as_drop_vector_index().is_some()
         || parsed.as_drop_fulltext_index().is_some()
+        || parsed.as_alter_fulltext_index().is_some()
         || parsed.as_create_constraint().is_some()
         || parsed.as_drop_constraint().is_some()
         || parsed.as_create_index().is_some()
@@ -2176,6 +2177,38 @@ async fn run_write(
             .drop_text_index(&dfi.name.name, dfi.if_exists)
             .await
             .map_err(map_storage_err)?;
+        return Ok(empty_query_result());
+    }
+    // 3.8: `ALTER FULLTEXT INDEX … SET OPTIONS {analyzer: …}`. The embedded
+    // session runs no background maintenance, so a rebuild the ALTER asks
+    // for runs here, before the call returns.
+    #[cfg(feature = "text-index")]
+    if let Some(afi) = parsed.as_alter_fulltext_index() {
+        let name = afi.name.name.as_str();
+        let current = guard
+            .current_manifest()
+            .text_indexes
+            .iter()
+            .find(|descriptor| descriptor.name == name)
+            .map(|descriptor| descriptor.effective_analyzer())
+            .ok_or_else(|| {
+                map_storage_err(namidb_storage::Error::precondition(format!(
+                    "no text index named `{name}` exists"
+                )))
+            })?;
+        let target = afi
+            .resolve(current)
+            .map_err(|message| map_storage_err(namidb_storage::Error::precondition(message)))?;
+        let (_, change) = guard
+            .alter_text_index_analyzer(name, target)
+            .await
+            .map_err(map_storage_err)?;
+        if change == namidb_storage::TextAnalyzerChange::Pending {
+            guard
+                .reanalyze_text_index_now(name)
+                .await
+                .map_err(map_storage_err)?;
+        }
         return Ok(empty_query_result());
     }
     if let Some(c) = parsed.as_create_constraint() {
@@ -2941,7 +2974,7 @@ fn build_node_views_table(
     for (_, key) in &prop_columns {
         let pylist = PyList::empty_bound(py);
         for v in views {
-            let pyval = match v.properties.get(*key) {
+            let pyval = match v.properties.get(key) {
                 Some(val) => value_to_py(py, val)?,
                 None => py.None(),
             };

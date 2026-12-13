@@ -385,9 +385,10 @@ impl CompactionScheduler {
 
     /// Search indexes no routine base build may replace from `basis`: the
     /// one a re-analysis is rebuilding (its basis prefix), and every other
-    /// pre-folding text index still waiting for one (prefix 0, so its delta
-    /// runs keep consolidating). A base rebuilt for them now would be built
-    /// with the old analyzer only to be rebuilt again with the new one.
+    /// text index still waiting for one, pre-folding or with a pending
+    /// `ALTER` (prefix 0, so its delta runs keep consolidating). A base
+    /// rebuilt for them now would be built with the old analyzer only to be
+    /// rebuilt again with the new one.
     fn reanalysis_protected(
         &self,
         basis: &namidb_storage::CompactionBasis,
@@ -421,7 +422,7 @@ impl CompactionScheduler {
             let retry = TEXT_REANALYSIS_RETRY
                 .lock()
                 .expect("text re-analysis retry map poisoned");
-            for index in basis.legacy_text_indexes() {
+            for index in basis.reanalysis_text_indexes() {
                 let given_up = retry
                     .get(&(namespace.to_owned(), index.clone()))
                     .is_some_and(|(failures, _)| *failures >= TEXT_REANALYSIS_MAX_FAILURES);
@@ -1674,8 +1675,8 @@ async fn run_compaction_pass(
 pub(crate) const RESUME_PASS_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Whether the published state already holds maintenance work: anything a
-/// compaction pass would do, or a pre-folding full-text index to re-analyse.
-/// Metadata only.
+/// compaction pass would do, or a full-text index to re-analyse (pre-folding,
+/// or with a pending `ALTER`). Metadata only.
 pub(crate) fn resume_pass_due(snapshot: &SnapshotCell) -> bool {
     let pinned = snapshot.load();
     let manifest = &pinned.manifest().manifest;
@@ -1684,7 +1685,7 @@ pub(crate) fn resume_pass_due(snapshot: &SnapshotCell) -> bool {
         && manifest
             .text_indexes
             .iter()
-            .any(|descriptor| descriptor.is_legacy_analyzer());
+            .any(|descriptor| descriptor.needs_reanalysis());
     #[cfg(not(feature = "text-index"))]
     let reanalysis_due = false;
     reanalysis_due || namidb_storage::compaction_due(manifest)
@@ -1692,12 +1693,14 @@ pub(crate) fn resume_pass_due(snapshot: &SnapshotCell) -> bool {
 
 /// Disables the background analyzer migration of pre-folding full-text
 /// indexes when set to `0`, `false` or `off`. Those indexes keep working
-/// with their original analyzer either way.
+/// with their original analyzer either way. It also stops the rebuild an
+/// `ALTER FULLTEXT INDEX` asks for, so such an ALTER is refused while it is
+/// set (3.8).
 #[cfg(feature = "text-index")]
-const TEXT_REANALYSIS_ENV: &str = "NAMIDB_TEXT_REANALYSIS";
+pub(crate) const TEXT_REANALYSIS_ENV: &str = "NAMIDB_TEXT_REANALYSIS";
 
 #[cfg(feature = "text-index")]
-fn text_reanalysis_enabled() -> bool {
+pub(crate) fn text_reanalysis_enabled() -> bool {
     !matches!(
         std::env::var(TEXT_REANALYSIS_ENV)
             .map(|value| value.trim().to_ascii_lowercase())
@@ -1736,6 +1739,100 @@ type TextReanalysisRetry = std::collections::HashMap<(String, String), (u32, Ins
 static TEXT_REANALYSIS_RETRY: std::sync::LazyLock<StdMutex<TextReanalysisRetry>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Re-analyses started, installed, failed, and failures that made this
+/// process stop trying an index (`namidb_text_reanalysis_total`).
+#[cfg(feature = "text-index")]
+static TEXT_REANALYSIS_OUTCOMES: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+#[cfg(feature = "text-index")]
+#[derive(Clone, Copy)]
+enum ReanalysisOutcome {
+    Started = 0,
+    Done = 1,
+    Failed = 2,
+    GaveUp = 3,
+}
+
+#[cfg(feature = "text-index")]
+fn record_reanalysis_outcome(outcome: ReanalysisOutcome) {
+    TEXT_REANALYSIS_OUTCOMES[outcome as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `(outcome, count)` of full-text re-analyses since start, for
+/// `namidb_text_reanalysis_total{outcome}`.
+#[cfg(feature = "text-index")]
+pub(crate) fn text_reanalysis_counters() -> [(&'static str, u64); 4] {
+    let load = |i: usize| TEXT_REANALYSIS_OUTCOMES[i].load(std::sync::atomic::Ordering::Relaxed);
+    [
+        ("started", load(0)),
+        ("done", load(1)),
+        ("failed", load(2)),
+        ("gave_up", load(3)),
+    ]
+}
+
+/// The `analyzerState` this process knows for full-text index `descriptor`
+/// of `namespace` beyond what the manifest says (see
+/// `namidb_query::show_indexes_rows_with`): `MIGRATION_OFF` while
+/// `NAMIDB_TEXT_REANALYSIS=0` keeps a due re-analysis from running,
+/// `MIGRATING` while it runs, `MIGRATION_FAILED` once it failed
+/// [`TEXT_REANALYSIS_MAX_FAILURES`] times. `None` when no re-analysis is due
+/// or it is simply waiting for its turn.
+#[cfg(feature = "text-index")]
+pub(crate) fn text_reanalysis_state(
+    scheduler: &CompactionScheduler,
+    namespace: &str,
+    descriptor: &namidb_storage::manifest::TextIndexDescriptor,
+) -> Option<&'static str> {
+    text_reanalysis_state_with(scheduler, namespace, descriptor, text_reanalysis_enabled())
+}
+
+/// [`text_reanalysis_state`] with the `NAMIDB_TEXT_REANALYSIS` switch given.
+#[cfg(feature = "text-index")]
+fn text_reanalysis_state_with(
+    scheduler: &CompactionScheduler,
+    namespace: &str,
+    descriptor: &namidb_storage::manifest::TextIndexDescriptor,
+    enabled: bool,
+) -> Option<&'static str> {
+    if !descriptor.needs_reanalysis() {
+        return None;
+    }
+    if !enabled {
+        return Some("MIGRATION_OFF");
+    }
+    let running = scheduler
+        .text_reanalysis
+        .lock()
+        .expect("text re-analysis slot poisoned")
+        .as_ref()
+        .is_some_and(|slot| slot.index.as_deref() == Some(descriptor.name.as_str()));
+    if running {
+        return Some("MIGRATING");
+    }
+    let given_up = TEXT_REANALYSIS_RETRY
+        .lock()
+        .expect("text re-analysis retry map poisoned")
+        .get(&(namespace.to_owned(), descriptor.name.clone()))
+        .is_some_and(|(failures, _)| *failures >= TEXT_REANALYSIS_MAX_FAILURES);
+    given_up.then_some("MIGRATION_FAILED")
+}
+
+/// Forget the failures of `index`'s re-analysis in this process, so it is
+/// tried again at once: an `ALTER FULLTEXT INDEX` asked for a new one.
+#[cfg(feature = "text-index")]
+pub(crate) fn reset_text_reanalysis_failures(namespace: &str, index: &str) {
+    TEXT_REANALYSIS_RETRY
+        .lock()
+        .expect("text re-analysis retry map poisoned")
+        .remove(&(namespace.to_owned(), index.to_owned()));
+}
+
 /// Releases [`CompactionScheduler::text_reanalysis`] however the task ends.
 #[cfg(feature = "text-index")]
 struct TextReanalysisLease(Arc<CompactionScheduler>);
@@ -1751,8 +1848,10 @@ impl Drop for TextReanalysisLease {
     }
 }
 
-/// Start rebuilding one pre-folding full-text index of `namespace` with the
-/// accent-folding analyzer, unless one is already running or none is due.
+/// Start rebuilding one full-text index of `namespace` with its re-analysis
+/// target (the accent-folding analyzer for a pre-folding index, or the
+/// analyzer an `ALTER FULLTEXT INDEX` asked for), unless one is already
+/// running or none is due.
 ///
 /// The rebuild reads the whole corpus and can take most of an hour on a
 /// large index, so it runs in a task of its own beside the compaction
@@ -1775,15 +1874,15 @@ pub(crate) fn maybe_start_text_reanalysis(
         return None;
     }
     // Cheap check on the published snapshot first: most namespaces have no
-    // pre-folding index, and this runs on every maintenance tick.
-    let any_legacy = snapshot
+    // index waiting for one, and this runs on every maintenance tick.
+    let any_due = snapshot
         .load()
         .manifest()
         .manifest
         .text_indexes
         .iter()
-        .any(|descriptor| descriptor.is_legacy_analyzer());
-    if !any_legacy {
+        .any(|descriptor| descriptor.needs_reanalysis());
+    if !any_due {
         return None;
     }
     {
@@ -1845,7 +1944,7 @@ async fn run_text_reanalysis(
         let retry = TEXT_REANALYSIS_RETRY
             .lock()
             .expect("text re-analysis retry map poisoned");
-        basis.legacy_text_indexes().into_iter().find(|index| {
+        basis.reanalysis_text_indexes().into_iter().find(|index| {
             retry
                 .get(&(namespace.to_owned(), index.clone()))
                 .is_none_or(|(failures, next)| {
@@ -1882,7 +1981,9 @@ async fn run_text_reanalysis(
         let entry = retry.entry(key.clone()).or_insert((0, Instant::now()));
         entry.1 = Instant::now() + text_reanalysis_backoff(entry.0);
         entry.0 = entry.0.saturating_add(1);
+        record_reanalysis_outcome(ReanalysisOutcome::Failed);
         if entry.0 >= TEXT_REANALYSIS_MAX_FAILURES {
+            record_reanalysis_outcome(ReanalysisOutcome::GaveUp);
             error!(
                 namespace,
                 index = %index,
@@ -1895,7 +1996,15 @@ async fn run_text_reanalysis(
             warn!(namespace, index = %index, %error, "full-text re-analysis failed; will retry");
         }
     };
-    info!(namespace, index = %index, "rebuilding full-text index with the accent-folding analyzer");
+    let target = basis
+        .base_manifest()
+        .text_indexes
+        .iter()
+        .find(|descriptor| descriptor.name == index)
+        .and_then(|descriptor| descriptor.reanalysis_target())
+        .map_or("?", |target| target.as_str());
+    info!(namespace, index = %index, target, "rebuilding full-text index with a new analyzer");
+    record_reanalysis_outcome(ReanalysisOutcome::Started);
     let started = Instant::now();
     let prepared = match basis.prepare_text_reanalysis(&index).await {
         Ok(Some(prepared)) => prepared,
@@ -1928,8 +2037,9 @@ async fn run_text_reanalysis(
     if let Some(job) = build_job {
         let discard = match &result {
             Ok(()) => false,
-            // The generation was re-signed: the job's key no longer applies.
-            Err(TextReanalysisEnd::Restart(_)) => true,
+            // The generation was re-signed, or an ALTER changed the target:
+            // the job's key no longer applies.
+            Err(TextReanalysisEnd::Restart(_) | TextReanalysisEnd::Superseded(_)) => true,
             // A lost race or a transient failure keeps the job: the retry
             // resumes it (its scan is complete, so only the final merge and
             // the catch-up run again). A broken job is dropped.
@@ -1947,11 +2057,13 @@ async fn run_text_reanalysis(
                 .lock()
                 .expect("text re-analysis retry map poisoned")
                 .remove(&key);
+            record_reanalysis_outcome(ReanalysisOutcome::Done);
             info!(
                 namespace,
                 index = %index,
+                target,
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "full-text index now uses the accent-folding analyzer"
+                "full-text index now uses its new analyzer"
             );
         }
         Err(TextReanalysisEnd::Restart(error)) => info!(
@@ -1960,6 +2072,13 @@ async fn run_text_reanalysis(
             %error,
             "full-text re-analysis restarts: a property index or constraint changed the \
              index's native filters while it was being rebuilt"
+        ),
+        Err(TextReanalysisEnd::Superseded(error)) => info!(
+            namespace,
+            index = %index,
+            %error,
+            "full-text re-analysis superseded: an ALTER FULLTEXT INDEX changed the index's \
+             analyzer while it was being rebuilt"
         ),
         Err(TextReanalysisEnd::Failed(error)) => record_failure(error),
     }
@@ -2016,7 +2135,7 @@ async fn catch_up_and_install(
         {
             TextReanalysisEnd::Restart(error)
         } else {
-            TextReanalysisEnd::Failed(error)
+            superseded_or_failed(error, prepared.index_name(), prepared.target(), manifest)
         };
         (Err(end), prepared.uploaded_object_paths())
     };
@@ -2040,6 +2159,7 @@ async fn catch_up_and_install(
             }
         }
         let uploaded = prepared.uploaded_object_paths();
+        let (index_name, target) = (prepared.index_name().to_owned(), prepared.target());
         let result = guard.install_text_reanalysis(prepared).await;
         match &result {
             Ok(_) => snapshot.store(guard.owned_snapshot()),
@@ -2056,11 +2176,36 @@ async fn catch_up_and_install(
             }
         }
         return (
-            result.map(|_| ()).map_err(TextReanalysisEnd::Failed),
+            result.map(|_| ()).map_err(|error| {
+                superseded_or_failed(error, &index_name, target, guard.current_manifest())
+            }),
             uploaded,
         );
     }
     unreachable!("the last catch-up round always installs or fails")
+}
+
+/// A refused re-analysis of `index` toward `target` is superseded, not
+/// failed, when `manifest` no longer asks for that target: an ALTER changed
+/// (or cancelled) it, or the index was dropped.
+#[cfg(feature = "text-index")]
+fn superseded_or_failed(
+    error: namidb_storage::Error,
+    index: &str,
+    target: namidb_storage::text::TextAnalyzer,
+    manifest: &namidb_storage::manifest::Manifest,
+) -> TextReanalysisEnd {
+    let still_wanted = manifest
+        .text_indexes
+        .iter()
+        .find(|descriptor| descriptor.name == index)
+        .and_then(|descriptor| descriptor.reanalysis_target())
+        == Some(target);
+    if matches!(error, namidb_storage::Error::Precondition(_)) && !still_wanted {
+        TextReanalysisEnd::Superseded(error)
+    } else {
+        TextReanalysisEnd::Failed(error)
+    }
 }
 
 /// How a re-analysis that did not install ended.
@@ -2071,6 +2216,10 @@ enum TextReanalysisEnd {
     /// the next attempt starts from the re-signed generation and its base
     /// carries the new filter, which also settles the filter rebuild.
     Restart(namidb_storage::Error),
+    /// The index no longer asks for this target: an `ALTER FULLTEXT INDEX`
+    /// changed or cancelled it, or the index was dropped. Not a failure; the
+    /// next attempt (if any) targets what the index asks for now.
+    Superseded(namidb_storage::Error),
     Failed(namidb_storage::Error),
 }
 
@@ -4205,5 +4354,59 @@ mod tests {
         assert_eq!(due(1), (1..=25).collect::<Vec<_>>());
         assert_eq!(due(0), (1..=25).collect::<Vec<_>>());
         assert_eq!(due(12), vec![1, 12, 24]);
+    }
+
+    /// 3.8 Q4: the runtime `analyzerState` overlay of `SHOW INDEXES`.
+    #[cfg(feature = "text-index")]
+    #[test]
+    fn reanalysis_state_overlays_migrating_failed_and_off() {
+        use namidb_storage::manifest::TextIndexDescriptor;
+        use namidb_storage::text::TextAnalyzer;
+        let namespace = "q4-overlay-states";
+        let scheduler = CompactionScheduler::new();
+        let chosen = TextIndexDescriptor::with_analyzer(
+            "chosen_ft".into(),
+            "Doc".into(),
+            vec!["body".into()],
+            TextAnalyzer::Exact,
+        );
+        let legacy = TextIndexDescriptor {
+            analyzer: None,
+            ..TextIndexDescriptor::new("legacy_ft".into(), "Doc".into(), vec!["a".into()])
+        };
+        let pending = TextIndexDescriptor {
+            pending_analyzer: Some(TextAnalyzer::Spanish),
+            ..TextIndexDescriptor::new("pending_ft".into(), "Doc".into(), vec!["b".into()])
+        };
+        let state = |descriptor: &TextIndexDescriptor, enabled: bool| {
+            text_reanalysis_state_with(&scheduler, namespace, descriptor, enabled)
+        };
+        // Nothing due: the manifest state stands, whatever the switch says.
+        assert_eq!(state(&chosen, true), None);
+        assert_eq!(state(&chosen, false), None);
+        // Due and waiting for its turn: the manifest state (LEGACY / PENDING).
+        assert_eq!(state(&legacy, true), None);
+        assert_eq!(state(&pending, true), None);
+        // The switch is off.
+        assert_eq!(state(&legacy, false), Some("MIGRATION_OFF"));
+        assert_eq!(state(&pending, false), Some("MIGRATION_OFF"));
+        // The rebuild of one index runs now.
+        *scheduler.text_reanalysis.lock().unwrap() = Some(TextReanalysisSlot {
+            index: Some("pending_ft".into()),
+            prefix: 1,
+            started: Instant::now(),
+        });
+        assert_eq!(state(&pending, true), Some("MIGRATING"));
+        assert_eq!(state(&legacy, true), None);
+        *scheduler.text_reanalysis.lock().unwrap() = None;
+        // Five failures: this process stopped trying.
+        TEXT_REANALYSIS_RETRY.lock().unwrap().insert(
+            (namespace.to_owned(), "legacy_ft".to_owned()),
+            (TEXT_REANALYSIS_MAX_FAILURES, Instant::now()),
+        );
+        assert_eq!(state(&legacy, true), Some("MIGRATION_FAILED"));
+        // An ALTER forgets the failures.
+        reset_text_reanalysis_failures(namespace, "legacy_ft");
+        assert_eq!(state(&legacy, true), None);
     }
 }

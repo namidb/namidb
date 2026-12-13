@@ -191,4 +191,64 @@ async fn budget_estimate_is_conservative_and_bounds_the_real_heap() {
         estimated_peak <= real_peak.saturating_mul(3),
         "factorised estimate {estimated_peak} more than 3x the real peak {real_peak}"
     );
+
+    // 5. (3.8 Q2) Rows that share node values: 3,600 rows over 60 nodes
+    //    carrying 1,024-float lists. Each node is charged once (to the
+    //    statement's node ledger), and the estimate still covers the real
+    //    heap; charged to every holder (the 3.7 rule) it was far above it.
+    let paths = NamespacePaths::new("tenants", NamespaceId::new("mem-peak-nodes").unwrap());
+    let mut nodes = WriterSession::open(Arc::new(InMemory::new()), paths)
+        .await
+        .unwrap();
+    for i in 0..60i64 {
+        nodes
+            .upsert_node(
+                "E",
+                namidb_core::id::NodeId::new(),
+                &namidb_storage::NodeWriteRecord {
+                    properties: std::collections::BTreeMap::from([
+                        ("i".to_string(), namidb_core::value::Value::I64(i)),
+                        (
+                            "emb".to_string(),
+                            namidb_core::value::Value::List(
+                                (0..1024)
+                                    .map(|x| namidb_core::value::Value::F64((x + i) as f64))
+                                    .collect(),
+                            ),
+                        ),
+                    ]),
+                    schema_version: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    nodes.commit_batch().await.unwrap();
+    let shared = "MATCH (a:E), (b:E) RETURN a, b";
+    let budget = Arc::new(QueryMemoryBudget::new(1024 * MIB));
+    let (rows, real_peak) = measured(&nodes, shared, Arc::clone(&budget), false).await;
+    assert_eq!(rows.unwrap(), 3600);
+    let estimated_peak = budget.peak_bytes();
+    namidb_query::exec::memory::set_node_charge_once_for_tests(Some(false));
+    let holder = Arc::new(QueryMemoryBudget::new(usize::MAX));
+    let (rows, _) = measured(&nodes, shared, Arc::clone(&holder), false).await;
+    namidb_query::exec::memory::set_node_charge_once_for_tests(None);
+    assert_eq!(rows.unwrap(), 3600);
+    let holder_peak = holder.peak_bytes();
+    eprintln!(
+        "3,600 rows sharing 60 nodes: estimated peak {estimated_peak} B (per holder \
+         {holder_peak} B), real heap peak {real_peak} B"
+    );
+    assert!(
+        estimated_peak >= real_peak,
+        "estimate {estimated_peak} below the real peak {real_peak}"
+    );
+    assert!(
+        estimated_peak <= real_peak.saturating_mul(3),
+        "estimate {estimated_peak} more than 3x the real peak {real_peak}"
+    );
+    assert!(
+        holder_peak > 10 * estimated_peak,
+        "{holder_peak} vs {estimated_peak}"
+    );
 }

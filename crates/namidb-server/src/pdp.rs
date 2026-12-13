@@ -244,6 +244,15 @@ impl AuthzHook for OpaAuthz {
                 "schema_op": "drop_fulltext_index",
                 "index_name": name,
             }),
+            SchemaOp::AlterFulltextIndex { name, analyzer } => serde_json::json!({
+                "subject": principal.subject,
+                "role": role_str(principal),
+                "groups": principal.groups,
+                "action": "schema",
+                "schema_op": "alter_fulltext_index",
+                "index_name": name,
+                "analyzer": analyzer,
+            }),
             SchemaOp::CreateConstraint { label, properties } => serde_json::json!({
                 "subject": principal.subject,
                 "role": role_str(principal),
