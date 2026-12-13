@@ -23,14 +23,18 @@ fn defaults_follow_the_cpus_and_an_explicit_slot_count_turns_adaptation_off() {
     assert_eq!(s.max_slots, 512);
     assert_eq!(s.long_slots, 32, "one per CPU, half the slots");
     assert_eq!(s.queue_max, 0, "no fixed queue bound by default");
-    assert_eq!(s.cold_queue_max, 1024);
+    // rW67-2 / xDefaults-2: no cold bound by default (a burst from idle is
+    // served within the window, as in 3.7).
+    assert_eq!(s.cold_queue_max, 0);
     assert_eq!(s.long_read, Duration::from_millis(DEFAULT_LONG_READ_MS));
     assert_eq!(s.live_memory_percent, DEFAULT_LIVE_MEMORY_PERCENT);
 
     // A 2-CPU engine: 4 slots, 2 of them for long statements, up to 16.
     let small = Settings::resolve(2, 4, false, env_of(&[]));
     assert_eq!((small.max_slots, small.long_slots), (32, 2));
-    assert_eq!(small.cold_queue_max, 64);
+    assert_eq!(small.cold_queue_max, 0);
+    let bounded = Settings::resolve(2, 4, false, env_of(&[(COLD_QUEUE_MAX_ENV, "64")]));
+    assert_eq!(bounded.cold_queue_max, 64);
 
     // The operator set NAMIDB_MAX_CONCURRENT_QUERIES: it is the limit.
     let explicit = Settings::resolve(32, 128, true, env_of(&[]));
@@ -153,10 +157,21 @@ fn expected_wait_refuses_only_what_cannot_make_it_with_margin() {
         decide_early(23, Duration::from_secs(3), slow, &s),
         Some(EarlyRefusal::ExpectedWait)
     );
-    // ... only the cold bound applies.
+    // ... no cold bound by default: a burst of any size from idle waits
+    // out its window (the 3.7 rule) ...
+    assert_eq!(decide_early(5_000, Duration::from_secs(9), thin, &s), None);
+    // ... and an explicit NAMIDB_READ_QUEUE_COLD_MAX is the only bound.
+    let mut cold = s.clone();
+    cold.cold_queue_max = 64;
+    assert_eq!(decide_early(64, Duration::from_secs(9), thin, &cold), None);
     assert_eq!(
-        decide_early(s.cold_queue_max + 1, Duration::from_secs(9), thin, &s),
+        decide_early(65, Duration::from_secs(9), thin, &cold),
         Some(EarlyRefusal::ColdQueueFull)
+    );
+    assert_eq!(
+        decide_early(65, Duration::from_secs(9), warm(1_000.0), &cold),
+        None,
+        "a warm meter: expected_wait decides"
     );
     // Switched off: the window decides, as in 3.7.
     let mut off = s.clone();
