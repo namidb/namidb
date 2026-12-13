@@ -1058,7 +1058,7 @@ impl NodeViewCache {
                 }
                 if let Some(entry) = state.remove(&slot) {
                     entries += 1;
-                    bytes = bytes.saturating_add(entry.weight);
+                    bytes = bytes.saturating_add(entry.weight as usize);
                 }
             }
             state.compact_queues(false);
@@ -1116,12 +1116,12 @@ impl NodeViewCache {
                     .is_some_and(|limit| slot.generation < limit);
                 if dead {
                     if entry.main {
-                        freed_main = freed_main.saturating_add(entry.weight);
+                        freed_main = freed_main.saturating_add(entry.weight as usize);
                     } else {
-                        freed_small = freed_small.saturating_add(entry.weight);
+                        freed_small = freed_small.saturating_add(entry.weight as usize);
                     }
                     entries += 1;
-                    bytes = bytes.saturating_add(entry.weight);
+                    bytes = bytes.saturating_add(entry.weight as usize);
                 }
                 !dead
             });
