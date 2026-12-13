@@ -29,8 +29,8 @@ pub mod all_shortest;
 mod filter_builds;
 pub use filter_builds::{
     filter_membership_builds, filter_membership_builds_pending, filter_partition_warm,
-    set_filter_membership_builds_for_tests, warm_filter_partitions, FilterMembershipBuilds,
-    FilterPartitionWarm, WarmFilterSets,
+    set_filter_membership_builds_for_tests, set_filter_membership_queue_for_tests,
+    warm_filter_partitions, FilterMembershipBuilds, FilterPartitionWarm, WarmFilterSets,
 };
 pub mod id_bfs;
 pub mod lower_bound;
