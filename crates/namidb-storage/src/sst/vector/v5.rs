@@ -135,13 +135,35 @@ pub(crate) fn rerank_first_wave() -> RerankFirstWave {
         return mode;
     }
     static MODE: std::sync::OnceLock<RerankFirstWave> = std::sync::OnceLock::new();
-    *MODE.get_or_init(
-        || match std::env::var("NAMIDB_VECTOR_RERANK_FIRST").as_deref() {
-            Ok("legacy") => RerankFirstWave::Legacy,
-            Ok("bound") => RerankFirstWave::Bound,
-            _ => RerankFirstWave::Half,
-        },
-    )
+    *MODE.get_or_init(|| {
+        parse_rerank_first(std::env::var("NAMIDB_VECTOR_RERANK_FIRST").ok().as_deref())
+    })
+}
+
+/// Parses `NAMIDB_VECTOR_RERANK_FIRST`: trimmed, without regard to case.
+/// Unset or empty is the default (`half`); `3.7` and `off` are accepted as
+/// `legacy`; anything else warns and keeps the default, so a misspelt
+/// rollback is visible in the log instead of silently ignored.
+fn parse_rerank_first(raw: Option<&str>) -> RerankFirstWave {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return RerankFirstWave::Half;
+    };
+    if ["legacy", "3.7", "off"]
+        .iter()
+        .any(|name| raw.eq_ignore_ascii_case(name))
+    {
+        RerankFirstWave::Legacy
+    } else if raw.eq_ignore_ascii_case("bound") {
+        RerankFirstWave::Bound
+    } else if raw.eq_ignore_ascii_case("half") {
+        RerankFirstWave::Half
+    } else {
+        tracing::warn!(
+            value = raw,
+            "NAMIDB_VECTOR_RERANK_FIRST is not `half`, `legacy` or `bound`; using the default `half`"
+        );
+        RerankFirstWave::Half
+    }
 }
 
 #[cfg(test)]

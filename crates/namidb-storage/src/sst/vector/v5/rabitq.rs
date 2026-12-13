@@ -5493,6 +5493,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rerank_first_setting_parses_without_case_or_padding() {
+        use super::super::{parse_rerank_first, RerankFirstWave};
+        assert_eq!(parse_rerank_first(None), RerankFirstWave::Half);
+        assert_eq!(parse_rerank_first(Some("")), RerankFirstWave::Half);
+        assert_eq!(parse_rerank_first(Some("  ")), RerankFirstWave::Half);
+        for legacy in ["legacy", "Legacy", " LEGACY\n", "3.7", "OFF"] {
+            assert_eq!(
+                parse_rerank_first(Some(legacy)),
+                RerankFirstWave::Legacy,
+                "{legacy:?}"
+            );
+        }
+        assert_eq!(parse_rerank_first(Some("Bound")), RerankFirstWave::Bound);
+        assert_eq!(parse_rerank_first(Some("half")), RerankFirstWave::Half);
+        assert_eq!(parse_rerank_first(Some(" HALF ")), RerankFirstWave::Half);
+        // Anything else warns and keeps the default.
+        assert_eq!(parse_rerank_first(Some("bogus")), RerankFirstWave::Half);
+    }
+
     #[tokio::test]
     async fn zero_cosine_query_and_single_row_bases_work() {
         let members = vec![(id(1), vec![0.5f32, -0.25, 1.0])];
