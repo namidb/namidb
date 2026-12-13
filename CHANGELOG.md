@@ -302,8 +302,10 @@ crates.io release will establish and document that API explicitly.
   locators of up to 32 SSTs at once instead of 8
   (`NAMIDB_BATCH_LOOKUP_SMALL_FAN_OUT`); the two endpoint `MATCH`es of
   `UNWIND $rows AS r MATCH (a:L {k: r.s}) MATCH (b:L {k: r.d}) CREATE ...`
-  resolve both key lists in one batched lookup
-  (`NAMIDB_SIBLING_LOOKUP_MERGE=0` turns this off); and a correlated batch
+  resolve both key lists in one batched lookup, String keys (UUID strings)
+  as well as numeric ones (`NAMIDB_SIBLING_LOOKUP_MERGE=0` turns this off;
+  a 400-pair batch on unique String keys went from 98 GETs / 40 rounds to
+  66 / 31 with a 10 ms delay per GET); and a correlated batch
   lookup no longer reads the nodes it matched a second time
   (`NAMIDB_CORRELATED_SINGLE_HYDRATION=0` turns this off). Answers are
   unchanged. `/v0/metrics` gains the `label_filtered` outcome of

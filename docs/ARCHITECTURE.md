@@ -446,8 +446,8 @@ of one lookup are confirmed in one batched record read
 one batch after the other), and a write statement whose two endpoint
 `MATCH`es look up the same label and property
 (`UNWIND $rows AS r MATCH (a:L {k: r.s}) MATCH (b:L {k: r.d}) CREATE ...`)
-resolves both endpoint key lists in one batched lookup
-(`NAMIDB_SIBLING_LOOKUP_MERGE=0` resolves them one after the other).
+resolves both endpoint key lists, String and non-String, in one batched
+lookup (`NAMIDB_SIBLING_LOOKUP_MERGE=0` resolves them one after the other).
 
 ### Ranged reads and pushdown (RFC-003/011/013/015)
 
