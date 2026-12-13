@@ -54,15 +54,20 @@ crates.io release will establish and document that API explicitly.
   to ready, and the shared builds running. `/v0/health?ready=warm` (and
   `/<namespace>/v0/health?ready=warm`) answers 503 `warming` with
   `Retry-After` until the read metadata, the vector codes and full-text
-  metadata (within their range-cache budgets, as before) and the label count
-  seeds are done, at most `NAMIDB_READY_MAX_WAIT` (60 s) after the open; a
+  metadata (within their range-cache budgets, as before), the label count
+  seeds and the filter-set partitions of the vector-index filter properties
+  (`filter_sets`, at most `NAMIDB_WARM_FILTER_SETS_MAX_WAIT`, 20 s) are done,
+  at most `NAMIDB_READY_MAX_WAIT` (60 s) after the open; a
   failed phase does not hold it. The plain `/v0/health` answers as before.
   Labels whose count the manifest cannot answer are now seeded during the
   warm-up, smallest first, bounded by `NAMIDB_WARM_COUNT_SEED_MAX_ROWS`
   (50,000,000), `NAMIDB_WARM_COUNT_SEED_MAX_BYTES` (8 GiB) and
   `NAMIDB_WARM_COUNT_SEED_MAX_WAIT` (20 s); a read replica, which has no
   background seeds, reconciles its counts once instead
-  (`NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS`, 5,000,000 node rows). Measured on
+  (`NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS`, 5,000,000 node rows), under a
+  memory account of its own (`NAMIDB_WARM_COUNT_RECONCILE_MAX_BYTES`, a
+  sixteenth of the memory ceiling; it stops, installing nothing, past it or
+  under memory pressure). Measured on
   a 200,000-passage namespace over a store with 25 ms latency: ready=warm
   after 3.9 s (plain health 0.3 s); the first vector search after it took
   136 ms against 112 ms for a new one on the warm engine (276 ms when routed

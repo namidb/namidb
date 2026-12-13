@@ -91,7 +91,10 @@ Phases that decide readiness:
    manifest version): there the phase runs, once, the reconciliation the
    first counting statement would run, installing every label's count, when
    the namespace holds at most `NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS`
-   (5,000,000) node rows.
+   (5,000,000) node rows. It runs under a memory account of its own
+   (`NAMIDB_WARM_COUNT_RECONCILE_MAX_BYTES`, a sixteenth of
+   `NAMIDB_MEMORY_MAX_BYTES` by default) and stops, installing nothing,
+   past it or under memory pressure.
 5. `filter_sets` (3.8 S8): after the phases above, the filter membership
    partition of every native filter property of every vector index (one
    column pass per property keeps the ids of every value, so the first
@@ -150,6 +153,7 @@ single-tenant mode), with no namespace label:
 | `NAMIDB_WARM_COUNT_SEED_MAX_BYTES` | `8589934592` | Largest label (SST bytes attributable to it) seeded at open. |
 | `NAMIDB_WARM_COUNT_SEED_MAX_WAIT` | `20s` | The longest the count seeds hold readiness. |
 | `NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS` | `5000000` | Replica only: the most node rows for which the warm-up reconciles the label counts. |
+| `NAMIDB_WARM_COUNT_RECONCILE_MAX_BYTES` | ceiling / 16 (512 MiB without a ceiling) | Replica only: the most bytes of node rows the reconciliation keeps; past them, or under memory pressure, it stops and the counts are left to statements. |
 | `NAMIDB_WARM_FILTER_SETS_MAX_WAIT` | `20s` | The longest the open-time filter-set partitions hold readiness; `0` never holds it. |
 | `NAMIDB_PREFETCH` | on | `0` turns the open-time warm-up off (state `off`). |
 

@@ -599,6 +599,21 @@ const COUNT_SEED_ATTEMPTS: u32 = 3;
 /// keeps every node's id and labels while it runs, about 100 bytes a node).
 pub const COUNT_RECONCILE_MAX_ROWS_ENV: &str = "NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS";
 
+/// Env: the most bytes of node rows the replica reconciliation may keep
+/// while it runs (default a sixteenth of `NAMIDB_MEMORY_MAX_BYTES`, or
+/// 512 MiB without a ceiling). Past it, or under memory pressure, the
+/// reconciliation stops and the counts are left to statements.
+pub const COUNT_RECONCILE_MAX_BYTES_ENV: &str = "NAMIDB_WARM_COUNT_RECONCILE_MAX_BYTES";
+
+/// The default of [`COUNT_RECONCILE_MAX_BYTES_ENV`] under `ceiling`.
+fn default_reconcile_max_bytes(ceiling: usize) -> u64 {
+    if ceiling == 0 {
+        512 << 20
+    } else {
+        (ceiling / 16) as u64
+    }
+}
+
 /// Bounds of the open-time count seeds.
 #[derive(Clone, Copy, Debug)]
 pub struct CountSeedBudget {
@@ -608,6 +623,9 @@ pub struct CountSeedBudget {
     /// Replica only: the node rows above which the warm-up does not
     /// reconcile the label counts.
     pub max_reconcile_rows: u64,
+    /// Replica only: the bytes of rows the reconciliation may keep (its
+    /// memory account; it stops past them or under memory pressure).
+    pub max_reconcile_bytes: u64,
 }
 
 impl CountSeedBudget {
@@ -617,6 +635,10 @@ impl CountSeedBudget {
             max_bytes: env_u64(COUNT_SEED_MAX_BYTES_ENV, 8 << 30),
             max_wait: env_duration(COUNT_SEED_MAX_WAIT_ENV, Duration::from_secs(20)),
             max_reconcile_rows: env_u64(COUNT_RECONCILE_MAX_ROWS_ENV, 5_000_000),
+            max_reconcile_bytes: env_u64(
+                COUNT_RECONCILE_MAX_BYTES_ENV,
+                default_reconcile_max_bytes(crate::cache_budget::memory_ceiling_bytes()),
+            ),
         }
     }
 }
@@ -667,10 +689,30 @@ async fn warm_count_reconcile(
     }
     status.begin(PHASE);
     let task_status = Arc::clone(status);
+    // The reconciliation keeps every node's id and labels while it runs: it
+    // runs under a memory account of its own (statements run it under
+    // theirs), so it stops instead of growing past its bytes or into memory
+    // pressure. A stopped reconciliation installs nothing.
+    let account: Arc<dyn crate::cancel::MemoryHook> = Arc::new(ReconcileMemory {
+        limit: usize::try_from(budget.max_reconcile_bytes).unwrap_or(usize::MAX),
+        used: std::sync::atomic::AtomicUsize::new(0),
+    });
     let task = tokio::spawn(async move {
-        let counted = pinned.borrow().count_nodes(Some(&label)).await;
+        let counted = crate::cancel::with_memory_hook(
+            Some(account),
+            pinned.borrow().count_nodes(Some(&label)),
+        )
+        .await;
         match counted {
             Ok(_) => task_status.finish(PHASE, 0, 1),
+            Err(crate::Error::MemoryLimit) => task_status.skip(
+                PHASE,
+                format!(
+                    "replica: the reconciliation went over {COUNT_RECONCILE_MAX_BYTES_ENV} ({}) \
+                     or met memory pressure; counts left to statements",
+                    budget.max_reconcile_bytes
+                ),
+            ),
             Err(error) => task_status.fail(PHASE, format!("replica count reconciliation: {error}")),
         }
     });
@@ -678,6 +720,39 @@ async fn warm_count_reconcile(
         // Still counting: readiness no longer waits; the task records the
         // phase when it ends.
         status.release(PHASE);
+    }
+}
+
+/// The memory account of the replica reconciliation: refuses more retained
+/// rows past `limit` bytes, and stops it under memory pressure.
+struct ReconcileMemory {
+    limit: usize,
+    used: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::cancel::MemoryHook for ReconcileMemory {
+    fn retain(&self, bytes: usize) -> bool {
+        let used = self
+            .used
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        used <= self.limit && !memory_tight()
+    }
+
+    fn probe(&self) -> bool {
+        !memory_tight()
+    }
+
+    fn release(&self, bytes: usize) {
+        let _ = self
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                Some(used.saturating_sub(bytes))
+            });
+    }
+
+    fn hold(&self, bytes: usize) -> bool {
+        self.retain(bytes)
     }
 }
 

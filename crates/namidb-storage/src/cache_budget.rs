@@ -683,6 +683,12 @@ pub fn set_memory_ceiling_bytes(bytes: usize) {
     MEMORY_CEILING_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The process memory ceiling registered with [`set_memory_ceiling_bytes`]
+/// (`0` when none).
+pub fn memory_ceiling_bytes() -> usize {
+    MEMORY_CEILING_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The default aggregate cache limit: [`DEFAULT_CACHE_MAX_BYTES`], or less
 /// under a small memory ceiling ([`DEFAULT_CACHE_CEILING_PERCENT`] of it).
 pub fn default_cache_max_bytes() -> usize {
