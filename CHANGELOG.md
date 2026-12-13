@@ -494,6 +494,27 @@ crates.io release will establish and document that API explicitly.
   unchanged. New metrics: `namidb_sweep_periodic_total{entry="idle"|"between_passes"}`,
   `namidb_sweep_periodic_wait_seconds_total` and
   `namidb_sweep_periodic_last_start_seconds`.
+  Measured with W5's ingest settings (1.5 M documents with 64-dim vectors,
+  4 engine cores, store 30 ms away, `NAMIDB_COMPACTION_INTERVAL=30s`): the
+  store held 11,757 MB after a 240 s idle on the lane head before the
+  change and 6,116 MB with it (3.17 GB live in both); 7 sweeps ran between
+  passes. Such a sweep keeps the next pass waiting while it runs (8-41 s
+  in that run), so with a 30 s interval the 1.5 M load took 767 s instead
+  of 639 s (52 L0 refusals instead of 32); a 600 k load in the other slot
+  order took 97 s instead of 150 s. With the default 300 s interval the
+  sweep runs at most once per 5 minutes.
+- **A statement fetches each bloom of a compacted-away SST once (W11).**
+  Installing a compaction prunes its inputs from the shared SST cache and
+  stops the cache admitting them again. A statement whose snapshot was
+  taken before the install still reads those inputs, and it fetched the
+  same bloom side-car again for every key it looked up. With 64
+  connections of 500-row relationship batches and a store 30 ms away, a
+  compaction during a 60 s run made 2,000-92,000 bloom GETs and a p99 of
+  up to 117 s on the lane head (3.7.0 did not compact during that run). The snapshot now keeps such blooms itself (at most
+  4 MiB and 128 blooms, dropped with the snapshot). In the same run, bloom
+  GETs fell from 75,327 to 114 and the batches went from 11.9 to 14.1 per
+  second (p99 74.9 s to 18.6 s). New metric:
+  `namidb_snapshot_bloom_memo_total{outcome="hit"|"kept"}`.
 
 ## [3.7.0] - 2026-12-08
 
