@@ -628,7 +628,10 @@ const EQUALITY_LABEL_PREFILTER_PAGED_MIN: usize = 16;
 /// confirms per batched record read. Default 0: all of them in one batched
 /// read (3.8 W2), which reads each SST's record index level by level for
 /// every candidate at once; `256` restores the 3.7 batches, read one after
-/// the other.
+/// the other. The one batch is the better choice with or without a RAM page
+/// cache: without one (`NAMIDB_RAM_PAGE_CACHE_MAX_BYTES=0`) a dense batch of
+/// records is coalesced into block requests (rW12-2) instead of one GET per
+/// record.
 fn equality_confirm_batch() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
