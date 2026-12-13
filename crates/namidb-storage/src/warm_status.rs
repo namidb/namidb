@@ -744,11 +744,18 @@ impl crate::cancel::MemoryHook for ReconcileMemory {
     }
 
     fn release(&self, bytes: usize) {
-        let _ = self
-            .used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                Some(used.saturating_sub(bytes))
-            });
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            match self.used.compare_exchange_weak(
+                used,
+                used.saturating_sub(bytes),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(now) => used = now,
+            }
+        }
     }
 
     fn hold(&self, bytes: usize) -> bool {
