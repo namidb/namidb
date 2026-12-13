@@ -22525,7 +22525,7 @@ pub(crate) mod tests {
             "the refused bloom is read from the store once for the snapshot"
         );
         assert!(
-            cache.get_bloom_filter(&absolute.to_string()).is_none(),
+            cache.get_bloom_filter(absolute.as_ref()).is_none(),
             "the shared cache still does not hold a path it no longer admits"
         );
         let (hits_after, kept_after) = snapshot_bloom_memo_stats();
