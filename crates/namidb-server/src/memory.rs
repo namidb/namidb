@@ -70,12 +70,13 @@ pub const BACKSTOP_PERCENT: usize = 105;
 /// [`SMALL_PLAN_MAX_BYTES`].
 pub const SMALL_PLAN_ENV: &str = "NAMIDB_MEMORY_SMALL_PLAN";
 /// Ceilings under this get the small-plan defaults: allocator purge delay
-/// 1 s, runtime threads kept 10 s when idle, a per-query `auto` budget of
-/// 25% of the ceiling, a query-pool admission floor of at most 64 MiB, and
-/// cache reclaim at 85%.
+/// 1 s, runtime threads kept 10 s when idle, a query-pool admission floor
+/// of at most 64 MiB, and cache reclaim at 85%. The per-query `auto` budget
+/// stays [`AUTO_QUERY_MEMORY_PERCENT`] (xDefaults-1: 25% on small plans made
+/// every hosted plan answer 413 `query_memory_limit` to statements 3.7.0
+/// answered, with no measurement showing what it prevented).
 pub const SMALL_PLAN_MAX_BYTES: usize = 8 << 30;
 const SMALL_PLAN_RECLAIM_PERCENT: usize = 85;
-const SMALL_PLAN_QUERY_MEMORY_PERCENT: usize = 25;
 const SMALL_PLAN_POOL_FLOOR_MAX_BYTES: usize = 64 << 20;
 const SMALL_PLAN_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(10);
 const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
@@ -172,13 +173,10 @@ fn reclaim_percent_for(max_bytes: usize) -> usize {
     }
 }
 
-/// Share of the ceiling one query's `auto` budget gets.
-pub fn auto_query_memory_percent(max_bytes: usize) -> usize {
-    if small_plan(max_bytes) {
-        SMALL_PLAN_QUERY_MEMORY_PERCENT
-    } else {
-        AUTO_QUERY_MEMORY_PERCENT
-    }
+/// Share of the ceiling one query's `auto` budget gets: the same on every
+/// plan (xDefaults-1).
+pub fn auto_query_memory_percent(_max_bytes: usize) -> usize {
+    AUTO_QUERY_MEMORY_PERCENT
 }
 
 /// How long an idle runtime thread is kept: an exiting thread gives its
@@ -362,7 +360,7 @@ pub fn resolve_query_memory_max_bytes_with(
             return Ok(system_memory_bytes
                 .map_or(0, |bytes| percent(bytes, AUTO_QUERY_MEMORY_SYSTEM_PERCENT)));
         }
-        // 3.8 W9: a quarter of a small plan's ceiling.
+        // Half the ceiling on every plan (xDefaults-1).
         return Ok(percent(
             memory_max_bytes,
             auto_query_memory_percent(memory_max_bytes),
@@ -3638,24 +3636,32 @@ mod tests {
         if small_plan_enabled() {
             assert_eq!(reclaim_percent_for(6 * gib), 85);
             assert_eq!(reclaim_percent_for(64 * gib), 90);
-            assert_eq!(auto_query_memory_percent(6 * gib), 25);
+            // xDefaults-1: the 3.7 per-query budget on every plan.
+            assert_eq!(auto_query_memory_percent(6 * gib), 50);
             assert_eq!(auto_query_memory_percent(64 * gib), 50);
             assert_eq!(runtime_thread_keep_alive(6 * gib), Duration::from_secs(10));
             assert_eq!(runtime_thread_keep_alive(64 * gib), Duration::from_secs(60));
             assert_eq!(allocator_purge_delay_ms(6 * gib), Some(1_000));
             assert_eq!(allocator_purge_delay_ms(64 * gib), None);
-            // The application-report target: 4.8 GiB ceiling, 1.2 GiB per query.
-            let ceiling = 4.8f64 * gib as f64;
-            let per_query =
-                resolve_query_memory_max_bytes_with("auto", ceiling as usize, None).unwrap();
-            assert_eq!(per_query, percent(ceiling as usize, 25));
+            // The dp-agent's plans keep their 3.7.0 budgets (Free, Pro,
+            // Scale ceilings: 80% of the container).
+            for (ceiling, budget) in [
+                (429_496_728usize, 214_748_364usize),
+                (1_717_986_918, 858_993_459),
+                (6_871_947_673, 3_435_973_836),
+            ] {
+                assert_eq!(
+                    resolve_query_memory_max_bytes_with("auto", ceiling, None).unwrap(),
+                    budget
+                );
+            }
             let governor = MemoryGovernor::new(6 * gib);
             assert_eq!(governor.reclaim_bytes(), percent(6 * gib, 85));
-            assert_eq!(governor.query_memory_max_bytes(), percent(6 * gib, 25));
+            assert_eq!(governor.query_memory_max_bytes(), percent(6 * gib, 50));
         }
         // Pool floor: small plans need at most 64 MiB (and a sixteenth).
         let pool = percent(6 * gib, 75);
-        let per = percent(6 * gib, 25);
+        let per = percent(6 * gib, 50);
         assert_eq!(pool_admission_floor(per, pool, true), 64 << 20);
         assert_eq!(pool_admission_floor(per, pool, false), per / 8);
         assert_eq!(pool_admission_floor(16 << 20, 64 << 20, true), 2 << 20);

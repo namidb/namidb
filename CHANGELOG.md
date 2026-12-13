@@ -578,8 +578,7 @@ crates.io release will establish and document that API explicitly.
   2,516/s counting, 2,491/s with the wrapper only forwarding and 2,487/s
   before W9 (3 rounds each, spread about 2%).
 - **Small plans (W9).** Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0`
-  turns it off): mimalloc purge delay 1 s (was 10 s), the `auto`
-  per-query budget is 25% of the ceiling (was 50%), a statement's
+  turns it off): mimalloc purge delay 1 s (was 10 s), a statement's
   guaranteed share of the query pool is min(budget/8, pool/16, 64 MiB),
   caches are reclaimed at 85% (was 90%) and idle runtime threads leave
   after 10 s (was 60 s). For every plan a concurrent write's fork reserves
