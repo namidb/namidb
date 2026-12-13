@@ -3747,10 +3747,7 @@ async fn prepare_leveled_scoped(
         }));
     }
 
-    let outcomes: Vec<BucketOutcome> = futures::stream::iter(jobs)
-        .buffered(compaction_bucket_concurrency())
-        .try_collect()
-        .await?;
+    let outcomes = run_bucket_jobs(jobs, compaction_bucket_concurrency()).await?;
     for outcome in outcomes {
         new_descs.extend(outcome.new_descs);
         removed_ids.extend(outcome.removed_ids);
@@ -3943,6 +3940,40 @@ async fn prepare_leveled_scoped(
 /// One node or edge bucket merge of a compaction prepare (3.8 W4).
 type BucketJob<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<BucketOutcome>> + Send + 'a>>;
+
+/// Runs the bucket merges of one prepare, at most `concurrency` at once, and
+/// returns their outcomes in plan order (the order of `jobs`).
+///
+/// A slot frees as soon as any merge ends: `buffered(n)` held a finished
+/// merge's slot until every earlier one had ended too, so the long Nodes
+/// merge queued first kept every edge merge past the first window waiting
+/// (review finding rW45-1). The outcomes are put back in plan order before
+/// the caller folds them, so the fold does not depend on which merge ends
+/// first. The first error fails the whole call; merges still running are
+/// dropped and what they uploaded stays unreferenced for the sweep, as before.
+async fn run_bucket_jobs<'a, T: Send + 'a>(
+    jobs: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>>,
+    concurrency: usize,
+) -> Result<Vec<T>> {
+    type Indexed<'a, T> =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<(usize, T)>> + Send + 'a>>;
+    // Boxed here, not mapped inside the stream: a closure-made future in the
+    // stream type would make every caller's future `Send` only for one
+    // lifetime.
+    let indexed: Vec<Indexed<'a, T>> = jobs
+        .into_iter()
+        .enumerate()
+        .map(|(index, job)| {
+            Box::pin(async move { job.await.map(|outcome| (index, outcome)) }) as Indexed<'a, T>
+        })
+        .collect();
+    let mut outcomes: Vec<(usize, T)> = futures::stream::iter(indexed)
+        .buffer_unordered(concurrency.max(1))
+        .try_collect()
+        .await?;
+    outcomes.sort_unstable_by_key(|(index, _)| *index);
+    Ok(outcomes.into_iter().map(|(_, outcome)| outcome).collect())
+}
 
 /// What one bucket merge adds to the prepared compaction.
 #[derive(Default)]
@@ -7635,6 +7666,69 @@ mod tests {
         assert_eq!(reader.node_count(), descriptor.row_count);
         assert_eq!(reader.content_xxh3(), properties.content_xxh3);
         reader
+    }
+
+    /// Review finding rW45-1: a long first bucket merge (the Nodes merge is
+    /// queued first) must not keep merges queued past the first window from
+    /// starting, and the outcomes still come back in plan order. Job 0 ends
+    /// only once job 2 has started: with a window of 2, that can happen only
+    /// if job 1's slot freed while job 0 still ran.
+    #[tokio::test]
+    async fn a_long_first_bucket_merge_does_not_hold_back_later_ones() {
+        type Job = std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send>>;
+        let (third_started, third_seen) = tokio::sync::oneshot::channel::<()>();
+        let mut third_started = Some(third_started);
+        let mut jobs: Vec<Job> = Vec::new();
+        jobs.push(Box::pin(async move {
+            let _ = third_seen.await;
+            Ok(0)
+        }));
+        for index in 1..10usize {
+            let started = if index == 2 {
+                third_started.take()
+            } else {
+                None
+            };
+            jobs.push(Box::pin(async move {
+                if let Some(started) = started {
+                    let _ = started.send(());
+                }
+                tokio::task::yield_now().await;
+                Ok(index)
+            }));
+        }
+        let outcomes =
+            tokio::time::timeout(std::time::Duration::from_secs(10), run_bucket_jobs(jobs, 2))
+                .await
+                .expect("the merge queued third never started while the first one ran")
+                .unwrap();
+        assert_eq!(outcomes, (0..10).collect::<Vec<_>>());
+
+        // The first error still fails the whole set.
+        let failing: Vec<Job> = vec![
+            Box::pin(async { Ok(1) }),
+            Box::pin(async { Err(Error::Invariant("merge failed".into())) }),
+            Box::pin(async { Ok(3) }),
+        ];
+        assert!(run_bucket_jobs(failing, 2).await.is_err());
+        // A window of one keeps the 3.7 order: one merge at a time, in plan order.
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sequential: Vec<Job> = (0..5usize)
+            .map(|index| {
+                let order = Arc::clone(&order);
+                Box::pin(async move {
+                    order.lock().unwrap().push(index);
+                    tokio::task::yield_now().await;
+                    order.lock().unwrap().push(index);
+                    Ok(index)
+                }) as Job
+            })
+            .collect();
+        assert_eq!(
+            run_bucket_jobs(sequential, 1).await.unwrap(),
+            (0..5).collect::<Vec<_>>()
+        );
+        assert_eq!(*order.lock().unwrap(), vec![0, 0, 1, 1, 2, 2, 3, 3, 4, 4]);
     }
 
     #[test]
