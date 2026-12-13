@@ -105,6 +105,14 @@ Other code can register a shared build with
 A build registered with `before_ready = true` while the namespace is still
 warming holds readiness until it ends, within the same bound.
 
+The label count seeds (`count_seed`) and the filter-membership builds of
+filtered vector searches (`filter_sets`, 3.8 S8) are registered this way,
+both with `before_ready = false`: they are listed while they run, and a
+statement whose deadline passes while it waits on one is refused as a
+retryable 503 `warming` instead of a 504. The filter-set builds do not hold
+readiness: the open-time partition warm-up starts after the metadata
+warm-up, and readiness, once reached, is not taken back.
+
 ## Metrics
 
 `/v0/metrics` reports the warm-up of the open namespaces (one in

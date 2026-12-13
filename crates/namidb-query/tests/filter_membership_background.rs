@@ -326,10 +326,33 @@ async fn one_background_build_answers_every_statement_and_every_value() {
     assert_eq!(recomputed() - read_before, 2, "one read per value");
 
     // 7. A namespace that closes cancels its queued and running builds.
+    //    Integration with W6/W8: a statement whose deadline passes while it
+    //    waits on the build leaves a warming note on its trace (the server
+    //    answers a retryable 503 `warming`, not a 504), and the build is
+    //    listed in the namespace's `/v0/health` without holding readiness.
     set_filter_membership_builds_for_tests(Some(true), None, 5_000);
     let before_cancel = filter_membership_builds();
-    let waiter = answer(&writer, &region_filter(8), Duration::from_millis(200)).await;
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let statement = namidb_storage::op_timing::register_statement(&flag);
+    let waiter = namidb_storage::cancel::with_cancel_flag(
+        Arc::clone(&flag),
+        answer(&writer, &region_filter(8), Duration::from_millis(200)),
+    )
+    .await;
     assert!(matches!(waiter, Err(ExecError::Timeout)), "{waiter:?}");
+    let note = statement
+        .trace()
+        .stop()
+        .expect("the wait on the shared build is noted");
+    assert_eq!(note.kind, namidb_storage::op_timing::StopKind::Warming);
+    assert_eq!(note.what, "filter_sets");
+    assert!(
+        namidb_storage::warm_status::shared_builds(paths().namespace_prefix().as_ref())
+            .iter()
+            .any(|build| build.what == "filter_sets" && !build.before_ready),
+        "the running build is listed in the namespace's health"
+    );
+    drop(statement);
     cancel_filter_membership_carries(paths().namespace_prefix().as_ref());
     settle().await;
     let after_cancel = filter_membership_builds();
