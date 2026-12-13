@@ -2594,11 +2594,19 @@ impl Backend for ServerBackend {
         // to write, it waits for memtable and L0 room first, like
         // any data write: an explicit transaction admitted past the L0 hard
         // bound would add L0 SSTs the bound exists to stop.
-        let Some(writer) = self
+        //
+        // The wait holds a `Foreground` of its own: the admission wait takes a
+        // `Parked` guard, which cancels one foreground statement, and BEGIN
+        // registers no query. Without its own `Foreground` a waiting BEGIN
+        // would cancel some other running statement's count and let
+        // maintenance run unthrottled beside it (review finding rW45-3).
+        let waiting = namidb_storage::background::Foreground::new();
+        let writer = self
             .state
             .lock_writer_owned_for_write(WriterLockKind::BoltTransaction)
-            .await
-        else {
+            .await;
+        drop(waiting);
+        let Some(writer) = writer else {
             return Err(writer_busy_error());
         };
         // Grouped auto-commit writes may have staged rows and released the
@@ -4280,6 +4288,50 @@ mod tests {
             .await
             .unwrap();
         backend.commit_tx().await.unwrap();
+    }
+
+    /// Review finding rW45-3: a BEGIN waiting for the writer takes a
+    /// `Parked` guard. It must not cancel the foreground count of another
+    /// statement that is running, so maintenance keeps yielding to that
+    /// statement while the BEGIN waits. (The counters are process-global:
+    /// other tests can only add to the foreground side, never make this
+    /// assertion fail.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_bolt_begin_does_not_cancel_a_running_statement() {
+        let (store, paths) = namidb_storage::parse_uri("memory://bolt-begin-parked").unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        let state = AppState::new(writer, None, "bolt-begin-parked".into())
+            .with_writer_lock_timeout(std::time::Duration::from_secs(20));
+        let backend = ServerBackend::new(state.clone(), Arc::new(std::sync::Mutex::new(None)));
+        // Another connection holds the writer, so BEGIN parks on admission.
+        let held = state.writer.lock().await;
+        let parked_before = namidb_storage::background::parked_statements();
+        let begin = tokio::spawn(async move {
+            let result = backend.begin_tx().await;
+            (backend, result)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while namidb_storage::background::parked_statements() <= parked_before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "BEGIN never parked on write admission"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // A read statement runs now.
+        let statement = namidb_storage::background::Foreground::new();
+        assert!(
+            namidb_storage::background::foreground_active(),
+            "a parked BEGIN cancelled a running statement: maintenance would run \
+             unthrottled beside it"
+        );
+        drop(statement);
+        drop(held);
+        let (backend, result) = begin.await.unwrap();
+        result.expect("BEGIN runs once the writer is free");
+        backend.rollback_tx().await.unwrap();
     }
 
     #[tokio::test]

@@ -201,6 +201,11 @@ static PARKED: AtomicUsize = AtomicUsize::new(0);
 /// were parked behind L0 debt, a priority inversion that slowed the very
 /// merge they waited for. While every running statement is parked,
 /// maintenance runs at full speed.
+///
+/// A `Parked` guard cancels exactly one [`Foreground`], so it must only be
+/// held by a waiter that holds a `Foreground` of its own for at least as long
+/// (a registered query, or a guard taken for the wait). A waiter without one
+/// would cancel another, running statement's count (review finding rW45-3).
 #[derive(Debug)]
 pub struct Parked(());
 
