@@ -380,9 +380,10 @@ crates.io release will establish and document that API explicitly.
     1.5 GiB cache, 300 sequential queries for the 10 nearest each, tail held
     by turning rebuilds off): vector query p50 / p99 was 17 / 31 ms with no
     tail, 27 / 37 ms with a 32,768-row tail, 751 / 882 ms at 131,072 rows,
-    2.2 / 2.9 s at 262,144 and 3.9 / 4.1 s at 524,288. The jump past about
-    40,000 rows at 768 dimensions is the resident caches of the flat tail,
-    sized for 3.7's 32,768 rows (`NAMIDB_VECTOR_CODE_CACHE_BYTES`, default
+    2.2 / 2.9 s at 262,144 and 3.9 / 4.1 s at 524,288. The jump between
+    32,768 and 131,072 rows is the resident caches of the flat tail, sized
+    for 3.7's 32,768 rows (the row cache holds about 43,000 rows at 768
+    dimensions; `NAMIDB_VECTOR_CODE_CACHE_BYTES`, default
     64 MiB, and `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`, default 128 MiB):
     over a 200,000-row base a 131,072-row tail took 594 / 783 ms with the
     defaults and 63 / 102 ms with 512 MiB and 1 GiB (it kept 111 MB of
