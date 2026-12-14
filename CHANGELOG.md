@@ -373,11 +373,15 @@ crates.io release will establish and document that API explicitly.
     without (590 s against 603 s) and one was slower (876 s).
   - The node and edge buckets of one pass merge concurrently, up to
     `NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (default the build slots, at
-    most 4), and each fetches its inputs up to
+    most 4; a slot goes to the next bucket as soon as any merge ends, so a
+    long first bucket does not hold the others back), and each fetches its
+    inputs up to
     `NAMIDB_COMPACTION_FETCH_CONCURRENCY` (default 8) at once instead of one
     after the other.
   - A statement waiting for the writer or for memtable or L0 room no longer
-    holds maintenance at the foreground duty, and while statements run the
+    holds maintenance at the foreground duty (a Bolt `BEGIN` waiting for the
+    writer counts as a statement of its own while it waits, so it never
+    cancels a running one), and while statements run the
     duty in force is the higher of the configured one and the CPU they leave
     idle less 10% (`NAMIDB_INDEX_BUILD_DUTY_ADAPTIVE=0` keeps the fixed
     duty). New metrics: `namidb_maintenance_duty_pauses_total{duty}` and
