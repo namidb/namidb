@@ -97,6 +97,11 @@ pub(crate) struct CompactionScheduler {
     /// lane, an admin drain) are not held back by the waiting sweep.
     sweeps_waiting: std::sync::atomic::AtomicUsize,
     sweep_wait_changed: tokio::sync::Notify,
+    /// Passes holding the read side of `maintenance_gate` now (any kind:
+    /// worker, first-build lane, admin drain; see [`PassGuard`]). A loop of
+    /// back-to-back passes lets a waiting sweep in between two of its passes
+    /// only when no other pass holds the gate (pass 2 of rW1011-1).
+    passes_holding: std::sync::atomic::AtomicUsize,
     /// The worker's Nodes merge in flight and the first-build lane's base
     /// installs (review rW3-2), see [`MergeActivationHandshake`].
     merge_activation: StdMutex<MergeActivationHandshake>,
@@ -232,6 +237,25 @@ impl Drop for SweepWaiting<'_> {
             .sweeps_waiting
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         self.0.sweep_wait_changed.notify_waiters();
+    }
+}
+
+/// One pass's hold on the read side of the maintenance gate
+/// ([`CompactionScheduler::compaction_guard`]), counted in
+/// `passes_holding` while it lives.
+struct PassGuard<'a> {
+    scheduler: &'a CompactionScheduler,
+    _read: RwLockReadGuard<'a, ()>,
+}
+
+impl Drop for PassGuard<'_> {
+    fn drop(&mut self) {
+        // Runs before `_read` is released: a loop that sees no holder left
+        // may find the gate still held for an instant, which only costs the
+        // waiting sweep one of its polls.
+        self.scheduler
+            .passes_holding
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -523,8 +547,57 @@ impl CompactionScheduler {
     }
 
     /// Guard one compaction pass against an overlapping orphan sweep.
-    async fn compaction_guard(&self) -> RwLockReadGuard<'_, ()> {
-        self.maintenance_gate.read().await
+    async fn compaction_guard(&self) -> PassGuard<'_> {
+        let read = self.maintenance_gate.read().await;
+        self.passes_holding
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        PassGuard {
+            scheduler: self,
+            _read: read,
+        }
+    }
+
+    /// The guard for the next pass of a loop that runs passes back to back
+    /// and re-takes the gate for each one (the first-build lane, an admin
+    /// drain); `after_a_pass` is false for the loop's first pass.
+    ///
+    /// Such a loop drops its guard and takes the next one with nothing in
+    /// between, so a sweep waiting between passes
+    /// ([`Self::between_passes_sweep_guard`], which only polls the gate)
+    /// would wait out the whole loop, up to 128 drain passes, with the worker
+    /// parked meanwhile (pass 2 of rW1011-1). So after each of its passes the
+    /// loop lets a waiting sweep take the gate first, and then waits for the
+    /// sweep itself (bounded by [`sweep_busy_budget`]). It does so only when
+    /// no other pass holds the gate: while one does, the sweep cannot get in
+    /// anyway, and the loop must not queue behind a running pass AND the
+    /// sweep (review rW1011-1); it lets the sweep in after its next pass
+    /// instead (two such loops running at once defer it until one of them
+    /// ends). The loop's first pass never waits for a waiting sweep.
+    async fn back_to_back_pass_guard(&self, after_a_pass: bool) -> PassGuard<'_> {
+        if after_a_pass {
+            self.let_a_waiting_sweep_in().await;
+        }
+        self.compaction_guard().await
+    }
+
+    /// See [`Self::back_to_back_pass_guard`]: returns once no sweep waits
+    /// (one that waited has taken the gate), or once another pass holds the
+    /// gate.
+    async fn let_a_waiting_sweep_in(&self) {
+        use std::sync::atomic::Ordering;
+        loop {
+            let changed = self.sweep_wait_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.sweeps_waiting.load(Ordering::Acquire) == 0
+                || self.passes_holding.load(Ordering::Acquire) > 0
+            {
+                return;
+            }
+            // The sweep takes the gate within one of its polls; a pass that
+            // takes the gate meanwhile is seen within one of these.
+            let _ = tokio::time::timeout(SWEEP_GATE_POLL, changed).await;
+        }
     }
 
     /// Exclude every current or newly-triggered compaction pass while the
@@ -549,8 +622,9 @@ impl CompactionScheduler {
     /// does not start its next pass while a sweep waits
     /// ([`Self::yield_to_waiting_sweep`]), so the sweep still cannot be
     /// starved by a trigger stream, and the gate is taken as soon as no pass
-    /// holds it. The first-build lane (a bounded number of passes) and
-    /// drains run meanwhile and delay it by their own passes only.
+    /// holds it. The first-build lane and admin drains are not held back
+    /// by the waiting sweep and let it in after their current pass
+    /// ([`Self::back_to_back_pass_guard`]).
     pub(crate) async fn between_passes_sweep_guard(&self) -> RwLockWriteGuard<'_, ()> {
         if let Ok(guard) = self.maintenance_gate.try_write() {
             return guard;
@@ -1693,8 +1767,9 @@ async fn run_first_build_lane(
                 // Evicted: the flag goes with the dropped lane.
                 return;
             }
+            // A waiting periodic sweep goes between two of the lane's passes.
+            let _maintenance_guard = scheduler.back_to_back_pass_guard(passes > 0).await;
             passes += 1;
-            let _maintenance_guard = scheduler.compaction_guard().await;
             if is_cancelled(cancel) {
                 return;
             }
@@ -1918,9 +1993,10 @@ pub(crate) async fn drain_compaction(
         // Same exclusion the scheduler takes around every pass. Without it a
         // concurrent orphan sweep can delete an object this pass is about to
         // reference: the drain reaches the same storage by the same route, so
-        // it needs the same guard. Re-acquired per pass so a queued janitor
-        // is not starved for the whole drain.
-        let _maintenance_guard = scheduler.compaction_guard().await;
+        // it needs the same guard. Re-acquired per pass, and a periodic sweep
+        // waiting for the gate goes between two passes, so the sweep is not
+        // starved for the whole drain.
+        let _maintenance_guard = scheduler.back_to_back_pass_guard(pass > 0).await;
         if is_cancelled(cancel) {
             summary.observe_idle(writer).await;
             return Ok(summary);
@@ -4843,6 +4919,124 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let passes = worker.await.unwrap();
         assert!(passes >= 3, "the worker kept running passes: {passes}");
+    }
+
+    /// Pass 2 of rW1011-1 (the check of the first fix): a loop of
+    /// back-to-back passes (an admin drain, up to 128 passes; the
+    /// first-build lane, up to 16) re-takes the gate with nothing in
+    /// between, so a sweep waiting between passes only got the gate once the
+    /// whole loop ended (2.9 s for 30 passes of 100 ms, while the fair gate
+    /// let it in after 51 ms). The loop now lets a waiting sweep in after
+    /// its current pass, and no pass of it runs while the sweep holds the
+    /// gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn back_to_back_drain_passes_let_a_waiting_sweep_in_within_one_pass() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        let in_pass = Arc::new(AtomicBool::new(false));
+        let drain = {
+            let scheduler = Arc::clone(&scheduler);
+            let in_pass = Arc::clone(&in_pass);
+            tokio::spawn(async move {
+                let started = Instant::now();
+                for pass in 0..30 {
+                    // As `drain_compaction` takes the gate for each pass.
+                    let _guard = scheduler.back_to_back_pass_guard(pass > 0).await;
+                    in_pass.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    in_pass.store(false, Ordering::SeqCst);
+                }
+                started.elapsed()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        for round in 0..3 {
+            let asked = Instant::now();
+            let guard = tokio::time::timeout(
+                Duration::from_secs(10),
+                scheduler.between_passes_sweep_guard(),
+            )
+            .await
+            .expect("the sweep gets the gate");
+            let waited = asked.elapsed();
+            assert!(
+                !in_pass.load(Ordering::SeqCst),
+                "a drain pass ran while the sweep held the gate"
+            );
+            // About one 100 ms pass, plus the polls of the sweep and of the
+            // drain; the whole drain is 3 s.
+            assert!(
+                waited < Duration::from_millis(450),
+                "round {round}: the sweep waited {waited:?} for a drain of back-to-back passes"
+            );
+            // The sweep itself; the drain waits for it.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!in_pass.load(Ordering::SeqCst));
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let drain_total = drain.await.unwrap();
+        // 30 passes of 100 ms and three sweeps of 150 ms.
+        assert!(
+            drain_total >= Duration::from_millis(3400),
+            "the drain ran all its passes: {drain_total:?}"
+        );
+    }
+
+    /// Pass 2 of rW1011-1: a loop of back-to-back passes lets a waiting
+    /// sweep in only when no other pass holds the gate. While a long worker
+    /// pass runs, the sweep cannot get in, and the loop's passes go on rather
+    /// than queue behind that pass AND the sweep (the first fix's property,
+    /// now for every pass of the loop, not only its first).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn back_to_back_passes_do_not_wait_for_a_sweep_that_waits_for_another_pass() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        let (in_pass_tx, in_pass_rx) = tokio::sync::oneshot::channel();
+        let pass_done = Arc::new(AtomicBool::new(false));
+        let pass = {
+            let scheduler = Arc::clone(&scheduler);
+            let pass_done = Arc::clone(&pass_done);
+            tokio::spawn(async move {
+                let _guard = scheduler.compaction_guard().await;
+                in_pass_tx.send(()).unwrap();
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                pass_done.store(true, Ordering::SeqCst);
+            })
+        };
+        in_pass_rx.await.unwrap();
+        let started = Instant::now();
+        let sweep = {
+            let scheduler = Arc::clone(&scheduler);
+            let pass_done = Arc::clone(&pass_done);
+            tokio::spawn(async move {
+                let guard = scheduler.between_passes_sweep_guard().await;
+                let after_pass = pass_done.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                drop(guard);
+                after_pass
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The first-build lane: five passes of 100 ms.
+        for pass in 0..5 {
+            let _guard = tokio::time::timeout(
+                Duration::from_secs(10),
+                scheduler.back_to_back_pass_guard(pass > 0),
+            )
+            .await
+            .expect("the lane gets its pass");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let lane_done = started.elapsed();
+        pass.await.unwrap();
+        assert!(
+            sweep.await.unwrap(),
+            "the sweep started while a pass held the gate"
+        );
+        assert!(
+            lane_done < Duration::from_millis(1200),
+            "the lane queued behind the running pass and the waiting sweep: \
+             its five passes ended at {lane_done:?} (the running pass ends at about 1.5 s)"
+        );
     }
 
     #[test]
