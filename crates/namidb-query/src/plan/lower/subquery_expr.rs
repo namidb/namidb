@@ -1843,6 +1843,13 @@ pub fn lower_in_transactions_batch(
             span,
         )?
     };
+    // A unit body: each batch row is kept once and the body's variables
+    // stay local to it (rQ13-2), as for the plain `CALL { body }`.
+    let subplan = if subplan.contains_write() {
+        super::unit_call_body(subplan)
+    } else {
+        subplan
+    };
     Ok(LogicalPlan::DiscardResult {
         input: Box::new(LogicalPlan::Apply {
             input: Box::new(plan),

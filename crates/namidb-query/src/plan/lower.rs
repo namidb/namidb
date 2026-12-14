@@ -494,13 +494,33 @@ fn lower_clause_seq(
                 for a in produced {
                     ctx.bindings.insert(a);
                 }
+                let writes = subplan.contains_write();
+                let unit = writes && !query_exposes_rows(&cs.query);
                 plan = Some(match base {
                     // A correlated subquery needs an outer row; without a
-                    // preceding clause it degenerates to its (uncorrelated) self.
+                    // preceding clause it degenerates to its (uncorrelated)
+                    // self. A unit body that may yield other than exactly
+                    // one row still answers one row (rQ13-2).
+                    None if unit && !single_row_unit_body(&cs.query) => LogicalPlan::Apply {
+                        input: Box::new(LogicalPlan::Empty),
+                        subplan: Box::new(unit_call_body(subplan)),
+                        optional: None,
+                    },
                     None => subplan,
-                    Some(b) if correlated => LogicalPlan::Apply {
+                    // A body that writes runs once per outer row, correlated
+                    // or not (openCypher: a CALL subquery is executed for
+                    // each incoming row). A unit body (no RETURN) is marked
+                    // by a `DiscardResult` root: the Apply then keeps each
+                    // outer row once, unchanged, whatever the body yields,
+                    // and none of the body's variables reach the outer row
+                    // (rQ13-2).
+                    Some(b) if correlated || writes => LogicalPlan::Apply {
                         input: Box::new(b),
-                        subplan: Box::new(subplan),
+                        subplan: Box::new(if unit {
+                            unit_call_body(subplan)
+                        } else {
+                            subplan
+                        }),
                         optional: None,
                     },
                     Some(b) => LogicalPlan::CrossProduct {
@@ -720,6 +740,35 @@ fn subquery_produced(query: &SingleQuery, subplan: &LogicalPlan) -> Vec<String> 
     } else {
         Vec::new()
     }
+}
+
+/// The subplan of a unit CALL subquery (a body that writes and has no
+/// RETURN) under its `Apply`: a `DiscardResult` root marks it, so the write
+/// executor runs the body once per outer row and keeps that row once,
+/// unchanged, merging none of the body's variables (openCypher: a unit
+/// subquery does not change the number of outer rows, and its variables are
+/// local to it).
+pub(crate) fn unit_call_body(subplan: LogicalPlan) -> LogicalPlan {
+    LogicalPlan::DiscardResult {
+        input: Box::new(subplan),
+    }
+}
+
+/// Whether a unit CALL body over a single row always yields exactly one row
+/// itself (every clause CREATE, SET, REMOVE, DELETE or FOREACH, no UNION), so
+/// a CALL with no preceding clause needs no `Apply` to keep one row.
+fn single_row_unit_body(query: &Query) -> bool {
+    query.tail.is_empty()
+        && query.head.clauses.iter().all(|c| {
+            matches!(
+                c,
+                Clause::Create(_)
+                    | Clause::Set(_)
+                    | Clause::Remove(_)
+                    | Clause::Delete(_)
+                    | Clause::Foreach(_)
+            )
+        })
 }
 
 /// Whether `name` is one of lowering's own bindings (anonymous pattern

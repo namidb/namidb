@@ -1405,7 +1405,22 @@ crates.io release will establish and document that API explicitly.
   Its body now runs once per outer row through the write executor, seeded
   with that row, and reads the statement's earlier writes; `IN
   TRANSACTIONS` included. A body of updating clauses only takes the FOREACH
-  route as before.
+  route as before. A body without `RETURN` (a unit subquery) keeps each
+  outer row exactly once and unchanged, whether it yields no row, one or
+  many, and none of its variables reach the outer row; a body with
+  `RETURN` adds one row per returned row, with the returned columns only.
+  An updating-only body now sees only the variables it imports.
+- **A `CREATE` or `MERGE` right after a writing `CALL` subquery was
+  silently not run (also in 3.7.0).** `UNWIND [1, 2, 3] AS x CALL (x) {
+  CREATE (:IT {x: x}) } CREATE (:After {x: x})` answered success and
+  created no `:After` node: the body's anonymous node leaked into the outer
+  row under the internal name the trailing `CREATE` also used, which then
+  took it as already bound. Fixed by the unit-subquery rule above; `FOREACH`,
+  `SET`, `REMOVE` and `DELETE` after the call are covered by the same tests.
+- **A writing `CALL` subquery that imports nothing ran once for the whole
+  statement (also in 3.7.0).** `UNWIND [1, 2, 3] AS x CALL { CREATE (:A) }`
+  created one node; a `CALL` subquery runs for each incoming row, so it now
+  creates three (a read-only one still runs once and is reused).
 - **`ORDER BY` a projected expression after an aggregation failed with
   "binding not bound" (also in 3.7.0).** `RETURN b.id, count(r) ORDER BY
   b.id` (also with an alias on the item, and `RETURN DISTINCT ... ORDER BY

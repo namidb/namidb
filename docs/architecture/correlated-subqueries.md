@@ -108,6 +108,31 @@ variables bound before the call are never changed.
 - As the first clause the input is one empty row, so an empty answer is one
   row of NULLs.
 
+## CALL subqueries that write (3.8)
+
+A `CALL` subquery whose body writes runs once for each incoming row,
+whether it imports variables or not (`Apply`; a read-only body that imports
+nothing still runs once and is reused, as a `CrossProduct`). The write
+executor runs a body of updating clauses only through its FOREACH body
+route and any other body (one that matches, filters, projects or returns)
+through the general write executor, seeded with the row, so its reads see
+the statement's earlier writes.
+
+- A body without `RETURN` is a unit subquery. Lowering marks it with a
+  `DiscardResult` root under the `Apply` (EXPLAIN shows it). Each outer row
+  is kept exactly once and unchanged, whether the body yields no row, one
+  or many, and none of the body's variables reach the outer row: a body
+  variable named like an outer one it did not import is a different
+  variable. As the first clause, a unit body that may yield other than one
+  row runs under an `Apply` over one empty row.
+- A body with `RETURN` adds one row per returned row, with the returned
+  columns only.
+- Before 3.8 the rows of a unit body were merged into the outer row:
+  `MATCH (p:L) WITH p, 1 AS x CALL (x) { MATCH (p:P {i: x}) CREATE ... }
+  RETURN p.name` saw the body's `p`, and a `CREATE` right after the call
+  found the body's anonymous node bound under its own internal name and
+  created nothing (rQ13-2).
+
 ## What is imported
 
 `CALL (x, y) { ... }` imports exactly the listed variables. `CALL (*) { ... }`

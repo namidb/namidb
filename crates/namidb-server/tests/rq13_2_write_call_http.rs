@@ -137,3 +137,135 @@ async fn returning_writing_call_bodies_answer() {
     assert!(!status.is_success(), "{status} {body}");
     assert_eq!(count(&app, "MATCH (f:F) RETURN count(f) AS c").await, 0);
 }
+
+/// Second pass of rQ13-2 over HTTP: a unit body (no RETURN) keeps each
+/// outer row once and its variables stay local, and an updating clause
+/// right after a writing CALL runs once per row (3.7.0 answered 200 and
+/// created nothing for a trailing CREATE or MERGE).
+#[tokio::test]
+async fn unit_bodies_keep_outer_rows_and_trailing_writes_run() {
+    let (app, _) = app("rq132-unit").await;
+    let (status, body) = query(
+        &app,
+        "UNWIND [1, 2] AS i CREATE (:P {i: i}) CREATE (:L {name: 'L' + toString(i)})",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (q, want) in [
+        (
+            "UNWIND [1, 2, 3] AS x CALL (x) { MATCH (p:P {i: x}) CREATE (:IT {i: p.i}) } \
+             RETURN count(*) AS c",
+            3,
+        ),
+        (
+            "UNWIND [1] AS x CALL (x) { MATCH (p:P) CREATE (:IT {i: p.i}) } RETURN count(*) AS c",
+            1,
+        ),
+        (
+            "UNWIND [1, 2] AS x CALL { WITH x UNWIND [1, 2, 3] AS k CREATE (:IT {k: k}) } \
+             RETURN count(*) AS c",
+            2,
+        ),
+        (
+            "UNWIND [1, 2, 3] AS x CALL (*) { MATCH (p:P {i: x}) CREATE (:IT {i: p.i}) } \
+             RETURN count(*) AS c",
+            3,
+        ),
+    ] {
+        assert_eq!(count(&app, q).await, want, "{q}");
+    }
+    let (status, body) = query(
+        &app,
+        "MATCH (p:L) WITH p, 1 AS x CALL (x) { MATCH (p:P {i: x}) CREATE (:IT {i: p.i}) } \
+         RETURN p.name AS n ORDER BY n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"], json!([{"n": "L1"}, {"n": "L2"}]), "{body}");
+    let (status, body) = query(
+        &app,
+        "MATCH (p:L) WITH p, 1 AS x CALL (x) { MATCH (p:P {i: x}) CREATE (:IT {i: p.i}) } \
+         SET p.touched = true",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        count(
+            &app,
+            "MATCH (n:L) WHERE n.touched = true RETURN count(n) AS c"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count(
+            &app,
+            "MATCH (n:P) WHERE n.touched = true RETURN count(n) AS c"
+        )
+        .await,
+        0
+    );
+    for (k, q) in [
+        "UNWIND [1, 2, 3] AS x CALL (x) { CREATE (:IT {x: x}) } CREATE (:After {k: 0, x: x})",
+        "UNWIND [1, 2, 3] AS x CALL { WITH x CREATE (:IT {x: x}) } CREATE (:After {k: 1, x: x})",
+        "UNWIND [1, 2, 3] AS x CALL (x) { CREATE (:IT {x: x}) } MERGE (:After {k: 2, x: x})",
+        "UNWIND [1, 2, 3] AS x CALL (x) { MATCH (p:P) CREATE (:IT {i: p.i}) } \
+         CREATE (:After {k: 3, x: x})",
+        "UNWIND [1, 2, 3] AS x CALL { CREATE (:IT) } CREATE (:After {k: 4, x: x})",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (status, body) = query(&app, q).await;
+        assert_eq!(status, StatusCode::OK, "{q}: {body}");
+        assert_eq!(
+            count(
+                &app,
+                &format!("MATCH (a:After {{k: {k}}}) RETURN count(a) AS c")
+            )
+            .await,
+            3,
+            "{q}: {body}"
+        );
+    }
+}
+
+/// `CALL { … } IN TRANSACTIONS` followed by another clause is refused with
+/// a client error and writes nothing; the same body as one transaction
+/// (no IN TRANSACTIONS) followed by the clause runs both per row.
+#[tokio::test]
+async fn in_transactions_followed_by_another_clause() {
+    let (app, _) = app("rq132-itx-after").await;
+    let (status, body) = query(
+        &app,
+        "UNWIND [1, 2, 3] AS x CALL (x) { CREATE (:IT {x: x}) } IN TRANSACTIONS OF 2 ROWS \
+         CREATE (:After {x: x})",
+    )
+    .await;
+    assert!(status.is_client_error(), "{status} {body}");
+    assert_eq!(count(&app, "MATCH (n) RETURN count(n) AS c").await, 0);
+    let (status, body) = query(
+        &app,
+        "UNWIND [1, 2, 3] AS x CALL (x) { MATCH (p:P) CREATE (:IT {x: x}) } \
+         IN TRANSACTIONS OF 2 ROWS RETURN count(*) AS c",
+    )
+    .await;
+    assert!(status.is_client_error(), "{status} {body}");
+    assert_eq!(count(&app, "MATCH (n) RETURN count(n) AS c").await, 0);
+    // The batched form on its own still runs every row's body.
+    let (status, body) = query(
+        &app,
+        "UNWIND [1, 2, 3] AS x CALL (x) { UNWIND [1, 2] AS k CREATE (:IT {x: x, k: k}) } \
+         IN TRANSACTIONS OF 2 ROWS",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(count(&app, "MATCH (n:IT) RETURN count(n) AS c").await, 6);
+    let (status, body) = query(
+        &app,
+        "UNWIND [1, 2, 3] AS x CALL (x) { CREATE (:IT2 {x: x}) } CREATE (:After {x: x})",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(count(&app, "MATCH (n:After) RETURN count(n) AS c").await, 3);
+}
