@@ -126,7 +126,12 @@ pub async fn namespaces_in(store: &Arc<dyn ObjectStore>) -> anyhow::Result<Vec<S
     let mut names: Vec<String> = listing
         .common_prefixes
         .iter()
-        .filter_map(|prefix| prefix.parts().last().map(|part| part.as_ref().to_string()))
+        .filter_map(|prefix| {
+            prefix
+                .parts()
+                .next_back()
+                .map(|part| part.as_ref().to_string())
+        })
         .filter(|name| NamespaceId::new(name).is_ok())
         .collect();
     names.sort();
