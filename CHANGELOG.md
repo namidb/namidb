@@ -375,9 +375,25 @@ crates.io release will establish and document that API explicitly.
     10 M rebuild 382 M in 82 rebuilds (3.7: 1,529 M in 305; a rule without
     the cap would rebuild 45 M in 23). Every query scans the flat tail
     exactly, which is now up to 131,072 rows under sustained writes (32,768
-    in 3.7); query latency with a tail that large was not measured. Making
-    total rebuild work linear needs a clustered tier for the tail, a storage
-    format change 3.8 does not make.
+    in 3.7). Measured with 768-dimension vectors over a 500,000-row base
+    (engine on 4 CPUs, store on the same machine, 6 GiB memory limit and
+    1.5 GiB cache, 300 sequential queries for the 10 nearest each, tail held
+    by turning rebuilds off): vector query p50 / p99 was 17 / 31 ms with no
+    tail, 27 / 37 ms with a 32,768-row tail, 751 / 882 ms at 131,072 rows,
+    2.2 / 2.9 s at 262,144 and 3.9 / 4.1 s at 524,288. The jump past about
+    40,000 rows at 768 dimensions is the resident caches of the flat tail,
+    sized for 3.7's 32,768 rows (`NAMIDB_VECTOR_CODE_CACHE_BYTES`, default
+    64 MiB, and `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`, default 128 MiB):
+    over a 200,000-row base a 131,072-row tail took 594 / 783 ms with the
+    defaults and 63 / 102 ms with 512 MiB and 1 GiB (it kept 111 MB of
+    codes and 407 MB of rows resident). An index that keeps taking writes
+    with a tail of that size should raise those two settings or lower
+    `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`. A cap proportional to the
+    base would make rebuild work linear without a format change, but the
+    tail, and every query's cost, would grow with the base (base/16 at
+    10 M vectors is a 625,000-row tail), so 3.8 keeps the fixed cap. Making
+    total rebuild work linear with a bounded query cost needs a clustered
+    tier for the tail, a storage format change 3.8 does not make.
   - New, off by default: with `NAMIDB_COMPACTION_TIERED_DRAIN=1`, a bucket
     over `NAMIDB_COMPACTION_MAX_L0_INPUTS` that still holds an earlier
     tiered output (an L0 of at least half the cap times the median L0, in
