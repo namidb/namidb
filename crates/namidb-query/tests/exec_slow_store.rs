@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::stream::BoxStream;
@@ -49,9 +49,9 @@ const WIDTH: usize = 5;
 const BODY: usize = 64 * 1024;
 
 /// Incompressible-ish text, distinct per node.
-fn body(k: usize) -> String {
+fn body(k: usize, len: usize) -> String {
     let mut x = (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (0..BODY)
+    (0..len)
         .map(|_| {
             x ^= x << 13;
             x ^= x >> 7;
@@ -67,6 +67,8 @@ struct SlowReads {
     inner: Arc<dyn ObjectStore>,
     latency_us: Arc<AtomicU64>,
     reads: Arc<AtomicUsize>,
+    /// When each slowed read started.
+    log: Arc<Mutex<Vec<Instant>>>,
 }
 
 impl fmt::Display for SlowReads {
@@ -102,6 +104,7 @@ impl ObjectStore for SlowReads {
         let latency = self.latency_us.load(Ordering::Relaxed);
         if latency > 0 {
             self.reads.fetch_add(1, Ordering::Relaxed);
+            self.log.lock().unwrap().push(Instant::now());
             tokio::time::sleep(Duration::from_micros(latency)).await;
         }
         self.inner.get_opts(location, options).await
@@ -136,6 +139,7 @@ struct Graph {
     writer: WriterSession,
     latency_us: Arc<AtomicU64>,
     reads: Arc<AtomicUsize>,
+    log: Arc<Mutex<Vec<Instant>>>,
 }
 
 impl Graph {
@@ -150,6 +154,11 @@ impl Graph {
 /// with ranged requests, the route a large SST takes, so every point lookup
 /// pays the store's latency.
 async fn graph(name: &str) -> Graph {
+    graph_of(name, WIDTH, BODY).await
+}
+
+/// [`graph`] with `width` nodes per layer of `body_len` bytes of text each.
+async fn graph_of(name: &str, width: usize, body_len: usize) -> Graph {
     // Every test here measures a cold reader of a slow store: none of the
     // bytes it reads may be served from this process's own uploads (3.6
     // r4-uniq fresh objects). The override is process-wide, so it is set
@@ -158,23 +167,25 @@ async fn graph(name: &str) -> Graph {
     namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let latency_us = Arc::new(AtomicU64::new(0));
     let reads = Arc::new(AtomicUsize::new(0));
+    let log = Arc::new(Mutex::new(Vec::new()));
     let store: Arc<dyn ObjectStore> = Arc::new(SlowReads {
         inner: Arc::new(InMemory::new()),
         latency_us: Arc::clone(&latency_us),
         reads: Arc::clone(&reads),
+        log: Arc::clone(&log),
     });
     let paths = NamespacePaths::new("tenants", NamespaceId::new(name).unwrap());
     // No caches: every lookup reads the store, as on a cold one.
     let mut writer = WriterSession::open_with_caches(store, paths, SessionCaches::none())
         .await
         .unwrap();
-    let mut ids = Vec::with_capacity(LAYERS * WIDTH);
-    for k in 0..LAYERS * WIDTH {
+    let mut ids = Vec::with_capacity(LAYERS * width);
+    for k in 0..LAYERS * width {
         let id = NodeId::new();
         let mut properties = BTreeMap::new();
         properties.insert("k".to_string(), CoreValue::I64(k as i64));
         properties.insert("name".to_string(), CoreValue::Str(format!("d{k}")));
-        properties.insert("body".to_string(), CoreValue::Str(body(k)));
+        properties.insert("body".to_string(), CoreValue::Str(body(k, body_len)));
         writer
             .upsert_node_with_labels(
                 ["Doc".to_string()],
@@ -189,13 +200,13 @@ async fn graph(name: &str) -> Graph {
         ids.push(id);
     }
     for layer in 0..LAYERS - 1 {
-        for from in 0..WIDTH {
-            for to in 0..WIDTH {
+        for from in 0..width {
+            for to in 0..width {
                 writer
                     .upsert_edge(
                         "LINKS",
-                        ids[layer * WIDTH + from],
-                        ids[(layer + 1) * WIDTH + to],
+                        ids[layer * width + from],
+                        ids[(layer + 1) * width + to],
                         &EdgeWriteRecord::default(),
                     )
                     .unwrap();
@@ -221,6 +232,7 @@ async fn graph(name: &str) -> Graph {
         writer,
         latency_us,
         reads,
+        log,
     }
 }
 
@@ -290,29 +302,130 @@ async fn all_shortest_paths_read_only_the_nodes_of_their_paths() {
     assert!(reads < 400, "{query}: {reads} store reads");
 }
 
+/// The walks of [`queries`] on the [`WIDE`] graph, their endpoints found by
+/// the unique `name`.
+fn wide_queries() -> Vec<String> {
+    let (a, b) = ("d0".to_string(), format!("d{}", (LAYERS - 1) * WIDE));
+    vec![
+        format!(
+            "MATCH (a:Doc {{name: '{a}'}}), (b:Doc {{name: '{b}'}}) \
+             MATCH q = (a)-[:LINKS*1..10]-(b) RETURN count(q) AS c"
+        ),
+        format!(
+            "MATCH (a:Doc {{name: '{a}'}}), (b:Doc {{name: '{b}'}}) \
+             CALL {{ WITH a, b MATCH q = (a)-[:LINKS*1..10]-(b) RETURN count(q) AS c }} \
+             RETURN c"
+        ),
+        format!(
+            "MATCH (a:Doc {{name: '{a}'}}), (b:Doc {{name: '{b}'}}) \
+             MATCH q = (a)-[:LINKS*1..10]-(b) RETURN length(q) AS l LIMIT 100000"
+        ),
+    ]
+}
+
+/// Nodes per layer of the deadline test's graph (about 46 MB of node text).
+const WIDE: usize = 120;
+/// What one read costs in the deadline test.
+const DEADLINE_READ_LATENCY: Duration = Duration::from_millis(40);
+
+/// A path-binding walk on a slow store stops at its deadline while it is
+/// reading the store, long before it would have finished those reads.
+///
+/// Through 3.7 the walk read the node reached at every hop with a point
+/// lookup that paid the store's latency, so a fixed one-second deadline
+/// always fired between slow reads. A 3.8 reader keeps what it has read for
+/// the statement (the node SST's bloom, its pages), so the walk reads the
+/// store for a few dozen sequential lookups and parallel reads of the node
+/// pages, and then runs on memory: with a fixed deadline the test saw a
+/// CPU-bound walk and too few reads, and a deadline placed late in the reads
+/// left too little read time after it to tell a walk that stops from one
+/// that reads on. So a first run on a cold reader records when the reads
+/// happen, and the measured run, on another cold reader of the same graph,
+/// gets its deadline halfway through that read time. It must time out
+/// before half of the read time still ahead of the deadline has passed. A
+/// read-through the statement stops waiting for may finish on the cache's
+/// own task (it fills the cache for other readers), so what is measured is
+/// when the statement returns, not when the store goes quiet.
+/// (`NAMIDB_RANGE_CACHE_INTERRUPTIBLE_READS=0` with
+/// `NAMIDB_RANGE_READ_INTERRUPTIBLE=0`, the 3.5.4 reads that wait out every
+/// read, fail this test.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_path_walk_stops_at_its_deadline() {
-    let g = graph("trail-deadline").await;
-    let snap = g.writer.snapshot().with_ranged_reads(true);
-    g.slow_down(READ_LATENCY);
-    for query in queries() {
+    for (i, query) in wide_queries().into_iter().enumerate() {
         let plan = plan(&query);
-        let timeout = Duration::from_secs(1);
-        let before = g.reads.load(Ordering::Relaxed);
-        let start = Instant::now();
-        let err = execute_with_limits(&plan, &snap, &Params::new(), Some(start + timeout), None)
-            .await
-            .expect_err(&query);
-        let elapsed = start.elapsed();
-        assert!(matches!(err, ExecError::Timeout), "{query}: {err:?}");
+        let cold_run = |name: String, deadline: Duration| {
+            let plan = &plan;
+            async move {
+                let g = graph_of(&name, WIDE, BODY).await;
+                g.slow_down(DEADLINE_READ_LATENCY);
+                let snap = g.writer.snapshot().with_ranged_reads(true);
+                let start = Instant::now();
+                // A walk that ignores its deadline fails the test instead of
+                // hanging it.
+                let r = tokio::time::timeout(
+                    deadline + Duration::from_secs(10),
+                    execute_with_limits(plan, &snap, &Params::new(), Some(start + deadline), None),
+                )
+                .await
+                .ok();
+                let elapsed = start.elapsed();
+                let log: Vec<Duration> = g
+                    .log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t.saturating_duration_since(start))
+                    .collect();
+                (r, elapsed, log)
+            }
+        };
+        // Calibration: the walk outlives a deadline far past its reads.
+        let (r, _, log) = cold_run(format!("trail-deadline-cal-{i}"), Duration::from_secs(5)).await;
         assert!(
-            elapsed < timeout + GRACE,
-            "{query}: timed out after {elapsed:?}"
+            matches!(r, Some(Err(ExecError::Timeout))),
+            "{query}: {r:?} (None: still running 10 s past its deadline)"
+        );
+        assert!(
+            log.len() > 75,
+            "{query}: {} reads on a cold reader",
+            log.len()
+        );
+        let (first, last) = (log[0], *log.last().unwrap());
+        let deadline = first + (last - first) / 2;
+        // The read time still ahead of the deadline, the last read included.
+        let ahead = last + DEADLINE_READ_LATENCY - deadline;
+        assert!(
+            ahead >= 8 * DEADLINE_READ_LATENCY,
+            "{query}: only {ahead:?} of reads after the deadline ({} reads, {first:?} to {last:?})",
+            log.len()
+        );
+
+        let (r, elapsed, measured) = cold_run(format!("trail-deadline-{i}"), deadline).await;
+        let late = elapsed.saturating_sub(deadline);
+        let before = measured.iter().filter(|t| **t < deadline).count();
+        let quiet = measured
+            .iter()
+            .filter(|t| **t < deadline)
+            .map(|t| deadline - *t)
+            .min();
+        eprintln!(
+            "{query}: calibration {} reads {first:?}..{last:?}; deadline {deadline:?}, \
+             {ahead:?} of reads ahead; stopped {late:?} after it, {before} reads before it, \
+             the last {quiet:?} before it",
+            log.len()
+        );
+        assert!(
+            matches!(r, Some(Err(ExecError::Timeout))),
+            "{query}: {r:?} after {elapsed:?} (None: still running 10 s past its deadline)"
+        );
+        assert!(
+            late < ahead / 2,
+            "{query}: stopped {late:?} after its deadline, with {ahead:?} of reads ahead of it"
         );
         // The walk really was reading the store when the deadline hit.
         assert!(
-            g.reads.load(Ordering::Relaxed) - before > 50,
-            "{query}: too few reads to exercise the path"
+            quiet.is_some_and(|q| q < 4 * DEADLINE_READ_LATENCY),
+            "{query}: the walk's last read before the deadline: {quiet:?} before it"
         );
     }
 }
@@ -417,10 +530,12 @@ async fn embedded_docs(name: &str, ssts: usize) -> Graph {
     namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let latency_us = Arc::new(AtomicU64::new(0));
     let reads = Arc::new(AtomicUsize::new(0));
+    let log = Arc::new(Mutex::new(Vec::new()));
     let store: Arc<dyn ObjectStore> = Arc::new(SlowReads {
         inner: Arc::new(InMemory::new()),
         latency_us: Arc::clone(&latency_us),
         reads: Arc::clone(&reads),
+        log: Arc::clone(&log),
     });
     let paths = NamespacePaths::new("tenants", NamespaceId::new(name).unwrap());
     let mut writer = WriterSession::open_with_caches(store, paths, SessionCaches::none())
@@ -463,6 +578,7 @@ async fn embedded_docs(name: &str, ssts: usize) -> Graph {
         writer,
         latency_us,
         reads,
+        log,
     }
 }
 

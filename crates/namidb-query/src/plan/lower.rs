@@ -469,13 +469,23 @@ fn lower_clause_seq(
                     // uncorrelated body (no Argument) runs once and its
                     // answer is reused for every row.
                     check_optional_call_body(cs, &subplan)?;
+                    // Only the call's own columns are padded: a variable
+                    // bound before the call keeps its value on a row the
+                    // body answers with no row. `lower_call_subquery`
+                    // already refuses or drops an outer name, so this only
+                    // guards a case it would miss.
+                    let pad: Vec<String> = produced
+                        .iter()
+                        .filter(|a| !ctx.bindings.contains(*a))
+                        .cloned()
+                        .collect();
                     for a in &produced {
                         ctx.bindings.insert(a.clone());
                     }
                     plan = Some(LogicalPlan::Apply {
                         input: Box::new(base.unwrap_or(LogicalPlan::Empty)),
                         subplan: Box::new(subplan),
-                        optional: Some(produced),
+                        optional: Some(pad),
                     });
                     continue;
                 }
@@ -484,13 +494,33 @@ fn lower_clause_seq(
                 for a in produced {
                     ctx.bindings.insert(a);
                 }
+                let writes = subplan.contains_write();
+                let unit = writes && !query_exposes_rows(&cs.query);
                 plan = Some(match base {
                     // A correlated subquery needs an outer row; without a
-                    // preceding clause it degenerates to its (uncorrelated) self.
+                    // preceding clause it degenerates to its (uncorrelated)
+                    // self. A unit body that may yield other than exactly
+                    // one row still answers one row (rQ13-2).
+                    None if unit && !single_row_unit_body(&cs.query) => LogicalPlan::Apply {
+                        input: Box::new(LogicalPlan::Empty),
+                        subplan: Box::new(unit_call_body(subplan)),
+                        optional: None,
+                    },
                     None => subplan,
-                    Some(b) if correlated => LogicalPlan::Apply {
+                    // A body that writes runs once per outer row, correlated
+                    // or not (openCypher: a CALL subquery is executed for
+                    // each incoming row). A unit body (no RETURN) is marked
+                    // by a `DiscardResult` root: the Apply then keeps each
+                    // outer row once, unchanged, whatever the body yields,
+                    // and none of the body's variables reach the outer row
+                    // (rQ13-2).
+                    Some(b) if correlated || writes => LogicalPlan::Apply {
                         input: Box::new(b),
-                        subplan: Box::new(subplan),
+                        subplan: Box::new(if unit {
+                            unit_call_body(subplan)
+                        } else {
+                            subplan
+                        }),
                         optional: None,
                     },
                     Some(b) => LogicalPlan::CrossProduct {
@@ -540,6 +570,7 @@ fn lower_call_subquery(
         // Argument copies each imported value for every run, and a large
         // list the body never reads would be copied for nothing.
         check_returns_not_outer(cs, outer_ctx)?;
+        check_call_returns(cs, outer_ctx)?;
         let imports = call_all_imports(&cs.query, &outer_ctx.bindings);
         if !imports.is_empty() {
             if !cs.query.tail.is_empty() {
@@ -559,9 +590,12 @@ fn lower_call_subquery(
             };
             let subplan = lower_clause_seq(&cs.query.head.clauses, &mut sub, Some(base), cs.span)?;
             let produced = subquery_produced(&cs.query.head, &subplan);
+            let produced = settle_produced(cs, produced, outer_ctx, &imports)?;
             return Ok((subplan, produced, true));
         }
         // Names no outer variable: an uncorrelated body (below).
+    } else {
+        check_call_returns(cs, outer_ctx)?;
     }
     if let Some(Clause::With(w)) = cs.query.head.clauses.first() {
         let imports_outer = w.items.iter().any(|it| {
@@ -621,13 +655,77 @@ fn lower_call_subquery(
             let subplan =
                 lower_clause_seq(&cs.query.head.clauses[1..], &mut sub, Some(base), cs.span)?;
             let produced = subquery_produced(&cs.query.head, &subplan);
+            let produced = settle_produced(cs, produced, outer_ctx, &imports)?;
             return Ok((subplan, produced, true));
         }
     }
     // Uncorrelated: lower the (possibly UNION) body as a self-contained query.
     let subplan = lower_query(&cs.query, false)?;
     let produced = subquery_produced(&cs.query.head, &subplan);
+    let produced = settle_produced(cs, produced, outer_ctx, &[])?;
     Ok((subplan, produced, false))
+}
+
+/// Every CALL subquery form (`CALL { … }`, an importing `WITH`, `CALL (x)`
+/// and `CALL (*)`, optional or not): a RETURN column may not be named like a
+/// variable bound before the call (Neo4j: "variable already declared"). The
+/// column would replace the outer value, and an `OPTIONAL CALL` would pad
+/// the outer variable with NULL on a row the body answers with no row.
+/// `RETURN *` is settled by [`settle_produced`].
+fn check_call_returns(
+    cs: &ast::CallSubqueryClause,
+    outer_ctx: &LowerCtx,
+) -> Result<(), LowerError> {
+    let parts = std::iter::once(&cs.query.head).chain(cs.query.tail.iter().map(|p| &p.query));
+    for part in parts {
+        let Some(Clause::Return(r)) = part.clauses.last() else {
+            continue;
+        };
+        for item in &r.items {
+            let name = match (&item.alias, &item.expression.kind) {
+                (Some(alias), _) => alias.name.clone(),
+                (None, ExpressionKind::Star) => continue,
+                (None, _) => canonical_alias(&item.expression),
+            };
+            if outer_ctx.bindings.contains(&name) && !is_internal_binding(&name) {
+                return Err(outer_return_error(&name, item.span));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The columns a CALL subquery adds to the outer row. A name `RETURN *`
+/// expanded to that is an imported variable is dropped: the body cannot
+/// rebind it, so its value is the outer one, and keeping it would let an
+/// `OPTIONAL CALL` pad it with NULL. Any other outer name is refused, as
+/// [`check_call_returns`] refuses a named column.
+fn settle_produced(
+    cs: &ast::CallSubqueryClause,
+    produced: Vec<String>,
+    outer_ctx: &LowerCtx,
+    imports: &[String],
+) -> Result<Vec<String>, LowerError> {
+    let mut kept = Vec::with_capacity(produced.len());
+    for name in produced {
+        if !outer_ctx.bindings.contains(&name) || is_internal_binding(&name) {
+            kept.push(name);
+        } else if !imports.contains(&name) {
+            return Err(outer_return_error(&name, cs.span));
+        }
+    }
+    Ok(kept)
+}
+
+fn outer_return_error(name: &str, span: SourceSpan) -> LowerError {
+    LowerError::new(
+        LowerErrorKind::DoubleBinding,
+        format!(
+            "variable `{name}` is already declared in the outer scope, so a CALL \
+             subquery cannot RETURN a column of that name (rename the column)"
+        ),
+        span,
+    )
 }
 
 /// The bindings a CALL subquery exposes to the enclosing scope: its trailing
@@ -642,6 +740,35 @@ fn subquery_produced(query: &SingleQuery, subplan: &LogicalPlan) -> Vec<String> 
     } else {
         Vec::new()
     }
+}
+
+/// The subplan of a unit CALL subquery (a body that writes and has no
+/// RETURN) under its `Apply`: a `DiscardResult` root marks it, so the write
+/// executor runs the body once per outer row and keeps that row once,
+/// unchanged, merging none of the body's variables (openCypher: a unit
+/// subquery does not change the number of outer rows, and its variables are
+/// local to it).
+pub(crate) fn unit_call_body(subplan: LogicalPlan) -> LogicalPlan {
+    LogicalPlan::DiscardResult {
+        input: Box::new(subplan),
+    }
+}
+
+/// Whether a unit CALL body over a single row always yields exactly one row
+/// itself (every clause CREATE, SET, REMOVE, DELETE or FOREACH, no UNION), so
+/// a CALL with no preceding clause needs no `Apply` to keep one row.
+fn single_row_unit_body(query: &Query) -> bool {
+    query.tail.is_empty()
+        && query.head.clauses.iter().all(|c| {
+            matches!(
+                c,
+                Clause::Create(_)
+                    | Clause::Set(_)
+                    | Clause::Remove(_)
+                    | Clause::Delete(_)
+                    | Clause::Foreach(_)
+            )
+        })
 }
 
 /// Whether `name` is one of lowering's own bindings (anonymous pattern
@@ -2692,7 +2819,30 @@ fn lower_projection(
         BTreeSet::new()
     };
 
-    let order_keys: Vec<OrderKey> = order_by
+    // xCompat-3: once a projection aggregates (or dedupes before a SKIP /
+    // LIMIT), ORDER BY sees only its columns. A key that names a projected
+    // expression (`RETURN b.id, count(r) ORDER BY b.id`, also when the item
+    // has an alias) reads that column, as in Cypher; it used to be
+    // evaluated against the row that no longer binds `b`.
+    let projected: Vec<(String, String)> = items
+        .iter()
+        .zip(aliases.iter())
+        .map(|(item, alias)| (item.expression.to_string(), alias.clone()))
+        .collect();
+    let alias_names: BTreeSet<String> = aliases.iter().cloned().collect();
+    let order_by_columns: Vec<ast::OrderItem> = order_by
+        .iter()
+        .map(|k| ast::OrderItem {
+            expression: resolve_projected(&k.expression, &projected, &alias_names),
+            ..k.clone()
+        })
+        .collect();
+    let order_by_for_topn: &[ast::OrderItem] = if has_aggs {
+        &order_by_columns
+    } else {
+        order_by
+    };
+    let order_keys: Vec<OrderKey> = order_by_for_topn
         .iter()
         .map(|k| OrderKey {
             expression: substitute_aliases(&k.expression, &alias_map, &keep_as_var),
@@ -2760,7 +2910,7 @@ fn lower_projection(
         // as variables on the deduped row rather than substituting them back to
         // their (now absent) free variables.
         let all_aliases: BTreeSet<String> = aliases.iter().cloned().collect();
-        let order_keys_over_output: Vec<OrderKey> = order_by
+        let order_keys_over_output: Vec<OrderKey> = order_by_columns
             .iter()
             .map(|k| OrderKey {
                 expression: substitute_aliases(&k.expression, &alias_map, &all_aliases),
@@ -2810,6 +2960,108 @@ fn lower_projection(
     }
 
     Ok(plan)
+}
+
+/// xCompat-3: replaces every sub-expression of `expr` that is a projected
+/// item's expression (`projected`: its canonical text, fully parenthesised,
+/// and its alias) by that item's column. A bare variable that is itself a
+/// column name is the column already and stays. The bodies of
+/// comprehensions, quantifiers and `reduce` bind their own variable, so
+/// only their list (evaluated in the projection's scope) is resolved.
+fn resolve_projected(
+    expr: &Expression,
+    projected: &[(String, String)],
+    aliases: &BTreeSet<String>,
+) -> Expression {
+    use ExpressionKind::*;
+    let span = expr.span;
+    if let Variable(id) = &expr.kind {
+        if aliases.contains(&id.name) {
+            return expr.clone();
+        }
+    }
+    if !matches!(expr.kind, Literal(_) | Parameter(_)) {
+        let text = expr.to_string();
+        if let Some((_, alias)) = projected.iter().find(|(t, _)| *t == text) {
+            return Expression {
+                kind: Variable(ast::Identifier::new(alias.clone(), span)),
+                span,
+            };
+        }
+    }
+    let r = |e: &Expression| resolve_projected(e, projected, aliases);
+    let rb = |e: &Expression| Box::new(resolve_projected(e, projected, aliases));
+    let new_kind = match &expr.kind {
+        Property(p) => Property(Box::new(ast::PropertyAccess {
+            target: r(&p.target),
+            key: p.key.clone(),
+            span: p.span,
+        })),
+        Index { target, index } => Index {
+            target: rb(target),
+            index: rb(index),
+        },
+        Unary { op, expr: inner } => Unary {
+            op: *op,
+            expr: rb(inner),
+        },
+        Binary { op, left, right } => Binary {
+            op: *op,
+            left: rb(left),
+            right: rb(right),
+        },
+        In { item, list } => In {
+            item: rb(item),
+            list: rb(list),
+        },
+        StringTest {
+            op,
+            target,
+            pattern,
+        } => StringTest {
+            op: *op,
+            target: rb(target),
+            pattern: rb(pattern),
+        },
+        IsNull {
+            expr: inner,
+            negated,
+        } => IsNull {
+            expr: rb(inner),
+            negated: *negated,
+        },
+        FunctionCall {
+            name,
+            args,
+            distinct,
+        } => FunctionCall {
+            name: name.clone(),
+            args: args.iter().map(r).collect(),
+            distinct: *distinct,
+        },
+        Case {
+            scrutinee,
+            branches,
+            otherwise,
+        } => Case {
+            scrutinee: scrutinee.as_deref().map(rb),
+            branches: branches
+                .iter()
+                .map(|b| ast::CaseBranch {
+                    when: r(&b.when),
+                    then: r(&b.then),
+                    span: b.span,
+                })
+                .collect(),
+            otherwise: otherwise.as_deref().map(rb),
+        },
+        List(items) => List(items.iter().map(r).collect()),
+        _ => return expr.clone(),
+    };
+    Expression {
+        kind: new_kind,
+        span,
+    }
 }
 
 /// Substitute references to projection aliases for the original (or

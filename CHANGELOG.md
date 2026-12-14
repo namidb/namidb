@@ -1253,7 +1253,7 @@ crates.io release will establish and document that API explicitly.
   order are the same. An exact length of two (`*2..2`) enumerates trails
   by relationship identity and binds only the distinct endpoints. An
   undirected range past two hops takes the new routes only when a filter
-  drops the seed as its own endpoint (a 3.7 limitation, see
+  drops the seed as its own endpoint (see
   `docs/architecture/traversal-shapes.md`). `NAMIDB_ENDPOINT_BFS_FILTERS=0`
   and `NAMIDB_ENDPOINT_DISTINCT_CHAIN=0` restore 3.7.
 - **A `WHERE` on an alias a `WITH` computes is also tried below the
@@ -1303,22 +1303,26 @@ crates.io release will establish and document that API explicitly.
   restores 3.7. A meet-in-the-middle walk (reading the last hop backwards
   from the listed nodes) was tried and measured 1.4x slower on the heaviest
   parameter, so it is not in.
-- Measured for the three entries above on a local build with the LDBC SF1
-  subset with posts (file store, warm, first 10 official parameters x 2
-  passes x 3 rounds of alternated server runs, base = the lane head before
-  Q7; load 16-30 on 16 cores, so differences under about 20% are noise):
-  Interactive 10 from 704 ms to 310 ms, Interactive 5 from 2,474 ms to
-  2,042 ms and its `OPTIONAL MATCH ... WHERE friend IN friends` stage from
-  2,411 ms to 1,915 ms; per Interactive 10 statement, posts hydrated from
-  29,052 to 2,800. With the three switches off, within noise of the base.
-  Answers identical on all 50 statement x parameter pairs. On an S3 store
-  with 10 ms added per request (first 3 parameters, a fresh server per
-  run): Interactive 10's first run from 7.6-8.9 s to 5.7-5.8 s with object
-  reads from about 1,700 to about 870, Interactive 5's from 21.3 s to
-  16.8 s (reads 5,090 to 2,254) on the second parameter, and on the third
-  from a 30 s timeout to 25.4 s; warm runs on that store, Interactive 10
-  from 361 ms to 322 ms (within noise) and Interactive 5's `OPTIONAL MATCH`
-  stage from 2,215 ms to 1,785 ms.
+- Measured for the three entries above. Interactive 5 on the 3.8 build
+  box (full LDBC SF1, file store, warm, the first 20 official parameters x
+  3 passes x 3 rounds, servers alternated one at a time, pinned to 12
+  cores, rQ78-2): from 480 ms to 440 ms p50 (per parameter 8% faster at the
+  median, from 1% slower to 16% faster, faster on 18 of 20), and its
+  `OPTIONAL MATCH ... WHERE friend IN friends` stage from 458 ms to 418 ms
+  (9% at the median, 18 of 20). With the three switches off, 488 ms and
+  483 ms: per parameter within 1% of the base at the median (-1% to +4% on
+  ic5, -2% to +6% on the stage). On the 3.8 release branch the switches
+  give the same 9% (462 against 489 ms). Answers identical. Interactive 10
+  (on an earlier local machine, LDBC SF1 subset with posts, load 16-30 on
+  16 cores, where differences under about 20% are noise): from 704 ms to
+  310 ms, and per statement posts hydrated from 29,052 to 2,800. On an S3
+  store with 10 ms added per request (first 3 parameters, a fresh server
+  per run): Interactive 10's first run from 7.6-8.9 s to 5.7-5.8 s with
+  object reads from about 1,700 to about 870, Interactive 5's from 21.3 s
+  to 16.8 s (reads 5,090 to 2,254) on the second parameter, and on the
+  third from a 30 s timeout to 25.4 s; warm runs on that store, Interactive
+  10 from 361 ms to 322 ms (within noise) and Interactive 5's `OPTIONAL
+  MATCH` stage from 2,215 ms to 1,785 ms.
 - **Nodes read below a grouping or a top-k only by identity or a few
   properties are hydrated where the statement reads them (Q8).** An
   expansion bound its target with every property the whole statement reads,
@@ -1333,8 +1337,9 @@ crates.io release will establish and document that API explicitly.
   DESC, forum.id`). The value then held is the one the plain path binds, so
   answers, order and errors are unchanged. LDBC Interactive 7's liker and
   message, 11's friend and company, 5's forum, 4's tag and 10's city and
-  friend are bound late. A top-k whose materialised input would pass the
-  row cap or the memory budget goes back to its 3.7 routes. Not with
+  friend are bound late. A top-k whose materialised input would pass 64
+  times its window (at least 16,384 rows), the row cap or the memory budget
+  goes back to its 3.7 routes, on the budget as it stood before. Not with
   `NAMIDB_FACTORIZE=1`, nor in writing statements, UNION, procedures or
   vector search. EXPLAIN adds a `# late binding:` line per alias.
   `NAMIDB_LATE_BIND=0` restores 3.7. See
@@ -1434,8 +1439,10 @@ crates.io release will establish and document that API explicitly.
   visited, emitted, per-level and neighbour-memo sets use the executor's
   node-id hasher instead of SipHash; the binding names a hop sets on every
   row are interned once per hop instead of once per edge; the cooperative
-  memory check reads the clock on every 64th call instead of every call (a
-  due process probe still runs within 64 checks); aggregation group keys
+  memory check reads a coarse monotonic clock on every
+  call and the precise clock on every 64th, instead of the precise clock on
+  every call (rQ911-2: a first version read no clock between those 64 calls,
+  so a statement with few checks was never probed); aggregation group keys
   write node and relationship ids without `format!` (same text, so group
   order is unchanged); the edge decode limit
   (`NAMIDB_EDGE_DECODE_MAX_BYTES`) is read once per process instead of once
@@ -1446,6 +1453,18 @@ crates.io release will establish and document that API explicitly.
   and after: ic3 396.8 to 388.5, ic5 420.0 to 409.5, ic6 390.1 to 374.5,
   ic7 15.8 to 14.7, ic9 404.1 to 389.1, ic11 15.4 to 13.7, ic14 47.5 to
   44.0; every answer of IS1-IS7 and IC1-IC14 equals 3.7.0's.
+- **Interactive 4 5% faster (rQ911-4).** On the columnar grouping route, the
+  set of endpoints a hop proved lack the target label (on Interactive 4 the
+  `Comment`s that `HAS_CREATOR` also reaches) uses the node-id hasher, and
+  the `DISTINCT` key set uses xxh3, both instead of SipHash
+  (`NAMIDB_EXPAND_ID_HASH=0` still selects SipHash for the first). Measured
+  on the box (full LDBC SF1, 20 official parameters, 3 passes x 4 rounds
+  alternating the two builds, 12 cores): ic4 7.88 to 7.56 ms p50, faster on
+  20 of 20 parameters (5% at the median); ic5, ic7 and ic11 within 0.5%.
+  Answers unchanged. Interactive 4 remains about level with Neo4j at the
+  median and up to 1.27x its time on the heaviest parameters; the reason is
+  written down in `docs/architecture/relationship-reads.md`, with ic7 and
+  ic11.
 
 ### Fixed
 
@@ -1460,6 +1479,63 @@ crates.io release will establish and document that API explicitly.
   rows than asked for (Q6).** It counted an endpoint once per seed that
   reached it; emission is now deduplicated across seeds when the
   `DISTINCT` reads only the endpoint.
+- **The same walk missed the seed on a longer cycle (also in 3.7.0).**
+  Undirected, a range of three hops or more (`MATCH (a)-[:R*1..3]-(f)
+  RETURN DISTINCT f` on a triangle) did not return `a` itself. The walk now
+  looks for a closed trail through the seed of at most `max` relationships
+  when it has not emitted it.
+- **`OPTIONAL CALL` could set an outer variable to `null` (Q3).** A `CALL`
+  subquery (correlated or not, optional or not) may no longer `RETURN` a
+  column named like a variable of the outer scope (the imported one, an
+  alias reusing an outer name, or one `RETURN *` would add): the statement
+  is refused (`DoubleBinding`), as Neo4j refuses it. 3.7.0 accepted the
+  non-optional form and silently replaced the outer value (`WITH 1 AS x
+  CALL (l) { ... RETURN 2 AS x }` gave `x = 2`); rename the column.
+  `RETURN *` leaves out the names it imported. New columns are padded with
+  `null` as before.
+- **A correlated writing `CALL` subquery that reads before it writes, or
+  `RETURN`s, failed with "not allowed in a FOREACH body" (also in 3.7.0).**
+  Its body now runs once per outer row through the write executor, seeded
+  with that row, and reads the statement's earlier writes; `IN
+  TRANSACTIONS` included. A body of updating clauses only takes the FOREACH
+  route as before. A body without `RETURN` (a unit subquery) keeps each
+  outer row exactly once and unchanged, whether it yields no row, one or
+  many, and none of its variables reach the outer row; a body with
+  `RETURN` adds one row per returned row, with the returned columns only.
+  An updating-only body now sees only the variables it imports.
+- **A `CREATE` or `MERGE` right after a writing `CALL` subquery was
+  silently not run (also in 3.7.0).** `UNWIND [1, 2, 3] AS x CALL (x) {
+  CREATE (:IT {x: x}) } CREATE (:After {x: x})` answered success and
+  created no `:After` node: the body's anonymous node leaked into the outer
+  row under the internal name the trailing `CREATE` also used, which then
+  took it as already bound. Fixed by the unit-subquery rule above; `FOREACH`,
+  `SET`, `REMOVE` and `DELETE` after the call are covered by the same tests.
+- **A writing `CALL` subquery that imports nothing ran once for the whole
+  statement (also in 3.7.0).** `UNWIND [1, 2, 3] AS x CALL { CREATE (:A) }`
+  created one node; a `CALL` subquery runs for each incoming row, so it now
+  creates three (a read-only one still runs once and is reused).
+- **`ORDER BY` a projected expression after an aggregation failed with
+  "binding not bound" (also in 3.7.0).** `RETURN b.id, count(r) ORDER BY
+  b.id` (also with an alias on the item, and `RETURN DISTINCT ... ORDER BY
+  ... LIMIT`) orders by that column, as in Cypher.
+- **User Cypher could call the optimizer's tolerant wrapper
+  `__keep_on_error`**, which swallows errors. The parser refuses the name.
+- **The process-memory probe ran only every 64th cooperative check, so a
+  statement with few checks was never probed.** It is due by time again,
+  read from a coarse monotonic clock on every check (a precise read every
+  64th).
+- **A late-bound top-k's fallback after a memory stop stopped too, and the
+  batched list route's serial fallback likewise:** the budget's refusal is
+  sticky. Both start from the budget as it stood before the try. The
+  late top-k may also materialise only 64 times its window (at least 16,384
+  rows) before it takes the 3.7 routes, except over a grouping or
+  `DISTINCT`, which every route holds whole (Interactive 5). A top-k that
+  falls back pays for the abandoned try, and the try can grow past the row
+  bound up to the memory budget: on a two-hop top-k (`LIMIT 3`) over about
+  30,000 rows, 22.8 MB peak and 55 ms against 3.9 MB and 32-36 ms with late
+  binding off; over about 100,000 rows, 34.5 MB and 157 ms against 13.1 MB
+  and 129 ms (test build). Nothing falls back on the LDBC SF1 Interactive
+  complex reads. See `docs/architecture/late-binding.md`.
 
 ## [3.7.0] - 2026-12-08
 

@@ -151,6 +151,30 @@ pub fn thread_route_count(route: EndpointRoute) -> u64 {
     THREAD_ROUTES.with(|cell| cell.get()[route as usize])
 }
 
+static SEED_CYCLES: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static THREAD_SEED_CYCLES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// rQ46-1: the undirected endpoint BFS emitted a seed as its own endpoint
+/// through a cycle its visited set had pruned.
+pub(crate) fn record_seed_cycle() {
+    SEED_CYCLES.fetch_add(1, Ordering::Relaxed);
+    THREAD_SEED_CYCLES.with(|cell| cell.set(cell.get() + 1));
+}
+
+/// Seeds emitted as their own endpoint through such a cycle, since the
+/// process started.
+pub fn seed_cycle_count() -> u64 {
+    SEED_CYCLES.load(Ordering::Relaxed)
+}
+
+/// [`seed_cycle_count`] on THIS thread.
+pub fn thread_seed_cycle_count() -> u64 {
+    THREAD_SEED_CYCLES.with(|cell| cell.get())
+}
+
 // ─── plan analysis ───────────────────────────────────────────────────────
 
 /// Whether `expr` gives the same value whenever it is evaluated on the same
@@ -232,12 +256,14 @@ pub(crate) fn emission_filters_ok(
 }
 
 /// Whether the walk may hand the endpoint BFS a range that reaches past two
-/// hops. Undirected, the BFS proves the seed is its own endpoint only
-/// through two relationships between the seed and one neighbour (3.7 and
-/// 3.8 alike): a longer cycle back to the seed is pruned by the visited set.
-/// The 3.8 routes therefore take an undirected range past two hops only
-/// when a Filter on the way drops the seed as endpoint (`NOT a = f`,
-/// `a <> f`); the 3.7 route (no Filter between) is unchanged.
+/// hops. Undirected, the BFS's own walk proves the seed is its own endpoint
+/// only through a self-loop or two relationships between the seed and one
+/// neighbour: a longer cycle back to the seed is pruned by the visited set.
+/// A separate check (`seed_closed_trail` in the walker) decides the longer
+/// cycles after each seed's walk, against the seed's row; a Filter that
+/// sits above the walk (the chain route) cannot see that row, so the 3.8
+/// routes still take an undirected range past two hops only when a Filter
+/// on the way drops the seed as endpoint (`NOT a = f`, `a <> f`).
 pub(crate) fn walk_ok(
     direction: crate::parser::RelationshipDirection,
     max: u32,

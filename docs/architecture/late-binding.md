@@ -80,10 +80,38 @@ order among the rest is decided as before (stable, ties by input position).
 Interactive 5 ranks forums by `postCount DESC, forum.id ASC`, so only the
 forums at or above the twentieth count are read.
 
-If that materialised input passes the row cap or the memory budget, the
-top-k goes back to its 3.7 routes with the analysis without late binding
-(kept with the plan for that case), so a statement the streamed route
-answered is still answered (`namidb_late_bind_total{event="fallbacks"}`).
+The materialised input may hold at most 64 times the window (`skip +
+limit`) and at least 16,384 rows. A larger input, or one that passes the
+row cap or the memory budget, sends the top-k back to its 3.7 routes (a
+bounded heap) with the analysis without late binding (kept with the plan
+for that case). A top-k that falls back pays for the abandoned try, and
+the row bound does not bound its memory well: an operator's rows are
+counted when it hands them up, after it built them, so a try can grow far
+past the bound, up to the memory budget. Measured on the build box (test
+profile, `MATCH (a)-[:K]->(b)-[:K]->(c) ... ORDER BY b.mid DESC, c.name
+LIMIT 3`, one fallback each): about 30,000 two-hop rows, peak 22.8 MB
+against 3.9 MB with late binding off and 55 ms against 32-36 ms, under a
+32 MiB budget and under a 64 GiB one; about 100,000 rows, 34.5 MB
+against 13.1 MB and 157 ms against 129 ms. On the LDBC SF1 Interactive
+complex reads (20 official parameters each) nothing falls back. A byte
+bound on the try (at most 8 MiB more charged than before it) was tried
+and dropped: it counted 216 fallbacks over 280 IC statements on a fresh
+server and made IC10 and IC11 slower (pass medians 57 -> 80 ms and 14.5 ->
+27.6 ms). The charged total also counts storage reads and node values, not
+only the try's rows (not broken down further). A limit set on the
+statement's shared budget would also leak between the concurrent runs of a
+correlated subquery. The bound is a row cap over every operator
+of the input, so it does not apply when the input ends (through Filters and
+plain projections) in a grouping or a `DISTINCT`, as in Interactive 5: no
+3.7 route streams such an input into a heap, they all materialise it, so
+the late route holds nothing more, and bounding it sent ic5 through the
+fallback, which did the work twice (ic5 p50 461 -> 701 ms on the box before
+this was seen). The 3.7 route starts from the budget as it
+stood before the try, since the budget's refusal is sticky (a stop for
+process memory pressure stands), so a statement the streamed route
+answered is still answered (`namidb_late_bind_total{event="fallbacks"}`,
+rQ78-1). The batched list route forgets a memory refusal the same way
+before its serial loop answers a window.
 
 ## Exactness
 

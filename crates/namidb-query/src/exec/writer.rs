@@ -674,12 +674,26 @@ fn execute_write_inner_mode<'a>(
                 }
             }
 
-            // Correlated CALL subquery whose body writes: for each outer row,
-            // run the subplan's write chain seeded with that row (its Argument
-            // leaf carries the imports), then emit the outer row combined with
-            // each subplan row. A read-only Apply falls through to the read
-            // delegation below.
+            // CALL subquery whose body writes: for each outer row, run the
+            // body seeded with that row (its Argument leaf carries the
+            // imports). A body of updating clauses only takes the FOREACH
+            // body executor; any other body (one that MATCHes, filters,
+            // projects or RETURNs) runs through this general executor with
+            // the row as its seed, so its reads see the statement's own
+            // earlier writes. A unit body (no RETURN; lowering marks it with
+            // a `DiscardResult` root) keeps each outer row once and
+            // unchanged, whatever number of rows the body yields, and none
+            // of the body's variables reach the outer row (rQ13-2). A body
+            // with RETURN emits the outer row combined with each RETURN
+            // row. A read-only Apply falls through to the read delegation
+            // below.
             LogicalPlan::Apply { input, subplan, .. } if subplan.contains_write() => {
+                let (body, unit) = match subplan.as_ref() {
+                    LogicalPlan::DiscardResult { input } => (input.as_ref(), true),
+                    other => (other, false),
+                };
+                let updating_only = is_updating_chain(body);
+                let keep_body_rows = retain_output && !unit;
                 let rows = execute_write_inner(input, writer, params, outcome, routing).await?;
                 let mut out = if retain_output {
                     Vec::with_capacity(rows.len())
@@ -690,16 +704,36 @@ fn execute_write_inner_mode<'a>(
                 let mut probe = crate::exec::limits::DeadlineProbe::new();
                 for row in rows {
                     crate::exec::limits::check_deadline()?;
-                    let sub_rows = exec_foreach_body_mode(
-                        subplan,
-                        writer,
-                        params,
-                        outcome,
-                        &row,
-                        retain_output,
-                    )
-                    .await?;
-                    if retain_output {
+                    let sub_rows = if updating_only {
+                        // The body sees its imports only, as a read
+                        // `Argument` would: an outer variable it did not
+                        // import (or an outer anonymous element of the same
+                        // internal name) is not bound inside it.
+                        let seed = call_body_seed(body, &row);
+                        exec_foreach_body_mode(body, writer, params, outcome, &seed, keep_body_rows)
+                            .await?
+                    } else {
+                        WRITE_SEED
+                            .scope(
+                                Arc::new(row.clone()),
+                                execute_write_inner_mode(
+                                    body,
+                                    writer,
+                                    params,
+                                    outcome,
+                                    routing,
+                                    keep_body_rows,
+                                ),
+                            )
+                            .await?
+                    };
+                    if !retain_output {
+                        continue;
+                    }
+                    if unit {
+                        probe.tick()?;
+                        out.push(row);
+                    } else {
                         for s in sub_rows {
                             probe.tick()?;
                             let mut merged = row.clone();
@@ -708,8 +742,8 @@ fn execute_write_inner_mode<'a>(
                             }
                             out.push(merged);
                         }
-                        out_meter.observe(&out)?;
                     }
+                    out_meter.observe(&out)?;
                 }
                 Ok(out)
             }
@@ -926,13 +960,15 @@ fn execute_write_inner_mode<'a>(
                 // path we delegate to the post-write snapshot reader so
                 // the executor lives in exactly one place.
                 let snap = snapshot_for_write_read(writer, routing);
-                execute_inner_with_routing(plan, &snap, params, None, routing).await
+                let seed = write_seed();
+                execute_inner_with_routing(plan, &snap, params, seed.as_deref(), routing).await
             }
 
             LogicalPlan::EdgeTypeCount { .. } | LogicalPlan::PathCount { .. } => {
                 // Read-only leaf: delegate to the post-write snapshot reader.
                 let snap = snapshot_for_write_read(writer, routing);
-                execute_inner_with_routing(plan, &snap, params, None, routing).await
+                let seed = write_seed();
+                execute_inner_with_routing(plan, &snap, params, seed.as_deref(), routing).await
             }
 
             // ─── NodeById can have a write-bearing input (e.g. CREATE
@@ -1170,7 +1206,8 @@ fn execute_write_inner_mode<'a>(
                 // 3.6 c-call: on a fork, record what the procedures read.
                 crate::exec::procedure_writes::note_reads(writer, plan, params);
                 let snap = snapshot_for_write_read(writer, routing);
-                execute_inner_with_routing(plan, &snap, params, None, routing).await
+                let seed = write_seed();
+                execute_inner_with_routing(plan, &snap, params, seed.as_deref(), routing).await
             }
         }
     }
@@ -2335,6 +2372,57 @@ async fn lookup_unique_node_for_write(
         }
     }
     Ok(confirmed)
+}
+
+tokio::task_local! {
+    /// The outer row a correlated writing CALL subquery body runs for, while
+    /// the general write executor runs that body: the read operators it
+    /// hands to the read executor take it as their outer row, so the body's
+    /// `Argument` leaf yields the imported values.
+    static WRITE_SEED: Arc<Row>;
+}
+
+fn write_seed() -> Option<Arc<Row>> {
+    WRITE_SEED.try_with(Arc::clone).ok()
+}
+
+/// The seed row of an updating-only CALL body for the outer `row`: the
+/// values of the names its `Argument` leaf imports (none over an `Empty`
+/// leaf, an uncorrelated body).
+fn call_body_seed(plan: &LogicalPlan, row: &Row) -> Row {
+    match plan {
+        LogicalPlan::Argument { bindings } => {
+            let mut seed = Row::new();
+            for name in bindings {
+                if let Some(v) = row.get(name) {
+                    seed.set(name.clone(), v.clone());
+                }
+            }
+            seed
+        }
+        LogicalPlan::Create { input, .. }
+        | LogicalPlan::Set { input, .. }
+        | LogicalPlan::Remove { input, .. }
+        | LogicalPlan::Delete { input, .. }
+        | LogicalPlan::Merge { input, .. }
+        | LogicalPlan::Foreach { input, .. } => call_body_seed(input, row),
+        _ => Row::new(),
+    }
+}
+
+/// Whether `plan` is a chain of updating clauses over the `Empty` /
+/// `Argument` leaf: what [`exec_foreach_body_mode`] runs.
+fn is_updating_chain(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Empty | LogicalPlan::Argument { .. } => true,
+        LogicalPlan::Create { input, .. }
+        | LogicalPlan::Set { input, .. }
+        | LogicalPlan::Remove { input, .. }
+        | LogicalPlan::Delete { input, .. }
+        | LogicalPlan::Merge { input, .. }
+        | LogicalPlan::Foreach { input, .. } => is_updating_chain(input),
+        _ => false,
+    }
 }
 
 /// Execute a FOREACH body for one element, seeded with `seed` (the per-element

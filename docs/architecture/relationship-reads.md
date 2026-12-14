@@ -87,3 +87,44 @@ cache tier) and relationship properties carried next to the CSR adjacency;
 both are left for a later release. The other half of the difference is
 per-row work in the executor (binding maps, row values and the reference
 counts they copy), which 3.8 trims but does not remove.
+
+A second measurement on the same box (rQ911-4; full LDBC SF1, the first 20
+official parameters, warm, NamiDB pinned to 12 cores and Neo4j to 14, each
+over HTTP and over Bolt with the Neo4j 5.28 Python driver) puts 3.8 at
+ic7 16.7 ms and ic11 14.9 ms p50 against Neo4j's 12.3-12.5 ms and
+12.8-13.0 ms: per parameter 1.33-1.36x and 1.11x Neo4j's time, behind on
+every parameter. The first measurement gave NamiDB 30 cores.
+
+## Interactive 4 (3.8, rQ911-4)
+
+Interactive 4 (`(person)-[:KNOWS]-(friend)<-[:HAS_CREATOR]-(post:Post)
+-[:HAS_TAG]->(tag)`, `WITH DISTINCT tag, post`, two `CASE` sums per tag,
+top 10) reads no relationship property, so the gap above does not explain it,
+and it was not counted among the queries behind Neo4j until rQ911-4. On the
+box (setup as above) it is about level with Neo4j on the pooled median and
+behind on the heavy parameters: 3.8 7.6 ms p50 against Neo4j's 7.4 ms over
+HTTP and 7.3 ms over Bolt, per parameter 1.04x (HTTP) and 1.06x (Bolt) at the
+median, from 0.85x to 1.27x, ahead on 9 of 20 parameters over HTTP; the
+heaviest parameters take 10.8-11.1 ms against Neo4j's 8.7-9.0 ms. NamiDB over
+Bolt was about 4% slower than over HTTP on this statement. (Neo4j was measured
+in a separate session; the same NamiDB build moved by up to 10% between
+sessions on the shared box.)
+
+A sampling profile of the warm statement (frame-pointer build of 3.8 before
+the change below, 20 s) puts
+80% of it in the columnar grouping route (`col_agg::Run::expand`): 24% binds
+the `Post` endpoints (cached node views, the label proof that drops the
+`Comment`s `HAS_CREATOR` also reaches, one shared row value per post), 28%
+evaluates the `DISTINCT` key and the two `CASE` expressions row by row through
+the expression tree, 13% folds the sums, and about 10% is atomic increments
+and decrements, mostly the reference counts of the shared node values (out
+of line on the arm64 build). 3.8 changes two hash sets on this route
+from SipHash to the node-id hasher and to xxh3 (the endpoints a hop proved
+lack the target label, and the `DISTINCT` keys): ic4 5% faster per parameter
+(faster on 20 of 20), ic4's `DISTINCT` stage alone 3%, other statements
+unchanged. What remains is per-row work in the executor: NamiDB binds a
+reference-counted value per post and evaluates expression trees row by row,
+where Neo4j's slotted runtime carries node ids in fixed slots and reads only
+the property a row asks for. Closing that needs a vectorised expression path
+(or id-only rows hydrated per property) in the grouping route, a larger
+executor change left for a later release; no storage change is involved.

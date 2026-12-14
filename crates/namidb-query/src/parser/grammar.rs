@@ -3226,6 +3226,23 @@ impl<'src> Parser<'src> {
                 span: SourceSpan::new(segments[0].span.start, segments.last().unwrap().span.end),
                 segments,
             };
+            // The optimizer's tolerant filter copy (`optimize::pushdown`) is
+            // a call the evaluator recognises by name; written by a user it
+            // would turn any error into `true` (rQ46-2). Refused as the
+            // unknown function it is, quoted or not.
+            if qname
+                .joined()
+                .eq_ignore_ascii_case(crate::exec::expr::KEEP_ON_ERROR)
+            {
+                return Err(ParseError::new(
+                    ErrorCode::UnsupportedFeature,
+                    format!(
+                        "unknown function `{}`: the name is reserved for the engine",
+                        qname.joined()
+                    ),
+                    qname.span,
+                ));
+            }
             let distinct = self.eat(&Token::Distinct).is_some();
             let mut args = Vec::new();
             if !self.check(&Token::RParen) {

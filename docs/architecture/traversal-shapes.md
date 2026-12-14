@@ -81,13 +81,20 @@ properties the statement reads. Seeds go 256 at a time.
   Emission is now deduplicated across seeds by endpoint id whenever the
   `DISTINCT` reads only the endpoint.
 
-Known, unchanged from 3.7: undirected, the BFS proves the seed is its own
-endpoint only through two relationships between the seed and one
-neighbour; a longer cycle back to the seed (a triangle under `*1..3`) is
-pruned by the visited set, so `MATCH (a)-[:R*1..3]-(f) RETURN DISTINCT f`
-can miss `a` itself. The 3.8 routes keep out of that case: an undirected
-range past two hops takes them only when a Filter on the way drops the
-seed (`NOT a = f`, `a <> f`).
+Undirected, the BFS proved the seed is its own endpoint only through two
+relationships between the seed and one neighbour: a longer cycle back to
+the seed (a triangle under `*1..3`) was pruned by the visited set, so
+`MATCH (a)-[:R*1..3]-(f) RETURN DISTINCT f` missed `a` itself (3.7 too,
+rQ46-1). When an undirected range of three hops or more has not emitted
+the seed, it is now decided once per seed: a self-loop or two
+relationships to one neighbour, or else a closed trail found by one
+labelled BFS from the seed's neighbours in the graph without the seed (two
+searches from different first relationships that meet, or reach each
+other's start, within `max - 2` further hops). The seed is then emitted as
+its own endpoint, its path the trail found (`namidb_traversal_shapes`
+counts these as seed cycles). The 3.8 routes still take an undirected
+range past two hops only when a Filter on the way drops the seed (`NOT a =
+f`, `a <> f`).
 
 `namidb_endpoint_distinct_total{route}` counts the statements each route
 served: `bfs` (3.7 shape), `bfs_filtered`, `chain_bfs`, `chain_exact2`.

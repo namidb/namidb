@@ -102,7 +102,8 @@ pub struct LateBindCounts {
     /// Rows a top-k left out before hydrating, by its leading keys.
     pub pruned: u64,
     /// Top-ks that went back to their plain routes because the input they
-    /// would rank materialised passed the row cap or the memory budget.
+    /// would rank passed [`materialise_bound`], the row cap or the memory
+    /// budget.
     pub fallbacks: u64,
 }
 
@@ -114,6 +115,51 @@ pub fn late_bind_counts() -> LateBindCounts {
         rows: ROWS_SEEN.load(Ordering::Relaxed),
         pruned: PRUNED_ROWS.load(Ordering::Relaxed),
         fallbacks: FALLBACKS.load(Ordering::Relaxed),
+    }
+}
+
+/// rQ78-1: input rows a top-k that ranks late-bound nodes may materialise:
+/// a multiple of its window, and at least [`MATERIALISE_MIN_ROWS`]. Past
+/// that, it takes its 3.7 routes (a bounded heap) with the plain bindings,
+/// so a large input costs at most this many rows of extra work and memory
+/// instead of being held whole.
+pub(crate) fn materialise_bound(skip: u64, limit: u64) -> usize {
+    super::walker::row_count_as_usize(skip)
+        .saturating_add(super::walker::row_count_as_usize(limit))
+        .saturating_mul(MATERIALISE_WINDOW_FACTOR)
+        .max(MATERIALISE_MIN_ROWS)
+}
+
+/// See [`materialise_bound`].
+pub(crate) const MATERIALISE_MIN_ROWS: usize = 16_384;
+
+/// See [`materialise_bound`].
+pub(crate) const MATERIALISE_WINDOW_FACTOR: usize = 64;
+
+/// Whether a top-k's input ends, through Filters and plain projections, in
+/// an operator that holds all of its rows anyway: a grouping or a
+/// `DISTINCT` (`ORDER BY count(*) DESC LIMIT k`, LDBC ic5). No 3.7 route
+/// streams such an input into a bounded heap (they need a scan or an
+/// expansion on top), they materialise it whole as well, so ranking it
+/// late holds nothing more and [`materialise_bound`] does not apply. The
+/// bound is a row cap on every operator of the input, so applying it here
+/// stopped the groupings' own inputs and sent the statement through its
+/// fallback, which did the whole work again (ic5 +40% on the box).
+pub(crate) fn input_held_whole(input: &LogicalPlan) -> bool {
+    let mut op = input;
+    loop {
+        match op {
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Project {
+                input,
+                distinct: false,
+                ..
+            } => op = input,
+            LogicalPlan::Aggregate { .. }
+            | LogicalPlan::Distinct { .. }
+            | LogicalPlan::Project { distinct: true, .. } => return true,
+            _ => return false,
+        }
     }
 }
 
