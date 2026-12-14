@@ -1436,7 +1436,13 @@ crates.io release will establish and document that API explicitly.
   sticky. Both start from the budget as it stood before the try. The
   late top-k may also materialise only 64 times its window (at least 16,384
   rows) before it takes the 3.7 routes, except over a grouping or
-  `DISTINCT`, which every route holds whole (Interactive 5).
+  `DISTINCT`, which every route holds whole (Interactive 5). A top-k that
+  falls back pays for the abandoned try, and the try can grow past the row
+  bound up to the memory budget: on a two-hop top-k (`LIMIT 3`) over about
+  30,000 rows, 22.8 MB peak and 55 ms against 3.9 MB and 32-36 ms with late
+  binding off; over about 100,000 rows, 34.5 MB and 157 ms against 13.1 MB
+  and 129 ms (test build). Nothing falls back on the LDBC SF1 Interactive
+  complex reads. See `docs/architecture/late-binding.md`.
 
 ## [3.7.0] - 2026-12-08
 
