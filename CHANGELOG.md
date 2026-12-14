@@ -644,7 +644,8 @@ crates.io release will establish and document that API explicitly.
   maintenance guard between two passes: it does not queue on the guard
   (a queued sweep would hold back the first base of a new index), it
   waits for the running pass to install, and the compaction worker starts
-  no further pass while it waits. Every pass holds that guard from its
+  no further pass while it waits; an admin drain or the first-build lane
+  lets it in after its current pass. Every pass holds that guard from its
   basis to its install, so no pass is between an upload and its install
   while the sweep deletes. A sweep taken between passes runs for at most
   `NAMIDB_SWEEP_BUSY_BUDGET` (default `5s`) and the next tick resumes it:
