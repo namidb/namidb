@@ -505,7 +505,9 @@ fn group_commit_inline_skips_in_flight() -> bool {
 /// or a large expression can run CPU-bound for the whole query timeout, so
 /// such a plan is not trivial and queues like any read. So is a plan with
 /// more than [`TRIVIAL_MAX_STAGES`] operators or
-/// [`TRIVIAL_MAX_EXPRESSION_NODES`] expression nodes.
+/// [`TRIVIAL_MAX_EXPRESSION_NODES`] expression nodes. Admission asks
+/// [`trivial_class`], which also says whether the plan may run inline.
+#[cfg(test)]
 pub(crate) fn plan_is_trivial(plan: &LogicalPlan) -> bool {
     trivial_class(plan).is_some()
 }
