@@ -138,16 +138,19 @@ A base with the section probed at least 128 leaf pages in 3.7 (`ef / 4`
 above that; 3.8: below `ef = 64` the floor shrinks in proportion, so `ef: 16`
 probes 32 pages, and `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` replaces the page floor
 with a floor in rows), twice the int8 floor, because a probed page costs a 140-byte code row
-per row instead of a 1,044-byte int8 row. Since 3.8 S10 the default is a
-floor in rows: 28,000 rows of the nearest leaves at `ef = 64`, scaled with
-`ef` and never wider than the 128-page floor, calibrated on the real Cohere
-200k × 768 set (1,000 queries, exact top-100): 3.7's floor probed 39.9k rows
-for recall@10 0.984 at `k = 10`; 28k rows give 0.971 at `k = 10`, 0.964 at
-`k = 20` and 0.953 at `k = 50` (with the `half` first wave), and `k = 100`
-(`ef` 100) keeps the 3.7 width (recall@100 0.965). The Neo4j HNSW index
-measured 0.955 recall@10 and 0.942 recall@100 on the same set in the 3.7
-paid test. Single thread, warm: 1.21 to 1.00 ms at `k = 10`, 2.64 to 1.66 ms
-at `k = 50`, 4.09 to 2.85 ms at `k = 100` (`rabitq-eval`, Graviton4).
+per row instead of a 1,044-byte int8 row. Since 3.8 S10 the default of a
+search for fewer than 32 neighbours is a floor in rows: 28,000 rows of the
+nearest leaves at `ef = 64`, scaled with `ef` and never wider than the
+128-page floor, calibrated on the real Cohere 200k × 768 set (1,000 queries,
+exact top-100) against recall@10 at `k = 10`: 3.7's floor probed 39.9k rows
+for recall@10 0.984 at `k = 10`; 28k rows give 0.971 at `k = 10` and recall@20
+0.964 at `k = 20`. A search for 32 or more neighbours keeps the 128-page
+width, because 28k rows cut recall@k to 0.953 at `k = 50` (0.973 at the 3.7
+width with the `half` first wave; recall@100 0.965 at `k = 100`). The Neo4j
+HNSW index measured 0.955 recall@10 and 0.942 recall@100 on the same set in
+the 3.7 paid test. Single thread, warm p50 (`rabitq-eval`, build box), 3.7
+against the default: 1.08 to 0.87-0.88 ms at `k = 10`, 2.20 to 1.61-1.63 ms
+at `k = 50`, 3.44 to 2.35-2.39 ms at `k = 100`.
 Measured under a simulated 30 ms object store, 200 queries, `k = 10` (3.7
 floor):
 
@@ -316,16 +319,21 @@ word as the NVMe index reservation), decoded full-text blocks, node views
 
 Every second (`NAMIDB_CACHE_REBALANCE_MS`) a tier is hungry when it holds at
 least 90 % of its capacity and missed at least `max(16, lookups / 100)`
-lookups since the last tick. The hungry tier with the highest miss cost
-(misses times a fixed weight: 8 for a range page, 4 for a CSR, 1 for a decode)
-gets up to 2 % of the cache maximum, from, in order: bytes no tier holds
-(given up by idle decay); when it is below its planned share, the bytes of
-tiers above theirs, evicting if need be; the free room of the other tiers
-(capacity not in use, less a sixteenth), never below a tier's floor of a
-quarter of its share. The sum of the targets never exceeds the sum of the
-shares. A lender that fills what it kept and starts missing takes its share
-back through the second rule; nothing else moves, so the system settles
-instead of oscillating. Targets are reported as the tiers' capacities and as
+lookups since the last tick (16 when it is below its planned share), or when
+it refused a CSR that fits its planned share (its demand). A hungry tier
+below its planned share borrows first; otherwise the hungry tier with the
+highest miss cost (misses times a fixed weight: 8 for a range page, 4 for a
+CSR, 1 for a decode) does. It gets up to 2 % of the cache maximum, from, in
+order: bytes no tier holds (given up by idle decay); when it is below its
+planned share, the bytes of tiers above theirs, evicting if need be; the free
+room of the other tiers, never below a tier's floor of a quarter of its share
+or below its demand. A lender keeps the capacity its entries fill to 85 %,
+below the 90 % that makes a tier full, so lending alone never makes a lender
+hungry again (it takes a share back only when its entries grow). The sum
+of the targets never exceeds the sum of the shares. A lender whose entries
+grow to fill what it kept and that starts missing takes its share back
+through the second rule; nothing else moves, so the system settles instead
+of oscillating. Targets are reported as the tiers' capacities and as
 `namidb_cache_tier_target_bytes`.
 
 Idle ageing (`NAMIDB_CACHE_IDLE_SECS`, 900 s): node views, decoded text blocks

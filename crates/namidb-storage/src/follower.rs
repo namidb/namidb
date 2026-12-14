@@ -934,7 +934,8 @@ impl Follower {
         if state.property_cache.is_some() {
             state.property_cache = new_property_cache(&self.options, version);
         }
-        if state.node_cache.is_some() {
+        let replaced = state.node_cache.is_some();
+        if replaced {
             state.node_cache = new_node_cache(&self.options);
         }
         let snapshot = build_snapshot(
@@ -946,6 +947,9 @@ impl Follower {
             state.property_cache.as_ref(),
         );
         self.cell.store_from_follower(snapshot);
+        if replaced {
+            resize_private_node_caches_after_replacement();
+        }
     }
 
     /// Wait until the published version is at least `min_version`, kicking
@@ -1169,9 +1173,11 @@ impl Follower {
         };
 
         // Publish: no await from here until the lease upkeep below.
+        let mut node_cache_replaced = false;
         if identity_reset {
             record_identity_reset();
             state.node_cache = new_node_cache(&self.options);
+            node_cache_replaced = true;
         }
         // 3.6 c-replica (D): keep the read caches when the step changed no
         // node data, as the writer keeps its own across edge-only commits,
@@ -1184,6 +1190,7 @@ impl Follower {
                 .fetch_add(1, Ordering::Relaxed);
             if state.node_cache.is_some() {
                 state.node_cache = new_node_cache(&self.options);
+                node_cache_replaced = true;
             }
         }
         if state.property_cache.is_some() {
@@ -1220,6 +1227,9 @@ impl Follower {
         );
         let version = applied.version();
         self.cell.store_from_follower(snapshot);
+        if node_cache_replaced {
+            resize_private_node_caches_after_replacement();
+        }
         state.applied = applied;
         self.version_tx.send_replace(version);
         self.confirm_head(observed_ms);
@@ -1391,6 +1401,34 @@ fn new_node_cache(options: &FollowerOptions) -> Option<Arc<NodeViewCache>> {
         }
         cache
     })
+}
+
+/// 3.8 (review rS89-5): after a follower replaced its node-view cache and
+/// republished the snapshot, size the live private caches again. The new
+/// cache was sized while the old one was still held (by the follower state
+/// and the published snapshot), so it got a part of the share as if both
+/// stayed. Once the old one is released it no longer counts; one a running
+/// statement still holds counts until it drops, and the governor thread
+/// (which a replica process always runs) gives the rest back on its next
+/// tick.
+///
+/// The publish hands the superseded snapshot (and with it the old cache) to
+/// the drop thread ([`crate::deferred_drop`]), so sizing here at once could
+/// still count it. The resize goes through the same queue instead: the drop
+/// thread takes values in order, so it runs after that snapshot is gone.
+/// When the value is dropped inline (deferral off or the queue full) the
+/// resize runs at once, as the snapshot was then dropped inline too or is
+/// still queued (the governor's next tick covers that last case).
+fn resize_private_node_caches_after_replacement() {
+    struct ResizeWhenDropped;
+    impl Drop for ResizeWhenDropped {
+        fn drop(&mut self) {
+            rebalance_private_node_caches();
+        }
+    }
+    if crate::cache_budget::replica_process() {
+        crate::deferred_drop::defer(ResizeWhenDropped);
+    }
 }
 
 /// 3.8: the node-view share the private caches of a replica process divide

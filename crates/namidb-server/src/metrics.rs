@@ -5095,6 +5095,7 @@ mod tests {
             warm_status::PHASE_VECTOR_CODES,
             warm_status::PHASE_TEXT_METADATA,
             warm_status::PHASE_COUNT_SEEDS,
+            warm_status::PHASE_FILTER_SETS,
         ] {
             warm.begin(phase);
             warm.finish(phase, 0, 0);

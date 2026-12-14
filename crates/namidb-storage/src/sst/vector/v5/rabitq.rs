@@ -5402,6 +5402,59 @@ mod tests {
         }
     }
 
+    /// Review rS10-2: from `k = 32` the default probe keeps 3.7's page width
+    /// (the S10 row floor cut recall@k under 0.955 at 32 <= k < 92 on the
+    /// Cohere set); below it the row floor applies, as `engine` gives.
+    #[tokio::test]
+    async fn a_search_for_32_or_more_neighbours_keeps_the_3_7_width() {
+        use super::super::ProbeFloor;
+        assert_eq!(super::super::probe_floor_setting(), ProbeFloor::Default);
+        let rows = clustered(60_000, 8, 32, 83);
+        let body = build(
+            VectorMetric::Cosine,
+            &rows,
+            true,
+            VectorFilterPostings::new(),
+        );
+        let reader = open(&body).await;
+        let pages = reader.page_count();
+        assert!(pages > 300, "{pages} pages");
+        let for_k = |k: usize, ef: usize| VectorV5SearchOptions::engine_for_k(&reader, k, ef);
+        super::super::PROBE_FLOOR_OVERRIDE.with(|cell| cell.set(Some(ProbeFloor::Pages)));
+        let pages_at = |ef: usize| VectorV5SearchOptions::engine(&reader, ef);
+        let (p64, p100, p400) = (pages_at(64), pages_at(100), pages_at(400));
+        super::super::PROBE_FLOOR_OVERRIDE.with(|cell| cell.set(None));
+        for (k, ef) in [(1usize, 64usize), (10, 64), (31, 64), (20, 100)] {
+            let options = for_k(k, ef);
+            assert_eq!(options, VectorV5SearchOptions::engine(&reader, ef), "k={k}");
+            assert!(options.min_probe_rows > 0, "k={k}: row floor");
+        }
+        for (k, ef, pages_option) in [
+            (32usize, 64usize, p64),
+            (50, 64, p64),
+            (64, 64, p64),
+            (100, 100, p100),
+            (400, 400, p400),
+        ] {
+            let options = for_k(k, ef);
+            assert_eq!(options, pages_option, "k={k} ef={ef}: 3.7's page width");
+            assert_eq!(options.min_probe_rows, 0, "k={k}");
+            assert_eq!(options.nprobe, ef.div_ceil(4).max(128).min(pages), "k={k}");
+        }
+        // The answers at k = 50 are those of the page floor.
+        let query = &rows[23].1;
+        let new = reader
+            .search_filter_groups(query, 50, for_k(50, 64), &[])
+            .await
+            .unwrap();
+        let old = reader
+            .search_filter_groups(query, 50, p64, &[])
+            .await
+            .unwrap();
+        assert_eq!(new.hits, old.hits);
+        assert_eq!(new.probed_pages, old.probed_pages);
+    }
+
     /// 3.8 S10 default: a row floor of 28k rows at `ef = 64`, scaled with
     /// `ef`, capped at 3.7's page width, with 3.7's filtered widening budget.
     /// It never probes wider than 3.7 and covers at least the floor (or the
@@ -5491,6 +5544,26 @@ mod tests {
             super::super::parse_probe_floor(Some("wide")),
             ProbeFloor::Default
         );
+    }
+
+    #[test]
+    fn rerank_first_setting_parses_without_case_or_padding() {
+        use super::super::{parse_rerank_first, RerankFirstWave};
+        assert_eq!(parse_rerank_first(None), RerankFirstWave::Half);
+        assert_eq!(parse_rerank_first(Some("")), RerankFirstWave::Half);
+        assert_eq!(parse_rerank_first(Some("  ")), RerankFirstWave::Half);
+        for legacy in ["legacy", "Legacy", " LEGACY\n", "3.7", "OFF"] {
+            assert_eq!(
+                parse_rerank_first(Some(legacy)),
+                RerankFirstWave::Legacy,
+                "{legacy:?}"
+            );
+        }
+        assert_eq!(parse_rerank_first(Some("Bound")), RerankFirstWave::Bound);
+        assert_eq!(parse_rerank_first(Some("half")), RerankFirstWave::Half);
+        assert_eq!(parse_rerank_first(Some(" HALF ")), RerankFirstWave::Half);
+        // Anything else warns and keeps the default.
+        assert_eq!(parse_rerank_first(Some("bogus")), RerankFirstWave::Half);
     }
 
     #[tokio::test]

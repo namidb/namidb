@@ -1454,7 +1454,7 @@ async fn search_vector_segment(
                 .search_members_probed(
                     query,
                     limit,
-                    super::vector_v5_search_options(reader, ef),
+                    super::vector_v5_search_options(reader, limit, ef),
                     value_groups,
                     members,
                 )
@@ -1490,7 +1490,7 @@ async fn search_vector_segment(
                 .search_members_grouped(
                     query,
                     limit,
-                    super::vector_v5_search_options(reader, ef).rerank_factor,
+                    super::vector_v5_search_options(reader, limit, ef).rerank_factor,
                     value_groups,
                     members,
                 )
@@ -1556,7 +1556,7 @@ async fn search_vector_segment(
                 .search_filter_groups(
                     query,
                     limit,
-                    super::vector_v5_search_options(reader, ef),
+                    super::vector_v5_search_options(reader, limit, ef),
                     value_groups,
                 )
                 .await?;
@@ -2126,6 +2126,7 @@ async fn globally_expanded_text_query(
     // 3.8: a query over either limit fails before any posting is read; 3.7
     // answered the workspace cap with `None`, which sent it to the exact
     // flat scan of the whole label, a far costlier route.
+    crate::text::check_text_query_cost(query)?;
     let term_cap = crate::search_workspace::shared_search_workspace()
         .capacity_bytes()
         .checked_div(COORDINATOR_TEXT_TERM_BYTES)
@@ -2146,10 +2147,10 @@ async fn globally_expanded_text_query(
         }
         Ok(())
     };
-    let within_caps = |terms: usize| -> Result<()> {
-        crate::text::check_text_query_term_count(terms)?;
-        within_workspace(terms)
-    };
+    // The term limit (`NAMIDB_SEARCH_TEXT_MAX_TERMS`) counts the typed
+    // query, prefixes once each, and the caller checked it before any
+    // posting was read; the expansions (at most 64 per prefix) are bounded
+    // here by the workspace only, as on the exact scan (review rS34-1).
     let mut expanded = query.clone();
     expanded.prefixes.clear();
     let mut terms = query
@@ -2157,7 +2158,7 @@ async fn globally_expanded_text_query(
         .into_iter()
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
-    within_caps(terms.len())?;
+    within_workspace(terms.len())?;
     for prefix in &query.prefixes {
         use futures::{StreamExt, TryStreamExt};
 
@@ -2219,7 +2220,7 @@ async fn globally_expanded_text_query(
                 return Ok(None);
             }
             terms.insert(term);
-            within_caps(terms.len())?;
+            within_workspace(terms.len())?;
         }
     }
     expanded.terms = terms.into_iter().collect();

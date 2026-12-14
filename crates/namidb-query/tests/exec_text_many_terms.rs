@@ -6,6 +6,12 @@
 //! - A query with more distinct terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS`
 //!   (default 1,024) fails with the typed `SearchQueryTooExpensive` on every
 //!   route, the flat scan included; 1,024 terms still answer.
+//! - The limit counts what the query names, each prefix (`foo*`) once
+//!   (review rS34-1: the index routes counted its up-to-64 expansions, the
+//!   flat scan did not, so 17 prefixes answered without the index and failed
+//!   with it). 17 prefixes of 64 expansions each answer on every route with
+//!   identical scores; 1,009 words plus 16 prefixes fail typed on every
+//!   route, 1,008 plus 16 answer.
 
 #![cfg(all(feature = "text-index", feature = "vector-index"))]
 
@@ -66,13 +72,35 @@ fn text(doc: u64) -> String {
 }
 
 fn record(doc: u64) -> NodeWriteRecord {
+    record_with(text(doc))
+}
+
+fn record_with(body: String) -> NodeWriteRecord {
     let mut properties = BTreeMap::new();
-    properties.insert("texto".into(), CoreValue::Str(text(doc)));
+    properties.insert("texto".into(), CoreValue::Str(body));
     NodeWriteRecord {
         properties,
         schema_version: 1,
         ..Default::default()
     }
+}
+
+/// 17 word groups `pfa..pfq` of 70 words each (`pfa000`..`pfq069`, more
+/// than the 64 expansions of a prefix), ten per document, on every second
+/// document; the others hold [`text`].
+fn prefix_record(doc: u64) -> NodeWriteRecord {
+    if doc % 2 == 1 {
+        return record(doc);
+    }
+    let body = (0..10u64)
+        .map(|n| {
+            let word = (doc / 2 * 7 + n * 131) % 1_190;
+            let group = (b'a' + (word / 70) as u8) as char;
+            format!("pf{group}{:03}", word % 70)
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    record_with(body)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,6 +111,14 @@ enum Layout {
 }
 
 async fn writer(name: &str, layout: Layout) -> WriterSession {
+    writer_of(name, layout, record).await
+}
+
+async fn writer_of(
+    name: &str,
+    layout: Layout,
+    record: fn(u64) -> NodeWriteRecord,
+) -> WriterSession {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let paths = NamespacePaths::new("tenants", NamespaceId::new(name).unwrap());
     let mut writer = WriterSession::open(store, paths).await.unwrap();
@@ -227,5 +263,52 @@ async fn more_terms_than_the_limit_fail_typed_on_every_route() {
             })) => {}
             other => panic!("{layout:?}: {other:?}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn prefixes_count_once_against_the_term_limit_on_every_route() {
+    let prefixes = |n: u8| {
+        (b'a'..b'a' + n)
+            .map(|group| format!("pf{}*", group as char))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let seventeen = prefixes(17);
+    let at_limit = format!("{} {}", query(1_008, 7, 10_000), prefixes(16));
+    let over = format!("{} {}", query(1_009, 7, 10_000), prefixes(16));
+    let mut answers = Vec::new();
+    for (layout, name) in [
+        (Layout::Flat, "prefix-limit-flat"),
+        (Layout::Ft4Base, "prefix-limit-base"),
+        (Layout::Ft4Segments, "prefix-limit-segments"),
+    ] {
+        let writer = writer_of(name, layout, prefix_record).await;
+        let snapshot = writer.snapshot();
+        // 17 typed words, 17 x 64 = 1,088 terms once expanded.
+        let rows = search(&snapshot, &seventeen, 10)
+            .await
+            .unwrap_or_else(|error| panic!("{layout:?}: 17 prefixes must answer: {error}"));
+        assert_eq!(rows.len(), 10, "{layout:?}");
+        answers.push((layout, rows));
+        search(&snapshot, &at_limit, 10)
+            .await
+            .unwrap_or_else(|error| panic!("{layout:?}: 1,024 typed terms must answer: {error}"));
+        match search(&snapshot, &over, 10).await {
+            Err(ExecError::Storage(namidb_storage::Error::SearchQueryTooExpensive {
+                measure: "terms",
+                value: 1_025,
+                limit: 1_024,
+                setting: "NAMIDB_SEARCH_TEXT_MAX_TERMS",
+                ..
+            })) => {}
+            other => panic!("{layout:?}: {other:?}"),
+        }
+    }
+    // Node ids differ between the namespaces (each writer mints its own):
+    // the score sequences identify the ranking.
+    let scores = |rows: &[(NodeId, u64)]| rows.iter().map(|(_, s)| *s).collect::<Vec<_>>();
+    for (layout, rows) in &answers[1..] {
+        assert_eq!(scores(rows), scores(&answers[0].1), "{layout:?} vs Flat");
     }
 }

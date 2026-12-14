@@ -929,7 +929,7 @@ pub async fn run(config: RabitqEvalConfig) -> Result<RabitqEvalReport> {
     {
         // The engine's own policy, so the benchmark cannot drift from it.
         // The walker asks for `ef >= k`.
-        let mut options = VectorV5SearchOptions::engine(&probe, ef.max(config.k));
+        let mut options = VectorV5SearchOptions::engine_for_k(&probe, config.k, ef.max(config.k));
         if let Some(rows) = width {
             options.nprobe = 1;
             options.max_nprobe = options.max_nprobe.max(1);

@@ -54,15 +54,20 @@ crates.io release will establish and document that API explicitly.
   to ready, and the shared builds running. `/v0/health?ready=warm` (and
   `/<namespace>/v0/health?ready=warm`) answers 503 `warming` with
   `Retry-After` until the read metadata, the vector codes and full-text
-  metadata (within their range-cache budgets, as before) and the label count
-  seeds are done, at most `NAMIDB_READY_MAX_WAIT` (60 s) after the open; a
+  metadata (within their range-cache budgets, as before), the label count
+  seeds and the filter-set partitions of the vector-index filter properties
+  (`filter_sets`, at most `NAMIDB_WARM_FILTER_SETS_MAX_WAIT`, 20 s) are done,
+  at most `NAMIDB_READY_MAX_WAIT` (60 s) after the open; a
   failed phase does not hold it. The plain `/v0/health` answers as before.
   Labels whose count the manifest cannot answer are now seeded during the
   warm-up, smallest first, bounded by `NAMIDB_WARM_COUNT_SEED_MAX_ROWS`
   (50,000,000), `NAMIDB_WARM_COUNT_SEED_MAX_BYTES` (8 GiB) and
   `NAMIDB_WARM_COUNT_SEED_MAX_WAIT` (20 s); a read replica, which has no
   background seeds, reconciles its counts once instead
-  (`NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS`, 5,000,000 node rows). Measured on
+  (`NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS`, 5,000,000 node rows), under a
+  memory account of its own (`NAMIDB_WARM_COUNT_RECONCILE_MAX_BYTES`, a
+  sixteenth of the memory ceiling; it stops, installing nothing, past it or
+  under memory pressure). Measured on
   a 200,000-passage namespace over a store with 25 ms latency: ready=warm
   after 3.9 s (plain health 0.3 s); the first vector search after it took
   136 ms against 112 ms for a new one on the warm engine (276 ms when routed
@@ -727,8 +732,12 @@ crates.io release will establish and document that API explicitly.
 - Vector search (S1): `ef` below the default 64 now narrows the probe in
   proportion (`ef: 16` probes a quarter of the 128-leaf floor), as the
   procedure documentation always allowed; before, the floor hid every `ef`
-  up to 512. `ef` 64 and above probe exactly what 3.7 probed, so the default
-  answers and a large `k` are unchanged.
+  up to 512. With the 128-leaf floor, `ef` 64 and above probe exactly what
+  3.7 probed. (S10 then made a floor in rows the default of an index with
+  RaBitQ codes for a search of fewer than 32 neighbours, which probes fewer
+  rows at `ef` 64; see below. A search of 32 or more neighbours, an
+  int8-only index, `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages` and
+  `NAMIDB_VECTOR_MIN_NPROBE` keep 3.7's width.)
 - Vector search (S1): `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` sets the probe floor
   in rows instead of leaf pages (unset keeps the 128-page floor), the setting
   to calibrate a narrower default on a real corpus. (S10 calibrated it and
@@ -780,7 +789,9 @@ crates.io release will establish and document that API explicitly.
   (deterministic; change the query, do not retry), raised before any posting
   is read when a query has more distinct analysed terms than
   `NAMIDB_SEARCH_TEXT_MAX_TERMS` (default 1024; `0` = no limit; phrase words
-  and prefix expansions count), when a multi-term window-scorer search would
+  count, and each prefix `foo*` counts once, not its up to 64 expansions,
+  so a statement answers or fails the same way with or without the
+  full-text index), when a multi-term window-scorer search would
   walk more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB; `0` = no limit)
   of one segment's postings, or when the query's term statistics do not fit
   the search workspace (3.7 sent that last case to the exact flat scan of the
@@ -822,19 +833,32 @@ crates.io release will establish and document that API explicitly.
   to the 3.7 loop's, which `NAMIDB_TEXT_BULK_SCORER=0` restores. New metrics
   `namidb_text_postings_scored_total` and `namidb_text_bulk_windows_total
   {outcome="scored"|"skipped"}`.
-- Measured (S4) on BEIR NQ (200,000 passages, 1,000 queries), engine on 2
-  CPUs with a 768 MiB cache (a 19 MiB `text_blocks` tier), warm, k = 10,
-  median of 3 interleaved runs on a loaded shared host (lane head before S4 /
-  after): engine CPU per query 37.7 / 20.5 ms at one connection and 39.6 /
-  19.4 ms at 16; 22.8 / 36.1 q/s at one connection and 45.7 / 88.5 q/s at
-  16; `text_blocks` hit ratio 24.5 % / 74.4 % (k = 100 run). Nearly all of
-  the gain is the compact columns; the window scorer alone (against
-  `NAMIDB_TEXT_BULK_SCORER=0`) is within noise at k = 10 and 5-10 % less CPU
-  per query at k = 100 (3 of 3 pairs), because most of a search's CPU here
+- Measured (S4) on BEIR NQ (200,000 passages, 1,000 queries), engine on 2 CPUs
+  with a 768 MiB cache (a 19 MiB `text_blocks` tier), warm, k = 10, median of
+  3 interleaved runs on a loaded shared host (lane head before S4 / after):
+  engine CPU per query 37.7 / 20.5 ms at one connection and 39.6 / 19.4 ms at
+  16; 22.8 / 36.1 q/s at one connection and 45.7 / 88.5 q/s at 16;
+  `text_blocks` hit ratio 24.5 % / 74.4 % (k = 100 run). Nearly all of the
+  gain is the compact columns; there the window scorer alone (against
+  `NAMIDB_TEXT_BULK_SCORER=0`) changed CPU per query within noise at k = 10
+  and saved 5-10 % at k = 100 (3 of 3 pairs), because most of a search's CPU
   is completing candidates from non-essential blocks, not merging essential
-  lists. Behind a store with 20 ms added latency, 200 cold queries took a
-  median 31.0 / 23.6 s. nDCG@10 stays 0.5718 and every query's top-10 hits
-  and scores are identical.
+  lists. Re-measured on the final build (review rS34-2; same set, engine on 2
+  CPUs of a shared host, 3 interleaved pairs, each run 2,000 queries
+  at one connection and 2,000 at 16). At k = 10 with the same fixed 18 MiB
+  tier (`NAMIDB_CACHE_ELASTIC=off`), the window scorer decodes about 5 % more
+  posting blocks (1.97-1.98 M against 1.88-1.89 M tier misses per run) and
+  walks 11 % fewer postings, and its CPU per query is about the same: 9.8-9.9
+  ms against 9.8-10.0 ms at one connection (one bulk run at 12.6 ms) and
+  10.3-10.4 ms against 10.5-10.7 ms at 16. With the elastic budget, which grew
+  the tier to 79-83 MiB, it used 2.7-2.9 ms against 3.2-3.5 ms at k = 10 and
+  3.5-4.0 ms against 4.6-5.0 ms at k = 100, at either connection count. A
+  window loads its essential blocks up front, so a term that leaves the
+  essential set inside a window may have one block loaded that the 3.7 loop
+  would not have read. In the test corpus a query fetched at most 11 % more
+  blocks than the loop, and every `k` fetched fewer in total. Behind a store
+  with 20 ms added latency, 200 cold queries took a median 31.0 / 23.6 s.
+  nDCG@10 stays 0.5718 and every query's top-10 hits and scores are identical.
 - Search workspace (S5): a search no longer waits for its read-ahead. The
   bytes it cannot do without (one page of each kind, the posting cursors'
   current blocks and windows, a 1 MiB MaxScore fetch round, heaps, filters)
@@ -865,6 +889,18 @@ crates.io release will establish and document that API explicitly.
   run still had 11 % contended reservations (7 s of waiting) at about the
   same throughput: on 2 CPUs the CPUs, not the pool, bound once the
   reservations fit. Every hybrid, vector and BM25 result was identical.
+  At the big-set size (review rS10-4: 825,000 synthetic documents with 768-d
+  vectors and about 900-word bodies, engine on 12 CPUs, a 2 GiB workspace, a
+  local file store, 60 s runs), a 70/30 BM25/hybrid mix at 64 connections had
+  0 contended of 114,932 reservations and no waits, trimmed read-ahead 8,041
+  times (89 % of the wanted bytes granted), peaked at 99.6 % of the workspace
+  and kept the engine 99 % busy (313 BM25 and 132 hybrid statements/s); BM25
+  alone at 64 connections had 0 contended of 247,271 at 94 % busy. Charging a
+  cached block once per statement and resident scan pages without a
+  reservation were therefore not needed there. A run started right after the
+  bulk load is not counted: 31,500 unflushed documents sent every full-text
+  read to the exact scan until the early flush finished, and its statements
+  failed with memory pressure meanwhile.
 - Range cache (S6): with an NVMe tier, the RAM reserved for Foyer's
   persistent index now follows what the index holds (128 bytes per entry or
   the measured tables, plus a quarter, plus 64 MiB, never more than the
@@ -906,9 +942,17 @@ crates.io release will establish and document that API explicitly.
   cache maximum, 16 cores, 64 connections): 65,000-66,000 statements/s at
   0.223-0.226 ms CPU per statement against 64,000-64,700 at 0.233-0.235 ms
   for 3.7, p99 of a person's friends 3.5 ms instead of 4.4 ms; the same
-  build with LRU over 8 shards gave 64,200 at 0.235 ms. With a RAM tier
-  much smaller than the working set (256 MiB maximum, every statement
-  waiting on the store) the policies were within noise.
+  build with LRU over 8 shards gave 64,200 at 0.235 ms. In the other warm
+  phases the gain is within run-to-run variation (two runs a side). With a
+  RAM tier much smaller than the working set (256 MiB maximum, every
+  statement waiting on the store) 3.8 was slower than 3.7 in every phase of
+  both runs, by 0.3-4.5 % statements/s (e.g. 498.6-501.6 against
+  507.0-510.8, and 483.0-493.3 against 495.5-500.3), with 0.5-6 % more
+  object-store reads per statement. The cause is the cache-budget floors
+  below, which shrink the range tier from 41.9 to 38.8 MiB at that maximum,
+  not the eviction policy: at that size LRU over 8 shards was 0-4.7 %
+  behind S3-FIFO over 64 per phase (one LRU run against the first S3-FIFO
+  run; 2.3-4.3 % against the second).
   `NAMIDB_RANGE_CACHE_EVICTION=lru` and `NAMIDB_RANGE_CACHE_SHARDS=8`
   restore 3.7.
 - Cache budget (S6): when the tier requests do not fit
@@ -920,7 +964,9 @@ crates.io release will establish and document that API explicitly.
   budget below its floor is kept, with a warning (a floor never overrides
   an operator's value). At small maxima the floors come out of the other
   tiers: at a 256 MiB maximum the range pages get 38.8 MiB instead of
-  41.9 MiB. New metrics:
+  41.9 MiB, which cost 0.3-4.5 % statements/s (0.5-6 % more object-store
+  reads per statement) on an I/O-bound graph read at that maximum (range
+  cache entry above). New metrics:
   `namidb_cache_tier_floor_bytes{tier}`, `namidb_cache_tier_below_floor{tier}`
   and `namidb_cache_tier_oversize_rejections_total{tier}` (entries a tier
   refused because one entry was larger than the tier), the last also as
@@ -1041,10 +1087,17 @@ crates.io release will establish and document that API explicitly.
   full. A governor thread moves at most 2 % of the maximum per second
   (`NAMIDB_CACHE_REBALANCE_MS`) between the RAM range pages, decoded
   full-text blocks, node views and CSR adjacency. Only free room is lent, never below a quarter of a tier's
-  planned share, and a lender that fills up and misses takes its share back,
-  so the targets settle instead of oscillating. The sum never exceeds the
+  planned share, and a lender keeps the room its entries fill to 85 %
+  (below the 90 % that makes a tier full). A lender whose entries grow to
+  fill what it kept and that misses, or that refuses a CSR that fits its
+  planned share, takes its share back before any other tier borrows
+  (whatever the borrower's misses). Lending alone never makes a lender
+  full, so it is not hungry again until its entries grow, and the targets
+  settle instead of oscillating. A CSR refused while its tier was lent out is built again once
+  the room is back, and the tier is not lent below it again. The sum never exceeds the
   plan. The SST, search-index, index-page, label-member and projected-read
-  tiers keep their fixed shares. `NAMIDB_CACHE_ELASTIC=off` restores 3.7.
+  tiers keep their fixed shares. `NAMIDB_CACHE_ELASTIC=off` restores the
+  fixed 3.7 tier shares, not the 3.7 replica node-view sizing (below).
   Also new:
   - Idle ageing (`NAMIDB_CACHE_IDLE_SECS`, default 900, `0` off): node views,
     decoded text blocks and CSRs unused for the period are evicted while the
@@ -1061,7 +1114,13 @@ crates.io release will establish and document that API explicitly.
   - A replica process no longer creates the process-wide node-view cache. Its
     followers' private caches divide the node-view share inside the maximum
     (`replica_node_views` now reports `budget="cache_max"`). In 3.7 each
-    follower took a share on top of the maximum.
+    follower took a share on top of the maximum. No switch restores that
+    per-follower sizing (`NAMIDB_CACHE_ELASTIC=off` does not); only the 3.7.0
+    image does. A replica process always runs the governor thread, and a
+    follower sizes the private caches again right after it replaces its own
+    (a cache shed, an identity reset), so a replaced or closed follower's
+    part goes back to the others at once or within a tick once nothing holds
+    it.
   - `NAMIDB_SEARCH_HYDRATE_PROJECTED=1` (opt-in) makes id-only search
     (`RETURN node.id`) try the projected property route before whole
     records. It stays off: on the set below the route declined every top-k
@@ -1110,22 +1169,39 @@ crates.io release will establish and document that API explicitly.
   `namidb_memory_reclaim_passes_total{outcome="shed"}`.
 
 - Vector search (S10): the default probe of a vector index with RaBitQ
-  codes is a floor in rows, calibrated on the real Cohere 200k x 768 set
-  (1,000 queries, exact top-100): at least 28,000 rows of the nearest leaves
-  at `ef = 64`, scaled with `ef` both ways, never wider than 3.7's 128-leaf
-  floor (so `k = 100`, whose `ef` is 100, probes what 3.7 did). The first
+  codes, for a search of fewer than 32 neighbours, is a floor in rows,
+  calibrated on the real Cohere 200k x 768 set (1,000 queries, exact
+  top-100) against recall@10 at `k = 10`: at least 28,000 rows of the
+  nearest leaves at `ef = 64`, scaled with `ef` both ways, never wider than
+  3.7's 128-leaf floor. A search of 32 or more neighbours keeps 3.7's
+  128-leaf width: at 28,000 rows recall@k fell to 0.960 at `k = 32`, 0.953
+  at `k = 50` and 0.949 at `k = 64`, under the 0.955 the floor was
+  calibrated against (with 3.7's width: 0.977, 0.973, 0.971). A filtered
+  search asks the index for an over-fetch of its `k` (8x on its first
+  round), so most filtered searches keep 3.7's width. The row floor was not
+  calibrated on a larger, production-shaped set. The first
   exact re-rank wave defaults to `half` (`4k` plus every candidate whose
   bound reaches the `k`-th estimate, for `k >= 32`; 3.7's `8k` below).
   Through the server, against the 3.7.0 image on the same data: recall@10
   at `k = 10` 0.9715 (3.7.0: 0.9851), and at `k = 100` recall@10 0.9857
   and recall@100 0.9676 (3.7.0: 0.9855 / 0.9685); the Neo4j HNSW index
   measured 0.9552 / 0.9415 on this set in the 3.7 paid test. Single thread
-  (`rabitq-eval`, warm): `k = 10` 1.21 to 1.00 ms, `k = 50` 2.64 to 1.66 ms
-  (recall@50 0.975 to 0.953), `k = 100` 4.09 to 2.85 ms. End to end the
+  (`rabitq-eval`, warm p50 on one core of the build box, re-measured on the
+  final default), 3.7's probe and wave against the default, recall@k and
+  time: `k = 10` 0.984 / 1.08 ms against 0.971 / 0.87-0.88 ms, `k = 20`
+  0.981 / 1.36 ms against 0.964 / 1.13-1.17 ms, `k = 50` 0.975 / 2.20 ms
+  against 0.973 / 1.61-1.63 ms, `k = 100` (recall@100) 0.967 / 3.44 ms
+  against 0.965 / 2.35-2.39 ms. End to end (`k = 10`) the
   default used 11-15 % less CPU per vector statement than the same build
   with `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages NAMIDB_VECTOR_RERANK_FIRST=legacy`
-  (both restore 3.7). An int8-only base and `NAMIDB_VECTOR_MIN_NPROBE` keep
-  the page floor.
+  (3.7's probe floor and first re-rank wave). Those two alone are not a
+  byte-for-byte 3.7 vector path: to compare or bisect answers against 3.7
+  also set `NAMIDB_VECTOR_FASTSCAN=0`, since the rotated-once FastScan
+  estimates match 3.7's per-page table only up to float rounding (a rare
+  query re-ranks a slightly different candidate set; returned scores stay
+  exact). The narrower probe of `ef` below 64 has no setting that restores
+  3.7. An int8-only base and `NAMIDB_VECTOR_MIN_NPROBE` keep the page
+  floor.
 - Vector search (S10): the leaf centroids every probe ranks are scored from a
   table built at open with each leaf's code norm stored, so a cosine ranking
   computes one dot product per leaf instead of a dot product and a norm (same

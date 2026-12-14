@@ -1179,7 +1179,7 @@ impl VectorSearchIndex {
             Self::Legacy(index) => Ok(index.search(query, k, ef)),
             Self::Ranged(index) => {
                 index
-                    .search(query, k, vector_v5_search_options(index, ef))
+                    .search(query, k, vector_v5_search_options(index, k, ef))
                     .await
             }
         }
@@ -1195,14 +1195,15 @@ const PRESENCE_MAX_ROW_GROUP_BYTES: u64 = 64 * 1024 * 1024;
 const PRESENCE_ROW_GROUP_ROWS: u64 = 128 * 1024;
 const PRESENCE_ROW_BYTES: usize = 48;
 
-/// The engine's probe policy (see
-/// [`crate::sst::vector::v5::VectorV5SearchOptions::engine`]).
+/// The engine's probe policy for a search of `k` neighbours (see
+/// [`crate::sst::vector::v5::VectorV5SearchOptions::engine_for_k`]).
 #[cfg(feature = "vector-index")]
 fn vector_v5_search_options(
     index: &crate::sst::vector::v5::VectorV5Reader,
+    k: usize,
     ef: usize,
 ) -> crate::sst::vector::v5::VectorV5SearchOptions {
-    crate::sst::vector::v5::VectorV5SearchOptions::engine(index, ef)
+    crate::sst::vector::v5::VectorV5SearchOptions::engine_for_k(index, k, ef)
 }
 
 #[cfg(feature = "vector-index")]
@@ -13724,7 +13725,7 @@ impl<'mt> Snapshot<'mt> {
         let VectorSearchIndex::Ranged(reader) = idx else {
             return Ok(None);
         };
-        let rerank_factor = vector_v5_search_options(&reader, k).rerank_factor;
+        let rerank_factor = vector_v5_search_options(&reader, k, k).rerank_factor;
         let result = match reader
             .search_members(query, k, rerank_factor, &by_bytes)
             .await
@@ -13868,7 +13869,7 @@ impl<'mt> Snapshot<'mt> {
         if !reader.supports_filter_groups(groups) {
             return Ok(Some(VectorFilterSearch::Unsupported));
         }
-        let options = vector_v5_search_options(&reader, ef);
+        let options = vector_v5_search_options(&reader, k, ef);
         let searched = if exhaustive {
             reader
                 .search_members_grouped(query, k, options.rerank_factor, groups, &by_bytes)
@@ -14038,7 +14039,7 @@ impl<'mt> Snapshot<'mt> {
             }
             VectorSearchIndex::Ranged(idx) => {
                 let result = match idx
-                    .search_filter_groups(query, k, vector_v5_search_options(&idx, ef), groups)
+                    .search_filter_groups(query, k, vector_v5_search_options(&idx, k, ef), groups)
                     .await
                 {
                     Ok(result) => result,

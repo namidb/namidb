@@ -255,6 +255,7 @@ async fn semaphore_closed_error() -> tokio::sync::AcquireError {
 
 /// CPU time the calling thread has used so far (`CLOCK_THREAD_CPUTIME_ID`),
 /// or `None` where the clock is not available.
+#[cfg(unix)]
 pub fn thread_cpu_time() -> Option<Duration> {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -269,6 +270,13 @@ pub fn thread_cpu_time() -> Option<Duration> {
         u64::try_from(ts.tv_sec).ok()?,
         u32::try_from(ts.tv_nsec).ok()?,
     ))
+}
+
+/// CPU time the calling thread has used so far: not available on this
+/// target (no `CLOCK_THREAD_CPUTIME_ID`), so statements report no CPU figure.
+#[cfg(not(unix))]
+pub fn thread_cpu_time() -> Option<Duration> {
+    None
 }
 
 #[cfg(test)]
@@ -357,6 +365,7 @@ mod tests {
         assert!(statement_cpu_seconds().count > cpu_before);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_thread_cpu_clock_moves_with_work() {
         let start = thread_cpu_time().expect("CLOCK_THREAD_CPUTIME_ID");

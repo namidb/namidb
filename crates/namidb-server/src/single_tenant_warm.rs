@@ -81,8 +81,9 @@ pub fn spawn(cell: Arc<SnapshotCell>, namespace: String, status: Arc<WarmStatus>
         // only: it pins no memtable.
         let partitions = namidb_query::filter_partition_warm(&owned.borrow());
         drop(owned);
-        if let Some(partitions) = partitions {
-            tokio::spawn(partitions.run());
+        {
+            let status = Arc::clone(&status);
+            tokio::spawn(async move { warm_filter_sets(partitions, &status).await });
         }
         match outcome {
             Ok(summary) => {
@@ -122,4 +123,49 @@ pub fn spawn(cell: Arc<SnapshotCell>, namespace: String, status: Arc<WarmStatus>
         )
         .await;
     });
+}
+
+/// 3.8 (S8 with W8): the open-time filter membership partitions as the
+/// [`warm_status::PHASE_FILTER_SETS`] phase of `status`: readiness waits for
+/// them for at most `NAMIDB_WARM_FILTER_SETS_MAX_WAIT` (then they go on in
+/// the background), so `/v0/health?ready=warm` does not answer 200 while the
+/// first filtered vector searches would still wait on a partition build.
+/// `None` (turned off, no vector-index filter property): the phase is
+/// skipped. Never left pending: a caller that drops this future records the
+/// phase itself (the registry skips it when the namespace closes).
+pub(crate) async fn warm_filter_sets(
+    partitions: Option<namidb_query::FilterPartitionWarm>,
+    status: &WarmStatus,
+) {
+    const PHASE: &str = warm_status::PHASE_FILTER_SETS;
+    let Some(partitions) = partitions else {
+        status.skip(
+            PHASE,
+            "no vector-index filter property to partition (or NAMIDB_WARM_FILTER_SETS=0)",
+        );
+        return;
+    };
+    status.begin(PHASE);
+    let max_wait = warm_status::filter_sets_max_wait();
+    let run = partitions.run();
+    tokio::pin!(run);
+    let summary = tokio::select! {
+        summary = &mut run => summary,
+        () = tokio::time::sleep(max_wait) => {
+            status.release(PHASE);
+            tracing::info!(
+                max_wait_ms = max_wait.as_millis() as u64,
+                "filter-set warm-up past its readiness wait; it goes on in the background"
+            );
+            run.await
+        }
+    };
+    status.progress(PHASE, 0, summary.built as u64);
+    status.finish_with(
+        PHASE,
+        format!(
+            "built {}, skipped {}, failed {}",
+            summary.built, summary.skipped, summary.failed
+        ),
+    );
 }

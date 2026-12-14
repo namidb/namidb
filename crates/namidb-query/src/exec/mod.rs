@@ -104,8 +104,8 @@ pub use walker::{
 // 3.8 (S8): background filter-set builds and the open-time partitions.
 pub use walker::{
     filter_membership_builds, filter_membership_builds_pending, filter_partition_warm,
-    set_filter_membership_builds_for_tests, warm_filter_partitions, FilterMembershipBuilds,
-    FilterPartitionWarm, WarmFilterSets,
+    set_filter_membership_builds_for_tests, set_filter_membership_queue_for_tests,
+    warm_filter_partitions, FilterMembershipBuilds, FilterPartitionWarm, WarmFilterSets,
 };
 // 3.6 l
 pub use walker::{

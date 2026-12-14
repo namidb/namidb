@@ -20,7 +20,14 @@
 //!   statement that gives up leaves the build running, so its result is kept
 //!   for the next statement;
 //! - at most `NAMIDB_FILTER_MEMBERSHIP_BUILDS_MAX` (default 2) builds read at
-//!   once; the others wait in a queue instead of reading side by side;
+//!   once; the others wait in a first-in first-out queue instead of reading
+//!   side by side. The queue is bounded (`NAMIDB_FILTER_MEMBERSHIP_QUEUE_MAX`,
+//!   default 64 filter builds, and
+//!   `NAMIDB_FILTER_MEMBERSHIP_QUEUE_MAX_PER_NAMESPACE`, default 16): past
+//!   it a statement reads its set itself, as in 3.7. A queued filter build
+//!   whose last waiting statement gave up is dropped without reading (one
+//!   already reading finishes and is kept), and a build's time limit counts
+//!   from when it was queued;
 //! - a build tries the property-index seek first, as 3.7 did; when the
 //!   seek declines (or is not possible), a filter that is one String/Bool
 //!   equality (or IN) on one property reads its column as a *partition* of
@@ -51,7 +58,7 @@
 //! process memory.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -108,6 +115,29 @@ fn build_slots() -> &'static tokio::sync::Semaphore {
     SLOTS.get_or_init(|| tokio::sync::Semaphore::new(builds_max()))
 }
 
+/// Filter builds that may wait for a read slot at once, process-wide
+/// (`NAMIDB_FILTER_MEMBERSHIP_QUEUE_MAX`, default 64, at least 1). A
+/// statement whose filter would queue past it (or past the per-namespace
+/// cap) reads its set itself inside its deadline, as in 3.7.
+fn queue_max() -> usize {
+    if let Some(max) = test_override_usize(&QUEUE_MAX_TEST) {
+        return max.max(1);
+    }
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| env_usize("NAMIDB_FILTER_MEMBERSHIP_QUEUE_MAX", 64).max(1))
+}
+
+/// Filter builds of one namespace that may wait for a read slot at once
+/// (`NAMIDB_FILTER_MEMBERSHIP_QUEUE_MAX_PER_NAMESPACE`, default 16, at least
+/// 1), so one tenant's stream of new filters cannot fill the process queue.
+fn queue_max_per_namespace() -> usize {
+    if let Some(max) = test_override_usize(&QUEUE_MAX_PER_NAMESPACE_TEST) {
+        return max.max(1);
+    }
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| env_usize("NAMIDB_FILTER_MEMBERSHIP_QUEUE_MAX_PER_NAMESPACE", 16).max(1))
+}
+
 /// Partition builds read in slots of their own (as many): a filter build
 /// waits on the partition of its property while it holds its slot, so a
 /// shared pool could fill with filter builds waiting on partitions that
@@ -160,6 +190,10 @@ static BACKGROUND_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 static PARTITION_MAX_VALUES_TEST: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(usize::MAX);
 static BUILD_TEST_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+static QUEUE_MAX_TEST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+static QUEUE_MAX_PER_NAMESPACE_TEST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 fn test_override(cell: &std::sync::atomic::AtomicU8) -> Option<bool> {
     match cell.load(Relaxed) {
@@ -187,6 +221,14 @@ pub fn set_filter_membership_builds_for_tests(
     BACKGROUND_TEST.store(background.map_or(u8::MAX, u8::from), Relaxed);
     PARTITION_MAX_VALUES_TEST.store(partition_max_values.unwrap_or(usize::MAX), Relaxed);
     BUILD_TEST_DELAY_MS.store(delay_ms, Relaxed);
+}
+
+/// Test hook: the process-wide and per-namespace caps on queued filter
+/// builds (`None` restores the configuration). Process-wide.
+#[doc(hidden)]
+pub fn set_filter_membership_queue_for_tests(process: Option<usize>, per_namespace: Option<usize>) {
+    QUEUE_MAX_TEST.store(process.unwrap_or(usize::MAX), Relaxed);
+    QUEUE_MAX_PER_NAMESPACE_TEST.store(per_namespace.unwrap_or(usize::MAX), Relaxed);
 }
 
 static BUILDS_STARTED: AtomicU64 = AtomicU64::new(0);
@@ -220,10 +262,13 @@ pub struct FilterMembershipBuilds {
     /// Builds that failed (their waiters read the set themselves; the next
     /// build backs off).
     pub failed: u64,
-    /// Builds stopped because their namespace closed.
+    /// Builds stopped before they finished: their namespace closed, or,
+    /// still queued, every statement waiting on them gave up or their time
+    /// limit (which counts from when they were queued) passed.
     pub cancelled: u64,
     /// Statements that read the set themselves without a build: backing off
-    /// after a failure, or the process at its memory ceiling.
+    /// after a failure, the process at its memory ceiling, or the build
+    /// queue at its cap.
     pub refused: u64,
     /// Statements whose deadline passed while they waited on a build (the
     /// build went on; its answer is kept).
@@ -286,15 +331,68 @@ enum BuildOutcome {
     Failed,
 }
 
-type Done = tokio::sync::watch::Receiver<Option<BuildOutcome>>;
+/// What a build's task and the statements waiting on it share.
+struct BuildShared {
+    /// The build's own cancel flag (its task-local cancel).
+    cancel: Arc<AtomicBool>,
+    /// Statements (or the warm-up) waiting on it now.
+    waiters: AtomicUsize,
+    /// Set once it holds a read slot: from then on it finishes (its answer
+    /// is kept for the next statement) even if nobody waits any more.
+    reading: AtomicBool,
+    /// A partition: never dropped for lack of waiters (it outlives the
+    /// filter build or warm-up that started it, and partitions are bounded
+    /// by the schema's properties).
+    owned: bool,
+}
+
+/// One waiter's hold on a build: when the last one goes while the build is
+/// still queued, the build is dropped without reading.
+struct WaiterGuard(Arc<BuildShared>);
+
+impl WaiterGuard {
+    /// Called with the registry lock held, so a joiner never picks up a
+    /// build its last waiter is dropping.
+    fn new(shared: &Arc<BuildShared>) -> Self {
+        shared.waiters.fetch_add(1, SeqCst);
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let _registry = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SeqCst against the task's `reading` store and `cancel` load: either
+        // this sees it reading, or the task sees the cancel before it reads.
+        if self.0.waiters.fetch_sub(1, SeqCst) == 1 && !self.0.owned && !self.0.reading.load(SeqCst)
+        {
+            self.0.cancel.store(true, SeqCst);
+        }
+    }
+}
+
+/// A waiter's view of a build: its answer, and its hold on it.
+struct Done {
+    answer: tokio::sync::watch::Receiver<Option<BuildOutcome>>,
+    _waiter: WaiterGuard,
+}
 
 struct Running {
     lineage: NodeDataLineage,
     scope: Scope,
     watermark: u64,
     id: u64,
-    done: Done,
-    cancel: Arc<AtomicBool>,
+    done: tokio::sync::watch::Receiver<Option<BuildOutcome>>,
+    shared: Arc<BuildShared>,
+}
+
+impl Running {
+    /// Still waiting for a read slot (and not dropped).
+    fn queued(&self) -> bool {
+        !self.shared.reading.load(SeqCst) && !self.shared.cancel.load(SeqCst)
+    }
 }
 
 struct Backoff {
@@ -339,13 +437,17 @@ fn join_running(
         .filter(|running| {
             running.lineage == *lineage
                 && running.scope == *scope
+                && !running.shared.cancel.load(SeqCst)
                 && (running.watermark == watermark
                     || (allow_older && running.watermark < watermark))
         })
         .max_by_key(|running| running.watermark)?;
     BUILDS_JOINED.fetch_add(1, Relaxed);
     Some(Join::Wait {
-        done: running.done.clone(),
+        done: Done {
+            answer: running.done.clone(),
+            _waiter: WaiterGuard::new(&running.shared),
+        },
         watermark: running.watermark,
     })
 }
@@ -388,20 +490,48 @@ fn start_or_join(
         .iter()
         .find(|entry| entry.lineage == *lineage && entry.scope == scope)
         .map(|entry| entry.failures);
-    if failures.is_some() || account.as_ref().is_some_and(|a| a.at_process_ceiling()) {
+    // A filter build queues only within the caps (a partition is bounded by
+    // the schema's properties and is not counted): past them the statement
+    // reads its set itself, inside its own deadline, as in 3.7.
+    let queue_full = matches!(scope, Scope::Filter(_)) && {
+        let queued = guard
+            .running
+            .iter()
+            .filter(|running| matches!(running.scope, Scope::Filter(_)) && running.queued());
+        let (mut all, mut ours) = (0usize, 0usize);
+        for running in queued {
+            all += 1;
+            if running.lineage.0 == lineage.0 {
+                ours += 1;
+            }
+        }
+        all >= queue_max() || ours >= queue_max_per_namespace()
+    };
+    if failures.is_some() || queue_full || account.as_ref().is_some_and(|a| a.at_process_ceiling())
+    {
         BUILDS_REFUSED.fetch_add(1, Relaxed);
         return Join::Refused;
     }
     let id = BUILD_IDS.fetch_add(1, Relaxed);
     let cancel = Arc::new(AtomicBool::new(false));
-    let (sender, done) = tokio::sync::watch::channel(None);
+    let shared = Arc::new(BuildShared {
+        cancel: cancel.clone(),
+        waiters: AtomicUsize::new(0),
+        reading: AtomicBool::new(false),
+        owned: matches!(scope, Scope::Partition { .. }),
+    });
+    let (sender, answer) = tokio::sync::watch::channel(None);
+    let done = Done {
+        answer: answer.clone(),
+        _waiter: WaiterGuard::new(&shared),
+    };
     guard.running.push(Running {
         lineage: lineage.clone(),
         scope: scope.clone(),
         watermark,
         id,
-        done: done.clone(),
-        cancel: cancel.clone(),
+        done: answer,
+        shared: shared.clone(),
     });
     drop(guard);
     BUILDS_STARTED.fetch_add(1, Relaxed);
@@ -419,21 +549,37 @@ fn start_or_join(
         "filter_sets",
         false,
     );
+    // The build's time limit counts from now: time spent queued is part of
+    // it, so nothing waits for a slot without bound.
+    let deadline = Instant::now() + build_timeout();
     tokio::spawn(async move {
         let _listed = listed;
-        // Queue for a read slot; a namespace that closes meanwhile drops
-        // the queued build.
+        // Queue for a read slot, first in first out (one acquire, kept
+        // across the polls of the cancel flag). A namespace that closes
+        // meanwhile, the last waiter leaving, or the time limit passing
+        // drops the queued build without reading.
         BUILDS_QUEUED.fetch_add(1, Relaxed);
+        let acquire = slots.acquire();
+        tokio::pin!(acquire);
         let permit = loop {
-            if cancel.load(Relaxed) {
+            if cancel.load(SeqCst) {
+                break None;
+            }
+            if Instant::now() >= deadline {
+                cancel.store(true, SeqCst);
                 break None;
             }
             tokio::select! {
-                permit = slots.acquire() => break permit.ok(),
+                permit = &mut acquire => break permit.ok(),
                 () = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
         };
         BUILDS_QUEUED.fetch_sub(1, Relaxed);
+        let permit = permit.filter(|_| {
+            // Reading from here on, unless the last waiter left first.
+            shared.reading.store(true, SeqCst);
+            !cancel.load(SeqCst)
+        });
         let outcome = match permit {
             None => Err(ExecError::Cancelled),
             Some(permit) => {
@@ -445,7 +591,7 @@ fn start_or_join(
                 let run = namidb_storage::cancel::with_cancel_flag(
                     cancel.clone(),
                     namidb_storage::cancel::with_deadline(
-                        Some(Instant::now() + build_timeout()),
+                        Some(deadline),
                         crate::exec::memory::with_query_memory(account, async move {
                             if delayed {
                                 test_delay().await?;
@@ -476,7 +622,7 @@ fn start_or_join(
                 BUILDS_COMPLETED.fetch_add(1, Relaxed);
                 outcome
             }
-            Err(_) if cancel.load(Relaxed) => {
+            Err(_) if cancel.load(SeqCst) => {
                 BUILDS_CANCELLED.fetch_add(1, Relaxed);
                 BuildOutcome::Failed
             }
@@ -526,9 +672,15 @@ async fn test_delay() -> Result<(), ExecError> {
 /// cancel). `shortcut` is asked between polls and may answer first (a carry
 /// that settled). A statement that gives up leaves the build running.
 async fn await_build(
-    mut done: Done,
+    done: Done,
     mut shortcut: impl FnMut() -> Option<Option<Arc<FilterMembership>>>,
 ) -> Result<Result<BuildOutcome, Option<Arc<FilterMembership>>>, ExecError> {
+    // The hold on the build lives as long as this wait (dropped on every
+    // return, and when the statement's future is dropped).
+    let Done {
+        answer: mut done,
+        _waiter: _hold,
+    } = done;
     let waiting_since = Instant::now();
     loop {
         if let Some(outcome) = done.borrow_and_update().clone() {
@@ -1171,7 +1323,7 @@ pub(super) fn cancel_namespace(namespace_prefix: &str) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for running in &registry.running {
         if running.lineage.0.as_ref() == namespace_prefix {
-            running.cancel.store(true, Relaxed);
+            running.shared.cancel.store(true, SeqCst);
         }
     }
     registry
@@ -1282,7 +1434,18 @@ impl FilterPartitionWarm {
     pub async fn run(self) -> WarmFilterSets {
         let started = Instant::now();
         let mut summary = WarmFilterSets::default();
+        // Every unit added here is taken off again however `run` ends: the
+        // registry drops this future when the namespace closes or is
+        // evicted mid-warm, and a dropped future runs no code after its
+        // `.await`, so the remainder comes off in the guard's `Drop`.
+        struct Pending(u64);
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                WARM_PENDING.fetch_sub(self.0, Relaxed);
+            }
+        }
         WARM_PENDING.fetch_add(self.wanted.len() as u64, Relaxed);
+        let mut pending = Pending(self.wanted.len() as u64);
         for (label, property) in &self.wanted {
             let outcome = warm_one(
                 &self.persisted,
@@ -1293,6 +1456,7 @@ impl FilterPartitionWarm {
                 &self.ssts,
             )
             .await;
+            pending.0 -= 1;
             WARM_PENDING.fetch_sub(1, Relaxed);
             let counter = match outcome {
                 WarmOne::Built => {

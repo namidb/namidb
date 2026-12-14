@@ -135,13 +135,35 @@ pub(crate) fn rerank_first_wave() -> RerankFirstWave {
         return mode;
     }
     static MODE: std::sync::OnceLock<RerankFirstWave> = std::sync::OnceLock::new();
-    *MODE.get_or_init(
-        || match std::env::var("NAMIDB_VECTOR_RERANK_FIRST").as_deref() {
-            Ok("legacy") => RerankFirstWave::Legacy,
-            Ok("bound") => RerankFirstWave::Bound,
-            _ => RerankFirstWave::Half,
-        },
-    )
+    *MODE.get_or_init(|| {
+        parse_rerank_first(std::env::var("NAMIDB_VECTOR_RERANK_FIRST").ok().as_deref())
+    })
+}
+
+/// Parses `NAMIDB_VECTOR_RERANK_FIRST`: trimmed, without regard to case.
+/// Unset or empty is the default (`half`); `3.7` and `off` are accepted as
+/// `legacy`; anything else warns and keeps the default, so a misspelt
+/// rollback is visible in the log instead of silently ignored.
+fn parse_rerank_first(raw: Option<&str>) -> RerankFirstWave {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return RerankFirstWave::Half;
+    };
+    if ["legacy", "3.7", "off"]
+        .iter()
+        .any(|name| raw.eq_ignore_ascii_case(name))
+    {
+        RerankFirstWave::Legacy
+    } else if raw.eq_ignore_ascii_case("bound") {
+        RerankFirstWave::Bound
+    } else if raw.eq_ignore_ascii_case("half") {
+        RerankFirstWave::Half
+    } else {
+        tracing::warn!(
+            value = raw,
+            "NAMIDB_VECTOR_RERANK_FIRST is not `half`, `legacy` or `bound`; using the default `half`"
+        );
+        RerankFirstWave::Half
+    }
 }
 
 #[cfg(test)]
@@ -311,13 +333,22 @@ const DEFAULT_EF: usize = 64;
 /// Filtered widening may reach this multiple of the initial row width.
 const PROBE_MAX_ROWS_FACTOR: usize = 8;
 /// 3.8 (S10) default probe floor of a base with RaBitQ codes, in rows at
-/// `ef = 64`, scaled with `ef` and never wider than 3.7's 128-page floor.
-/// Calibrated on the real Cohere 200k x 768 set (1,000 queries, exact
-/// top-100): 3.7's floor probed 39.9k rows for recall@10 0.984 at k = 10;
-/// 28k rows give 0.971 at k = 10, 0.964 at k = 20 and 0.955 at k = 50, all at
-/// or above the 0.955 recall@10 Neo4j measured on that set in the 3.7 paid
-/// test, while k = 100 (`ef` 100) keeps 3.7's width (recall@100 0.966).
+/// `ef = 64`, scaled with `ef` and never wider than 3.7's 128-page floor,
+/// for `k` below [`ROW_FLOOR_MAX_K`]. Calibrated on the real Cohere 200k x
+/// 768 set (1,000 queries, exact top-100) against recall@10 at k = 10:
+/// 3.7's floor probed 39.9k rows for recall@10 0.984; 28k rows give 0.971
+/// at k = 10 and recall@20 0.964 at k = 20 (the Neo4j HNSW index measured
+/// recall@10 0.955 on that set in the 3.7 paid test). Not calibrated on a
+/// larger production-shaped set.
 const DEFAULT_RABITQ_PROBE_FLOOR_ROWS: usize = 28_000;
+/// 3.8 (review rS10-2): a search for at least this many neighbours keeps
+/// 3.7's page width by default (the row floor above applies below it). At
+/// 28k rows recall@k fell to 0.960 at k = 32, 0.953 at k = 50 and 0.949 at
+/// k = 64 on the Cohere set, under the 0.955 the floor was calibrated
+/// against; with 3.7's width (and the `half` first re-rank wave, which
+/// starts at the same `k`) it is 0.977, 0.973, 0.971, 0.968 at k = 80 and
+/// recall@100 0.965 at k = 100, on any leaf size.
+pub(crate) const ROW_FLOOR_MAX_K: usize = 32;
 
 impl VectorV5SearchOptions {
     /// The engine's probe policy for `ef` on `reader`: every search route
@@ -331,7 +362,17 @@ impl VectorV5SearchOptions {
     /// (RaBitQ; 256 int8) rows, widening to 8x that, only with
     /// `NAMIDB_VECTOR_PROBE_ROWS=1` (default: 3.5.4's pages only);
     /// `NAMIDB_VECTOR_PROBE_ROWS_PER_EF` overrides the rows per `ef`.
+    ///
+    /// The policy of a search for fewer than [`ROW_FLOOR_MAX_K`] neighbours;
+    /// a search route that knows its `k` uses [`Self::engine_for_k`].
     pub fn engine(reader: &VectorV5Reader, ef: usize) -> Self {
+        Self::engine_for_k(reader, 1, ef)
+    }
+
+    /// [`Self::engine`] for a search of `k` neighbours: from
+    /// [`ROW_FLOOR_MAX_K`] up, the default RaBitQ probe keeps 3.7's page
+    /// width instead of the S10 row floor (review rS10-2).
+    pub fn engine_for_k(reader: &VectorV5Reader, k: usize, ef: usize) -> Self {
         let page_count = reader.page_count().max(1);
         // `ef` remains the public accuracy knob. A natural cluster of
         // embeddings spans many leaves once the corpus is large, and the
@@ -351,10 +392,11 @@ impl VectorV5SearchOptions {
         });
         // 3.8: `ef` below the default 64 narrows the floor in proportion
         // (`ef = 16` probes a quarter of it): the documented way to trade
-        // recall for latency, which the floor used to swallow. `ef >= 64`
-        // keeps 3.7's width exactly: the floor up to `ef = 512`, `ef / 4`
-        // pages above, so a large `k` (whose `ef` follows it) never probes
-        // wider than 3.7 did.
+        // recall for latency, which the floor used to swallow. For
+        // `ef >= 64` this page computation is 3.7's width: the floor up to
+        // `ef = 512`, `ef / 4` pages above. The RaBitQ default below (S10,
+        // `k` under 32) replaces it with a row floor capped at that width,
+        // so no search probes wider than 3.7 did.
         let narrow = ef.clamp(1, DEFAULT_EF);
         let floor_setting = probe_floor_setting();
         let row_floor = match floor_setting {
@@ -380,6 +422,7 @@ impl VectorV5SearchOptions {
             && reader.has_rabitq()
             && min_nprobe_override().is_none()
             && !probe_rows_enabled()
+            && k < ROW_FLOOR_MAX_K
         {
             // 3.8 default (S10): a row floor of 28k rows at `ef = 64`,
             // scaled with `ef` both ways, capped at 3.7's page width (the

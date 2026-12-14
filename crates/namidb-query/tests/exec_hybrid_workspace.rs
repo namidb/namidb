@@ -2,11 +2,13 @@
 //!
 //! - With the workspace free, a hybrid search's legs (a RaBitQ vector base
 //!   and an FT4 text base) reserve their read-ahead and answer.
-//! - With most of the workspace held by other searches, the same statements
-//!   take their read-ahead only from what is left, never wait (the
+//! - With most of the workspace held by other searches, so that what is left
+//!   covers the legs' required bytes but not their whole read-ahead, the
+//!   same statements get trimmed read-ahead (the trimmed counter rises and
+//!   fewer read-ahead bytes are granted than asked for), never wait (the
 //!   contended counter does not move), and return the same rows with the
-//!   same score bits well within their deadline. (That trimmed read-ahead
-//!   never changes results is checked per reader in the storage crate.)
+//!   same score bits well within their deadline (review rS5-1: the hold used
+//!   to leave room for the whole read-ahead, so nothing was trimmed).
 //! - With the whole workspace held, the bytes a search cannot do without
 //!   still wait, and the statement ends at its deadline (`Timeout`), not
 //!   when the holder lets go.
@@ -228,13 +230,61 @@ async fn hybrid_takes_free_readahead_and_never_waits_for_it() {
         "the legs ask for read-ahead: {metrics:?}"
     );
 
-    // Other searches hold most of the workspace: what is left covers both
-    // legs at their peak plus the planning share read-ahead never takes
-    // (`capacity / max(2 x CPUs, 4)`), so nothing has to wait, while the
-    // legs' read-ahead now comes only from that remainder.
+    // Other searches hold most of the workspace: what is left is the
+    // planning share read-ahead never takes (`capacity / max(2 x CPUs, 4)`,
+    // the server's formula) plus `room`. Find how little room the legs'
+    // required bytes need without waiting: lower it from the peak (required
+    // plus read-ahead) in steps until a statement would wait, each probe its
+    // own hold. Then run the statements with a margin above that, below the
+    // room their whole read-ahead needs.
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let share = 64 * MIB / (2 * cpus).max(4);
-    let left = (2 * peak + share).min(64 * MIB);
+    let step = (peak / 32).max(4096);
+    let mut probes: Vec<(usize, bool, u64)> = Vec::new();
+    let mut room = peak;
+    while room > step {
+        room -= step;
+        let held = reserve_search_workspace("other searches (probe)", 64 * MIB - share - room)
+            .await
+            .unwrap();
+        let before = search_workspace_metrics().unwrap();
+        let mut answered = true;
+        for (text, vector) in &queries {
+            if hybrid(&snapshot, text, vector, Duration::from_secs(5))
+                .await
+                .is_err()
+            {
+                answered = false;
+                break;
+            }
+        }
+        let after = search_workspace_metrics().unwrap();
+        drop(held);
+        let no_wait = answered && after.contended_reservations == before.contended_reservations;
+        probes.push((
+            room,
+            no_wait,
+            after.readahead_trimmed_reservations - before.readahead_trimmed_reservations,
+        ));
+        if !no_wait {
+            break;
+        }
+    }
+    let lowest = probes
+        .iter()
+        .filter(|(_, no_wait, _)| *no_wait)
+        .map(|(room, _, _)| *room)
+        .min()
+        .unwrap_or_else(|| panic!("the legs waited even with the peak free: {probes:?}"));
+    // Two steps of margin over the lowest room that did not wait, at a room
+    // that trimmed.
+    let room = probes
+        .iter()
+        .filter(|(room, no_wait, trimmed)| *no_wait && *trimmed > 0 && *room >= lowest + 2 * step)
+        .map(|(room, _, _)| *room)
+        .min()
+        .unwrap_or_else(|| panic!("no room both trims and leaves a margin: {probes:?}"));
+    let left = share + room;
     let held = reserve_search_workspace("other searches", 64 * MIB - left)
         .await
         .unwrap();
@@ -255,14 +305,20 @@ async fn hybrid_takes_free_readahead_and_never_waits_for_it() {
         after.contended_reservations, before.contended_reservations,
         "no reservation waited: {after:?}"
     );
-    assert!(after.readahead_granted_bytes <= after.readahead_wanted_bytes);
-    assert!(after.reserved_bytes >= 64 * MIB - left);
+    let wanted = after.readahead_wanted_bytes - before.readahead_wanted_bytes;
+    let granted = after.readahead_granted_bytes - before.readahead_granted_bytes;
+    let trimmed = after.readahead_trimmed_reservations - before.readahead_trimmed_reservations;
     println!(
-        "peak {peak} B, left {left} B; read-ahead wanted {} B, granted {} B, trimmed {} times",
-        after.readahead_wanted_bytes,
-        after.readahead_granted_bytes,
-        after.readahead_trimmed_reservations
+        "peak {peak} B, share {share} B, room {room} B (lowest without a wait {lowest} B, \
+         probes {probes:?}); read-ahead wanted {wanted} B, granted {granted} B, trimmed {trimmed} \
+         times"
     );
+    assert!(trimmed > 0, "the legs' read-ahead was trimmed: {after:?}");
+    assert!(
+        granted < wanted,
+        "less read-ahead granted than asked for: {after:?}"
+    );
+    assert!(after.reserved_bytes >= 64 * MIB - left);
     drop(held);
 
     // The whole workspace held: the required bytes wait, up to the deadline.

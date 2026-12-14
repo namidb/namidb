@@ -17,21 +17,31 @@
 //!
 //! Every [`NAMIDB_CACHE_REBALANCE_MS`](CACHE_REBALANCE_MS_ENV) (1 s) a tier
 //! is *hungry* when it holds at least 90 % of its capacity and missed at
-//! least `max(16, lookups / 100)` lookups since the last tick. The hungry
-//! tier whose misses cost the most (misses times a fixed per-tier weight:
-//! a range-page miss is a device or object-store read, the other tiers'
-//! misses are decodes) gets up to 2 % of the cache maximum per tick, taken
-//! in this order:
+//! least `max(16, lookups / 100)` lookups since the last tick (16 when it is
+//! below its planned share), or when it
+//! refused an entry for size that would fit its planned share (a CSR larger
+//! than a lent CSR tier: its *demand*). One hungry tier gets up to 2 % of
+//! the cache maximum per tick: a hungry tier below its planned share first
+//! (the plan is every tier's entitlement, whatever another tier's misses),
+//! else the one whose misses cost the most (misses times a fixed per-tier
+//! weight: a range-page miss is a device or object-store read, the other
+//! tiers' misses are decodes). The bytes are taken in this order:
 //!
 //! 1. bytes no tier holds (given up by idle decay, below);
 //! 2. when the hungry tier is below its planned share, bytes of tiers above
-//!    theirs, evicting if need be: the plan stays every tier's entitlement;
-//! 3. free room of the other tiers (capacity not in use, less a sixteenth),
-//!    never taking a tier below its floor (a quarter of its share).
+//!    theirs, evicting if need be;
+//! 3. free room of the other tiers: a lender keeps the capacity its
+//!    entries fill to 85 % (below the 90 % that makes a tier full, so
+//!    lending alone never makes a lender hungry again: it takes a share
+//!    back only when its entries grow), and is never taken below its floor
+//!    (a quarter of its share) or below its demand.
 //!
 //! The sum of the targets never exceeds the sum of the planned shares, so
 //! the process bound is unchanged. A lender that fills its lowered target
-//! and starts missing takes its bytes back through rule 2.
+//! and starts missing, or refuses an entry that fit its share, takes its
+//! bytes back through rule 2 (review rS89-2/3: before, it did so only when
+//! its misses outweighed the borrower's, and a CSR tier lent below one CSR
+//! never filled, so it never got its share back).
 //!
 //! **Idle ageing** ([`NAMIDB_CACHE_IDLE_SECS`](CACHE_IDLE_SECS_ENV), 900 s,
 //! `0` = off): node views, decoded text blocks and CSRs carry the epoch of
@@ -49,8 +59,12 @@
 //! first; the server's memory guard calls it before it clears every cache.
 //!
 //! `NAMIDB_CACHE_ELASTIC=off` turns lending, borrowing and the range decay
-//! off (the 3.7 fixed shares); `NAMIDB_CACHE_RECLAIM_SHED=0` restores the
-//! clear-all reclaim.
+//! off (the 3.7 fixed tier shares); `NAMIDB_CACHE_RECLAIM_SHED=0` restores
+//! the clear-all reclaim. Neither restores the 3.7 replica node-view sizing
+//! (a share per follower, outside the cache maximum): a replica process
+//! divides one share between its followers' private caches whatever the
+//! switches, and always runs this thread to size them again when one is
+//! released. Only the 3.7.0 image sizes them as 3.7 did.
 
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -90,8 +104,14 @@ const MIN_HUNGRY_MISSES: u64 = 16;
 const HUNGRY_MISS_RATIO: u64 = 100;
 /// The range tier decays while it misses at most one lookup in this many.
 const IDLE_MISS_RATIO: u64 = 1_000;
-/// Free room a lender keeps: a sixteenth of its capacity.
-const SLACK_MARGIN_DIVISOR: usize = 16;
+/// A lender lends only down to the capacity its entries fill to this
+/// percentage. It is below [`FULL_PERCENT`], so lending never leaves a tier
+/// full: it is full again only when its entries grow. (With a sixteenth of
+/// free room kept, a lender ended at 93.75 %, full; a tier lent below its
+/// share that kept missing a little took a step back from the borrower on
+/// one tick and lent it again on the next, for good: review c1-f4.)
+const LEND_FILL_PERCENT: usize = 85;
+const _: () = assert!(LEND_FILL_PERCENT < FULL_PERCENT);
 /// A tier's floor: a quarter of its planned share.
 const FLOOR_DIVISOR: usize = 4;
 /// Idle decay of the range tier: a tenth of its share per idle period.
@@ -302,14 +322,36 @@ pub(crate) struct TierView {
     pub lookups: u64,
     /// Relative cost of one miss.
     pub weight: u64,
+    /// Bytes of the largest entry it refused for size that would fit its
+    /// planned share (`0`: none). It may not be lent below this, and is
+    /// hungry while its capacity is under it.
+    pub demand: usize,
 }
 
 impl TierView {
     fn hungry(&self) -> bool {
         self.present
-            && self.capacity > 0
-            && self.used.saturating_mul(100) >= self.capacity.saturating_mul(FULL_PERCENT)
-            && self.misses >= MIN_HUNGRY_MISSES.max(self.lookups / HUNGRY_MISS_RATIO)
+            && ((self.capacity > 0
+                && self.used.saturating_mul(100) >= self.capacity.saturating_mul(FULL_PERCENT)
+                && self.misses >= self.hungry_misses())
+                || self.demand > self.capacity)
+    }
+
+    /// Misses per tick that make a full tier hungry: `max(16, lookups /
+    /// 100)`, or just 16 for a tier below its planned share, which takes
+    /// back what it lent as soon as it fills and misses (a lender at 97 %
+    /// of its share missing under 1 % of its lookups stayed there for good).
+    fn hungry_misses(&self) -> u64 {
+        if self.target < self.base {
+            MIN_HUNGRY_MISSES
+        } else {
+            MIN_HUNGRY_MISSES.max(self.lookups / HUNGRY_MISS_RATIO)
+        }
+    }
+
+    /// Hungry below its planned share: it borrows before any other tier.
+    fn owed(&self) -> bool {
+        self.hungry() && self.target < self.base
     }
 
     fn value(&self) -> u64 {
@@ -318,15 +360,20 @@ impl TierView {
 }
 
 /// One rebalancing step: the new targets, or `None` when nothing moves.
-/// Moves at most `step` bytes to the most valuable hungry tier, from the
-/// unassigned pool, then (up to its planned share) from tiers above theirs,
-/// then from the free room of the others; see the module docs.
+/// Moves at most `step` bytes to one hungry tier (one below its planned
+/// share first, else the most valuable), from the unassigned pool, then (up
+/// to its planned share) from tiers above theirs, then from the free room of
+/// the others; see the module docs.
 pub(crate) fn rebalance(tiers: &[TierView], step: usize) -> Option<Vec<usize>> {
     let (borrower, _) = tiers
         .iter()
         .enumerate()
         .filter(|(_, tier)| tier.hungry())
-        .max_by(|(a, x), (b, y)| x.value().cmp(&y.value()).then(b.cmp(a)))?;
+        .max_by(|(a, x), (b, y)| {
+            (x.owed(), x.value())
+                .cmp(&(y.owed(), y.value()))
+                .then(b.cmp(a))
+        })?;
     let mut targets: Vec<usize> = tiers.iter().map(|tier| tier.target).collect();
     let total_base: usize = tiers.iter().map(|tier| tier.base).sum();
     let assigned: usize = targets.iter().sum();
@@ -358,11 +405,9 @@ pub(crate) fn rebalance(tiers: &[TierView], step: usize) -> Option<Vec<usize>> {
     if want > 0 {
         let lendable = |j: usize, target: usize| -> usize {
             let tier = &tiers[j];
-            let free = tier
-                .capacity
-                .saturating_sub(tier.used)
-                .saturating_sub(tier.capacity / SLACK_MARGIN_DIVISOR);
-            free.min(target.saturating_sub(tier.floor))
+            let keep = tier.used.saturating_mul(100).div_ceil(LEND_FILL_PERCENT);
+            let free = tier.capacity.saturating_sub(keep);
+            free.min(target.saturating_sub(tier.floor.max(tier.demand)))
         };
         let mut lenders: Vec<usize> = (0..tiers.len())
             .filter(|&j| j != borrower && tiers[j].present && !tiers[j].hungry())
@@ -419,6 +464,9 @@ struct Observation {
     /// Bytes of the target the entries can never fill (the range tier's
     /// write buffers and persistent-index reservation).
     overhead: usize,
+    /// Bytes of the largest entry refused for size that would fit the
+    /// planned share (the CSR tier; `0` for the others).
+    demand: usize,
 }
 
 fn base(tier: ElasticTier) -> usize {
@@ -440,6 +488,7 @@ fn observe(tier: ElasticTier) -> Option<Observation> {
                 misses,
                 lookups,
                 overhead: budget.saturating_sub(capacity),
+                demand: 0,
             },
         ),
         ElasticTier::TextBlocks => {
@@ -456,6 +505,7 @@ fn observe(tier: ElasticTier) -> Option<Observation> {
                     misses,
                     lookups: hits.saturating_add(misses),
                     overhead: 0,
+                    demand: 0,
                 })
             }
             #[cfg(not(feature = "text-index"))]
@@ -473,6 +523,7 @@ fn observe(tier: ElasticTier) -> Option<Observation> {
                     misses,
                     lookups,
                     overhead: 0,
+                    demand: 0,
                 })
             } else {
                 crate::node_cache::shared_node_cache().map(|cache| {
@@ -483,6 +534,7 @@ fn observe(tier: ElasticTier) -> Option<Observation> {
                         misses,
                         lookups: misses.saturating_add(cache.hits()),
                         overhead: 0,
+                        demand: 0,
                     }
                 })
             }
@@ -495,6 +547,7 @@ fn observe(tier: ElasticTier) -> Option<Observation> {
                 misses,
                 lookups: misses.saturating_add(cache.hits()),
                 overhead: 0,
+                demand: cache.size_demand(base(ElasticTier::Adjacency)),
             }
         }),
     }
@@ -693,6 +746,7 @@ impl Governor {
                     misses,
                     lookups,
                     weight: tier.miss_weight(),
+                    demand: seen.demand.min(base),
                 };
                 LAST_VALUE[index].store(view.value(), Ordering::Relaxed);
                 view
@@ -808,7 +862,14 @@ pub fn start() {
             .then(|| Duration::from_millis((idle_secs * 1_000 / SWEEPS_PER_IDLE_PERIOD).max(1)));
         let dead_secs = env_u64(NODE_CACHE_DEAD_SWEEP_SECS_ENV, DEFAULT_DEAD_SWEEP_SECS);
         let dead_every = (dead_secs > 0).then(|| Duration::from_secs(dead_secs));
-        if !elastic && idle_every.is_none() && dead_every.is_none() {
+        // A replica process always runs the thread (review rS89-5): its
+        // tick sizes the followers' private node-view caches again once a
+        // replaced or closed one is released, whatever the switches.
+        if !elastic
+            && idle_every.is_none()
+            && dead_every.is_none()
+            && !crate::cache_budget::replica_process()
+        {
             return;
         }
         tracing::info!(
@@ -879,6 +940,7 @@ mod tests {
             misses,
             lookups,
             weight: 1,
+            demand: 0,
         }
     }
 
@@ -919,9 +981,12 @@ mod tests {
         let mut nodes = tier(100 * MIB, 60 * MIB, 59 * MIB, 500, 2_000);
         nodes.weight = 1;
         let range_heavy = TierView { weight: 8, ..range };
-        // Range misses are worth more, so range is the borrower: nothing to
-        // take (nodes are full, no pool).
-        assert_eq!(rebalance(&[range_heavy, nodes], 10 * MIB), None);
+        // Range misses are worth more, but the nodes are below their share
+        // and hungry: they take it back first (review rS89-3: they used to
+        // wait until range stopped missing, which on a dataset larger than
+        // the cache is never).
+        let targets = rebalance(&[range_heavy, nodes], 10 * MIB).expect("moves");
+        assert_eq!(targets, vec![130 * MIB, 70 * MIB]);
         // When range stops missing, the nodes take their share back, 10 MiB
         // per tick, up to their base and no further.
         let calm = TierView {
@@ -1013,6 +1078,199 @@ mod tests {
         assert_eq!(idle_decay(&low, 0, 0), Some(25 * MIB));
         let floor = tier(100 * MIB, 25 * MIB, 25 * MIB, 0, 0);
         assert_eq!(idle_decay(&floor, 0, 0), None);
+    }
+
+    /// Review rS89-3: node views lent down at startup (empty while range
+    /// pages fill and miss) take their share back once they are full and
+    /// missing, although range pages keep missing more (weight 8) on a
+    /// dataset far larger than the cache; and nothing oscillates.
+    #[test]
+    fn lent_node_views_take_their_share_back_from_a_range_tier_that_keeps_missing() {
+        let base = 100 * MIB;
+        let step = 2 * base / STEP_DIVISOR;
+        for (range_misses_per_mib, node_misses_per_mib) in [(100u64, 100u64), (10, 1_000)] {
+            let range_wants = 10_000 * MIB;
+            let node_wants = base;
+            let mut targets = [base, base];
+            let mut node_loaded = 0usize;
+            let mut history = Vec::new();
+            let mut lowest_node_target = base;
+            for _ in 0..3_600 {
+                // Node views warm at 1 MiB per tick.
+                node_loaded = (node_loaded + MIB).min(node_wants);
+                let node_used = node_loaded.min(targets[1]);
+                let range_misses = ((range_wants - targets[0]) / MIB) as u64 * range_misses_per_mib;
+                let node_misses = (node_wants.saturating_sub(targets[1]) / MIB) as u64
+                    * node_misses_per_mib
+                    + if node_loaded < node_wants { 100 } else { 0 };
+                let views = [
+                    TierView {
+                        weight: 8,
+                        ..tier(base, targets[0], targets[0], range_misses, 100_000)
+                    },
+                    tier(base, targets[1], node_used, node_misses, 100_000),
+                ];
+                if let Some(next) = rebalance(&views, step) {
+                    targets = [next[0], next[1]];
+                }
+                assert!(targets[0] + targets[1] <= 2 * base);
+                assert!(targets[1] >= base / FLOOR_DIVISOR);
+                lowest_node_target = lowest_node_target.min(targets[1]);
+                history.push(targets);
+            }
+            let last = *history.last().unwrap();
+            assert!(
+                lowest_node_target < base,
+                "the empty node views were lent at startup: {lowest_node_target}"
+            );
+            assert_eq!(last, [base, base], "node views got their share back");
+            assert!(
+                history[1_000..].iter().all(|t| *t == last),
+                "settled, no oscillation"
+            );
+        }
+    }
+
+    /// Review c1-f4 (second pass of rS89-3): a tier lent below its planned
+    /// share whose working set is smaller than that share (60 of 100 MiB)
+    /// and that keeps missing a little every tick (views invalidated by
+    /// steady writes and read again, so its bytes stay flat), beside a
+    /// range tier that misses on a dataset larger than the cache. Lending
+    /// must not leave the lender full: before the fix it ended at 93.75 %
+    /// of its capacity, took a step back from the range tier (evicting
+    /// range pages), lent it again on the next tick, and so on for good.
+    #[test]
+    fn a_lent_tier_with_a_working_set_below_its_share_and_a_miss_trickle_settles() {
+        let base = 100 * MIB;
+        let step = 2 * base / STEP_DIVISOR;
+        let node_working_set = 60 * MIB;
+        for node_misses in [16u64, 20, 200, 2_000] {
+            let mut targets = [base, base];
+            let mut history = Vec::new();
+            for tick in 0..3_000usize {
+                // Node views warm at 1 MiB per tick up to their working set.
+                let node_used = (tick * MIB).min(node_working_set).min(targets[1]);
+                let views = [
+                    TierView {
+                        weight: 8,
+                        ..tier(base, targets[0], targets[0], 100_000, 100_000)
+                    },
+                    tier(base, targets[1], node_used, node_misses, 100_000),
+                ];
+                if let Some(next) = rebalance(&views, step) {
+                    targets = [next[0], next[1]];
+                }
+                assert!(targets[0] + targets[1] <= 2 * base);
+                assert!(targets[1] >= base / FLOOR_DIVISOR);
+                history.push(targets);
+            }
+            let last = *history.last().unwrap();
+            // Warm-up is over well before tick 500 (60 ticks of filling).
+            let steady = &history[500..];
+            let range_drops = steady.windows(2).filter(|w| w[1][0] < w[0][0]).count();
+            assert_eq!(
+                range_drops,
+                0,
+                "{node_misses} node misses a tick: range pages evicted in steady state, last {:?} MiB",
+                last.map(|t| t / MIB)
+            );
+            assert!(
+                steady.iter().all(|t| *t == last),
+                "{node_misses} node misses a tick: settled, last {:?} MiB",
+                last.map(|t| t / MIB)
+            );
+            // The nodes keep room for their working set and are not full
+            // (so not hungry); the range tier got the rest.
+            assert!(last[1] >= node_working_set, "{last:?}");
+            assert!(
+                node_working_set * 100 < last[1] * FULL_PERCENT,
+                "{node_misses}: lent nodes left full at {last:?}"
+            );
+            assert!(last[0] >= 125 * MIB, "{last:?}");
+        }
+    }
+
+    /// Review rS89-2: the CSR tier caches whole CSRs. Lent down to its floor
+    /// while empty at startup, it refuses a CSR larger than that floor but
+    /// within its planned share; the refusal is demand, so the tier takes
+    /// its share back while range pages keep missing, is never lent below
+    /// the CSR again, and then retains it.
+    #[tokio::test]
+    async fn a_csr_tier_lent_below_a_csr_that_fits_its_share_takes_it_back_and_keeps_it() {
+        use crate::adjacency::{AdjacencyCache, AdjacencyKey, EdgeAdjacency};
+        use crate::EdgeDirection;
+        let key = AdjacencyKey::new("tenants/governor", 1, "KNOWS", EdgeDirection::Forward);
+        let build = || async {
+            Ok(EdgeAdjacency::empty(
+                "KNOWS".into(),
+                EdgeDirection::Forward,
+                1,
+            ))
+        };
+        // Weight of one CSR, measured through a cache large enough for it.
+        let probe = AdjacencyCache::new(64 * MIB);
+        probe.get_or_build(key.clone(), build).await.unwrap();
+        let csr = probe.used_bytes();
+        assert!(csr > 0);
+        // The planned share holds it twice over (3.7: retained).
+        let share = 2 * csr;
+        let cache = AdjacencyCache::new(share);
+        let range_base = 100 * share;
+        let step = (range_base + share) / STEP_DIVISOR;
+        let views = |targets: [usize; 2], cache: &AdjacencyCache, misses: u64| {
+            [
+                TierView {
+                    weight: 8,
+                    ..tier(range_base, targets[0], targets[0], 100_000, 1_000_000)
+                },
+                TierView {
+                    weight: 4,
+                    demand: cache.size_demand(share),
+                    ..tier(share, targets[1], cache.used_bytes(), misses, misses)
+                },
+            ]
+        };
+        // Startup: range pages fill and miss at once; the empty CSR tier
+        // lends its free room down to its floor.
+        let mut targets = [range_base, share];
+        for _ in 0..50 {
+            if let Some(next) = rebalance(&views(targets, &cache, 0), step) {
+                targets = [next[0], next[1]];
+                cache.set_capacity(targets[1]);
+            }
+        }
+        assert_eq!(targets[1], share / FLOOR_DIVISOR, "lent at startup");
+        // The CSR is built and refused: it does not fit the lent capacity.
+        cache.get_or_build(key.clone(), build).await.unwrap();
+        assert_eq!(cache.used_bytes(), 0, "not retained at the floor");
+        assert!(cache.refused_for_size(&key), "the scheduler skips it now");
+        assert_eq!(cache.size_demand(share), csr, "the refusal is demand");
+        assert_eq!(cache.size_demand(csr - 1), 0, "a CSR over the share is not");
+        // Range pages keep missing; the CSR tier still takes its share back.
+        for _ in 0..100 {
+            if let Some(next) = rebalance(&views(targets, &cache, 1_000), step) {
+                targets = [next[0], next[1]];
+                cache.set_capacity(targets[1]);
+            }
+            assert!(targets[0] + targets[1] <= range_base + share);
+        }
+        assert!(targets[1] >= csr, "room for the CSR again: {targets:?}");
+        assert!(
+            !cache.refused_for_size(&key),
+            "the background scheduler builds it again once it fits"
+        );
+        // Built again, it is retained; nothing lends it away below the CSR.
+        cache.get_or_build(key.clone(), build).await.unwrap();
+        assert_eq!(cache.used_bytes(), csr, "retained");
+        assert_eq!(cache.size_demand(share), 0, "retained: no demand left");
+        for _ in 0..200 {
+            if let Some(next) = rebalance(&views(targets, &cache, 0), step) {
+                targets = [next[0], next[1]];
+                cache.set_capacity(targets[1]);
+            }
+            assert!(targets[1] >= csr, "never lent below the resident CSR");
+        }
+        assert_eq!(cache.used_bytes(), csr, "still retained");
     }
 
     #[test]

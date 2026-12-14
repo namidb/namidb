@@ -9840,6 +9840,82 @@ mod tests {
             assert!(fetched.0 <= fetched.1, "{fetched:?}");
         }
 
+        /// Review rS34-2: per `k` and per query, the blocks the window scorer
+        /// fetches (the decoded-block cache off, so each is a decode) against
+        /// the 3.7 document-at-a-time loop. A window loads its essential
+        /// blocks up front, so a term that leaves the essential set while the
+        /// threshold rises inside the window may have one block more loaded
+        /// than the 3.7 loop, which loads lazily; skipped windows load none.
+        /// Per `k`, the window scorer fetches no more blocks than the loop
+        /// in all, and per query at most an eighth more plus two per term.
+        #[tokio::test]
+        async fn bulk_fetches_at_most_a_bounded_few_more_blocks_than_the_loop_per_k() {
+            if !alone_without_block_cache(
+                "bulk_fetches_at_most_a_bounded_few_more_blocks_than_the_loop_per_k",
+            ) {
+                return;
+            }
+            let (_source, reader) = reader(4_000, None).await;
+            for k in [1usize, 10, 40, 100] {
+                let (mut sum_bulk, mut sum_loop, mut more, mut fewer) = (0usize, 0usize, 0, 0);
+                let mut worst = (0usize, 0usize, 0usize);
+                // Largest share of extra blocks over the loop's, in percent.
+                let mut worst_ratio = (0usize, 0usize, 0usize);
+                for case in 0..210u64 {
+                    let terms = [2usize, 3, 5, 8, 12, 30, 121][case as usize % 7];
+                    let common = [0usize, 1, 2][case as usize % 3];
+                    let text = mixed_query(terms, common, case * 7_919 + 3);
+                    let query = parse_query(&text);
+                    let global = base_global_stats(&reader, &query).await;
+                    let on = test_knobs::Knobs {
+                        bulk_scorer: Some(true),
+                        ..Default::default()
+                    };
+                    let off = test_knobs::Knobs {
+                        bulk_scorer: Some(false),
+                        ..Default::default()
+                    };
+                    let bulk = block_max_filtered(&reader, &query, &global, k, &[], on)
+                        .await
+                        .unwrap();
+                    let document = block_max_filtered(&reader, &query, &global, k, &[], off)
+                        .await
+                        .unwrap();
+                    assert_search_parity(&document, &bulk);
+                    let (b, d) = (bulk.posting_blocks_fetched, document.posting_blocks_fetched);
+                    sum_bulk += b;
+                    sum_loop += d;
+                    if b > d {
+                        more += 1;
+                        if b - d > worst.0 {
+                            worst = (b - d, d, terms);
+                        }
+                        if worst_ratio.2 == 0 || (b - d) * 100 / d.max(1) > worst_ratio.0 {
+                            worst_ratio = ((b - d) * 100 / d.max(1), d, b);
+                        }
+                        // Per query: at most an eighth more than the 3.7
+                        // loop, plus two blocks per term (a term that
+                        // leaves the essential set inside a window may
+                        // have had its block loaded with the window).
+                        assert!(
+                            b <= d + d / 8 + 2 * terms,
+                            "k={k} {terms} terms: bulk fetched {b} blocks, the loop {d}"
+                        );
+                    } else if b < d {
+                        fewer += 1;
+                    }
+                }
+                println!(
+                    "k={k}: bulk fetched {sum_bulk} blocks, the 3.7 loop {sum_loop}; bulk more in \
+                     {more} of 210 queries, fewer in {fewer}; worst +{} over {} ({} terms), \
+                     largest share +{}% ({} over {})",
+                    worst.0, worst.1, worst.2, worst_ratio.0, worst_ratio.2, worst_ratio.1
+                );
+                // In all, the window scorer never fetches more than the loop.
+                assert!(sum_bulk <= sum_loop, "k={k}: {sum_bulk} > {sum_loop}");
+            }
+        }
+
         /// 3.8 S5: a search granted less read-ahead than it asked for (the
         /// workspace had none to spare) runs smaller MaxScore fetch rounds
         /// and a smaller first posting round, and returns the same hits and

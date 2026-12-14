@@ -40,6 +40,7 @@ to a node only once `?ready=warm` is 200; liveness probes stay on
     {"name": "vector_codes",   "state": "done",    "before_ready": true,  "elapsed_ms": 509,  "bytes": 24800000, "items": 1},
     {"name": "text_metadata",  "state": "done",    "before_ready": true,  "elapsed_ms": 2270, "bytes": 87826895, "items": 1},
     {"name": "count_seeds",    "state": "done",    "before_ready": true,  "elapsed_ms": 2349, "bytes": 0,        "items": 1},
+    {"name": "filter_sets",    "state": "skipped", "before_ready": true,  "elapsed_ms": 0,    "bytes": 0,        "items": 0, "reason": "no vector-index filter property to partition (or NAMIDB_WARM_FILTER_SETS=0)"},
     {"name": "sidecar_leaves", "state": "running", "before_ready": false, "elapsed_ms": 39,   "bytes": 0,        "items": 0}
   ]
 }
@@ -90,7 +91,20 @@ Phases that decide readiness:
    manifest version): there the phase runs, once, the reconciliation the
    first counting statement would run, installing every label's count, when
    the namespace holds at most `NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS`
-   (5,000,000) node rows.
+   (5,000,000) node rows. It runs under a memory account of its own
+   (`NAMIDB_WARM_COUNT_RECONCILE_MAX_BYTES`, a sixteenth of
+   `NAMIDB_MEMORY_MAX_BYTES` by default) and stops, installing nothing,
+   past it or under memory pressure.
+5. `filter_sets` (3.8 S8): after the phases above, the filter membership
+   partition of every native filter property of every vector index (one
+   column pass per property keeps the ids of every value, so the first
+   filtered vector searches after a start find their member set instead of
+   waiting on its build). Labels over `NAMIDB_WARM_FILTER_SETS_MAX_ROWS`
+   (2,000,000) are skipped; `NAMIDB_WARM_FILTER_SETS=0` skips the phase.
+   After `NAMIDB_WARM_FILTER_SETS_MAX_WAIT` (20 s) it stops holding
+   readiness and the partitions go on building in the background. The
+   reason gives how many were built, skipped and failed. A namespace that
+   closes during the phase records it as skipped.
 
 The background phase `sidecar_leaves` (paged sidecar navigation and leaves)
 does not hold readiness: no statement waits on it the way searches wait on
@@ -109,9 +123,11 @@ The label count seeds (`count_seed`) and the filter-membership builds of
 filtered vector searches (`filter_sets`, 3.8 S8) are registered this way,
 both with `before_ready = false`: they are listed while they run, and a
 statement whose deadline passes while it waits on one is refused as a
-retryable 503 `warming` instead of a 504. The filter-set builds do not hold
-readiness: the open-time partition warm-up starts after the metadata
-warm-up, and readiness, once reached, is not taken back.
+retryable 503 `warming` instead of a 504. These shared builds do not hold
+readiness themselves: the open-time partitions hold it through the
+`filter_sets` phase above, and a build a statement starts later (a new
+filter value, a new flushed corpus) is only listed, because readiness, once
+reached, is not taken back.
 
 ## Metrics
 
@@ -137,6 +153,8 @@ single-tenant mode), with no namespace label:
 | `NAMIDB_WARM_COUNT_SEED_MAX_BYTES` | `8589934592` | Largest label (SST bytes attributable to it) seeded at open. |
 | `NAMIDB_WARM_COUNT_SEED_MAX_WAIT` | `20s` | The longest the count seeds hold readiness. |
 | `NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS` | `5000000` | Replica only: the most node rows for which the warm-up reconciles the label counts. |
+| `NAMIDB_WARM_COUNT_RECONCILE_MAX_BYTES` | ceiling / 16 (512 MiB without a ceiling) | Replica only: the most bytes of node rows the reconciliation keeps; past them, or under memory pressure, it stops and the counts are left to statements. |
+| `NAMIDB_WARM_FILTER_SETS_MAX_WAIT` | `20s` | The longest the open-time filter-set partitions hold readiness; `0` never holds it. |
 | `NAMIDB_PREFETCH` | on | `0` turns the open-time warm-up off (state `off`). |
 
 ## Measured (3.8 W8)

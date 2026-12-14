@@ -761,6 +761,21 @@ const ADJACENCY_MAX_BACKGROUND_BUILDS: usize = 1;
 /// Bound of the bookkeeping sets (demand counters, rejected keys).
 const ADJACENCY_BOOKKEEPING_MAX: usize = 4096;
 
+/// Remember that `key`'s CSR needs `needed` bytes the cache does not have.
+/// A newer SST set of a scope replaces the older ones' records, so a
+/// superseded generation is not counted as demand.
+fn remember_rejected(inner: &mut Inner, key: AdjacencyKey, needed: usize) {
+    if key.sst_set().is_some() {
+        inner
+            .rejected
+            .retain(|other, _| !(other.sst_set().is_some() && other.same_scope(&key)));
+    }
+    if inner.rejected.len() >= ADJACENCY_BOOKKEEPING_MAX {
+        inner.rejected.clear();
+    }
+    inner.rejected.insert(key, needed);
+}
+
 /// Process-wide CSR cache shared across `Snapshot`s — by default across
 /// every `WriterSession` in the process ([`shared_adjacency_cache`]), so
 /// the budget is global; keys embed the namespace so tenants never
@@ -794,9 +809,14 @@ struct Inner {
     tick: u64,
     /// Keys with a background build in flight.
     building: HashSet<AdjacencyKey>,
-    /// Keys whose CSR is larger than the whole cache: never built again in
-    /// the background (the paged path serves them).
-    rejected: HashSet<AdjacencyKey>,
+    /// Keys whose CSR was larger than the whole cache, with the bytes it
+    /// needs (its weight, or the rows estimate): not built again in the
+    /// background while the cache is smaller than that (the paged path
+    /// serves them). 3.8: once the elastic cache budget gives the cache
+    /// that room back, the key is built again, and while a refused CSR
+    /// would fit the tier's planned share the governor counts it as demand
+    /// ([`AdjacencyCache::size_demand`]).
+    rejected: HashMap<AdjacencyKey, usize>,
     /// Snapshots that missed a key, for [`AdjacencyCache::note_demand`].
     demand: HashMap<AdjacencyKey, u32>,
 }
@@ -843,7 +863,7 @@ impl AdjacencyCache {
                 used_bytes: 0,
                 tick: 0,
                 building: HashSet::new(),
-                rejected: HashSet::new(),
+                rejected: HashMap::new(),
                 demand: HashMap::new(),
             }),
             capacity_bytes: std::sync::atomic::AtomicUsize::new(capacity_bytes),
@@ -1017,11 +1037,16 @@ impl AdjacencyCache {
         if capacity_bytes == 0 || weight > capacity_bytes {
             // Correctness never depends on retention: serve this build to the
             // caller without letting one CSR exceed the cache ceiling.
-            if inner.rejected.len() >= ADJACENCY_BOOKKEEPING_MAX {
-                inner.rejected.clear();
-            }
-            inner.rejected.insert(key);
+            remember_rejected(&mut inner, key, weight);
             return arc;
+        }
+        // Retained: neither this key nor an older SST set of its scope is
+        // refused any more.
+        inner.rejected.remove(&key);
+        if key.sst_set().is_some() {
+            inner
+                .rejected
+                .retain(|other, _| !(other.sst_set().is_some() && other.same_scope(&key)));
         }
         // A newer SST set of the same scope supersedes the older ones.
         if key.sst_set().is_some() {
@@ -1070,6 +1095,35 @@ impl AdjacencyCache {
         );
         inner.used_bytes = inner.used_bytes.saturating_add(weight);
         arc
+    }
+
+    /// 3.8 (elastic cache budget): the bytes of the largest CSR refused for
+    /// size that would fit in `planned` (the tier's planned share), `0`
+    /// when none. The governor treats it as demand: a tier lent below it
+    /// takes its share back, and does not lend below it again, so a CSR
+    /// that fit 3.7's fixed share is never shut out for the life of the
+    /// process. A CSR larger than `planned` is not demand (it never fits).
+    pub fn size_demand(&self, planned: usize) -> usize {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .rejected
+            .values()
+            .copied()
+            .filter(|needed| *needed <= planned)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether the background scheduler skips `key` now because its CSR
+    /// was refused for size and the cache is still smaller than it needed.
+    pub fn refused_for_size(&self, key: &AdjacencyKey) -> bool {
+        let capacity = self.capacity_bytes();
+        self.inner
+            .lock()
+            .unwrap()
+            .rejected
+            .get(key)
+            .is_some_and(|needed| *needed > capacity)
     }
 
     /// Count one more snapshot that missed `key`; returns the count so far.
@@ -1135,9 +1189,15 @@ impl AdjacencyCache {
             .saturating_mul(adjacency_bytes_per_edge());
         {
             let mut inner = self.inner.lock().unwrap();
+            // A key refused for size is built again only once the cache has
+            // the room it needed (the elastic budget gave it back).
+            let capacity = self.capacity_bytes();
             if inner.map.contains_key(&key)
                 || inner.building.contains(&key)
-                || inner.rejected.contains(&key)
+                || inner
+                    .rejected
+                    .get(&key)
+                    .is_some_and(|needed| *needed > capacity)
             {
                 return false;
             }
@@ -1148,11 +1208,8 @@ impl AdjacencyCache {
             if inner.building.len() >= ADJACENCY_MAX_BACKGROUND_BUILDS {
                 return false;
             }
-            if estimate > self.capacity_bytes() {
-                if inner.rejected.len() >= ADJACENCY_BOOKKEEPING_MAX {
-                    inner.rejected.clear();
-                }
-                inner.rejected.insert(key);
+            if estimate > capacity {
+                remember_rejected(&mut inner, key, estimate);
                 return false;
             }
             inner.building.insert(key.clone());
@@ -1284,7 +1341,9 @@ impl AdjacencyCache {
         inner
             .demand
             .retain(|k, _| k.namespace.as_ref() != namespace);
-        inner.rejected.retain(|k| k.namespace.as_ref() != namespace);
+        inner
+            .rejected
+            .retain(|k, _| k.namespace.as_ref() != namespace);
         shrink_map_if_sparse(&mut inner.map);
     }
 

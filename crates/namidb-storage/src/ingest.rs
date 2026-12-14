@@ -5948,6 +5948,14 @@ mod tests {
 
     use super::*;
 
+    /// A test that runs the process-wide memory-pressure pass
+    /// ([`crate::clear_shared_caches`]) holds this for writing: the pass
+    /// resets every live writer's property index (a generation bump), so a
+    /// test that asserts exact generations holds it for reading and never
+    /// runs beside such a pass when the tests share one process
+    /// (`cargo test`; nextest gives each test its own).
+    static PROCESS_PRESSURE_PASS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
     /// A type hint whose property definition changed after its snapshot is
     /// refused without committing; the caller infers again.
     #[tokio::test]
@@ -6211,6 +6219,8 @@ mod tests {
 
     #[tokio::test]
     async fn open_bootstraps_fresh_namespace() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let store = make_store();
         let paths = make_paths("ingest-bootstrap");
         let session = WriterSession::open(store, paths).await.unwrap();
@@ -6234,6 +6244,8 @@ mod tests {
 
     #[tokio::test]
     async fn open_seeds_exact_counts_from_disjoint_sst_metadata() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let store = make_store();
         let paths = make_paths("ingest-open-counts-disjoint");
         let mut session = WriterSession::open(store.clone(), paths.clone())
@@ -6280,6 +6292,8 @@ mod tests {
 
     #[tokio::test]
     async fn open_does_not_seed_counts_from_overlapping_ssts() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let store = make_store();
         let paths = make_paths("ingest-open-counts-overlap");
         let mut session = WriterSession::open(store.clone(), paths.clone())
@@ -6349,6 +6363,8 @@ mod tests {
 
     #[tokio::test]
     async fn open_does_not_seed_counts_when_wal_recovery_populates_memtable() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let store = make_store();
         let paths = make_paths("ingest-open-counts-recovery");
         let mut session = WriterSession::open(store.clone(), paths.clone())
@@ -6376,6 +6392,8 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_count_seed_survives_ddl_and_tracks_first_writes() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let mut session = WriterSession::open(make_store(), make_paths("ingest-counts-ddl"))
             .await
             .unwrap();
@@ -8701,6 +8719,7 @@ mod tests {
     /// buffered row, answers exactly, and a later commit still patches it.
     #[tokio::test]
     async fn a_memory_pressure_pass_keeps_the_claimant_map_of_the_buffered_rows() {
+        let _pass = PROCESS_PRESSURE_PASS.write().await;
         let mut session = WriterSession::open_with_caches(
             make_store(),
             make_paths("ingest-claimant-keep-under-pressure"),
@@ -9110,6 +9129,8 @@ mod tests {
 
     #[tokio::test]
     async fn node_cache_generation_survives_edge_commit_and_flush_but_not_node_change_or_reopen() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let store = make_store();
         let paths = make_paths("ingest-logical-node-cache-generation");
         let node_cache = Arc::new(NodeViewCache::new(8 * 1024 * 1024));

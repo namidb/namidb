@@ -14,7 +14,9 @@
 //! readers), the vector codes and the full-text metadata and posting heads
 //! (each bounded by its share of the range cache's RAM budget, as before),
 //! and the label count seeds (bounded by rows, bytes and time, see
-//! [`CountSeedBudget`]). The sidecar leaves stay a background phase: no
+//! [`CountSeedBudget`]), then the filter membership partitions of the
+//! vector-index filter properties ([`PHASE_FILTER_SETS`], bounded by
+//! [`filter_sets_max_wait`]). The sidecar leaves stay a background phase: no
 //! statement waits on them the way searches wait on codes and text
 //! metadata. Shared builds that other code registers with
 //! [`begin_shared_build`] (`before_ready = true`) also hold readiness while
@@ -50,6 +52,21 @@ pub const PHASE_TEXT_METADATA: &str = "text_metadata";
 pub const PHASE_COUNT_SEEDS: &str = "count_seeds";
 /// Paged node sidecar navigation and leaves (background: not waited for).
 pub const PHASE_SIDECAR_LEAVES: &str = "sidecar_leaves";
+/// 3.8 (S8): the filter membership partitions of every vector-index filter
+/// property, built after the metadata and the count seeds (run by the
+/// server: `namidb_query::filter_partition_warm`). Holds readiness for at
+/// most [`filter_sets_max_wait`], then goes on in the background.
+pub const PHASE_FILTER_SETS: &str = "filter_sets";
+
+/// Env: the longest the filter-set warm-up holds readiness (`20s`, `1500ms`
+/// or a number of seconds; default 20 s). Past it the partitions go on
+/// building in the background; `0` never holds readiness for them.
+pub const FILTER_SETS_MAX_WAIT_ENV: &str = "NAMIDB_WARM_FILTER_SETS_MAX_WAIT";
+
+/// See [`FILTER_SETS_MAX_WAIT_ENV`].
+pub fn filter_sets_max_wait() -> Duration {
+    env_duration(FILTER_SETS_MAX_WAIT_ENV, Duration::from_secs(20))
+}
 
 /// The phases of [`prefetch_read_metadata_with`](crate::read::Snapshot::prefetch_read_metadata_with).
 pub const PREFETCH_PHASES: &[&str] = &[
@@ -198,6 +215,7 @@ impl WarmStatus {
                 phase(PHASE_VECTOR_CODES, true),
                 phase(PHASE_TEXT_METADATA, true),
                 phase(PHASE_COUNT_SEEDS, true),
+                phase(PHASE_FILTER_SETS, true),
                 phase(PHASE_SIDECAR_LEAVES, false),
             ]
         } else {
@@ -581,6 +599,21 @@ const COUNT_SEED_ATTEMPTS: u32 = 3;
 /// keeps every node's id and labels while it runs, about 100 bytes a node).
 pub const COUNT_RECONCILE_MAX_ROWS_ENV: &str = "NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS";
 
+/// Env: the most bytes of node rows the replica reconciliation may keep
+/// while it runs (default a sixteenth of `NAMIDB_MEMORY_MAX_BYTES`, or
+/// 512 MiB without a ceiling). Past it, or under memory pressure, the
+/// reconciliation stops and the counts are left to statements.
+pub const COUNT_RECONCILE_MAX_BYTES_ENV: &str = "NAMIDB_WARM_COUNT_RECONCILE_MAX_BYTES";
+
+/// The default of [`COUNT_RECONCILE_MAX_BYTES_ENV`] under `ceiling`.
+fn default_reconcile_max_bytes(ceiling: usize) -> u64 {
+    if ceiling == 0 {
+        512 << 20
+    } else {
+        (ceiling / 16) as u64
+    }
+}
+
 /// Bounds of the open-time count seeds.
 #[derive(Clone, Copy, Debug)]
 pub struct CountSeedBudget {
@@ -590,6 +623,9 @@ pub struct CountSeedBudget {
     /// Replica only: the node rows above which the warm-up does not
     /// reconcile the label counts.
     pub max_reconcile_rows: u64,
+    /// Replica only: the bytes of rows the reconciliation may keep (its
+    /// memory account; it stops past them or under memory pressure).
+    pub max_reconcile_bytes: u64,
 }
 
 impl CountSeedBudget {
@@ -599,6 +635,10 @@ impl CountSeedBudget {
             max_bytes: env_u64(COUNT_SEED_MAX_BYTES_ENV, 8 << 30),
             max_wait: env_duration(COUNT_SEED_MAX_WAIT_ENV, Duration::from_secs(20)),
             max_reconcile_rows: env_u64(COUNT_RECONCILE_MAX_ROWS_ENV, 5_000_000),
+            max_reconcile_bytes: env_u64(
+                COUNT_RECONCILE_MAX_BYTES_ENV,
+                default_reconcile_max_bytes(crate::cache_budget::memory_ceiling_bytes()),
+            ),
         }
     }
 }
@@ -649,10 +689,30 @@ async fn warm_count_reconcile(
     }
     status.begin(PHASE);
     let task_status = Arc::clone(status);
+    // The reconciliation keeps every node's id and labels while it runs: it
+    // runs under a memory account of its own (statements run it under
+    // theirs), so it stops instead of growing past its bytes or into memory
+    // pressure. A stopped reconciliation installs nothing.
+    let account: Arc<dyn crate::cancel::MemoryHook> = Arc::new(ReconcileMemory {
+        limit: usize::try_from(budget.max_reconcile_bytes).unwrap_or(usize::MAX),
+        used: std::sync::atomic::AtomicUsize::new(0),
+    });
     let task = tokio::spawn(async move {
-        let counted = pinned.borrow().count_nodes(Some(&label)).await;
+        let counted = crate::cancel::with_memory_hook(
+            Some(account),
+            pinned.borrow().count_nodes(Some(&label)),
+        )
+        .await;
         match counted {
             Ok(_) => task_status.finish(PHASE, 0, 1),
+            Err(crate::Error::MemoryLimit) => task_status.skip(
+                PHASE,
+                format!(
+                    "replica: the reconciliation went over {COUNT_RECONCILE_MAX_BYTES_ENV} ({}) \
+                     or met memory pressure; counts left to statements",
+                    budget.max_reconcile_bytes
+                ),
+            ),
             Err(error) => task_status.fail(PHASE, format!("replica count reconciliation: {error}")),
         }
     });
@@ -660,6 +720,46 @@ async fn warm_count_reconcile(
         // Still counting: readiness no longer waits; the task records the
         // phase when it ends.
         status.release(PHASE);
+    }
+}
+
+/// The memory account of the replica reconciliation: refuses more retained
+/// rows past `limit` bytes, and stops it under memory pressure.
+struct ReconcileMemory {
+    limit: usize,
+    used: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::cancel::MemoryHook for ReconcileMemory {
+    fn retain(&self, bytes: usize) -> bool {
+        let used = self
+            .used
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        used <= self.limit && !memory_tight()
+    }
+
+    fn probe(&self) -> bool {
+        !memory_tight()
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            match self.used.compare_exchange_weak(
+                used,
+                used.saturating_sub(bytes),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(now) => used = now,
+            }
+        }
+    }
+
+    fn hold(&self, bytes: usize) -> bool {
+        self.retain(bytes)
     }
 }
 
@@ -863,6 +963,12 @@ mod tests {
         status.begin(PHASE_SIDECAR_LEAVES);
         assert!(!status.readiness().ready);
         status.finish(PHASE_COUNT_SEEDS, 0, 2);
+        // The filter-set partitions come after the count seeds and hold
+        // readiness too.
+        assert!(!status.readiness().ready);
+        status.begin(PHASE_FILTER_SETS);
+        assert!(!status.readiness().ready);
+        status.finish(PHASE_FILTER_SETS, 0, 2);
         // The sidecar leaves are a background phase.
         let verdict = status.readiness();
         assert!(verdict.ready, "{verdict:?}");
@@ -887,9 +993,11 @@ mod tests {
         let status = WarmStatus::started(Duration::from_secs(60));
         status.begin(PHASE_METADATA);
         status.fail_unfinished(PREFETCH_PHASES, "memory limit");
-        // The count seeds still run and hold readiness.
+        // The count seeds and the filter sets still run and hold readiness.
         assert!(!status.readiness().ready);
         status.finish(PHASE_COUNT_SEEDS, 0, 0);
+        assert!(!status.readiness().ready);
+        status.skip(PHASE_FILTER_SETS, "nothing to warm");
         let verdict = status.readiness();
         assert!(verdict.ready);
         assert_eq!(verdict.state, "failed");
@@ -915,8 +1023,11 @@ mod tests {
             status.finish(phase, 0, 0);
         }
         status.begin(PHASE_COUNT_SEEDS);
+        status.begin(PHASE_FILTER_SETS);
         assert!(!status.readiness().ready);
         status.release(PHASE_COUNT_SEEDS);
+        assert!(!status.readiness().ready, "the filter sets still hold it");
+        status.release(PHASE_FILTER_SETS);
         assert!(status.readiness().ready);
         assert_eq!(status.report().background, "running");
     }
@@ -929,6 +1040,7 @@ mod tests {
         for phase in PREFETCH_PHASES {
             status.finish(phase, 0, 0);
         }
+        status.finish(PHASE_FILTER_SETS, 0, 0);
         let build = begin_shared_build(key, "filter_sets", true);
         let other = begin_shared_build("w8-test/other", "filter_sets", true);
         status.finish(PHASE_COUNT_SEEDS, 0, 0);
