@@ -810,6 +810,18 @@ crates.io release will establish and document that API explicitly.
   run still had 11 % contended reservations (7 s of waiting) at about the
   same throughput: on 2 CPUs the CPUs, not the pool, bound once the
   reservations fit. Every hybrid, vector and BM25 result was identical.
+  At the big-set size (review rS10-4: 825,000 synthetic documents with 768-d
+  vectors and about 900-word bodies, engine on 12 CPUs, a 2 GiB workspace, a
+  local file store, 60 s runs), a 70/30 BM25/hybrid mix at 64 connections had
+  0 contended of 114,932 reservations and no waits, trimmed read-ahead 8,041
+  times (89 % of the wanted bytes granted), peaked at 99.6 % of the workspace
+  and kept the engine 99 % busy (313 BM25 and 132 hybrid statements/s); BM25
+  alone at 64 connections had 0 contended of 247,271 at 94 % busy. Charging a
+  cached block once per statement and resident scan pages without a
+  reservation were therefore not needed there. A run started right after the
+  bulk load is not counted: 31,500 unflushed documents sent every full-text
+  read to the exact scan until the early flush finished, and its statements
+  failed with memory pressure meanwhile.
 - Range cache (S6): with an NVMe tier, the RAM reserved for Foyer's
   persistent index now follows what the index holds (128 bytes per entry or
   the measured tables, plus a quarter, plus 64 MiB, never more than the
