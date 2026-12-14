@@ -264,7 +264,9 @@ crates.io release will establish and document that API explicitly.
   search consolidations (logged as an error).
 - **Per-object read cap is a setting.** `NAMIDB_STORE_OBJECT_RANGE_READS`
   (default 16, as before) bounds the concurrent page-range and coalesced
-  span GETs of one SST object, and `namidb_store_object_cap_waits_total{cap}`
+  span GETs of one SST object, `NAMIDB_STORE_OBJECT_SMALL_READS` (default
+  128, as before) its block reads (point-index probes, record confirms), and
+  `namidb_store_object_cap_waits_total{cap}`
   / `namidb_store_object_cap_wait_seconds_total{cap}` count the reads that
   waited for it. The read limiter defaults are unchanged: on 2 CPUs with a
   30 ms store, a cold 121-term BM25 query never waited for one of the 64

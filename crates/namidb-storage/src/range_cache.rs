@@ -60,16 +60,41 @@ const MAX_PARALLEL_PAGE_FETCHES: usize = 16;
 /// 10.9 s against 7.7 s), so the default stays.
 pub fn object_range_reads() -> usize {
     static READS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *READS.get_or_init(
-        || match optional_usize_env("NAMIDB_STORE_OBJECT_RANGE_READS") {
-            Ok(Some(value)) => value.clamp(1, 1024),
-            Ok(None) => MAX_PINNED_OBJECT_RANGE_READS,
-            Err(error) => {
-                tracing::warn!(%error, "ignoring malformed NAMIDB_STORE_OBJECT_RANGE_READS");
-                MAX_PINNED_OBJECT_RANGE_READS
-            }
-        },
-    )
+    *READS.get_or_init(|| {
+        object_reads_from_env(OBJECT_RANGE_READS_ENV, MAX_PINNED_OBJECT_RANGE_READS)
+    })
+}
+
+/// See [`object_range_reads`].
+pub const OBJECT_RANGE_READS_ENV: &str = "NAMIDB_STORE_OBJECT_RANGE_READS";
+/// See [`object_small_reads`].
+pub const OBJECT_SMALL_READS_ENV: &str = "NAMIDB_STORE_OBJECT_SMALL_READS";
+
+/// `NAMIDB_STORE_OBJECT_SMALL_READS`: concurrent block and fine reads of one
+/// pinned object, the reads of point-index probes and record confirms
+/// (default [`MAX_PINNED_OBJECT_SMALL_READS`]). Read once. Every read still
+/// takes a slot of the store-wide read limiter
+/// (`NAMIDB_STORE_MAX_INFLIGHT_READS`). rW12-4: a setting so the cap can be
+/// raised where `namidb_store_object_cap_waits_total{cap="small"}` shows
+/// waits; it never did in the 3.8 runs, so the default stays.
+pub fn object_small_reads() -> usize {
+    static READS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *READS.get_or_init(|| {
+        object_reads_from_env(OBJECT_SMALL_READS_ENV, MAX_PINNED_OBJECT_SMALL_READS)
+    })
+}
+
+/// A per-object read cap from `name`: 1-1024, `default` when unset, and
+/// `default` with a warning when malformed.
+fn object_reads_from_env(name: &str, default: usize) -> usize {
+    match optional_usize_env(name) {
+        Ok(Some(value)) => value.clamp(1, 1024),
+        Ok(None) => default,
+        Err(error) => {
+            tracing::warn!(%error, "ignoring malformed {name}");
+            default
+        }
+    }
 }
 
 /// Default number of RAM-tier shards (8 before 3.8), each still at least
@@ -3575,7 +3600,7 @@ impl PinnedObjectRangeSource {
             generation,
             range_cache,
             remote_limit: Arc::new(Semaphore::new(object_range_reads())),
-            small_remote_limit: Arc::new(Semaphore::new(MAX_PINNED_OBJECT_SMALL_READS)),
+            small_remote_limit: Arc::new(Semaphore::new(object_small_reads())),
             counters: Arc::new(PinnedObjectRangeCounters::default()),
         })
     }
@@ -3739,7 +3764,7 @@ impl PinnedObjectRangeSource {
     ) -> crate::error::Result<Vec<Bytes>> {
         let concurrency = match granularity {
             ReadGranularity::Pages => object_range_reads(),
-            ReadGranularity::Block | ReadGranularity::Fine => MAX_PINNED_OBJECT_SMALL_READS,
+            ReadGranularity::Block | ReadGranularity::Fine => object_small_reads(),
         };
         stream::iter(ranges.iter().cloned())
             .map(|range| self.read_range_as(range, granularity))
@@ -5985,6 +6010,30 @@ mod tests {
     use object_store::{ObjectStoreExt, PutPayload};
 
     use super::*;
+
+    /// rW12-4: the per-object cap settings read 1-1024, keep the default
+    /// when unset or malformed (a test-only variable name: the real ones are
+    /// read once per process).
+    #[test]
+    fn object_read_caps_parse_their_setting() {
+        const NAME: &str = "NAMIDB_TEST_RW12_OBJECT_READS";
+        std::env::remove_var(NAME);
+        assert_eq!(object_reads_from_env(NAME, 128), 128);
+        for (raw, want) in [
+            ("64", 64),
+            (" 512 ", 512),
+            ("0", 1),
+            ("5000", 1024),
+            ("x", 128),
+            ("", 128),
+        ] {
+            std::env::set_var(NAME, raw);
+            assert_eq!(object_reads_from_env(NAME, 128), want, "{raw:?}");
+        }
+        std::env::remove_var(NAME);
+        assert_eq!(MAX_PINNED_OBJECT_SMALL_READS, 128);
+        assert_eq!(MAX_PINNED_OBJECT_RANGE_READS, 16);
+    }
 
     fn memory_config(bytes: usize) -> RangeCacheConfig {
         let mut config = RangeCacheConfig::memory_only(bytes);

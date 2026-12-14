@@ -554,7 +554,8 @@ static OBJECT_CAP_WAIT_NANOS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::ne
 
 /// One read that waited for a per-object permit of a pinned range source:
 /// the page-range/span cap (`small == false`,
-/// `NAMIDB_STORE_OBJECT_RANGE_READS`) or the small-read cap (128).
+/// `NAMIDB_STORE_OBJECT_RANGE_READS`) or the small-read cap (128,
+/// `NAMIDB_STORE_OBJECT_SMALL_READS`).
 pub(crate) fn note_object_cap_wait(small: bool, waited: Duration) {
     let slot = usize::from(small);
     OBJECT_CAP_WAITS[slot].fetch_add(1, Ordering::Relaxed);
