@@ -1400,7 +1400,10 @@ crates.io release will establish and document that API explicitly.
   64th).
 - **A late-bound top-k's fallback after a memory stop stopped too, and the
   batched list route's serial fallback likewise:** the budget's refusal is
-  sticky. Both start from the budget as it stood before the try.
+  sticky. Both start from the budget as it stood before the try. The
+  late top-k may also materialise only 64 times its window (at least 16,384
+  rows) before it takes the 3.7 routes, except over a grouping or
+  `DISTINCT`, which every route holds whole (Interactive 5).
 
 ## [3.7.0] - 2026-12-08
 

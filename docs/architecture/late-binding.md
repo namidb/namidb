@@ -85,7 +85,13 @@ limit`) and at least 16,384 rows. A larger input, or one that passes the
 row cap or the memory budget, sends the top-k back to its 3.7 routes (a
 bounded heap) with the analysis without late binding (kept with the plan
 for that case): a large input costs at most that many rows of extra work
-and memory, not its whole size. The 3.7 route starts from the budget as it
+and memory, not its whole size. The bound is a row cap over every operator
+of the input, so it does not apply when the input ends (through Filters and
+plain projections) in a grouping or a `DISTINCT`, as in Interactive 5: no
+3.7 route streams such an input into a heap, they all materialise it, so
+the late route holds nothing more, and bounding it sent ic5 through the
+fallback, which did the work twice (ic5 p50 461 -> 701 ms on the box before
+this was seen). The 3.7 route starts from the budget as it
 stood before the try, since the budget's refusal is sticky (a stop for
 process memory pressure stands), so a statement the streamed route
 answered is still answered (`namidb_late_bind_total{event="fallbacks"}`,

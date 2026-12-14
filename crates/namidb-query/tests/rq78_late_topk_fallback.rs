@@ -8,6 +8,8 @@
 //! - The input may hold only `late_bind::materialise_bound` rows: a larger
 //!   one goes to the 3.7 routes after at most that many rows, instead of
 //!   being held whole up to the statement's row cap.
+//!   An input a grouping or DISTINCT holds whole anyway (no 3.7 route
+//!   streams it) is not bounded.
 //! - The batched list route's serial fallback after a memory stop had the
 //!   same sticky refusal.
 //!
@@ -222,6 +224,67 @@ async fn a_large_late_topk_input_takes_the_37_route() {
         c1.hydrations > c0.hydrations,
         "the late route did not serve"
     );
+}
+
+/// A top-k over a grouping (`ORDER BY count DESC LIMIT k`, LDBC ic5) ranks
+/// rows the grouping holds whole in every route: no 3.7 route streams it
+/// into a bounded heap. So the materialise bound does not apply there; it
+/// used to stop the grouping's own input (about 24 000 rows here, past
+/// 16 384) and send the statement through its fallback, which did the work
+/// twice.
+#[tokio::test(flavor = "current_thread")]
+async fn a_late_topk_over_a_grouping_is_not_bounded() {
+    let _s = serial();
+    let mut w = open("rq78-grouped").await;
+    write(
+        &mut w,
+        "UNWIND range(0, 29999) AS i \
+         CREATE (:P {mid: i})-[:K]->(:Q {mid: i, name: 'q' + toString(i % 97)})",
+    )
+    .await;
+    write(
+        &mut w,
+        "MATCH (q:Q) WHERE q.mid % 5 = 0 CREATE (:P {mid: -1 - q.mid})-[:K]->(q)",
+    )
+    .await;
+    w.flush(schema(&["P", "Q"], &[("K", "P", "Q")]))
+        .await
+        .unwrap();
+    let snap = w.snapshot();
+    let answer = |q: &'static str, on: bool| {
+        let plan = plan_of(&w, q);
+        let snap = &snap;
+        async move {
+            let _l = Late::set(on);
+            execute_with_limits(&plan, snap, &Params::new(), None, None)
+                .await
+                .map(|rows| text(&rows))
+                .map_err(|e| e.to_string())
+        }
+    };
+    // (A plain `count(p)` is answered by a path count, with no grouped
+    // Expand to bind `q` late.)
+    for q in [
+        "MATCH (p:P)-[:K]->(q:Q) WHERE p.mid % 3 <> 1 WITH q, count(p) AS c \
+         RETURN q.name AS n, c ORDER BY c DESC, q.mid LIMIT 3",
+        "MATCH (p:P)-[:K]->(q:Q) WITH q, sum(p.mid) AS c WHERE c > 100 \
+         RETURN q.name AS n, c ORDER BY q.mid DESC LIMIT 5",
+    ] {
+        let off = answer(q, false).await;
+        let c0 = late_bind_counts();
+        let on = answer(q, true).await;
+        let c1 = late_bind_counts();
+        assert!(off.is_ok(), "{q}: {off:?}");
+        assert_eq!(on, off, "{q}");
+        assert!(
+            c1.hydrations > c0.hydrations,
+            "{q}: the late route did not serve"
+        );
+        assert_eq!(
+            c1.fallbacks, c0.fallbacks,
+            "{q}: a grouped input was bounded and fell back (the work done twice)"
+        );
+    }
 }
 
 /// The batched list route hands a window that stops on memory to the serial

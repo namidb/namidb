@@ -136,6 +136,33 @@ pub(crate) const MATERIALISE_MIN_ROWS: usize = 16_384;
 /// See [`materialise_bound`].
 pub(crate) const MATERIALISE_WINDOW_FACTOR: usize = 64;
 
+/// Whether a top-k's input ends, through Filters and plain projections, in
+/// an operator that holds all of its rows anyway: a grouping or a
+/// `DISTINCT` (`ORDER BY count(*) DESC LIMIT k`, LDBC ic5). No 3.7 route
+/// streams such an input into a bounded heap (they need a scan or an
+/// expansion on top), they materialise it whole as well, so ranking it
+/// late holds nothing more and [`materialise_bound`] does not apply. The
+/// bound is a row cap on every operator of the input, so applying it here
+/// stopped the groupings' own inputs and sent the statement through its
+/// fallback, which did the whole work again (ic5 +40% on the box).
+pub(crate) fn input_held_whole(input: &LogicalPlan) -> bool {
+    let mut op = input;
+    loop {
+        match op {
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Project {
+                input,
+                distinct: false,
+                ..
+            } => op = input,
+            LogicalPlan::Aggregate { .. }
+            | LogicalPlan::Distinct { .. }
+            | LogicalPlan::Project { distinct: true, .. } => return true,
+            _ => return false,
+        }
+    }
+}
+
 pub(crate) fn record_fallback() {
     FALLBACKS.fetch_add(1, Ordering::Relaxed);
 }

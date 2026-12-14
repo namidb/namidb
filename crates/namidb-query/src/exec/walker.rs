@@ -1575,19 +1575,21 @@ pub(crate) fn execute_topn_window<'a>(
             // routes keep a bounded heap. So it may hold only a bounded
             // number of rows (`late_bind::materialise_bound`); a larger one,
             // or one the memory budget refuses, goes to the 3.7 routes with
-            // the plain bindings, on the budget as it was before the try.
+            // the plain bindings, on the budget as it was before the try. An
+            // input a grouping or DISTINCT holds whole anyway is not bounded
+            // (`late_bind::input_held_whole`).
             let fallback = routing.late_fallback();
             let mark = crate::exec::memory::frame_base();
             let storage_mark = crate::exec::memory::storage_retained_bytes();
             let materialised = match fallback {
-                Some(_) => {
+                Some(_) if !crate::exec::late_bind::input_held_whole(input) => {
                     crate::exec::limits::with_row_cap_at_most(
                         crate::exec::late_bind::materialise_bound(skip, limit),
                         execute_inner_with_routing(input, snapshot, params, outer, routing),
                     )
                     .await
                 }
-                None => execute_inner_with_routing(input, snapshot, params, outer, routing).await,
+                _ => execute_inner_with_routing(input, snapshot, params, outer, routing).await,
             };
             match materialised {
                 Ok(rows) => {
