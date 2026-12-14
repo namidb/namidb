@@ -301,6 +301,16 @@ impl ServerBackend {
                 result: Err(persistence_degraded_error(&reason)),
             };
         }
+        let Some(writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(writer_busy_error()),
+            };
+        };
+        // The flush before the DDL runs without the writer (rW3-1/xConc-4).
+        let creates = crate::vector_index_ddl_creates(&writer, cvi);
+        let preflush = crate::begin_flush_before_search_index_ddl(writer, creates).await;
         let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
             return RunObservation {
                 kind: Some(QueryKind::Write),
@@ -308,7 +318,9 @@ impl ServerBackend {
                 result: Err(writer_busy_error()),
             };
         };
-        let result = crate::apply_create_vector_index(&mut writer, &self.state.snapshot, cvi).await;
+        let result =
+            crate::apply_create_vector_index(&mut writer, &self.state.snapshot, cvi, preflush)
+                .await;
         if let Err(e) = &result {
             // Reopen a fenced/poisoned session in place under the held lock
             // (no-op for user errors like a duplicate index name).
@@ -411,6 +423,16 @@ impl ServerBackend {
                 result: Err(persistence_degraded_error(&reason)),
             };
         }
+        let Some(writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(writer_busy_error()),
+            };
+        };
+        // The flush before the DDL runs without the writer (rW3-1/xConc-4).
+        let creates = crate::text_index_ddl_creates(&writer, cfi);
+        let preflush = crate::begin_flush_before_search_index_ddl(writer, creates).await;
         let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
             return RunObservation {
                 kind: Some(QueryKind::Write),
@@ -419,7 +441,21 @@ impl ServerBackend {
             };
         };
         let result =
-            crate::apply_create_fulltext_index(&mut writer, &self.state.snapshot, cfi).await;
+            crate::apply_create_fulltext_index(&mut writer, &self.state.snapshot, cfi, preflush)
+                .await;
+        if let Err(e) = &result {
+            // Reopen a fenced/poisoned session in place under the held lock
+            // (no-op for user errors like a duplicate index name), as the
+            // vector DDL does.
+            crate::recovery::recover_writer_if_needed(
+                &mut writer,
+                &self.state.snapshot,
+                &self.state.writer_health,
+                &self.state.namespace,
+                e,
+            )
+            .await;
+        }
         drop(writer);
         if result.is_ok() {
             self.schedule_new_search_index_build();

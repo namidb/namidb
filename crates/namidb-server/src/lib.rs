@@ -5492,15 +5492,17 @@ fn vector_index_descriptor_from(
 /// commits (3.8 W3).
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 const INDEX_DDL_FLUSH_FIRST_ENV: &str = "NAMIDB_INDEX_DDL_FLUSH_FIRST";
-/// `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES` (default 1 GiB): a memtable larger than
-/// this is not flushed by the DDL (it would hold the writer too long); the
-/// periodic flush takes it as in 3.7.
+/// `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES` (default 128 MiB): a memtable larger
+/// than this is not flushed by the DDL; the periodic flush takes it as in
+/// 3.7. The flush runs without the writer (review findings rW3-1/xConc-4),
+/// so the bound no longer limits how long writes wait: it bounds how long
+/// the DDL statement itself takes, well below the memtable stall bound.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 const INDEX_DDL_FLUSH_MAX_BYTES_ENV: &str = "NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES";
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
-const DEFAULT_INDEX_DDL_FLUSH_MAX_BYTES: usize = 1024 * 1024 * 1024;
+const DEFAULT_INDEX_DDL_FLUSH_MAX_BYTES: usize = 128 * 1024 * 1024;
 
-/// What [`prepare_search_index_ddl`] did, for the log line of the DDL.
+/// What the flush before a search index DDL did, for the log line of the DDL.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 #[derive(Debug, Default, Clone, Copy)]
 struct SearchDdlFlush {
@@ -5509,18 +5511,43 @@ struct SearchDdlFlush {
     skipped_bytes: usize,
 }
 
-/// Before a search index DDL that creates `name` commits (3.8 W3): flush the
-/// memtable so that every existing row is in a Nodes SST. The index's
+/// A flush built for a search index DDL that creates an index (3.8 W3),
+/// ready to install under the DDL's own writer lock. See
+/// [`begin_flush_before_search_index_ddl`].
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+#[derive(Debug, Default)]
+pub(crate) struct SearchDdlPreflush {
+    built: Option<namidb_storage::BuiltBackgroundFlush>,
+    bytes: usize,
+    skipped_bytes: usize,
+    started: Option<std::time::Instant>,
+}
+
+/// Before a search index DDL that creates an index commits (3.8 W3): flush
+/// the memtable so that every existing row is in a Nodes SST. The index's
 /// Building generation then starts at once over a complete corpus and the
 /// base build covers every row; in 3.7 the first flush after the DDL built
 /// a full-text or vector delta of every unflushed row (about a minute for
-/// 200,000 passages), which the base then replaced, and the DDL commit
-/// superseded the background flush in flight. Best effort: a failed or
-/// skipped flush leaves the 3.7 behaviour.
+/// 200,000 passages), which the base then replaced. Best effort: a failed,
+/// superseded or skipped flush leaves the 3.7 behaviour.
+///
+/// The flush runs WITHOUT the writer (review findings rW3-1 and xConc-4):
+/// it takes the caller's guard only to cut the off-lock flush
+/// ([`WriterSession::begin_background_flush`]), drops it, and builds the
+/// SSTs and the search deltas of the indexes that already exist with no lock
+/// held, the way the periodic flush does. Writes keep committing meanwhile.
+/// The caller installs the result under the DDL's own lock
+/// ([`install_flush_before_search_index_ddl`]); rows written after the cut
+/// stay in the memtable and reach the new index through its next flush, as
+/// in 3.7. A periodic flush that races it is handled by the flush lineage:
+/// only one of the two installs, the other is superseded.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
-async fn prepare_search_index_ddl(writer: &mut WriterSession, creates: bool) -> SearchDdlFlush {
-    let mut outcome = SearchDdlFlush::default();
-    let bytes = writer.memtable_bytes();
+pub(crate) async fn begin_flush_before_search_index_ddl(
+    mut guard: tokio::sync::MutexGuard<'_, WriterSession>,
+    creates: bool,
+) -> SearchDdlPreflush {
+    let mut outcome = SearchDdlPreflush::default();
+    let bytes = guard.memtable_bytes();
     if !creates || bytes == 0 || !env_flag_on(INDEX_DDL_FLUSH_FIRST_ENV) {
         return outcome;
     }
@@ -5533,23 +5560,110 @@ async fn prepare_search_index_ddl(writer: &mut WriterSession, creates: bool) -> 
         return outcome;
     }
     let started = std::time::Instant::now();
-    let schema = writer.snapshot().manifest().manifest.schema.clone();
-    match writer.try_flush(schema).await {
-        Ok(_) => {
-            outcome.flushed_bytes = bytes;
-            outcome.flush_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ticket = match guard.begin_background_flush().await {
+        Ok(Some(ticket)) => ticket,
+        Ok(None) => return outcome,
+        Err(error) => {
+            tracing::warn!(%error, "flush before the search index DDL failed; the DDL goes on");
+            return outcome;
+        }
+    };
+    drop(guard);
+    match ticket.build().await {
+        Ok(built) => {
+            outcome.built = Some(built);
+            outcome.bytes = bytes;
+            outcome.started = Some(started);
         }
         Err(error) => {
+            // Nothing changed: the rows are still in the memtable and WAL.
             tracing::warn!(%error, "flush before the search index DDL failed; the DDL goes on");
         }
     }
     outcome
 }
 
+/// Install, under the DDL's writer lock, the flush
+/// [`begin_flush_before_search_index_ddl`] built. A superseded flush (a
+/// compaction, a periodic flush or other DDL committed meanwhile) changes
+/// nothing; its uploads are left for the sweep. A failure that leaves the
+/// session fenced or poisoned is returned, so the DDL answers it and the
+/// caller recovers the writer; any other failure is logged and the DDL goes
+/// on, as before.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+async fn install_flush_before_search_index_ddl(
+    writer: &mut WriterSession,
+    preflush: SearchDdlPreflush,
+) -> Result<SearchDdlFlush, namidb_storage::Error> {
+    let mut outcome = SearchDdlFlush {
+        skipped_bytes: preflush.skipped_bytes,
+        ..SearchDdlFlush::default()
+    };
+    let Some(built) = preflush.built else {
+        return Ok(outcome);
+    };
+    match writer.install_background_flush(built).await {
+        Ok(namidb_storage::BackgroundFlushInstall::Installed(_)) => {
+            outcome.flushed_bytes = preflush.bytes;
+            outcome.flush_ms = preflush
+                .started
+                .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or_default();
+        }
+        Ok(namidb_storage::BackgroundFlushInstall::Superseded) => {
+            tracing::info!("flush before the search index DDL was superseded; the DDL goes on");
+        }
+        Err(error) => {
+            if error.requires_writer_reopen() || writer.is_poisoned() {
+                return Err(error);
+            }
+            tracing::warn!(%error, "flush before the search index DDL failed; the DDL goes on");
+        }
+    }
+    Ok(outcome)
+}
+
+/// Whether `CREATE VECTOR INDEX` `cvi` would create an index (not an
+/// `IF NOT EXISTS` no-op or a duplicate).
+#[cfg(feature = "vector-index")]
+fn vector_index_ddl_creates(
+    writer: &WriterSession,
+    cvi: &namidb_query::parser::ast::CreateVectorIndexClause,
+) -> bool {
+    let desc = vector_index_descriptor_from(cvi);
+    !writer
+        .snapshot()
+        .manifest()
+        .manifest
+        .vector_indexes
+        .iter()
+        .any(|existing| {
+            existing.name == desc.name || existing.matches(&desc.label, &desc.property, desc.metric)
+        })
+}
+
+/// Whether `CREATE FULLTEXT INDEX` `cfi` would create an index.
+#[cfg(feature = "text-index")]
+fn text_index_ddl_creates(
+    writer: &WriterSession,
+    cfi: &namidb_query::parser::ast::CreateFulltextIndexClause,
+) -> bool {
+    let desc = text_index_descriptor_from(cfi);
+    !writer
+        .snapshot()
+        .manifest()
+        .manifest
+        .text_indexes
+        .iter()
+        .any(|existing| {
+            existing.name == desc.name || existing.matches(&desc.label, &desc.properties)
+        })
+}
+
 /// After a search index DDL committed (3.8 W3): start the Building
 /// generation of every index created over existing nodes now, instead of at
 /// the next flush tick, when the memtable is empty (no flush would start it
-/// otherwise). Best effort, like [`prepare_search_index_ddl`].
+/// otherwise). Best effort, like [`begin_flush_before_search_index_ddl`].
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 async fn start_search_generations_after_ddl(writer: &mut WriterSession) {
     if writer.memtable_bytes() != 0 {
@@ -5579,18 +5693,11 @@ async fn apply_create_vector_index(
     writer: &mut WriterSession,
     snapshot: &SnapshotCell,
     cvi: &namidb_query::parser::ast::CreateVectorIndexClause,
+    preflush: SearchDdlPreflush,
 ) -> Result<u64, namidb_storage::Error> {
     let desc = vector_index_descriptor_from(cvi);
-    let creates = !writer
-        .snapshot()
-        .manifest()
-        .manifest
-        .vector_indexes
-        .iter()
-        .any(|existing| {
-            existing.name == desc.name || existing.matches(&desc.label, &desc.property, desc.metric)
-        });
-    let flush = prepare_search_index_ddl(writer, creates).await;
+    let creates = vector_index_ddl_creates(writer, cvi);
+    let flush = install_flush_before_search_index_ddl(writer, preflush).await?;
     let version = writer
         .register_vector_index(desc, cvi.if_not_exists)
         .await?;
@@ -5678,12 +5785,20 @@ async fn run_create_vector_index(
             response: rejection,
         };
     }
-    let mut w = writer.lock().await;
-    if namespace_state.is_some_and(NamespaceState::is_retired) {
+    let w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
         drop(w);
         return namespace_retired_observation(started);
     }
-    let result = apply_create_vector_index(&mut w, snapshot, cvi).await;
+    // The flush before the DDL runs without the writer (rW3-1/xConc-4).
+    let creates = vector_index_ddl_creates(&w, cvi);
+    let preflush = begin_flush_before_search_index_ddl(w, creates).await;
+    let mut w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
+        drop(w);
+        return namespace_retired_observation(started);
+    }
+    let result = apply_create_vector_index(&mut w, snapshot, cvi, preflush).await;
     if let Err(e) = &result {
         // A fenced/poisoned session would fail every later write; reopen it
         // in place under the lock we already hold (no-op for user errors
@@ -5763,18 +5878,11 @@ async fn apply_create_fulltext_index(
     writer: &mut WriterSession,
     snapshot: &SnapshotCell,
     cfi: &namidb_query::parser::ast::CreateFulltextIndexClause,
+    preflush: SearchDdlPreflush,
 ) -> Result<u64, namidb_storage::Error> {
     let desc = text_index_descriptor_from(cfi);
-    let creates = !writer
-        .snapshot()
-        .manifest()
-        .manifest
-        .text_indexes
-        .iter()
-        .any(|existing| {
-            existing.name == desc.name || existing.matches(&desc.label, &desc.properties)
-        });
-    let flush = prepare_search_index_ddl(writer, creates).await;
+    let creates = text_index_ddl_creates(writer, cfi);
+    let flush = install_flush_before_search_index_ddl(writer, preflush).await?;
     let version = writer.register_text_index(desc, cfi.if_not_exists).await?;
     if creates {
         start_search_generations_after_ddl(writer).await;
@@ -5845,12 +5953,20 @@ async fn run_create_fulltext_index(
             response: rejection,
         };
     }
-    let mut w = writer.lock().await;
-    if namespace_state.is_some_and(NamespaceState::is_retired) {
+    let w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
         drop(w);
         return namespace_retired_observation(started);
     }
-    let result = apply_create_fulltext_index(&mut w, snapshot, cfi).await;
+    // The flush before the DDL runs without the writer (rW3-1/xConc-4).
+    let creates = text_index_ddl_creates(&w, cfi);
+    let preflush = begin_flush_before_search_index_ddl(w, creates).await;
+    let mut w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
+        drop(w);
+        return namespace_retired_observation(started);
+    }
+    let result = apply_create_fulltext_index(&mut w, snapshot, cfi, preflush).await;
     if let Err(e) = &result {
         // A fenced/poisoned session would fail every later write; reopen it
         // in place under the lock we already hold (no-op for user errors
