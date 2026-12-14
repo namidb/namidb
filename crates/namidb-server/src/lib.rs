@@ -12516,8 +12516,28 @@ mod tests {
     /// whose execution fits but whose response does not is refused with the
     /// deterministic 413 and leaves nothing committed, on the inline and on
     /// the group-commit path.
-    #[tokio::test]
-    async fn write_response_copies_are_charged_before_commit() {
+    ///
+    /// The statement chains 16 `WITH` clauses; like every statement it runs
+    /// on a 16 MiB stack, as on the server's runtime threads (`main.rs`),
+    /// not on the test harness's 2 MiB thread, which a debug build of the
+    /// featured write path no longer fits into at that depth.
+    #[test]
+    fn write_response_copies_are_charged_before_commit() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(write_response_copies_are_charged_before_commit_body())
+            })
+            .unwrap()
+            .join()
+            .expect("the test thread panicked");
+    }
+
+    async fn write_response_copies_are_charged_before_commit_body() {
         // Four 1 MiB columns: the executor's working set is a few MiB, the
         // JSON copies (the rows again plus their escaped text) add ~12 MiB.
         let doubling = " WITH s + s AS s".repeat(16);

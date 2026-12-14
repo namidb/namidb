@@ -4137,13 +4137,35 @@ mod tests {
     fn write_only_call_body_keeps_unit_subquery_cardinality() {
         let p = lp("CALL { CREATE (:Audit {key: 'x'}) } RETURN 1 AS ok");
 
-        fn contains_discard(plan: &LogicalPlan) -> bool {
-            matches!(plan, LogicalPlan::DiscardResult { .. })
-                || plan.children().iter().any(|child| contains_discard(child))
+        // A DiscardResult on the outer row path would end the statement's
+        // rows at the body (RETURN answering nothing). The unit body's own
+        // DiscardResult is allowed only as the root of an `Apply` subplan,
+        // where it answers the outer row once whatever the body yields.
+        fn discard_off_an_apply_subplan(plan: &LogicalPlan) -> bool {
+            match plan {
+                LogicalPlan::DiscardResult { .. } => true,
+                LogicalPlan::Apply { input, subplan, .. } => {
+                    discard_off_an_apply_subplan(input)
+                        || match subplan.as_ref() {
+                            LogicalPlan::DiscardResult { input: body } => {
+                                discard_off_an_apply_subplan(body)
+                            }
+                            other => discard_off_an_apply_subplan(other),
+                        }
+                }
+                other => other
+                    .children()
+                    .iter()
+                    .any(|child| discard_off_an_apply_subplan(child)),
+            }
         }
 
         assert!(
-            !contains_discard(&p),
+            matches!(p, LogicalPlan::Project { .. }),
+            "RETURN must stay the result-producing boundary, got {p:?}"
+        );
+        assert!(
+            !discard_off_an_apply_subplan(&p),
             "a write-only CALL body is a unit subquery, not a result boundary: {p:?}"
         );
     }
