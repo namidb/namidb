@@ -704,6 +704,16 @@ mod tests {
     /// statement still does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rq911_trivial_inline_read_cost_is_not_bounded_by_its_params() {
+        // Measures how long the runtime stalls: other tests of this binary
+        // allocating hundreds of megabytes in the same process (plain
+        // `cargo test`) stall it too, and its own allocations would move
+        // their memory readings. It runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "rq911_trivial_inline_read_cost_is_not_bounded_by_its_params",
+        ) {
+            return;
+        }
         let _serial = serial_async().await;
         set_inline_reads_for_tests(None);
         if budget().is_none() {
@@ -986,6 +996,16 @@ mod tests {
     /// milliseconds. Both are in size class 0.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rq911_regex_pattern_content_does_not_stall_the_runtime() {
+        // Measures how long the runtime stalls: other tests of this binary
+        // allocating hundreds of megabytes in the same process (plain
+        // `cargo test`) stall it too, and its own allocations would move
+        // their memory readings. It runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "rq911_regex_pattern_content_does_not_stall_the_runtime",
+        ) {
+            return;
+        }
         let _serial = serial_async().await;
         set_inline_reads_for_tests(None);
         if budget().is_none() {
@@ -1009,6 +1029,16 @@ mod tests {
     /// `''` is 60,000 strings (here concatenated ten times over).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rq911_split_content_does_not_stall_the_runtime() {
+        // Measures how long the runtime stalls: other tests of this binary
+        // allocating hundreds of megabytes in the same process (plain
+        // `cargo test`) stall it too, and its own allocations would move
+        // their memory readings. It runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "rq911_split_content_does_not_stall_the_runtime",
+        ) {
+            return;
+        }
         let _serial = serial_async().await;
         set_inline_reads_for_tests(None);
         if budget().is_none() {
