@@ -842,12 +842,12 @@ crates.io release will establish and document that API explicitly.
   phases the gain is within run-to-run variation (two runs a side). With a
   RAM tier much smaller than the working set (256 MiB maximum, every
   statement waiting on the store) 3.8 was slower than 3.7 in every phase of
-  both runs, by about 1-4.5 % statements/s (e.g. 498.6-501.6 against
-  507.0-510.8, and 483.0-493.3 against 495.5-500.3), with about 1-6 % more
+  both runs, by 0.3-4.5 % statements/s (e.g. 498.6-501.6 against
+  507.0-510.8, and 483.0-493.3 against 495.5-500.3), with 0.5-6 % more
   object-store reads per statement. The cause is the cache-budget floors
   below, which shrink the range tier from 41.9 to 38.8 MiB at that maximum,
-  not the eviction policy: at that size LRU over 8 shards was about 3-4 %
-  behind S3-FIFO over 64 (single run).
+  not the eviction policy: at that size LRU over 8 shards was 0-4.5 %
+  behind S3-FIFO over 64 per phase (single run).
   `NAMIDB_RANGE_CACHE_EVICTION=lru` and `NAMIDB_RANGE_CACHE_SHARDS=8`
   restore 3.7.
 - Cache budget (S6): when the tier requests do not fit
@@ -859,7 +859,7 @@ crates.io release will establish and document that API explicitly.
   budget below its floor is kept, with a warning (a floor never overrides
   an operator's value). At small maxima the floors come out of the other
   tiers: at a 256 MiB maximum the range pages get 38.8 MiB instead of
-  41.9 MiB, which cost about 1-4.5 % statements/s (1-6 % more object-store
+  41.9 MiB, which cost 0.3-4.5 % statements/s (0.5-6 % more object-store
   reads per statement) on an I/O-bound graph read at that maximum (range
   cache entry above). New metrics:
   `namidb_cache_tier_floor_bytes{tier}`, `namidb_cache_tier_below_floor{tier}`
