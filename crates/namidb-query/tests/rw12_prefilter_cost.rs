@@ -395,27 +395,52 @@ async fn small_labels_bigger_batch_without_merge() {
     }
 }
 
+/// `NAMIDB_EQUALITY_CONFIRM_BATCH` as the storage reads it: `None` for the
+/// default one batch (unset or 0), else the candidates per batched read.
+fn confirm_batch_setting() -> Option<usize> {
+    std::env::var("NAMIDB_EQUALITY_CONFIRM_BATCH")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
+
 /// Each run on its own fresh store (cold process-wide caches for its paths),
 /// so it can run with the RAM page cache on (RW12_KEEP_PAGE_CACHE=1).
 #[tokio::test(start_paused = true)]
 async fn small_labels_fresh_store_per_run() {
     namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
     let _serial = serial();
-    for rows in [400, 800, 1200] {
+    let batch = confirm_batch_setting();
+    for rows in [400u64, 800, 1200] {
         for merge in [false, true] {
             let f = fixture(&format!("rw12-fresh-{rows}-{merge}"), 2_000).await;
-            let params = pair_rows(rows, 2_000, false);
+            let params = pair_rows(rows as i64, 2_000, false);
             let (_, work) = run(&f, &pairs("k"), &params, false, merge).await;
             eprintln!(
-                "RW12 fresh small rows={rows} merge={merge}: {work:?} kinds {:?}",
+                "RW12 fresh small rows={rows} merge={merge} confirm batch={batch:?}: {work:?} kinds {:?}",
                 f.counting.paths.lock().unwrap()
             );
-            // rW12-2: with or without a RAM page cache (and in 256-id
-            // batches), the batch's dense record reads are a few block
+            // rW12-2: the batch's dense record reads are a few block
             // requests, not one GET per record (776-2,518 GETs before).
+            // - Default (one batch), with or without a RAM page cache: at
+            //   most 64 GETs for every batch size here.
+            // - The 3.7 batches (NAMIDB_EQUALITY_CONFIRM_BATCH=256 or more),
+            //   with or without a RAM page cache: each batch is read on its
+            //   own, so the GETs grow with the rows (116 for 800 rows without
+            //   a cache); bounded at one GET per 8 keys looked up (2 per
+            //   row), well below one per key.
+            // - Smaller batches are not bounded here.
+            let bound = match batch {
+                None => 64,
+                Some(n) if n >= 256 => 2 * rows / 8,
+                Some(n) => {
+                    eprintln!("RW12 fresh: NAMIDB_EQUALITY_CONFIRM_BATCH={n} is not bounded here");
+                    continue;
+                }
+            };
             assert!(
-                work.gets <= 64,
-                "rows={rows} merge={merge}: {work:?} (one GET per record?)"
+                work.gets <= bound,
+                "rows={rows} merge={merge} confirm batch={batch:?}: {work:?} > {bound} GETs (one GET per record?)"
             );
         }
     }
