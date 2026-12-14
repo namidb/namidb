@@ -7,6 +7,9 @@
 //! enumeration (a second DISTINCT column that reads the seed keeps the BFS
 //! out), with the 3.8 shape switches on and off.
 
+// Tests serialise on a process-wide std mutex (they share the switches).
+#![allow(clippy::await_holding_lock)]
+
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use namidb_core::id::NamespaceId;
