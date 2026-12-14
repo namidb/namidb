@@ -83,6 +83,38 @@ pub(crate) struct CompactionScheduler {
     /// pass that merged any: the `Retry-After` of an L0-stall refusal.
     room_pass_started: StdMutex<Option<Instant>>,
     last_room_pass_ms: std::sync::atomic::AtomicU64,
+    /// Periodic sweeps (or window refreshes) of this namespace waiting for
+    /// the write side of `maintenance_gate` without queueing on it (review
+    /// rW1011-1): the worker does not start a new pass while one waits, so
+    /// the sweep comes between two passes; other passes (the first-build
+    /// lane, an admin drain) are not held back by the waiting sweep.
+    sweeps_waiting: std::sync::atomic::AtomicUsize,
+    sweep_wait_changed: tokio::sync::Notify,
+}
+
+/// How often a sweep waiting between passes retries the gate.
+const SWEEP_GATE_POLL: Duration = Duration::from_millis(20);
+
+/// A sweep's announcement that it waits for the gate (see
+/// [`CompactionScheduler::between_passes_sweep_guard`]).
+struct SweepWaiting<'a>(&'a CompactionScheduler);
+
+impl<'a> SweepWaiting<'a> {
+    fn announce(scheduler: &'a CompactionScheduler) -> Self {
+        scheduler
+            .sweeps_waiting
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(scheduler)
+    }
+}
+
+impl Drop for SweepWaiting<'_> {
+    fn drop(&mut self) {
+        self.0
+            .sweeps_waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.sweep_wait_changed.notify_waiters();
+    }
 }
 
 /// What [`CompactionScheduler::text_reanalysis`] records about the running
@@ -120,6 +152,65 @@ impl PeriodicSweepEntry<'_> {
             );
         }
     }
+}
+
+/// Default of `NAMIDB_SWEEP_BUSY_BUDGET` (review rW1011-1).
+pub(crate) const DEFAULT_SWEEP_BUSY_BUDGET: Duration = Duration::from_secs(5);
+
+/// Retired manifest versions one sweep between passes loads at most
+/// (review rW1011-1); the next one loads the next ones.
+pub(crate) const BUSY_SWEEP_MAX_RETIRED_VERSIONS: usize = 64;
+
+/// How long a periodic sweep that runs between two compaction passes may go
+/// on deleting (`NAMIDB_SWEEP_BUSY_BUDGET`, a duration such as `5s`; default
+/// 5 s; `0s` = no budget, the 3.8 W11 behaviour). Such a sweep holds the
+/// maintenance gate, so every pass waits for it: it stops deleting at the
+/// budget, loads at most [`BUSY_SWEEP_MAX_RETIRED_VERSIONS`] retired
+/// manifests, and the next tick resumes it. Review rW1011-1: unbounded, the
+/// sweeps of W11's 1.5 M-document ingest held the gate 7.6 to 41.2 s each.
+pub(crate) fn sweep_busy_budget() -> Duration {
+    static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        parse_sweep_busy_budget(std::env::var("NAMIDB_SWEEP_BUSY_BUDGET").ok().as_deref())
+    })
+}
+
+fn parse_sweep_busy_budget(raw: Option<&str>) -> Duration {
+    match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => DEFAULT_SWEEP_BUSY_BUDGET,
+        Some(raw) => humantime::parse_duration(raw).unwrap_or_else(|e| {
+            warn!(
+                value = raw,
+                error = %e,
+                "NAMIDB_SWEEP_BUSY_BUDGET is not a duration; using the default"
+            );
+            DEFAULT_SWEEP_BUSY_BUDGET
+        }),
+    }
+}
+
+/// `options` for a periodic sweep: one that runs between two passes gets the
+/// busy budget ([`sweep_busy_budget`]) from now; one that found compaction
+/// idle runs to the end.
+pub(crate) fn busy_sweep_options(
+    options: SweepOptions,
+    between_passes: bool,
+    budget: Duration,
+) -> SweepOptions {
+    if !between_passes || budget.is_zero() {
+        return options;
+    }
+    SweepOptions {
+        deadline: Some(std::time::Instant::now() + budget),
+        max_retired_versions: BUSY_SWEEP_MAX_RETIRED_VERSIONS,
+        ..options
+    }
+}
+
+/// Whether a periodic cycle's sweep stopped at its budget, so the next tick
+/// sweeps again instead of waiting for the next due one.
+pub(crate) fn sweep_stopped_by_budget(cycle: &GuardedCycle) -> bool {
+    matches!(cycle, GuardedCycle::Swept(Ok(report)) if report.stopped_by_budget)
 }
 
 /// Default of `NAMIDB_SWEEP_IDLE_WAIT` (3.8 W11).
@@ -320,17 +411,62 @@ impl CompactionScheduler {
         self.maintenance_gate.write().await
     }
 
+    /// The sweep guard for the periodic maintenance loop, taken between two
+    /// passes without queueing on the gate (review rW1011-1).
+    ///
+    /// Queued on the fair gate, a sweep waiting behind a long pass held back
+    /// every pass that asked after it (the first-build lane of a `CREATE
+    /// INDEX`, an admin drain) for the rest of that pass AND the whole sweep.
+    /// Here the sweep only announces that it waits: the compaction worker
+    /// does not start its next pass while a sweep waits
+    /// ([`Self::yield_to_waiting_sweep`]), so the sweep still cannot be
+    /// starved by a trigger stream, and the gate is taken as soon as no pass
+    /// holds it. The first-build lane (a bounded number of passes) and
+    /// drains run meanwhile and delay it by their own passes only.
+    pub(crate) async fn between_passes_sweep_guard(&self) -> RwLockWriteGuard<'_, ()> {
+        if let Ok(guard) = self.maintenance_gate.try_write() {
+            return guard;
+        }
+        let _waiting = SweepWaiting::announce(self);
+        loop {
+            if let Ok(guard) = self.maintenance_gate.try_write() {
+                return guard;
+            }
+            tokio::time::sleep(SWEEP_GATE_POLL).await;
+        }
+    }
+
+    /// Called by the compaction worker before each pass: wait while a
+    /// periodic sweep waits for the gate, so it comes between two passes.
+    async fn yield_to_waiting_sweep(&self) {
+        use std::sync::atomic::Ordering;
+        loop {
+            let changed = self.sweep_wait_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.sweeps_waiting.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            // The timeout bounds a missed wake-up; the sweep takes the gate
+            // within one of its own polls once no pass holds it.
+            let _ = tokio::time::timeout(SWEEP_GATE_POLL * 5, changed).await;
+        }
+    }
+
     /// The sweep guard for a periodic sweep (3.8 W11). Waits at most
     /// `idle_wait` for the current burst to drain, then takes the guard
-    /// whether or not it drained.
+    /// whether or not it drained, between two passes and without queueing
+    /// on the gate ([`Self::between_passes_sweep_guard`]). A sweep that runs
+    /// between passes also runs under a budget ([`sweep_busy_budget`]).
     ///
     /// What makes the sweep safe is the guard, not idleness: every pass
     /// (worker, first-build lane, admin drain) holds the read side of
     /// `maintenance_gate` from its basis to its install, or to the discard
     /// of an abandoned prepare's uploads, so while the write side is held no
-    /// pass is between an upload and its install. The gate is fair, so the
-    /// guard comes as soon as the running pass ends and the next pass waits
-    /// only for the sweep itself. Waiting for idle first only spares a short
+    /// pass is between an upload and its install. The worker starts no new
+    /// pass while the sweep waits, so the guard comes as soon as the running
+    /// pass ends and the next pass waits only for the sweep itself, which the
+    /// budget bounds. Waiting for idle first only spares a short
     /// burst that pause. Under sustained ingest the scheduler never goes
     /// idle: 3.7 waited for it without a bound, so the sweep never ran and
     /// superseded objects piled up in the store (and the restore point
@@ -341,7 +477,7 @@ impl CompactionScheduler {
         let drained = tokio::time::timeout(idle_wait, self.wait_idle())
             .await
             .is_ok();
-        let guard = self.sweep_guard().await;
+        let guard = self.between_passes_sweep_guard().await;
         let between_passes = !drained || self.worker_active();
         PeriodicSweepEntry {
             guard,
@@ -712,6 +848,10 @@ impl SweepSettings {
             now: None,
             pin_recheck_every: self.guards.pin_recheck_every,
             thin: self.guards.thin,
+            // Set by the periodic loop for a sweep between passes
+            // ([`busy_sweep_options`]); the admin sweep runs to the end.
+            deadline: None,
+            max_retired_versions: 0,
         }
     }
 
@@ -964,6 +1104,20 @@ pub(crate) async fn run_sweep(
     }
     if report.aborted_by_pin {
         // Nothing was listed: keep the previous accounting.
+        return Ok(report);
+    }
+    if report.stopped_by_budget {
+        // Part of the store was listed: keep the previous accounting.
+        info!(
+            namespace,
+            deleted = report.orphans_deleted,
+            bytes_freed = report.bytes_freed,
+            superseded = report.superseded_reclaimed,
+            retired_versions_loaded = report.retired_versions_loaded,
+            wal_segments = report.wal_segments_reclaimed,
+            manifest_snapshots = report.manifest_snapshots_reclaimed,
+            "orphan sweep between compaction passes stopped at its budget; the next tick resumes it"
+        );
         return Ok(report);
     }
     metrics.observe_store_bytes(namespace, &report);
@@ -1275,6 +1429,8 @@ async fn run_worker(
         // scheduler idle immediately before this trigger, either this read
         // guard wins and the sweep waits for install, or the fair write guard
         // wins and this pass cannot upload an unreferenced body during it.
+        // A periodic sweep waiting for the gate goes first (rW1011-1).
+        scheduler.yield_to_waiting_sweep().await;
         let _maintenance_guard = scheduler.compaction_guard().await;
         if is_cancelled(cancel.as_ref()) {
             metrics.observe_compaction_result(trigger, CompactionStatus::Cancelled, 0, 0, 0, 0);
@@ -3966,6 +4122,135 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("namidb_sweep_periodic_last_start_seconds 0\n"));
+    }
+
+    /// Review rW1011-1: a periodic sweep waiting for a running pass does not
+    /// queue on the gate, so a pass that asks after it (the first-build lane
+    /// of a `CREATE INDEX`, an admin drain) starts at once instead of after
+    /// the running pass AND the whole sweep. The sweep still runs between
+    /// passes, once the gate is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_periodic_sweep_does_not_hold_back_the_first_build_lane() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        assert_eq!(
+            scheduler.admit(CompactionTrigger::Reactive),
+            Admission::StartWorker
+        );
+        let (in_pass_tx, in_pass_rx) = tokio::sync::oneshot::channel();
+        let pass_done = Arc::new(AtomicBool::new(false));
+        let pass = {
+            let scheduler = Arc::clone(&scheduler);
+            let pass_done = Arc::clone(&pass_done);
+            tokio::spawn(async move {
+                let _guard = scheduler.compaction_guard().await;
+                in_pass_tx.send(()).unwrap();
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                pass_done.store(true, Ordering::SeqCst);
+            })
+        };
+        in_pass_rx.await.unwrap();
+        let started = Instant::now();
+        let sweep = {
+            let scheduler = Arc::clone(&scheduler);
+            let pass_done = Arc::clone(&pass_done);
+            tokio::spawn(async move {
+                let entry = scheduler.periodic_sweep_guard(Duration::ZERO).await;
+                let after_pass = pass_done.load(Ordering::SeqCst);
+                // The sweep itself.
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                (entry.between_passes, after_pass)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The first-build lane of a DDL (or an admin drain) wants a pass.
+        let asked = started.elapsed();
+        let lane_guard =
+            tokio::time::timeout(Duration::from_secs(10), scheduler.compaction_guard())
+                .await
+                .expect("the lane gets its pass");
+        let got = started.elapsed();
+        drop(lane_guard);
+        pass.await.unwrap();
+        let (between_passes, after_pass) = sweep.await.unwrap();
+        assert!(between_passes, "the sweep ran between passes");
+        assert!(
+            after_pass,
+            "the sweep started while a pass was between its basis and its install"
+        );
+        scheduler.worker_dropped();
+        assert!(
+            got < Duration::from_millis(1200),
+            "the first-build lane waited behind the waiting sweep: asked at {asked:?}, \
+             got the gate at {got:?} (the running pass ends at about 1.5 s)"
+        );
+    }
+
+    /// Review rW1011-1: the sweep no longer queues on the gate, so the worker
+    /// yields to it between two passes: a worker with back-to-back passes
+    /// (sustained ingest) cannot starve it, and no pass runs while it does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_busy_worker_lets_a_waiting_sweep_in_between_two_passes() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let in_pass = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let scheduler = Arc::clone(&scheduler);
+            let stop = Arc::clone(&stop);
+            let in_pass = Arc::clone(&in_pass);
+            tokio::spawn(async move {
+                let mut passes = 0u32;
+                while !stop.load(Ordering::SeqCst) {
+                    // As `run_worker` does before every pass.
+                    scheduler.yield_to_waiting_sweep().await;
+                    let _guard = scheduler.compaction_guard().await;
+                    in_pass.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    in_pass.store(false, Ordering::SeqCst);
+                    passes += 1;
+                }
+                passes
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        for _ in 0..3 {
+            let guard = tokio::time::timeout(
+                Duration::from_secs(5),
+                scheduler.between_passes_sweep_guard(),
+            )
+            .await
+            .expect("a worker with back-to-back passes starved the sweep");
+            assert!(
+                !in_pass.load(Ordering::SeqCst),
+                "a pass ran while the sweep held the gate"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!in_pass.load(Ordering::SeqCst));
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        stop.store(true, Ordering::SeqCst);
+        let passes = worker.await.unwrap();
+        assert!(passes >= 3, "the worker kept running passes: {passes}");
+    }
+
+    #[test]
+    fn the_busy_sweep_budget_parses_durations() {
+        assert_eq!(parse_sweep_busy_budget(None), DEFAULT_SWEEP_BUSY_BUDGET);
+        assert_eq!(parse_sweep_busy_budget(Some("")), DEFAULT_SWEEP_BUSY_BUDGET);
+        assert_eq!(parse_sweep_busy_budget(Some("2s")), Duration::from_secs(2));
+        assert_eq!(parse_sweep_busy_budget(Some("0s")), Duration::ZERO);
+        assert_eq!(
+            parse_sweep_busy_budget(Some("soon")),
+            DEFAULT_SWEEP_BUSY_BUDGET
+        );
+        let options = SweepSettings::default().options(7);
+        let idle = busy_sweep_options(options, false, Duration::from_secs(5));
+        assert!(idle.deadline.is_none() && idle.max_retired_versions == 0);
+        let off = busy_sweep_options(options, true, Duration::ZERO);
+        assert!(off.deadline.is_none() && off.max_retired_versions == 0);
+        let busy = busy_sweep_options(options, true, Duration::from_secs(5));
+        assert!(busy.deadline.is_some());
+        assert_eq!(busy.max_retired_versions, BUSY_SWEEP_MAX_RETIRED_VERSIONS);
     }
 
     /// 3.8 W11, end to end: while compaction stays busy, the periodic sweep

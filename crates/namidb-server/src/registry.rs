@@ -1122,6 +1122,9 @@ impl NamespaceRegistry {
                 // G6: ticks counted from open; the sweep runs on the first
                 // and then every `--sweep-every-ticks`.
                 let mut tick_index: u64 = 0;
+                // A sweep between passes that stopped at its budget resumes
+                // on the next tick (review rW1011-1).
+                let mut resume_sweep = false;
                 loop {
                     tokio::select! {
                         biased;
@@ -1163,7 +1166,7 @@ impl NamespaceRegistry {
                             let _ = handle.await;
                         }
                     }
-                    if sweep.sweep_due(tick_index) {
+                    if sweep.sweep_due(tick_index) || std::mem::take(&mut resume_sweep) {
                         // The fair write guard keeps every compaction pass
                         // out while the sweep deletes: a pass holds the read
                         // side across prepare+install, so no unreferenced
@@ -1176,28 +1179,36 @@ impl NamespaceRegistry {
                             .periodic_sweep_guard(crate::maintenance::sweep_idle_wait())
                             .await;
                         entry.observe(&ns, &metrics);
+                        let between_passes = entry.between_passes;
                         let _sweep_guard = entry.guard;
                         // Orphan sweep — no writer lock; the retention horizon
                         // (RFC-027) keeps it from deleting a body a live
                         // reader still references. The clock probe, then the
                         // window refresh, run first (G2).
                         let horizon = s.snapshot.retention_horizon();
-                        if let crate::maintenance::GuardedCycle::Swept(Err(e)) =
-                            crate::maintenance::guarded_cycle(
-                                &ms,
-                                &sweep,
-                                Some(s.compaction_scheduler.sweep_options(sweep.options(horizon))),
-                                &ns,
-                                &metrics,
-                            )
-                            .await
-                        {
+                        let options = crate::maintenance::busy_sweep_options(
+                            s.compaction_scheduler.sweep_options(sweep.options(horizon)),
+                            between_passes,
+                            crate::maintenance::sweep_busy_budget(),
+                        );
+                        let cycle = crate::maintenance::guarded_cycle(
+                            &ms,
+                            &sweep,
+                            Some(options),
+                            &ns,
+                            &metrics,
+                        )
+                        .await;
+                        resume_sweep = crate::maintenance::sweep_stopped_by_budget(&cycle);
+                        if let crate::maintenance::GuardedCycle::Swept(Err(e)) = cycle {
                             error!(namespace = %ns, error = %e, "orphan sweep failed");
                         }
                     } else {
                         // Between sweeps the window lease is still refreshed
-                        // every tick, under the sweep guard like every refresh.
-                        let _sweep_guard = s.compaction_scheduler.sweep_guard().await;
+                        // every tick, under the sweep guard like every refresh,
+                        // taken between two passes without queueing on the gate.
+                        let _sweep_guard =
+                            s.compaction_scheduler.between_passes_sweep_guard().await;
                         let _ = crate::maintenance::guarded_cycle(&ms, &sweep, None, &ns, &metrics)
                             .await;
                     }

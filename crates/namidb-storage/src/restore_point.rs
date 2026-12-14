@@ -879,6 +879,8 @@ mod tests {
             now: None,
             pin_recheck_every: crate::DEFAULT_PIN_RECHECK_EVERY,
             thin: None,
+            deadline: None,
+            max_retired_versions: 0,
         }
     }
 

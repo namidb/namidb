@@ -168,6 +168,11 @@ pub struct JanitorReport {
     /// sweep's horizon: nothing was deleted this pass; the next tick
     /// recomputes with the lease in view.
     pub aborted_by_pin: bool,
+    /// `true` when the pass stopped at its budget
+    /// ([`SweepOptions::deadline`]) with deletions still to do. Everything it
+    /// did delete was reclaimable; the rest is left for the next pass, which
+    /// lists again. The store accounting of such a pass is partial.
+    pub stopped_by_budget: bool,
     /// Unreachable SST, side-car and WAL objects kept only because a restore
     /// point window lease ([`crate::restore_point`]) covers their write time:
     /// a manifest version inside the window may reference them. This is the
@@ -447,6 +452,18 @@ pub struct SweepOptions {
     /// SSTs outside the live set, through a mark that waits out
     /// [`ThinOptions::grace`]. `None` (the default) thins nothing.
     pub thin: Option<ThinOptions>,
+    /// Stop deleting once this instant has passed (checked after every
+    /// deletion), leaving the rest for the next pass (review rW1011-1: a
+    /// sweep that runs between two compaction passes holds the maintenance
+    /// gate, so its hold must be bounded). Stopping early is always safe:
+    /// it only deletes less. `None` runs the pass to the end.
+    pub deadline: Option<std::time::Instant>,
+    /// Load at most this many retired manifest versions for the superseded
+    /// fast path, the oldest first (`0` = all). What only the versions left
+    /// out reference waits for a later pass, which loads them; a retired
+    /// body that was not loaded is not reclaimed by this pass (it waits out
+    /// `min_age`, as before). Fewer loads only ever delete less.
+    pub max_retired_versions: usize,
 }
 
 /// Default for [`SweepOptions::pin_recheck_every`].
@@ -536,9 +553,14 @@ impl SweepOptions {
             now: None,
             pin_recheck_every: DEFAULT_PIN_RECHECK_EVERY,
             thin: None,
+            deadline: None,
+            max_retired_versions: 0,
         }
     }
 }
+
+/// Most deletions one concurrent batch runs when the pass has a deadline.
+const DEADLINE_DELETE_BATCH: usize = 16;
 
 /// The pin re-check between deletions ([`SweepOptions::pin_recheck_every`]).
 struct PinRecheck<'a> {
@@ -549,6 +571,8 @@ struct PinRecheck<'a> {
     horizon: u64,
     every: usize,
     since_last: usize,
+    /// [`SweepOptions::deadline`] (only when the pass deletes).
+    deadline: Option<std::time::Instant>,
 }
 
 impl PinRecheck<'_> {
@@ -561,6 +585,16 @@ impl PinRecheck<'_> {
     /// How many more deletions may run before the next re-check is due
     /// (`usize::MAX` when re-checks are off).
     fn deletes_until_check(&self) -> usize {
+        if self.deadline.is_some() {
+            // Batches stay small enough to stop near the deadline.
+            return if self.every == 0 {
+                DEADLINE_DELETE_BATCH
+            } else {
+                self.every
+                    .saturating_sub(self.since_last)
+                    .clamp(1, DEADLINE_DELETE_BATCH)
+            };
+        }
         if self.every == 0 {
             usize::MAX
         } else {
@@ -569,8 +603,17 @@ impl PinRecheck<'_> {
     }
 
     /// Count `n` deletions (a batch that ran concurrently); re-list the
-    /// leases when the count reached `every`.
+    /// leases when the count reached `every`. `true` also when the pass's
+    /// deadline has passed: the pass stops there.
     async fn after_deletes(&mut self, n: usize, report: &mut JanitorReport) -> Result<bool> {
+        if n > 0
+            && self
+                .deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            report.stopped_by_budget = true;
+            return Ok(true);
+        }
         if self.every == 0 || n == 0 {
             return Ok(false);
         }
@@ -1259,6 +1302,12 @@ pub async fn sweep_orphans_with(
             Some(successor) => *successor <= superseded_cutoff,
             None => version + 1 < body_floor,
         })
+        // The oldest first (`body_modified` is ordered by version).
+        .take(if opts.max_retired_versions == 0 {
+            usize::MAX
+        } else {
+            opts.max_retired_versions
+        })
         .collect();
     let mut superseded = ObjectSet::default();
     let mut fast_retired: HashSet<u64> = HashSet::new();
@@ -1317,6 +1366,7 @@ pub async fn sweep_orphans_with(
         horizon,
         every: if delete { opts.pin_recheck_every } else { 0 },
         since_last: 0,
+        deadline: opts.deadline.filter(|_| delete),
     };
 
     // How one unreferenced object is classified.
@@ -3685,6 +3735,152 @@ mod tests {
             })
             .unwrap(),
         )
+    }
+
+    /// Review rW1011-1: a pass with a deadline stops deleting once it has
+    /// passed, deletes only what it would have deleted anyway, and later
+    /// passes reclaim the rest. Nothing live is deleted and no row is lost.
+    #[tokio::test]
+    async fn a_pass_stops_at_its_deadline_and_the_next_one_resumes() {
+        let inner = make_store();
+        let paths = make_paths("janitor-deadline");
+        let (mut session, _) = session_with_commits(&inner, &paths, &["Ada", "Bob", "Cy"]).await;
+        session.flush(person_schema()).await.unwrap();
+        let live = manifest_object_paths(session.current_manifest());
+        drop(session);
+        plant_orphans(&inner, &paths, 25).await;
+        let ms = ManifestStore::new(inner.clone(), paths.clone());
+        let options = SweepOptions {
+            // Already passed: the pass stops after its first deletion.
+            deadline: Some(std::time::Instant::now()),
+            ..SweepOptions::new(u64::MAX, Duration::ZERO, 4, true)
+        };
+        let first = sweep_orphans_with(&ms, options).await.unwrap();
+        assert!(first.stopped_by_budget, "{first:?}");
+        assert!(!first.aborted_by_pin, "{first:?}");
+        assert_eq!(first.orphans_deleted, 1, "{first:?}");
+        assert_eq!(orphans_left(&inner, &paths).await, 24);
+        // Each further pass makes progress; the last one is not stopped.
+        let mut passes = 1;
+        loop {
+            let report = sweep_orphans_with(
+                &ms,
+                SweepOptions {
+                    deadline: Some(std::time::Instant::now()),
+                    ..options
+                },
+            )
+            .await
+            .unwrap();
+            passes += 1;
+            assert!(passes < 200, "the passes make no progress");
+            if !report.stopped_by_budget {
+                break;
+            }
+        }
+        assert_eq!(orphans_left(&inner, &paths).await, 0);
+        let listed: HashSet<String> = inner
+            .list(Some(&paths.namespace_prefix()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(|meta| meta.location.as_ref().to_string())
+            .collect();
+        let prefix = paths.namespace_prefix();
+        for rel in &live {
+            assert!(
+                listed.contains(&format!("{}/{rel}", prefix.as_ref())),
+                "live object {rel} was deleted"
+            );
+        }
+        let reopened = WriterSession::open(inner.clone(), paths.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .snapshot()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            3,
+            "every row survives"
+        );
+        // A pass without a deadline is unchanged: no budget stop.
+        let full = sweep_orphans_with(&ms, SweepOptions::new(u64::MAX, Duration::ZERO, 4, true))
+            .await
+            .unwrap();
+        assert!(!full.stopped_by_budget, "{full:?}");
+    }
+
+    /// Review rW1011-1: a pass loads at most `max_retired_versions` retired
+    /// manifests, the oldest first, and reclaims only what those prove
+    /// superseded; later passes load the next ones. No row is lost.
+    #[tokio::test]
+    async fn a_pass_loads_at_most_its_retired_version_budget() {
+        let inner = make_store();
+        let paths = make_paths("janitor-retired-budget");
+        let (mut session, _) =
+            session_with_commits(&inner, &paths, &["Ada", "Bob", "Cy", "Dee"]).await;
+        session.flush(person_schema()).await.unwrap();
+        let live = manifest_object_paths(session.current_manifest());
+        drop(session);
+        let ms = ManifestStore::new(inner.clone(), paths.clone());
+        // Only the superseded fast path may reclaim anything here.
+        let options = SweepOptions {
+            superseded_min_age: Duration::ZERO,
+            max_retired_versions: 1,
+            ..SweepOptions::new(u64::MAX, Duration::from_secs(3600), 4, true)
+        };
+        let unlimited = SweepOptions {
+            delete: false,
+            max_retired_versions: 0,
+            ..options
+        };
+        let would = sweep_orphans_with(&ms, unlimited).await.unwrap();
+        assert!(would.retired_versions_loaded > 1, "{would:?}");
+        let first = sweep_orphans_with(&ms, options).await.unwrap();
+        assert_eq!(first.retired_versions_loaded, 1, "{first:?}");
+        let mut passes = 1;
+        loop {
+            let report = sweep_orphans_with(&ms, options).await.unwrap();
+            passes += 1;
+            assert!(passes < 50, "the passes make no progress");
+            if report.retired_versions_loaded == 0 {
+                break;
+            }
+        }
+        let after = sweep_orphans_with(&ms, unlimited).await.unwrap();
+        assert_eq!(after.retired_versions_loaded, 0, "{after:?}");
+        let listed: HashSet<String> = inner
+            .list(Some(&paths.namespace_prefix()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(|meta| meta.location.as_ref().to_string())
+            .collect();
+        let prefix = paths.namespace_prefix();
+        for rel in &live {
+            assert!(
+                listed.contains(&format!("{}/{rel}", prefix.as_ref())),
+                "live object {rel} was deleted"
+            );
+        }
+        let reopened = WriterSession::open(inner.clone(), paths.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .snapshot()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            4,
+            "every row survives"
+        );
     }
 
     /// G4: a backup (Point lease below the horizon) that starts while a long

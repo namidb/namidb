@@ -2391,6 +2391,9 @@ pub async fn run_with_memory_limits(
             // G6: ticks counted from open; the sweep runs on the first and
             // then every `--sweep-every-ticks`.
             let mut tick_index: u64 = 0;
+            // A sweep between passes that stopped at its budget resumes on
+            // the next tick (review rW1011-1).
+            let mut resume_sweep = false;
             loop {
                 tick.tick().await;
                 tick_index += 1;
@@ -2418,7 +2421,7 @@ pub async fn run_with_memory_limits(
                     &state_for_maint.namespace,
                     None,
                 );
-                let sweep_due = sweep.sweep_due(tick_index);
+                let sweep_due = sweep.sweep_due(tick_index) || std::mem::take(&mut resume_sweep);
                 // The scheduler's fair write guard keeps every compaction
                 // pass out while the sweep lists and deletes: a pass holds
                 // the read side from its basis to its install, so none is
@@ -2428,15 +2431,23 @@ pub async fn run_with_memory_limits(
                 // and under sustained ingest the sweep never ran). A tick
                 // that only refreshes the window takes the guard too, so
                 // the refresh never races an admin sweep's.
-                let _sweep_guard = if sweep_due {
+                let (_sweep_guard, between_passes) = if sweep_due {
                     let entry = state_for_maint
                         .compaction_scheduler
                         .periodic_sweep_guard(maintenance::sweep_idle_wait())
                         .await;
                     entry.observe(&state_for_maint.namespace, &state_for_maint.metrics);
-                    entry.guard
+                    (entry.guard, entry.between_passes)
                 } else {
-                    state_for_maint.compaction_scheduler.sweep_guard().await
+                    // A window refresh, taken between two passes without
+                    // queueing on the gate (review rW1011-1).
+                    (
+                        state_for_maint
+                            .compaction_scheduler
+                            .between_passes_sweep_guard()
+                            .await,
+                        false,
+                    )
                 };
                 // Orphan sweep — no writer lock. The `max_level` arg is only a
                 // floor now: sweep_orphans scans up to the deepest level any
@@ -2461,19 +2472,24 @@ pub async fn run_with_memory_limits(
                 // window is still refreshed every tick, so it cannot lapse.
                 let horizon = state_for_maint.snapshot.retention_horizon();
                 let options = sweep_due.then(|| {
-                    state_for_maint
-                        .compaction_scheduler
-                        .sweep_options(sweep.options(horizon))
+                    maintenance::busy_sweep_options(
+                        state_for_maint
+                            .compaction_scheduler
+                            .sweep_options(sweep.options(horizon)),
+                        between_passes,
+                        maintenance::sweep_busy_budget(),
+                    )
                 });
-                if let maintenance::GuardedCycle::Swept(Err(e)) = maintenance::guarded_cycle(
+                let cycle = maintenance::guarded_cycle(
                     &maint_manifest_store,
                     &sweep,
                     options,
                     &state_for_maint.namespace,
                     &state_for_maint.metrics,
                 )
-                .await
-                {
+                .await;
+                resume_sweep = maintenance::sweep_stopped_by_budget(&cycle);
+                if let maintenance::GuardedCycle::Swept(Err(e)) = cycle {
                     error!(error = %e, "orphan sweep failed");
                 }
             }
