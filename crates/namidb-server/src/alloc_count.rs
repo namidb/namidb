@@ -112,7 +112,7 @@ mod exit_flush {
                 // SAFETY: `key` came from pthread_key_create; the value is
                 // a round number, never dereferenced.
                 unsafe {
-                    libc::pthread_setspecific(key, (round + 1) as *const libc::c_void);
+                    libc::pthread_setspecific(key, std::ptr::without_provenance(round + 1));
                 }
             }
         }
@@ -155,7 +155,7 @@ mod exit_flush {
         // SAFETY: `key` came from pthread_key_create; the value is the
         // first round number, never dereferenced.
         unsafe {
-            libc::pthread_setspecific(key, 1 as *const libc::c_void);
+            libc::pthread_setspecific(key, std::ptr::without_provenance(1));
         }
     }
 }

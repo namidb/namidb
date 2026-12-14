@@ -419,9 +419,16 @@ mod tests {
 
     /// Serializes the tests of this module that change or depend on the
     /// process-wide switch override and the inline slots.
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// An async lock, so the async tests hold it across their awaits; the
+    /// sync tests take it with [`serial`] (they run outside any runtime).
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+        SERIAL.blocking_lock()
+    }
+
+    async fn serial_async() -> tokio::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().await
     }
 
     /// A timing whose run duration the test states, so the decision does
@@ -574,7 +581,7 @@ mod tests {
     /// blocking-pool path writes; a scan never runs inline.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inline_reads_answer_byte_for_byte_as_isolated_ones() {
-        let _serial = serial();
+        let _serial = serial_async().await;
         let (store, paths) = namidb_storage::parse_uri("memory://inline-reads").unwrap();
         let writer = namidb_storage::WriterSession::open(store, paths)
             .await
@@ -686,7 +693,7 @@ mod tests {
     /// statement still does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rq911_trivial_inline_read_cost_is_not_bounded_by_its_params() {
-        let _serial = serial();
+        let _serial = serial_async().await;
         set_inline_reads_for_tests(None);
         if budget().is_none() {
             eprintln!("rq911: inline reads are off in this environment; nothing to check");
