@@ -5818,6 +5818,7 @@ async fn run_create_vector_index(
             writer_health,
             namespace,
             metrics,
+            namespace_state,
         );
     }
     let elapsed = started.elapsed();
@@ -5986,6 +5987,7 @@ async fn run_create_fulltext_index(
             writer_health,
             namespace,
             metrics,
+            namespace_state,
         );
     }
     let elapsed = started.elapsed();
@@ -6906,8 +6908,9 @@ async fn run_create_property_ddl(
                 // periodic compaction is disabled — leaving the "index" at
                 // full-scan speed on already-loaded data (item 38). An
                 // IF NOT EXISTS no-op re-request is harmless: the pass gates on
-                // metadata and answers Noop.
-                let _ = request_compaction(
+                // metadata and answers Noop. The worker belongs to the
+                // incarnation the DDL ran on (review xConc-1).
+                let _ = maintenance::request_owned_compaction(
                     &compaction_scheduler,
                     CompactionTrigger::Ddl,
                     &writer,
@@ -6915,7 +6918,7 @@ async fn run_create_property_ddl(
                     &writer_health,
                     &namespace,
                     &metrics,
-                    None,
+                    namespace_state.as_deref(),
                 );
             }
             end

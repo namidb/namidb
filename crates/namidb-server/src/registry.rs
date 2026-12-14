@@ -1361,7 +1361,24 @@ impl NamespaceState {
     pub(crate) fn mark_retired(&self) {
         self.retired
             .store(true, std::sync::atomic::Ordering::Release);
+        // No task of this incarnation may reopen its writer from now on.
+        self.writer_health.mark_retired();
         self.cancel_maintenance();
+    }
+
+    /// A receiver of this incarnation's maintenance cancellation, for a task
+    /// started on its behalf outside the maintenance loops (3.8 W3's search
+    /// index base build; review xConc-1).
+    pub(crate) fn maintenance_cancel(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+
+    /// Track a task started on behalf of this incarnation, so eviction
+    /// cancels and joins it; aborted at once when eviction already fired.
+    pub(crate) fn adopt_maintenance_task(&self, handle: JoinHandle<()>) {
+        if let Some(late) = self.track_maintenance_task(handle) {
+            late.abort();
+        }
     }
 
     /// Wait until no one holds the writer mutex that was holding it when
@@ -3324,6 +3341,287 @@ mod tests {
             } else {
                 assert!(puts_twelfth < puts_every, "{measured:?}");
             }
+        }
+    }
+
+    /// Review xConc-1: a compaction a DDL requests on behalf of an evicted
+    /// incarnation (the property-index DDL, the search index DDL) starts no
+    /// worker, so nothing of the old incarnation runs against its writer.
+    #[tokio::test]
+    async fn an_owned_compaction_request_starts_nothing_for_a_retired_incarnation() {
+        let reg = evicting_registry("owned-compaction-retired", MaintenanceConfig::default());
+        let acme = reg.get_or_open("acme").await.expect("open acme");
+        acme.mark_retired();
+        let started = crate::maintenance::request_owned_compaction(
+            &acme.compaction_scheduler,
+            crate::metrics::CompactionTrigger::Ddl,
+            &acme.writer,
+            &acme.snapshot,
+            &acme.writer_health,
+            &acme.namespace,
+            &reg.metrics,
+            Some(&acme),
+        );
+        assert!(!started, "a worker started for a retired incarnation");
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                acme.compaction_scheduler.wait_idle()
+            )
+            .await
+            .is_ok(),
+            "the retired incarnation's scheduler has a worker"
+        );
+    }
+
+    /// Review xConc-1: the compaction worker a FULLTEXT/VECTOR DDL starts
+    /// for the new index's base (3.8 W3) belongs to the incarnation the DDL
+    /// ran on. Eviction cancels and joins it like every maintenance task, so
+    /// it neither outlives the incarnation nor reopens the retired writer
+    /// and fences the replacement.
+    #[cfg(feature = "text-index")]
+    mod ddl_build_ownership {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use async_trait::async_trait;
+        use namidb_core::{NodeId, Schema, Value};
+        use namidb_storage::manifest::TextIndexDescriptor;
+        use namidb_storage::NodeWriteRecord;
+        use object_store::ObjectStore;
+        use tokio::sync::Notify;
+
+        use super::super::*;
+
+        /// Holds the first SST GET after `armed` is set, until `released`.
+        #[derive(Debug)]
+        struct GateSstGet {
+            inner: Arc<dyn ObjectStore>,
+            armed: AtomicBool,
+            started: Notify,
+            release: Notify,
+            released: AtomicBool,
+        }
+
+        impl std::fmt::Display for GateSstGet {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "GateSstGet({})", self.inner)
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for GateSstGet {
+            async fn put_opts(
+                &self,
+                location: &object_store::path::Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                location: &object_store::path::Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+            async fn get_opts(
+                &self,
+                location: &object_store::path::Path,
+                options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                if location.as_ref().contains("/sst/") && self.armed.swap(false, Ordering::SeqCst) {
+                    self.started.notify_one();
+                    while !self.released.load(Ordering::SeqCst) {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(50),
+                            self.release.notified(),
+                        )
+                        .await;
+                    }
+                }
+                self.inner.get_opts(location, options).await
+            }
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locations)
+            }
+        }
+
+        async fn load_docs(state: &NamespaceState) {
+            for flush in 0..2 {
+                let mut writer = state.writer.lock().await;
+                for n in 0..50 {
+                    writer
+                        .upsert_node(
+                            "Doc",
+                            NodeId::new(),
+                            &NodeWriteRecord {
+                                properties: BTreeMap::from([(
+                                    "body".into(),
+                                    Value::Str(format!("pension {flush} {n}")),
+                                )]),
+                                schema_version: 0,
+                                labels: vec![],
+                            },
+                        )
+                        .unwrap();
+                }
+                writer.commit_batch().await.unwrap();
+                writer.flush(Schema::empty()).await.unwrap();
+                state.snapshot.store(writer.owned_snapshot());
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_ddl_started_base_build_does_not_outlive_eviction() {
+            let (inner, _) = namidb_storage::parse_uri("memory://xconc-evict").unwrap();
+            let gate = Arc::new(GateSstGet {
+                inner,
+                armed: AtomicBool::new(false),
+                started: Notify::new(),
+                release: Notify::new(),
+                released: AtomicBool::new(false),
+            });
+            let store: Arc<dyn ObjectStore> = gate.clone();
+            let metrics = Metrics::new(env!("CARGO_PKG_VERSION"), Duration::ZERO);
+            let reg = Arc::new(NamespaceRegistry::new(
+                store,
+                String::new(),
+                1,
+                Duration::ZERO,
+                metrics,
+                MaintenanceConfig::default(),
+            ));
+            let acme = reg.get_or_open("acme").await.expect("open acme");
+            load_docs(&acme).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            // The DDL, as `apply_create_fulltext_index` runs it, then its
+            // W3 build, owned by this incarnation (as the DDL handlers pass).
+            {
+                let mut writer = acme.writer.lock().await;
+                writer
+                    .register_text_index(
+                        TextIndexDescriptor::new(
+                            "doc_ft".into(),
+                            "Doc".into(),
+                            vec!["body".into()],
+                        ),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                writer.start_idle_search_generations().await.unwrap();
+                acme.snapshot.store(writer.owned_snapshot());
+            }
+            gate.armed.store(true, Ordering::SeqCst);
+            crate::maintenance::schedule_new_search_index_build(
+                &acme.compaction_scheduler,
+                &acme.writer,
+                &acme.snapshot,
+                &acme.writer_health,
+                &acme.namespace,
+                &reg.metrics,
+                Some(&acme),
+            );
+            tokio::time::timeout(Duration::from_secs(10), gate.started.notified())
+                .await
+                .expect("the DDL-started pass reaches its first SST GET");
+            let old_scheduler = Arc::clone(&acme.compaction_scheduler);
+
+            // Evict acme (cap 1): open beta. Eviction quiesces acme.
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            let beta = tokio::time::timeout(Duration::from_secs(10), reg.get_or_open("beta"))
+                .await
+                .expect("eviction finished while the DDL build is blocked")
+                .expect("open beta");
+            assert!(acme.is_retired(), "acme was evicted");
+            let still_active =
+                tokio::time::timeout(Duration::from_millis(500), old_scheduler.wait_idle())
+                    .await
+                    .is_err();
+            assert!(
+                !still_active,
+                "the DDL-started worker of the retired incarnation outlived eviction"
+            );
+            drop(beta);
+
+            // Reopen acme: the replacement incarnation claims the namespace.
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            let acme2 = tokio::time::timeout(Duration::from_secs(10), reg.get_or_open("acme"))
+                .await
+                .expect("reopen")
+                .expect("reopen acme");
+            let old_epoch = acme.writer.lock().await.current_manifest().epoch.as_u64();
+
+            // Release the held GET: the retired incarnation must neither
+            // install nor reopen its writer (which would fence the live
+            // one). The live incarnation's own maintenance may commit.
+            gate.released.store(true, Ordering::SeqCst);
+            gate.release.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            assert_eq!(
+                acme.writer.lock().await.current_manifest().epoch.as_u64(),
+                old_epoch,
+                "the retired incarnation reopened its writer after its replacement opened"
+            );
+
+            // The live incarnation writes, and all 100 documents are there.
+            let write = {
+                let mut writer = acme2.writer.lock().await;
+                writer
+                    .upsert_node(
+                        "Doc",
+                        NodeId::new(),
+                        &NodeWriteRecord {
+                            properties: BTreeMap::from([(
+                                "body".into(),
+                                Value::Str("after".into()),
+                            )]),
+                            schema_version: 0,
+                            labels: vec![],
+                        },
+                    )
+                    .unwrap();
+                writer.commit_batch().await
+            };
+            assert!(write.is_ok(), "the live incarnation was fenced: {write:?}");
+            let docs = {
+                let writer = acme2.writer.lock().await;
+                writer.snapshot().scan_label("Doc").await.unwrap().len()
+            };
+            assert_eq!(docs, 101, "every document survives");
         }
     }
 }

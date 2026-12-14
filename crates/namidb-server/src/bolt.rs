@@ -371,9 +371,22 @@ impl ServerBackend {
         }
     }
 
+    /// The registry incarnation a maintenance task started for this session
+    /// belongs to (review xConc-1): `Some(None)` single-tenant, where there
+    /// is none, and `None` when the incarnation was evicted (start nothing).
+    fn build_owner(&self) -> Option<Option<Arc<crate::registry::NamespaceState>>> {
+        match &self.state.incarnation {
+            None => Some(None),
+            Some(incarnation) => incarnation.upgrade().map(Some),
+        }
+    }
+
     /// 3.8 W3: schedule the base build of an index this session created.
     #[cfg(any(feature = "vector-index", feature = "text-index"))]
     fn schedule_new_search_index_build(&self) {
+        let Some(owner) = self.build_owner() else {
+            return;
+        };
         crate::maintenance::schedule_new_search_index_build(
             &self.state.compaction_scheduler,
             &self.state.writer,
@@ -381,6 +394,7 @@ impl ServerBackend {
             &self.state.writer_health,
             &self.state.namespace,
             &self.state.metrics,
+            owner.as_deref(),
         );
     }
 
@@ -1012,17 +1026,20 @@ impl ServerBackend {
             Ok(_) => {
                 // Materialize the new index on already-flushed SSTs now
                 // instead of waiting for the periodic tick — same rationale
-                // as the HTTP DDL path (item 38).
-                let _ = crate::maintenance::request_compaction(
-                    &self.state.compaction_scheduler,
-                    crate::metrics::CompactionTrigger::Ddl,
-                    &self.state.writer,
-                    &self.state.snapshot,
-                    &self.state.writer_health,
-                    &self.state.namespace,
-                    &self.state.metrics,
-                    None,
-                );
+                // as the HTTP DDL path (item 38). The worker belongs to the
+                // incarnation this view serves (review xConc-1).
+                if let Some(owner) = self.build_owner() {
+                    let _ = crate::maintenance::request_owned_compaction(
+                        &self.state.compaction_scheduler,
+                        crate::metrics::CompactionTrigger::Ddl,
+                        &self.state.writer,
+                        &self.state.snapshot,
+                        &self.state.writer_health,
+                        &self.state.namespace,
+                        &self.state.metrics,
+                        owner.as_deref(),
+                    );
+                }
                 RunObservation {
                     kind: Some(QueryKind::Write),
                     elapsed,

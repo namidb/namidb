@@ -1263,7 +1263,14 @@ pub(crate) fn request_compaction(
 /// created (3.8 W3). The DDL already started its Building generation
 /// (when the memtable was empty after its flush), so a search pass can build
 /// the base now instead of at the next flush or maintenance tick.
+///
+/// `owner` is the registry incarnation the DDL ran on (`None` single-tenant,
+/// where the worker is detached as before). Both the worker and the
+/// first-build lane started here belong to it: they observe its maintenance
+/// cancellation and eviction aborts and joins them, so neither outlives the
+/// incarnation and touches its replacement (review xConc-1).
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_new_search_index_build(
     scheduler: &Arc<CompactionScheduler>,
     writer: &Arc<Mutex<WriterSession>>,
@@ -1271,8 +1278,16 @@ pub(crate) fn schedule_new_search_index_build(
     writer_health: &Arc<WriterHealth>,
     namespace: &str,
     metrics: &Arc<Metrics>,
+    owner: Option<&crate::registry::NamespaceState>,
 ) {
-    let started = request_compaction(
+    if owner.is_some_and(crate::registry::NamespaceState::is_retired) {
+        return;
+    }
+    let cancel = owner.map(crate::registry::NamespaceState::maintenance_cancel);
+    // An idle worker starts with the search passes: the base is built first.
+    // A busy one (a Nodes merge after a bulk load can take minutes) would
+    // build it only after its pass; the first-build lane builds it now.
+    if request_owned_compaction(
         scheduler,
         CompactionTrigger::Ddl,
         writer,
@@ -1280,12 +1295,11 @@ pub(crate) fn schedule_new_search_index_build(
         writer_health,
         namespace,
         metrics,
-        None,
-    );
-    // An idle worker starts with the search passes: the base is built first.
-    // A busy one (a Nodes merge after a bulk load can take minutes) would
-    // build it only after its pass; the first-build lane builds it now.
-    if started.is_some() || !env_flag_on(FIRST_BUILD_LANE_ENV) {
+        owner,
+    ) {
+        return;
+    }
+    if !env_flag_on(FIRST_BUILD_LANE_ENV) {
         return;
     }
     use std::sync::atomic::Ordering;
@@ -1293,23 +1307,103 @@ pub(crate) fn schedule_new_search_index_build(
         scheduler.first_build_again.store(true, Ordering::Release);
         return;
     }
+    let lane_flag = FirstBuildLaneFlag::claimed(Arc::clone(scheduler));
     let scheduler = Arc::clone(scheduler);
     let writer = Arc::clone(writer);
     let snapshot = Arc::clone(snapshot);
     let writer_health = Arc::clone(writer_health);
     let metrics = Arc::clone(metrics);
     let namespace = namespace.to_owned();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         run_first_build_lane(
+            lane_flag,
             &scheduler,
             &writer,
             &snapshot,
             &writer_health,
             &namespace,
             &metrics,
+            cancel.as_ref(),
         )
         .await;
     });
+    if let Some(owner) = owner {
+        owner.adopt_maintenance_task(handle);
+    }
+}
+
+/// [`request_compaction`] on behalf of a request that ran on `owner`, the
+/// registry incarnation (`None` single-tenant, where the worker is detached
+/// as before). The worker it starts observes the incarnation's maintenance
+/// cancellation and is tracked with its maintenance tasks, so eviction
+/// cancels and joins it and it never outlives the incarnation (review
+/// xConc-1). Nothing starts for a retired incarnation. `true` when a worker
+/// started; `false` when the trigger went to a running one (or none ran).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_owned_compaction(
+    scheduler: &Arc<CompactionScheduler>,
+    trigger: CompactionTrigger,
+    writer: &Arc<Mutex<WriterSession>>,
+    snapshot: &Arc<SnapshotCell>,
+    writer_health: &Arc<WriterHealth>,
+    namespace: &str,
+    metrics: &Arc<Metrics>,
+    owner: Option<&crate::registry::NamespaceState>,
+) -> bool {
+    if owner.is_some_and(crate::registry::NamespaceState::is_retired) {
+        return false;
+    }
+    let Some(handle) = request_compaction(
+        scheduler,
+        trigger,
+        writer,
+        snapshot,
+        writer_health,
+        namespace,
+        metrics,
+        owner.map(crate::registry::NamespaceState::maintenance_cancel),
+    ) else {
+        return false;
+    };
+    if let Some(owner) = owner {
+        owner.adopt_maintenance_task(handle);
+    }
+    true
+}
+
+/// The first-build lane's claim on [`CompactionScheduler::first_build_lane`]:
+/// released when the lane is aborted or dropped (eviction aborts it), unless
+/// the lane released it itself on its normal way out.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+struct FirstBuildLaneFlag {
+    scheduler: Arc<CompactionScheduler>,
+    armed: bool,
+}
+
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+impl FirstBuildLaneFlag {
+    fn claimed(scheduler: Arc<CompactionScheduler>) -> Self {
+        Self {
+            scheduler,
+            armed: true,
+        }
+    }
+
+    /// The lane handles the flag from here on (its normal exit path).
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+impl Drop for FirstBuildLaneFlag {
+    fn drop(&mut self) {
+        if self.armed {
+            self.scheduler
+                .first_build_lane
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 /// `NAMIDB_SEARCH_FIRST_BUILD_LANE` (default on): the first base of an index
@@ -1341,13 +1435,16 @@ const FIRST_BUILD_LANE_MAX_PASSES: usize = 16;
 /// the worker prepared before the activation is abandoned at its install
 /// (its captured generation changed status) and redone by its next pass.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
+#[allow(clippy::too_many_arguments)]
 async fn run_first_build_lane(
+    lane_flag: FirstBuildLaneFlag,
     scheduler: &Arc<CompactionScheduler>,
     writer: &Arc<Mutex<WriterSession>>,
     snapshot: &Arc<SnapshotCell>,
     writer_health: &Arc<WriterHealth>,
     namespace: &str,
     metrics: &Arc<Metrics>,
+    cancel: Option<&watch::Receiver<bool>>,
 ) {
     use std::sync::atomic::Ordering;
     let started = Instant::now();
@@ -1356,8 +1453,15 @@ async fn run_first_build_lane(
         scheduler.first_build_again.store(false, Ordering::Release);
         let mut progress = false;
         while passes < FIRST_BUILD_LANE_MAX_PASSES {
+            if is_cancelled(cancel) {
+                // Evicted: the flag goes with the dropped lane.
+                return;
+            }
             passes += 1;
             let _maintenance_guard = scheduler.compaction_guard().await;
+            if is_cancelled(cancel) {
+                return;
+            }
             match run_scoped_pass(
                 scheduler,
                 PassScope::FirstBuilds,
@@ -1367,7 +1471,7 @@ async fn run_first_build_lane(
                 writer_health,
                 namespace,
                 metrics,
-                None,
+                cancel,
                 &scheduler.search_in_flight,
                 false,
             )
@@ -1404,6 +1508,9 @@ async fn run_first_build_lane(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "first search base build lane done"
         );
+        // The flag was released above (or handed to the next round's
+        // claim); the guard must not release a later lane's claim.
+        lane_flag.disarm();
         return;
     }
 }
@@ -3974,6 +4081,7 @@ mod tests {
             &state.writer_health,
             &state.namespace,
             &state.metrics,
+            None,
         );
 
         let status = || async {
