@@ -193,6 +193,54 @@ fn trivial_earned(key: u64) -> bool {
     trivial_runs(key).earned()
 }
 
+/// Parameter bytes up to which a trivial read's size class is 0.
+const TRIVIAL_SMALL_PARAM_BYTES: usize = 1024;
+
+/// What a trivial read is learned and looked up under (rQ911-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrivialKey {
+    /// The statement key mixed with the size class of the parameters.
+    pub(crate) key: u64,
+    /// The parameters are within [`TRIVIAL_INLINE_PARAM_BYTES`].
+    params_fit: bool,
+}
+
+/// The [`TrivialKey`] of a trivial read of the statement under `key` with
+/// `params`. The size class is the power of two the parameter bytes round
+/// up to (one class up to [`TRIVIAL_SMALL_PARAM_BYTES`]): every function a
+/// trivial plan may call costs at most in proportion to its input (the
+/// amplifying ones keep a plan out of the class), so a statement that ran
+/// within the budget with its parameters runs within about twice the budget
+/// with parameters of the same class. Without the class, a statement that
+/// earned its inline runs with `$s = 'x'` ran inline with a 60 KB `$s`
+/// (one stall per fresh statement text).
+pub(crate) fn trivial_key(key: u64, params: &namidb_query::Params) -> TrivialKey {
+    let mut bytes = 0usize;
+    let mut params_fit = true;
+    for (name, value) in params {
+        bytes = bytes
+            .saturating_add(name.len())
+            .saturating_add(namidb_query::exec::memory::estimate_value_bytes(value));
+        if bytes > TRIVIAL_INLINE_PARAM_BYTES {
+            params_fit = false;
+            break;
+        }
+    }
+    let class = if !params_fit {
+        u64::from(u8::MAX)
+    } else if bytes <= TRIVIAL_SMALL_PARAM_BYTES {
+        0
+    } else {
+        u64::from(usize::BITS - (bytes - 1).leading_zeros())
+    };
+    TrivialKey {
+        // The table indexes by the low bits and tags by the high ones:
+        // spread the class over both.
+        key: key ^ class.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        params_fit,
+    }
+}
+
 fn record(key: u64, short: bool) {
     let mut table = table();
     if !short {
@@ -337,19 +385,14 @@ pub fn trivial_inline_reads() -> u64 {
 /// over the budget only after [`STREAK`] consecutive short runs again. It
 /// takes one of the inline slots, and `NAMIDB_HTTP_INLINE_READ_US=0` turns
 /// it off with every other inline read.
-pub(crate) fn try_inline_trivial(params: &namidb_query::Params, key: u64) -> Option<Slot> {
+///
+/// `key` is the [`TrivialKey`] of the statement and its parameters: a run
+/// with small parameters earns nothing for the same statement with large
+/// ones.
+pub(crate) fn try_inline_trivial(key: TrivialKey) -> Option<Slot> {
     budget()?;
-    if !trivial_earned(key) {
+    if !key.params_fit || !trivial_earned(key.key) {
         return None;
-    }
-    let mut bytes = 0usize;
-    for (name, value) in params {
-        bytes = bytes
-            .saturating_add(name.len())
-            .saturating_add(namidb_query::exec::memory::estimate_value_bytes(value));
-        if bytes > TRIVIAL_INLINE_PARAM_BYTES {
-            return None;
-        }
     }
     let slot = take_slot()?;
     INLINE_READS.fetch_add(1, Ordering::Relaxed);
@@ -453,6 +496,22 @@ mod tests {
         assert!(trivial_earned(key), "a full streak again");
         timing(key, true).abandon_after(slow);
         assert!(!trivial_earned(key), "an abandoned slow run counts");
+        // The size class of the parameters is part of the key: small ones
+        // share a class, each power of two above that is its own, and
+        // parameters past the inline bound never fit.
+        let with = |s: &str| {
+            let mut params = namidb_query::Params::new();
+            params.insert("s".into(), namidb_query::RuntimeValue::String(s.into()));
+            trivial_key(key, &params)
+        };
+        assert_eq!(with("x"), with("yy"));
+        assert!(with("x").params_fit);
+        let k60 = with(&"x".repeat(60_000));
+        assert!(k60.params_fit);
+        assert_ne!(k60.key, with("x").key);
+        assert_eq!(k60.key, with(&"x".repeat(50_000)).key, "same power of two");
+        assert_ne!(k60.key, with(&"x".repeat(20_000)).key);
+        assert!(!with(&"x".repeat(TRIVIAL_INLINE_PARAM_BYTES + 1)).params_fit);
         // The anchored table is not touched by trivial runs.
         let anchored = plan("MATCH (n) WHERE id(n) = $id RETURN n.name AS name");
         assert!(!earned(&anchored, key));
@@ -569,15 +628,11 @@ mod tests {
             trivial_inline_reads() - trivial_before >= 1,
             "a trivial read must have run inline"
         );
-        let mut small = namidb_query::Params::new();
-        small.insert(
-            "l".into(),
-            namidb_query::RuntimeValue::List(vec![namidb_query::RuntimeValue::Integer(1); 16]),
-        );
-        let earned_key = crate::short_reads::statement_key(trivial);
-        assert!(try_inline_trivial(&small, earned_key).is_some());
-        let unknown_key = crate::short_reads::statement_key("RETURN 'never ran' AS x");
-        assert!(try_inline_trivial(&small, unknown_key).is_none());
+        let ran = crate::params_from_json(trivial_params.as_object().unwrap()).unwrap();
+        let statement = crate::short_reads::statement_key(trivial);
+        assert!(try_inline_trivial(trivial_key(statement, &ran)).is_some());
+        let unknown = crate::short_reads::statement_key("RETURN 'never ran' AS x");
+        assert!(try_inline_trivial(trivial_key(unknown, &ran)).is_none());
         let mut big = namidb_query::Params::new();
         big.insert(
             "l".into(),
@@ -586,7 +641,8 @@ mod tests {
                 TRIVIAL_INLINE_PARAM_BYTES
             ]),
         );
-        assert!(try_inline_trivial(&big, earned_key).is_none());
+        assert!(!trivial_key(statement, &big).params_fit);
+        assert!(try_inline_trivial(trivial_key(statement, &big)).is_none());
         set_inline_reads_for_tests(None);
         // Every read of the test recorded its phases (hop included: zero
         // for an inline run).
@@ -652,7 +708,11 @@ mod tests {
             crate::statement::plan_is_trivial(&plan),
             "the statement is in the trivial class"
         );
-        let key = crate::short_reads::statement_key(&query);
+        let key = trivial_key(
+            crate::short_reads::statement_key(&query),
+            &crate::params_from_json(params.as_object().unwrap()).unwrap(),
+        )
+        .key;
 
         // Runtime stall: a 1 ms ticker on the same runtime while 4 of them
         // run, 3 times over.
@@ -711,9 +771,48 @@ mod tests {
             worst < Duration::from_millis(50),
             "the runtime stalled for {worst:?} (one read takes {one:?})"
         );
+
+        // A fresh statement text that earns its inline runs with a tiny $s
+        // must not run inline with a 60 KB $s: the size class is part of
+        // what it learned.
+        let fresh = format!("{query}, 'fresh' AS f");
+        let tiny = serde_json::json!({ "s": "x" });
+        let tiny_key = trivial_key(
+            crate::short_reads::statement_key(&fresh),
+            &crate::params_from_json(tiny.as_object().unwrap()).unwrap(),
+        )
+        .key;
+        let mut earned_tiny = false;
+        for _ in 0..20 {
+            let (status, _) = post_with(&app, &fresh, tiny.clone()).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            if trivial_earned(tiny_key) {
+                earned_tiny = true;
+                break;
+            }
+        }
+        assert!(
+            earned_tiny,
+            "the statement with a 1-byte $s never ran within the 1 ms budget in 20 runs"
+        );
+        let mut worst_fresh = Duration::ZERO;
+        for _ in 0..3 {
+            worst_fresh = worst_fresh.max(stall(&app, &fresh, &params).await);
+        }
+        eprintln!("rq911: earned with a tiny $s, then a 60 KB $s: worst gap {worst_fresh:?}");
+        assert!(
+            worst_fresh < Duration::from_millis(50),
+            "a statement that earned inline runs with a tiny $s stalled the runtime for \
+             {worst_fresh:?} with a 60 KB $s"
+        );
+
         // A cheap trivial statement still runs inline after one short run.
         let cheap = "RETURN $x AS x";
-        let cheap_key = crate::short_reads::statement_key(cheap);
+        let cheap_key = trivial_key(
+            crate::short_reads::statement_key(cheap),
+            &crate::params_from_json(serde_json::json!({ "x": 1 }).as_object().unwrap()).unwrap(),
+        )
+        .key;
         let mut short_seen = false;
         for _ in 0..20 {
             let (status, _) = post_with(&app, cheap, serde_json::json!({ "x": 1 })).await;

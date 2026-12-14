@@ -7870,11 +7870,16 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         // 3.8 (Q9): so does a trivial read (storage-free, bounded
         // expressions) with small parameters, once a run of it was short
         // (rQ911-1: measured, like an anchored read).
+        // A trivial read is learned per statement and parameter size class.
         let trivial = admission.is_trivial();
-        let inline = if trivial {
-            inline_reads::try_inline_trivial(&params, statement_key)
+        let (inline, inline_key) = if trivial {
+            let key = inline_reads::trivial_key(statement_key, &params);
+            (inline_reads::try_inline_trivial(key), key.key)
         } else {
-            inline_reads::try_inline(&plan, statement_key)
+            (
+                inline_reads::try_inline(&plan, statement_key),
+                statement_key,
+            )
         };
         let read = {
             let plan = Arc::clone(&plan);
@@ -7888,7 +7893,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             async move {
                 let _admission = admission;
                 let mut laps = statement_overhead::ThreadLaps::enter();
-                let timing = inline_reads::Timing::start(&plan, statement_key, trivial);
+                let timing = inline_reads::Timing::start(&plan, inline_key, trivial);
                 let rows = {
                     let snap = owned.borrow();
                     // 3.8 (Q9): boxed, so the request's own future stays

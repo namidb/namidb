@@ -1294,13 +1294,15 @@ crates.io release will establish and document that API explicitly.
   - A storage-free statement (`RETURN 1`, `RETURN $p`, the admission's
     trivial class) runs on the connection's runtime worker, instead of
     hopping to a thread of its own and back, when its parameters are at
-    most 64 KiB and a run of the same statement text finished within the
+    most 64 KiB and a run of the same statement text, with parameters of
+    the same size (rounded up to a power of two), finished within the
     inline budget (`NAMIDB_HTTP_INLINE_READ_US`, 1 ms); after a run over
     the budget it needs four fast runs in a row again. Its parameters do
     not bound its cost (`split($s, '')` turns one string into thousands of
     values), so it is measured like an anchored read; running it inline
     from its first run let one client stall half the runtime workers for
-    hundreds of milliseconds per read. It uses the same bounded inline
+    hundreds of milliseconds per read, and so would a fast run with a
+    one-byte `$s` followed by one with a 60 KB `$s`. It uses the same bounded inline
     slots as the 3.7 inline reads (at most half the workers at once), and
     `NAMIDB_HTTP_INLINE_READ_US=0` still runs every read on its own thread.
     Anchored reads keep the 3.7 rule (four fast runs in a row first).
