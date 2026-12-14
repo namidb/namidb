@@ -832,6 +832,9 @@ impl NamespaceRegistry {
                     // worker, including for its one pending follow-up.
                     let mut segment_cap = false;
                     let should_compact = 'flush: {
+                        // One off-lock flush build at a time (a search index
+                        // DDL's flush waits for this one; review rW3-1).
+                        let _flush_slot = s.compaction_scheduler.flush_build_slot().await;
                         let lock_started = Instant::now();
                         let mut w = s.writer.lock().await;
                         metrics.observe_writer_lock(

@@ -83,6 +83,13 @@ pub(crate) struct CompactionScheduler {
     /// pass that merged any: the `Retry-After` of an L0-stall refusal.
     room_pass_started: StdMutex<Option<Instant>>,
     last_room_pass_ms: std::sync::atomic::AtomicU64,
+    /// One off-writer-lock flush build of this namespace at a time, held
+    /// from before the flush's cut to its install (review rW3-1). The
+    /// periodic flush and the flush before a search index DDL would
+    /// otherwise both build the same memtable, and only one of the two can
+    /// install (flush lineage): the DDL waits for a flush in flight to
+    /// install and then flushes what is left.
+    flush_build: Arc<tokio::sync::Mutex<()>>,
     /// Periodic sweeps (or window refreshes) of this namespace waiting for
     /// the write side of `maintenance_gate` without queueing on it (review
     /// rW1011-1): the worker does not start a new pass while one waits, so
@@ -520,6 +527,12 @@ impl CompactionScheduler {
     /// caller lists and deletes orphaned immutable objects.
     pub(crate) async fn sweep_guard(&self) -> RwLockWriteGuard<'_, ()> {
         self.maintenance_gate.write().await
+    }
+
+    /// The flush build slot (`flush_build`): one off-lock flush of this
+    /// namespace at a time, from before its cut to its install.
+    pub(crate) async fn flush_build_slot(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.flush_build).lock_owned().await
     }
 
     /// The sweep guard for the periodic maintenance loop, taken between two

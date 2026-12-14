@@ -306,15 +306,20 @@ crates.io release will establish and document that API explicitly.
   its first base covers every row without a delta build. The flush builds
   and uploads its SSTs without holding the writer, as the background flush
   does, so writes go on while it runs; only its install and the catalog
-  change hold the writer. A flush that another flush overtook is skipped
-  and the index is created anyway. The DDL then
+  change hold the writer. One such flush build runs per namespace at a
+  time: a DDL that finds the periodic flush building waits for it to
+  install and then flushes what is left, instead of building the same rows
+  a second time. A flush that another flush overtook is skipped and the
+  index is created anyway. The DDL then
   requests compaction; when the compaction worker is busy (a Nodes merge
   after a bulk load can take minutes) the first base is built in a lane of
   its own beside it (`NAMIDB_SEARCH_FIRST_BUILD_LANE=0` turns the lane
   off). Only the first base of a Building generation goes to the lane; the
   two never build the same base. A lane base whose index a running Nodes
   merge saw as building installs after that merge, so the merge is not
-  thrown away (a merge prepared before the DDL is still abandoned at its
+  thrown away, and without write pressure a Nodes merge waits for a first
+  base being built instead of starting beside it (a merge prepared before
+  the DDL is still abandoned at its
   install and redone, as before when a DDL changed the catalog). The lane
   and the compaction worker it starts belong to the namespace: eviction
   stops them, and an evicted namespace's writer is never reopened. The DDL

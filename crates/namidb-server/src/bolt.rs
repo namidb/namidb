@@ -301,6 +301,13 @@ impl ServerBackend {
                 result: Err(persistence_degraded_error(&reason)),
             };
         }
+        // The flush before the DDL runs without the writer (rW3-1/xConc-4),
+        // one off-lock flush build of the namespace at a time.
+        let may_create = crate::vector_index_ddl_creates(
+            &self.state.snapshot.load().arc().manifest().manifest,
+            cvi,
+        );
+        let slot = crate::search_ddl_flush_slot(&self.state.compaction_scheduler, may_create).await;
         let Some(writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
             return RunObservation {
                 kind: Some(QueryKind::Write),
@@ -308,9 +315,8 @@ impl ServerBackend {
                 result: Err(writer_busy_error()),
             };
         };
-        // The flush before the DDL runs without the writer (rW3-1/xConc-4).
-        let creates = crate::vector_index_ddl_creates(&writer, cvi);
-        let preflush = crate::begin_flush_before_search_index_ddl(writer, creates).await;
+        let creates = crate::vector_index_ddl_creates(&writer.snapshot().manifest().manifest, cvi);
+        let preflush = crate::begin_flush_before_search_index_ddl(writer, creates, slot).await;
         let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
             return RunObservation {
                 kind: Some(QueryKind::Write),
@@ -437,6 +443,13 @@ impl ServerBackend {
                 result: Err(persistence_degraded_error(&reason)),
             };
         }
+        // The flush before the DDL runs without the writer (rW3-1/xConc-4),
+        // one off-lock flush build of the namespace at a time.
+        let may_create = crate::text_index_ddl_creates(
+            &self.state.snapshot.load().arc().manifest().manifest,
+            cfi,
+        );
+        let slot = crate::search_ddl_flush_slot(&self.state.compaction_scheduler, may_create).await;
         let Some(writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
             return RunObservation {
                 kind: Some(QueryKind::Write),
@@ -444,9 +457,8 @@ impl ServerBackend {
                 result: Err(writer_busy_error()),
             };
         };
-        // The flush before the DDL runs without the writer (rW3-1/xConc-4).
-        let creates = crate::text_index_ddl_creates(&writer, cfi);
-        let preflush = crate::begin_flush_before_search_index_ddl(writer, creates).await;
+        let creates = crate::text_index_ddl_creates(&writer.snapshot().manifest().manifest, cfi);
+        let preflush = crate::begin_flush_before_search_index_ddl(writer, creates, slot).await;
         let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
             return RunObservation {
                 kind: Some(QueryKind::Write),

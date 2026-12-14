@@ -124,7 +124,7 @@ impl ObjectStore for StallSstUploads {
 /// The store layer is process-wide: tests that install one run one at a time.
 static LAYER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn boot(store_uri: String, namespace: &str) -> String {
+async fn boot(store_uri: String, namespace: &str, flush_interval: Duration) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
@@ -141,8 +141,7 @@ async fn boot(store_uri: String, namespace: &str) -> String {
         jwt: None,
         #[cfg(feature = "pdp")]
         pdp_url: None,
-        // Nothing but the DDL (and the test's admin flush) flushes.
-        flush_interval: Duration::from_secs(3600),
+        flush_interval,
         compaction_interval: Duration::from_secs(3600),
         compaction_l0_trigger: 0,
         sweep_min_age: Duration::from_secs(3600),
@@ -262,7 +261,13 @@ async fn writes_keep_committing_while_the_ddl_flush_uploads(ddl: &str, new_index
         })));
     }
     let namespace = format!("ddl-off-lock-{new_index}");
-    let base = boot(format!("memory://{namespace}"), &namespace).await;
+    // Nothing but the DDL (and the test's admin flush) flushes.
+    let base = boot(
+        format!("memory://{namespace}"),
+        &namespace,
+        Duration::from_secs(3600),
+    )
+    .await;
     namidb_storage::uri::set_store_layer(None);
 
     let rows = (0..400)
@@ -393,4 +398,112 @@ async fn create_vector_index_does_not_hold_the_writer_for_its_flush() {
         "p_vec",
     )
     .await;
+}
+
+/// Review rW3-1: the DDL's flush and the periodic flush build one at a time.
+/// A periodic flush in flight (here stuck uploading) already holds the rows
+/// the DDL would flush; building them a second time beside it doubles the
+/// work, and only one of the two can install. The DDL waits for it instead,
+/// while writes keep committing, and then flushes what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ddl_flush_waits_for_a_periodic_flush_in_flight() {
+    let _serial = LAYER_LOCK.lock().await;
+    let gate = Arc::new(Gate::default());
+    {
+        let gate = Arc::clone(&gate);
+        namidb_storage::uri::set_store_layer(Some(Arc::new(move |inner| {
+            Arc::new(StallSstUploads {
+                inner,
+                gate: Arc::clone(&gate),
+            }) as Arc<dyn ObjectStore>
+        })));
+    }
+    let namespace = "ddl-flush-serial";
+    let base = boot(
+        format!("memory://{namespace}"),
+        namespace,
+        Duration::from_millis(100),
+    )
+    .await;
+    namidb_storage::uri::set_store_layer(None);
+
+    let rows = (0..400)
+        .map(|id| json!({ "id": id, "text": format!("lexical w{} doc{id}", id % 13) }))
+        .collect::<Vec<_>>();
+    let insert = "UNWIND $rows AS r CREATE (:P {id: r.id, text: r.text})";
+    cypher_ok(&base, insert, json!({ "rows": rows[..200] })).await;
+    cypher_ok(&base, "CREATE FULLTEXT INDEX p_text ON :P(text)", json!({})).await;
+    wait_online(&base, "p_text").await;
+
+    // The periodic flush of the next rows gets stuck uploading.
+    gate.hold.store(true, Ordering::SeqCst);
+    cypher_ok(&base, insert, json!({ "rows": rows[200..] })).await;
+    let started = Instant::now();
+    let mut last = 0;
+    let mut stable_since = Instant::now();
+    loop {
+        let now = gate.stalled.load(Ordering::SeqCst);
+        if now != last {
+            last = now;
+            stable_since = Instant::now();
+        }
+        if last > 0 && stable_since.elapsed() > Duration::from_millis(500) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the periodic flush never started uploading"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let periodic_uploads = last;
+
+    let ddl_base = base.clone();
+    let ddl = tokio::spawn(async move {
+        cypher(&ddl_base, "CREATE FULLTEXT INDEX p_id ON :P(id)", json!({})).await
+    });
+    // Writes go on while the DDL waits for the flush in flight.
+    for round in 0..3i64 {
+        let started = Instant::now();
+        let (status, body) = cypher(
+            &base,
+            &format!("CREATE (:P {{id: {}, text: 'lexical late'}})", 1000 + round),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, 200, "a write during the DDL was refused: {body}");
+        assert!(started.elapsed() < WRITER_LOCK_TIMEOUT);
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        gate.stalled.load(Ordering::SeqCst),
+        periodic_uploads,
+        "the DDL built a second flush of the rows a periodic flush was uploading"
+    );
+    assert!(!ddl.is_finished(), "the DDL waits for the flush in flight");
+
+    gate.hold.store(false, Ordering::SeqCst);
+    gate.released.notify_waiters();
+    let (status, body) = tokio::time::timeout(Duration::from_secs(60), ddl)
+        .await
+        .expect("the DDL ends once the flush in flight installs")
+        .unwrap();
+    assert_eq!(status, 200, "{body}");
+    let count = cypher_ok(&base, "MATCH (p:P) RETURN count(p) AS n", json!({})).await;
+    assert_eq!(count["rows"][0]["n"], 403, "every committed row survives");
+    wait_online(&base, "p_id").await;
+    wait_online(&base, "p_text").await;
+    let got = ids_of(
+        &base,
+        "CALL search.bm25({label: 'P', text_properties: ['text'], query: 'w3', k: 1000}) \
+         YIELD node RETURN node.id AS id ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        got,
+        (0..400)
+            .filter(|id| id % 13 == 3)
+            .map(i64::from)
+            .collect::<Vec<_>>()
+    );
 }
