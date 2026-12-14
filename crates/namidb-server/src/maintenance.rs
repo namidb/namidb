@@ -123,15 +123,15 @@ pub(crate) struct CompactionScheduler {
 /// A merge that captured none of the base's generations (one prepared
 /// before the DDL, which the catalog change abandons anyway) does not hold
 /// the base back.
+/// A search generation as the handshake names it: its kind and its key.
+type SearchGenerationKey = (namidb_storage::search_lsm::SearchLsmKind, String);
+
 #[derive(Debug, Default)]
 struct MergeActivationHandshake {
     /// Nodes merges in flight (the worker's, an admin drain's), from before
     /// their basis to their install, by id: the Building generations each
     /// basis holds (`None` until the basis is taken).
-    merges: Vec<(
-        u64,
-        Option<Vec<(namidb_storage::search_lsm::SearchLsmKind, String)>>,
-    )>,
+    merges: Vec<(u64, Option<Vec<SearchGenerationKey>>)>,
     next_merge: u64,
     /// First-build bases being built (from their plan to their install).
     lane_builds: usize,
