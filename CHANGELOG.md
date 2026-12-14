@@ -319,6 +319,14 @@ crates.io release will establish and document that API explicitly.
   2,742-2,875 rows/s; at 4 connections, where that store's throughput was the
   limit, they did not change (about 900-1,100 rows/s before and after); a
   single `MERGE` update kept its p50 (274 ms before, 266 ms after).
+  Against 3.7.0 with 100,000 Person and 300,000 Event nodes (rustfs 30 ms
+  away, 500-row Person relationship batches, 3.8 defaults): with the RAM
+  page cache, 16 statements right after a start took 14.1 s against 25.9 s
+  (median of 5; every Person key also held by an Event) and 10.6 s against
+  17.2 s (no shared keys), with 27% and 51% of the GETs, and 16
+  connections went from 4,983 to 7,900 rows/s; with
+  `NAMIDB_RAM_PAGE_CACHE_MAX_BYTES=0`, 4 connections went from 258 to
+  1,667 rows/s and 16 connections from 1,267 to 7,042.
 - **A new full-text or vector index starts building at once (W3).**
   `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` first flushes the rows
   still in the memtable (up to `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES`, default
