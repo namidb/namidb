@@ -1454,7 +1454,7 @@ async fn search_vector_segment(
                 .search_members_probed(
                     query,
                     limit,
-                    super::vector_v5_search_options(reader, ef),
+                    super::vector_v5_search_options(reader, limit, ef),
                     value_groups,
                     members,
                 )
@@ -1490,7 +1490,7 @@ async fn search_vector_segment(
                 .search_members_grouped(
                     query,
                     limit,
-                    super::vector_v5_search_options(reader, ef).rerank_factor,
+                    super::vector_v5_search_options(reader, limit, ef).rerank_factor,
                     value_groups,
                     members,
                 )
@@ -1556,7 +1556,7 @@ async fn search_vector_segment(
                 .search_filter_groups(
                     query,
                     limit,
-                    super::vector_v5_search_options(reader, ef),
+                    super::vector_v5_search_options(reader, limit, ef),
                     value_groups,
                 )
                 .await?;
