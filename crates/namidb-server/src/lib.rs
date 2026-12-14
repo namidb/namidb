@@ -7084,6 +7084,25 @@ async fn cypher_one(
     )
 }
 
+/// Spawn a shielded write section ([`run_write_section`],
+/// [`run_write_section_multi`]) for the current statement.
+///
+/// The section carries the statement's foreground count
+/// ([`namidb_storage::background::carry_statement`]): when it waits for the
+/// writer or for room (a `Parked` wait) it cancels its own statement's count,
+/// and it keeps that count alive while it runs. Without it, a section whose
+/// handler was dropped (client disconnect, request timeout) went on waiting
+/// as `Parked` with no `Foreground` behind it and cancelled the count of
+/// another, running statement, so maintenance ran unthrottled beside that
+/// statement (second pass of review rW45-3).
+pub(crate) fn spawn_write_section<F>(section: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(namidb_storage::background::carry_statement(section))
+}
+
 /// Outcome of the shielded write section.
 #[allow(clippy::large_enum_variant)] // one per statement, moved once
 enum WriteSection {
@@ -7703,7 +7722,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         let section = {
             let state = state.clone();
             let plan = (*plan).clone();
-            tokio::spawn(namidb_storage::cancel::with_cancel_flag(
+            spawn_write_section(namidb_storage::cancel::with_cancel_flag(
                 cancel_flag,
                 run_write_section(state, plan, params, writer, write_timeout),
             ))
@@ -10383,7 +10402,7 @@ async fn run_cypher_multi(
             let ns_state = Arc::clone(ns_state);
             let shared = shared.clone();
             let plan = (*plan).clone();
-            tokio::spawn(namidb_storage::cancel::with_cancel_flag(
+            spawn_write_section(namidb_storage::cancel::with_cancel_flag(
                 cancel_flag,
                 run_write_section_multi(ns_state, shared, plan, params, writer, write_timeout),
             ))
@@ -12083,6 +12102,93 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "a sane ceiling serves");
+    }
+
+    /// Second pass of review rW45-3: a shielded write section that waits
+    /// for the writer takes a `Parked` guard, which cancels one foreground
+    /// statement. Its handler holds the statement's `Foreground`; once the
+    /// handler is gone (client disconnect, request timeout) the section goes
+    /// on waiting, and it must not cancel the count of another statement
+    /// that runs meanwhile. (The counters are process-global: other tests
+    /// can only add to the foreground side, never make this assertion
+    /// fail.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_section_waiting_after_its_handler_left_cancels_no_running_statement() {
+        let (store, paths) = namidb_storage::parse_uri("memory://section-parked").unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        let state = AppState::new(writer, None, "section-parked".into())
+            .with_writer_lock_timeout(Duration::from_secs(20));
+        // Another statement holds the writer, so the section parks.
+        let held = state.writer.lock().await;
+        let parked_before = namidb_storage::background::parked_statements();
+        let query = "CREATE (:Parked {k: 1})";
+        let plan = namidb_query::lower(&namidb_query::parse(query).unwrap()).unwrap();
+        let handler = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let registered = state.metrics.queries().register(
+                    metrics::Protocol::Http,
+                    &state.namespace,
+                    query,
+                );
+                registered
+                    .scope(async {
+                        // As `run_cypher` spawns the section.
+                        let section = spawn_write_section(run_write_section(
+                            state.clone(),
+                            plan,
+                            namidb_query::Params::new(),
+                            None,
+                            Duration::from_secs(20),
+                        ));
+                        section.await
+                    })
+                    .await
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while namidb_storage::background::parked_statements() <= parked_before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the write section never parked on write admission"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The handler goes away; its section waits on.
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        // A read statement runs now.
+        let statement = namidb_storage::background::Foreground::new();
+        assert!(
+            namidb_storage::background::foreground_active(),
+            "a write section parked after its handler left cancelled a running statement: \
+             maintenance would run unthrottled beside it"
+        );
+        drop(statement);
+        drop(held);
+        // The section reaches its outcome (the write commits).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let owned = state.snapshot.load();
+            let rows = namidb_query::execute(
+                &namidb_query::lower(
+                    &namidb_query::parse("MATCH (p:Parked) RETURN p.k AS k").unwrap(),
+                )
+                .unwrap(),
+                &owned.borrow(),
+                &namidb_query::Params::new(),
+            )
+            .await
+            .unwrap();
+            if rows.len() == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the abandoned section never committed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn post_cypher_json(app: &Router, query: &str) -> (StatusCode, serde_json::Value) {

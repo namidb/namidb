@@ -193,6 +193,44 @@ impl Drop for Foreground {
 
 static PARKED: AtomicUsize = AtomicUsize::new(0);
 
+tokio::task_local! {
+    /// The statement the current task runs for ([`with_statement`]).
+    static STATEMENT: std::sync::Arc<Foreground>;
+}
+
+/// Run `fut` on behalf of `statement` (its registered query's
+/// [`Foreground`]): a [`Parked`] taken inside it cancels that statement's
+/// count, and nobody else's.
+pub async fn with_statement<F: std::future::Future>(
+    statement: std::sync::Arc<Foreground>,
+    fut: F,
+) -> F::Output {
+    STATEMENT.scope(statement, fut).await
+}
+
+/// The statement the current task runs for, if any ([`with_statement`]).
+pub fn current_statement() -> Option<std::sync::Arc<Foreground>> {
+    STATEMENT.try_with(std::sync::Arc::clone).ok()
+}
+
+/// `fut` with the current task's statement in scope, for a task spawned on
+/// the statement's behalf (a shielded write section): task-locals do not
+/// cross `tokio::spawn`. The spawned task also keeps a share of the
+/// statement's [`Foreground`], so the statement stays counted for as long
+/// as that task runs, even once the handler that registered it is gone (a
+/// client that left, a request timeout).
+pub fn carry_statement<F: std::future::Future>(
+    fut: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let statement = current_statement();
+    async move {
+        match statement {
+            Some(statement) => STATEMENT.scope(statement, fut).await,
+            None => fut.await,
+        }
+    }
+}
+
 /// 3.8 W4 (ingest-stall fix 5): held by a statement while it waits for the
 /// writer, or for memtable or L0 room (the server's write admission). A
 /// parked statement uses no CPU, and what it waits for is maintenance: a
@@ -202,17 +240,47 @@ static PARKED: AtomicUsize = AtomicUsize::new(0);
 /// merge they waited for. While every running statement is parked,
 /// maintenance runs at full speed.
 ///
-/// A `Parked` guard cancels exactly one [`Foreground`], so it must only be
-/// held by a waiter that holds a `Foreground` of its own for at least as long
-/// (a registered query, or a guard taken for the wait). A waiter without one
-/// would cancel another, running statement's count (review finding rW45-3).
+/// A `Parked` guard cancels exactly one [`Foreground`]. It brings the one it
+/// cancels with it, so it can never cancel the count of another, running
+/// statement (review findings rW45-3 and, for the shielded write section, its
+/// second pass):
+/// - inside a statement's scope ([`with_statement`], [`carry_statement`]) it
+///   holds a share of that statement's `Foreground`, so the statement stays
+///   counted while it waits even if its handler is gone, and the wait itself
+///   cancels it: a statement that is parked does not count;
+/// - outside any statement it holds a `Foreground` of its own, so the wait
+///   neither counts nor cancels anything.
+/// One statement holds at most one `Parked` at a time.
 #[derive(Debug)]
-pub struct Parked(());
+pub struct Parked {
+    cancels: ParkedForeground,
+}
+
+/// The [`Foreground`] a [`Parked`] cancels, held only to be released when
+/// it drops.
+#[derive(Debug)]
+#[allow(dead_code)]
+enum ParkedForeground {
+    Statement(std::sync::Arc<Foreground>),
+    Own(Foreground),
+}
 
 impl Parked {
     pub fn new() -> Self {
+        // The foreground count goes up (or is already held) before the parked
+        // count, so the parked count never exceeds it.
+        let cancels = match current_statement() {
+            Some(statement) => ParkedForeground::Statement(statement),
+            None => ParkedForeground::Own(Foreground::new()),
+        };
         PARKED.fetch_add(1, Ordering::Relaxed);
-        Self(())
+        Self { cancels: cancels }
+    }
+
+    /// Whether this wait cancels a statement's count (it runs inside a
+    /// statement's scope) rather than a `Foreground` of its own.
+    pub fn cancels_a_statement(&self) -> bool {
+        matches!(self.cancels, ParkedForeground::Statement(_))
     }
 }
 
@@ -224,6 +292,8 @@ impl Default for Parked {
 
 impl Drop for Parked {
     fn drop(&mut self) {
+        // Before the foreground it cancels is released (the fields drop
+        // after this).
         PARKED.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -858,21 +928,66 @@ mod tests {
 
     /// 3.8 W4 (ingest-stall fix 5): a statement parked on write admission
     /// does not count as foreground.
-    #[test]
-    fn a_parked_statement_does_not_hold_maintenance_back() {
+    #[tokio::test]
+    async fn a_parked_statement_does_not_hold_maintenance_back() {
         let before = parked_statements();
-        let statement = Foreground::new();
+        let statement = std::sync::Arc::new(Foreground::new());
         assert!(foreground_active());
-        let parked = Parked::new();
+        let parked =
+            with_statement(std::sync::Arc::clone(&statement), async { Parked::new() }).await;
+        // The wait cancels its statement's count and adds none of its own
+        // (the counters are process-global and other tests of this process
+        // run statements too, so the guard itself is checked).
+        assert!(parked.cancels_a_statement());
+        assert_eq!(std::sync::Arc::strong_count(&statement), 2);
         assert!(parked_statements() > before);
-        // Other tests of this process may run statements too: this one no
-        // longer counts, whatever they do.
-        assert_eq!(
-            foreground_active(),
-            FOREGROUND.load(Ordering::Relaxed) > PARKED.load(Ordering::Relaxed)
-        );
         drop(parked);
         drop(statement);
+    }
+
+    /// Second pass of review rW45-3: a `Parked` can never cancel the count
+    /// of another, running statement. A wait outside any statement brings a
+    /// `Foreground` of its own; one inside a statement's scope keeps a share
+    /// of that statement's, so a statement whose handler is gone (a shielded
+    /// write section whose client left) still counts for the wait.
+    #[tokio::test]
+    async fn a_parked_wait_never_cancels_another_running_statement() {
+        // Outside any statement.
+        let running = Foreground::new();
+        let parked = Parked::new();
+        assert!(!parked.cancels_a_statement());
+        assert!(
+            foreground_active(),
+            "a wait outside any statement cancelled a running statement"
+        );
+        drop(parked);
+
+        // A statement whose task was spawned for it (carry_statement), and
+        // whose handler then went away.
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let handler_statement = std::sync::Arc::new(Foreground::new());
+        let section = with_statement(handler_statement, async move {
+            tokio::spawn(carry_statement(async move {
+                let parked = Parked::new();
+                parked_tx.send(parked.cancels_a_statement()).unwrap();
+                let _ = release_rx.await;
+                drop(parked);
+            }))
+        })
+        .await;
+        // The handler's scope (and its share) is gone; the section waits.
+        assert!(
+            parked_rx.await.unwrap(),
+            "the section runs for its statement"
+        );
+        assert!(
+            foreground_active(),
+            "a section parked after its handler left cancelled a running statement"
+        );
+        release_tx.send(()).unwrap();
+        section.await.unwrap();
+        drop(running);
     }
 
     /// 3.8 W4: the duty in force is never below the configured one, and the

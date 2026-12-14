@@ -1891,7 +1891,7 @@ impl ServerBackend {
                 // The shared write section: lock, stage, commit (grouped or
                 // inline), recover; on its own task so a disconnect cannot
                 // cut a commit in flight.
-                let section = tokio::spawn(crate::run_write_section(
+                let section = crate::spawn_write_section(crate::run_write_section(
                     state.clone(),
                     plan,
                     params,
@@ -2660,17 +2660,14 @@ impl Backend for ServerBackend {
         // any data write: an explicit transaction admitted past the L0 hard
         // bound would add L0 SSTs the bound exists to stop.
         //
-        // The wait holds a `Foreground` of its own: the admission wait takes a
-        // `Parked` guard, which cancels one foreground statement, and BEGIN
-        // registers no query. Without its own `Foreground` a waiting BEGIN
-        // would cancel some other running statement's count and let
-        // maintenance run unthrottled beside it (review finding rW45-3).
-        let waiting = namidb_storage::background::Foreground::new();
+        // BEGIN registers no query: the admission wait's `Parked` guard then
+        // brings a `Foreground` of its own, so a waiting BEGIN neither counts
+        // nor cancels another running statement's count (review finding
+        // rW45-3).
         let writer = self
             .state
             .lock_writer_owned_for_write(WriterLockKind::BoltTransaction)
             .await;
-        drop(waiting);
         let Some(writer) = writer else {
             return Err(writer_busy_error());
         };
