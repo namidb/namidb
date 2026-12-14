@@ -102,6 +102,11 @@ pub(crate) struct CompactionScheduler {
     /// back-to-back passes lets a waiting sweep in between two of its passes
     /// only when no other pass holds the gate (pass 2 of rW1011-1).
     passes_holding: std::sync::atomic::AtomicUsize,
+    /// Loops of back-to-back passes running now (the first-build lane, an
+    /// admin drain; see [`BackToBackLoop`]). A periodic sweep that takes the
+    /// gate while one runs gets the busy budget: the loop waits for it
+    /// (review rW1011-1, check pass 2).
+    back_to_back_loops: std::sync::atomic::AtomicUsize,
     /// The worker's Nodes merge in flight and the first-build lane's base
     /// installs (review rW3-2), see [`MergeActivationHandshake`].
     merge_activation: StdMutex<MergeActivationHandshake>,
@@ -259,6 +264,18 @@ impl Drop for PassGuard<'_> {
     }
 }
 
+/// A loop of back-to-back passes (the first-build lane, an admin drain),
+/// counted in `back_to_back_loops` while it lives.
+pub(crate) struct BackToBackLoop<'a>(&'a CompactionScheduler);
+
+impl Drop for BackToBackLoop<'_> {
+    fn drop(&mut self) {
+        self.0
+            .back_to_back_loops
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// What [`CompactionScheduler::text_reanalysis`] records about the running
 /// re-analysis.
 #[cfg(feature = "text-index")]
@@ -276,7 +293,8 @@ pub(crate) struct PeriodicSweepEntry<'a> {
     /// The sweep guard: no compaction pass runs while it is held.
     pub(crate) guard: RwLockWriteGuard<'a, ()>,
     /// The burst had not drained within the idle wait (or a pass was queued
-    /// when the guard came): the sweep runs between two passes.
+    /// when the guard came, or a first-build lane or admin drain runs): the
+    /// sweep runs between two passes.
     pub(crate) between_passes: bool,
     /// From the start of the wait to the guard.
     pub(crate) waited: Duration,
@@ -573,11 +591,31 @@ impl CompactionScheduler {
     /// sweep (review rW1011-1); it lets the sweep in after its next pass
     /// instead (two such loops running at once defer it until one of them
     /// ends). The loop's first pass never waits for a waiting sweep.
+    ///
+    /// The loop holds a [`BackToBackLoop`] ([`Self::enter_back_to_back_loop`])
+    /// for its whole run, so a sweep that takes the gate meanwhile runs under
+    /// the busy budget even when the compaction worker is idle: the loop is
+    /// not the worker, and without it such a sweep had no deadline and the
+    /// loop waited for all of it (review rW1011-1, check pass 2).
     async fn back_to_back_pass_guard(&self, after_a_pass: bool) -> PassGuard<'_> {
         if after_a_pass {
             self.let_a_waiting_sweep_in().await;
         }
         self.compaction_guard().await
+    }
+
+    /// Count a loop of back-to-back passes for the guard's lifetime.
+    pub(crate) fn enter_back_to_back_loop(&self) -> BackToBackLoop<'_> {
+        self.back_to_back_loops
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        BackToBackLoop(self)
+    }
+
+    /// Whether a loop of back-to-back passes runs now.
+    fn back_to_back_loop_running(&self) -> bool {
+        self.back_to_back_loops
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
     }
 
     /// See [`Self::back_to_back_pass_guard`]: returns once no sweep waits
@@ -785,7 +823,9 @@ impl CompactionScheduler {
             .await
             .is_ok();
         let guard = self.between_passes_sweep_guard().await;
-        let between_passes = !drained || self.worker_active();
+        // A first-build lane or an admin drain waits for the sweep before
+        // its next pass, like the worker: the sweep runs under the budget.
+        let between_passes = !drained || self.worker_active() || self.back_to_back_loop_running();
         PeriodicSweepEntry {
             guard,
             between_passes,
@@ -1759,6 +1799,7 @@ async fn run_first_build_lane(
     use std::sync::atomic::Ordering;
     let started = Instant::now();
     let mut passes = 0usize;
+    let _loop = scheduler.enter_back_to_back_loop();
     loop {
         scheduler.first_build_again.store(false, Ordering::Release);
         let mut progress = false;
@@ -1989,6 +2030,7 @@ pub(crate) async fn drain_compaction(
 ) -> namidb_storage::Result<DrainSummary> {
     let mut summary = DrainSummary::default();
     let mut consecutive_races_lost = 0_usize;
+    let _loop = scheduler.enter_back_to_back_loop();
     for pass in 0..MAX_DRAIN_PASSES {
         // Same exclusion the scheduler takes around every pass. Without it a
         // concurrent orphan sweep can delete an object this pass is about to
@@ -5036,6 +5078,78 @@ mod tests {
             lane_done < Duration::from_millis(1200),
             "the lane queued behind the running pass and the waiting sweep: \
              its five passes ended at {lane_done:?} (the running pass ends at about 1.5 s)"
+        );
+    }
+
+    /// Review rW1011-1 (check pass 2): a sweep that takes the gate while an
+    /// admin drain (or the first-build lane) runs passes back to back, with
+    /// no compaction worker running, runs under the busy budget: the loop
+    /// waits for it before its next pass. Before, `between_passes` looked at
+    /// the worker only, so such a sweep had no deadline (W11 measured 7.6 to
+    /// 41.2 s unbudgeted sweeps).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sweep_let_in_between_drain_passes_runs_under_the_busy_budget() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        // The loop as drain_compaction runs it (no `admit`: no worker).
+        let drain = {
+            let scheduler = Arc::clone(&scheduler);
+            tokio::spawn(async move {
+                let _loop = scheduler.enter_back_to_back_loop();
+                let mut started_tx = Some(started_tx);
+                for pass in 0..20 {
+                    let _guard = scheduler.back_to_back_pass_guard(pass > 0).await;
+                    if let Some(tx) = started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+        started_rx.await.unwrap();
+        assert!(!scheduler.worker_active(), "no compaction worker runs");
+        let entry = tokio::time::timeout(
+            Duration::from_secs(10),
+            scheduler.periodic_sweep_guard(DEFAULT_SWEEP_IDLE_WAIT),
+        )
+        .await
+        .expect("the sweep gets the gate between two drain passes");
+        let options = busy_sweep_options(
+            SweepOptions {
+                retention_horizon: 0,
+                min_age: Duration::from_secs(3600),
+                superseded_min_age: Duration::from_secs(3600),
+                max_level: 0,
+                delete: true,
+                exact_window: false,
+                now: None,
+                pin_recheck_every: 1000,
+                thin: None,
+                deadline: None,
+                max_retired_versions: 0,
+            },
+            entry.between_passes,
+            DEFAULT_SWEEP_BUSY_BUDGET,
+        );
+        assert!(
+            entry.between_passes,
+            "a sweep let in between two drain passes runs between passes"
+        );
+        assert!(options.deadline.is_some(), "it has the busy budget");
+        assert_eq!(
+            options.max_retired_versions,
+            BUSY_SWEEP_MAX_RETIRED_VERSIONS
+        );
+        drop(entry);
+        drain.await.unwrap();
+
+        // With no loop and no worker, a sweep still runs to its end.
+        let entry = scheduler
+            .periodic_sweep_guard(DEFAULT_SWEEP_IDLE_WAIT)
+            .await;
+        assert!(
+            !entry.between_passes,
+            "idle: the sweep is not between passes"
         );
     }
 
