@@ -425,3 +425,64 @@ async fn an_updating_clause_after_a_writing_call_runs_for_each_row() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// A unit CALL as the first clause whose body only updates (CREATE, SET,
+/// REMOVE, DELETE, FOREACH) followed by an updating clause: the trailing
+/// clause runs once. Before the fix such a body was lowered to its bare
+/// plan, its bindings stayed on the row (its named variables and the
+/// anonymous names its own scope gave its elements), and a following
+/// CREATE / MERGE / FOREACH found its name already bound and created
+/// nothing while the reply said success. Also in 3.7.0.
+#[tokio::test]
+async fn a_first_clause_updating_only_unit_call_lets_a_following_update_run() {
+    let mut bad = Vec::new();
+    for optimized in [false, true] {
+        for (k, (q, want_after, want_it)) in [
+            ("CALL { CREATE (:IT) } CREATE (:After)", 1i64, 1i64),
+            ("CALL { CREATE (:IT {k: 1}) } MERGE (:After {k: 1})", 1, 1),
+            ("CALL { CREATE (a:IT) } CREATE (a:After)", 1, 1),
+            ("CALL { CREATE (a:IT) } CREATE (b:After)", 1, 1),
+            (
+                "CALL { CREATE (:IT) } FOREACH (i IN [1, 2] | CREATE (:After {i: i}))",
+                2,
+                1,
+            ),
+            (
+                "CALL { CREATE (:IT)-[:R]->(:IT) } CREATE (:After)-[:R]->(:After)",
+                2,
+                2,
+            ),
+            // a body that reads (already the Apply route before the fix)
+            ("CALL { MATCH (p:P) CREATE (:IT) } CREATE (:After)", 1, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut w = setup(&format!("u1-{k}-{optimized}")).await;
+            let r = w_run(&mut w, q, optimized).await;
+            let after = count(&w, "MATCH (a:After) RETURN count(a) AS c").await;
+            let it = count(&w, "MATCH (n:IT) RETURN count(n) AS c").await;
+            if r.is_err() || after != want_after || it != want_it {
+                bad.push(format!(
+                    "{q} opt={optimized}: {:?} :After {after} (want {want_after}) :IT {it} (want {want_it})",
+                    r.map(|o| o.nodes_created)
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+/// A first-clause unit CALL exposes none of its body's variables.
+#[tokio::test]
+async fn a_first_clause_unit_call_exposes_no_body_variable() {
+    for q in [
+        "CALL { CREATE (a:IT) } RETURN a",
+        "CALL { CREATE (a:IT) } SET a.x = 1",
+    ] {
+        let lowered = parse(q)
+            .map_err(|e| format!("{e:?}"))
+            .and_then(|ast| lower(&ast).map_err(|e| format!("{e:?}")));
+        assert!(lowered.is_err(), "{q} lowered: {lowered:?}");
+    }
+}

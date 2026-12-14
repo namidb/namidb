@@ -499,9 +499,15 @@ fn lower_clause_seq(
                 plan = Some(match base {
                     // A correlated subquery needs an outer row; without a
                     // preceding clause it degenerates to its (uncorrelated)
-                    // self. A unit body that may yield other than exactly
-                    // one row still answers one row (rQ13-2).
-                    None if unit && !single_row_unit_body(&cs.query) => LogicalPlan::Apply {
+                    // self. A unit body always goes under an `Apply` with a
+                    // `DiscardResult` root, also when it is updating-only:
+                    // it then answers one row whatever it yields, and none
+                    // of its bindings (named or the anonymous `__anon…`
+                    // names its own scope gave its elements) reach a
+                    // following CREATE / MERGE / FOREACH, which would
+                    // otherwise see a name already bound and create
+                    // nothing (rQ13-2).
+                    None if unit => LogicalPlan::Apply {
                         input: Box::new(LogicalPlan::Empty),
                         subplan: Box::new(unit_call_body(subplan)),
                         optional: None,
@@ -752,23 +758,6 @@ pub(crate) fn unit_call_body(subplan: LogicalPlan) -> LogicalPlan {
     LogicalPlan::DiscardResult {
         input: Box::new(subplan),
     }
-}
-
-/// Whether a unit CALL body over a single row always yields exactly one row
-/// itself (every clause CREATE, SET, REMOVE, DELETE or FOREACH, no UNION), so
-/// a CALL with no preceding clause needs no `Apply` to keep one row.
-fn single_row_unit_body(query: &Query) -> bool {
-    query.tail.is_empty()
-        && query.head.clauses.iter().all(|c| {
-            matches!(
-                c,
-                Clause::Create(_)
-                    | Clause::Set(_)
-                    | Clause::Remove(_)
-                    | Clause::Delete(_)
-                    | Clause::Foreach(_)
-            )
-        })
 }
 
 /// Whether `name` is one of lowering's own bindings (anonymous pattern
