@@ -1224,22 +1224,26 @@ crates.io release will establish and document that API explicitly.
   restores 3.7. A meet-in-the-middle walk (reading the last hop backwards
   from the listed nodes) was tried and measured 1.4x slower on the heaviest
   parameter, so it is not in.
-- Measured for the three entries above on a local build with the LDBC SF1
-  subset with posts (file store, warm, first 10 official parameters x 2
-  passes x 3 rounds of alternated server runs, base = the lane head before
-  Q7; load 16-30 on 16 cores, so differences under about 20% are noise):
-  Interactive 10 from 704 ms to 310 ms, Interactive 5 from 2,474 ms to
-  2,042 ms and its `OPTIONAL MATCH ... WHERE friend IN friends` stage from
-  2,411 ms to 1,915 ms; per Interactive 10 statement, posts hydrated from
-  29,052 to 2,800. With the three switches off, within noise of the base.
-  Answers identical on all 50 statement x parameter pairs. On an S3 store
-  with 10 ms added per request (first 3 parameters, a fresh server per
-  run): Interactive 10's first run from 7.6-8.9 s to 5.7-5.8 s with object
-  reads from about 1,700 to about 870, Interactive 5's from 21.3 s to
-  16.8 s (reads 5,090 to 2,254) on the second parameter, and on the third
-  from a 30 s timeout to 25.4 s; warm runs on that store, Interactive 10
-  from 361 ms to 322 ms (within noise) and Interactive 5's `OPTIONAL MATCH`
-  stage from 2,215 ms to 1,785 ms.
+- Measured for the three entries above. Interactive 5 on the 3.8 build
+  box (full LDBC SF1, file store, warm, the first 20 official parameters x
+  3 passes x 3 rounds, servers alternated one at a time, pinned to 12
+  cores, rQ78-2): from 480 ms to 440 ms p50 (per parameter 8% faster at the
+  median, from 1% slower to 16% faster, faster on 18 of 20), and its
+  `OPTIONAL MATCH ... WHERE friend IN friends` stage from 458 ms to 418 ms
+  (9% at the median, 18 of 20). With the three switches off, 488 ms and
+  483 ms: per parameter within 1% of the base at the median (-1% to +4% on
+  ic5, -2% to +6% on the stage). On the 3.8 release branch the switches
+  give the same 9% (462 against 489 ms). Answers identical. Interactive 10
+  (on an earlier local machine, LDBC SF1 subset with posts, load 16-30 on
+  16 cores, where differences under about 20% are noise): from 704 ms to
+  310 ms, and per statement posts hydrated from 29,052 to 2,800. On an S3
+  store with 10 ms added per request (first 3 parameters, a fresh server
+  per run): Interactive 10's first run from 7.6-8.9 s to 5.7-5.8 s with
+  object reads from about 1,700 to about 870, Interactive 5's from 21.3 s
+  to 16.8 s (reads 5,090 to 2,254) on the second parameter, and on the
+  third from a 30 s timeout to 25.4 s; warm runs on that store, Interactive
+  10 from 361 ms to 322 ms (within noise) and Interactive 5's `OPTIONAL
+  MATCH` stage from 2,215 ms to 1,785 ms.
 - **Nodes read below a grouping or a top-k only by identity or a few
   properties are hydrated where the statement reads them (Q8).** An
   expansion bound its target with every property the whole statement reads,
