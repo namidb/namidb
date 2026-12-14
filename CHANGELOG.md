@@ -610,8 +610,16 @@ crates.io release will establish and document that API explicitly.
   manifest is stamped format 5, so 3.7 refuses a namespace whose newest
   commits may still lack their pointer. A 3.8 writer started in `pointer`
   mode relaxes an exact 5/5/5 stamp back to what the contents need, at its
-  claim (`NAMIDB_STORAGE_FORMAT_RELAX=0` keeps it). Rolling back to 3.7 from
-  `body` mode therefore takes one 3.8 start in `pointer` mode first.
+  claim (`NAMIDB_STORAGE_FORMAT_RELAX=0` keeps it). A server claims a
+  namespace only when it opens it (a `--multi-tenant` server when a request
+  does, after the first reads), and a body-mode server stopped mid-claim can
+  leave a format-5 body above the pointer, so rolling back to 3.7 from `body`
+  mode takes the new one-shot step `namidb-server --store <uri>
+  [--multi-tenant] --prepare-rollback` (pointer mode, every server stopped):
+  it claims every namespace whose current manifest or a body above its
+  pointer is stamped exactly 5/5/5, opened by a request or not, prints one
+  line per namespace and exits 0 only when 3.7 can open them all. See
+  `docs/commit-ack.md`.
   - `NEWEST_STORAGE_FORMAT_VERSION` is now 5, so `/v0/version`
     `build_newest_storage_format` reports 5. With the setting off, nothing 3.8
     writes needs format 5.
