@@ -278,7 +278,7 @@ impl Parked {
             None => ParkedForeground::Own(Foreground::new()),
         };
         PARKED.fetch_add(1, Ordering::Relaxed);
-        Self { cancels: cancels }
+        Self { cancels }
     }
 
     /// Whether this wait cancels a statement's count (it runs inside a
@@ -971,15 +971,14 @@ mod tests {
         let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let handler_statement = std::sync::Arc::new(Foreground::new());
-        let section = with_statement(handler_statement, async move {
+        let section = STATEMENT.sync_scope(handler_statement, || {
             tokio::spawn(carry_statement(async move {
                 let parked = Parked::new();
                 parked_tx.send(parked.cancels_a_statement()).unwrap();
                 let _ = release_rx.await;
                 drop(parked);
             }))
-        })
-        .await;
+        });
         // The handler's scope (and its share) is gone; the section waits.
         assert!(
             parked_rx.await.unwrap(),
