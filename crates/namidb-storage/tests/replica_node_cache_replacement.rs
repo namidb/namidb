@@ -8,6 +8,12 @@
 //! `NAMIDB_NODE_CACHE_DEAD_SWEEP_SECS=0` the governor thread never started,
 //! so it stayed at half for good. No governor thread runs in this test.
 //!
+//! The publish drops the superseded snapshot (which holds the old cache) on
+//! the background drop thread, so every check first waits for that queue to
+//! drain: before the fix the old cache was then gone and the new one stayed
+//! at half the share; an assertion made before the drain could still count
+//! both halves and pass.
+//!
 //! Sets the process-wide replica flag: its own test binary.
 
 use std::collections::BTreeMap;
@@ -22,7 +28,8 @@ use namidb_storage::follower::{
     private_node_cache_bytes, request_cache_shed, Follower, FollowerOptions,
 };
 use namidb_storage::{
-    set_replica_process, shared_cache_capacities, NamespacePaths, NodeWriteRecord, WriterSession,
+    deferred_drop, set_replica_process, shared_cache_capacities, NamespacePaths, NodeWriteRecord,
+    WriterSession,
 };
 
 async fn write_one(writer: &mut WriterSession, name: &str) {
@@ -41,6 +48,22 @@ async fn write_one(writer: &mut WriterSession, name: &str) {
         )
         .unwrap();
     writer.commit_batch().await.unwrap();
+}
+
+/// Wait until the drop thread has dropped every value handed to it so far.
+fn drain_deferred_drops() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (deferred, _, dropped) = deferred_drop::stats();
+        if dropped >= deferred {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "drop thread stuck: {deferred} deferred, {dropped} dropped"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 #[tokio::test]
@@ -64,6 +87,7 @@ async fn a_lone_follower_keeps_its_share_after_replacing_its_node_view_cache() {
     request_cache_shed();
     write_one(&mut writer, "b").await;
     follower.refresh().await.unwrap();
+    drain_deferred_drops();
     assert_eq!(
         private_node_cache_bytes().0,
         share,
@@ -77,12 +101,14 @@ async fn a_lone_follower_keeps_its_share_after_replacing_its_node_view_cache() {
     request_cache_shed();
     write_one(&mut writer, "c").await;
     follower.refresh().await.unwrap();
+    drain_deferred_drops();
     let (while_held, _) = private_node_cache_bytes();
     assert!(while_held <= share, "never above the share: {while_held}");
     drop(held);
     request_cache_shed();
     write_one(&mut writer, "d").await;
     follower.refresh().await.unwrap();
+    drain_deferred_drops();
     assert_eq!(private_node_cache_bytes().0, share);
     follower.close().await.unwrap();
 }

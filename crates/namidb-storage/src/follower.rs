@@ -1411,9 +1411,23 @@ fn new_node_cache(options: &FollowerOptions) -> Option<Arc<NodeViewCache>> {
 /// statement still holds counts until it drops, and the governor thread
 /// (which a replica process always runs) gives the rest back on its next
 /// tick.
+///
+/// The publish hands the superseded snapshot (and with it the old cache) to
+/// the drop thread ([`crate::deferred_drop`]), so sizing here at once could
+/// still count it. The resize goes through the same queue instead: the drop
+/// thread takes values in order, so it runs after that snapshot is gone.
+/// When the value is dropped inline (deferral off or the queue full) the
+/// resize runs at once, as the snapshot was then dropped inline too or is
+/// still queued (the governor's next tick covers that last case).
 fn resize_private_node_caches_after_replacement() {
+    struct ResizeWhenDropped;
+    impl Drop for ResizeWhenDropped {
+        fn drop(&mut self) {
+            rebalance_private_node_caches();
+        }
+    }
     if crate::cache_budget::replica_process() {
-        rebalance_private_node_caches();
+        crate::deferred_drop::defer(ResizeWhenDropped);
     }
 }
 
