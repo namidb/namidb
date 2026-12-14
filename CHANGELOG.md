@@ -1302,7 +1302,13 @@ crates.io release will establish and document that API explicitly.
     values), so it is measured like an anchored read; running it inline
     from its first run let one client stall half the runtime workers for
     hundreds of milliseconds per read, and so would a fast run with a
-    one-byte `$s` followed by one with a 60 KB `$s`. It uses the same bounded inline
+    one-byte `$s` followed by one with a 60 KB `$s`. A statement whose
+    cost depends on what its parameters hold, not only on their size
+    (`=~`, which compiles its pattern on every evaluation: `'a'` in
+    microseconds, `'\w{100}'` in about 600 ms; `split`, `bm25`,
+    `normalize`), never runs inline: a fast run with cheap content would
+    otherwise earn inline runs for costly content of the same size. It
+    uses the same bounded inline
     slots as the 3.7 inline reads (at most half the workers at once), and
     `NAMIDB_HTTP_INLINE_READ_US=0` still runs every read on its own thread.
     Anchored reads keep the 3.7 rule (four fast runs in a row first).

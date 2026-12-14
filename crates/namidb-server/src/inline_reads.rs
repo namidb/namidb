@@ -207,13 +207,19 @@ pub(crate) struct TrivialKey {
 
 /// The [`TrivialKey`] of a trivial read of the statement under `key` with
 /// `params`. The size class is the power of two the parameter bytes round
-/// up to (one class up to [`TRIVIAL_SMALL_PARAM_BYTES`]): every function a
-/// trivial plan may call costs at most in proportion to its input (the
-/// amplifying ones keep a plan out of the class), so a statement that ran
-/// within the budget with its parameters runs within about twice the budget
-/// with parameters of the same class. Without the class, a statement that
-/// earned its inline runs with `$s = 'x'` ran inline with a 60 KB `$s`
-/// (one stall per fresh statement text).
+/// up to (one class up to [`TRIVIAL_SMALL_PARAM_BYTES`]). Without the
+/// class, a statement that earned its inline runs with `$s = 'x'` ran
+/// inline with a 60 KB `$s` (one stall per fresh statement text).
+///
+/// The class bounds the size of the parameters, not what they hold, and
+/// some work depends on content alone: `=~` compiles its pattern on every
+/// evaluation (`'a'` in microseconds, `'\w{100}'` in hundreds of
+/// milliseconds, both class 0), and `split` returns one piece or one per
+/// character depending on the delimiter. Such a plan never runs inline
+/// (rQ911-1, second pass: [`crate::statement::TrivialClass`]); for the
+/// others, without loops or amplifying functions (they keep a plan out of
+/// the trivial class), a run with parameters of the same class does work
+/// of about the same order as the run that earned.
 pub(crate) fn trivial_key(key: u64, params: &namidb_query::Params) -> TrivialKey {
     let mut bytes = 0usize;
     let mut params_fit = true;
@@ -388,7 +394,10 @@ pub fn trivial_inline_reads() -> u64 {
 ///
 /// `key` is the [`TrivialKey`] of the statement and its parameters: a run
 /// with small parameters earns nothing for the same statement with large
-/// ones.
+/// ones. The caller asks only for a plan whose cost follows the size of
+/// its parameters ([`crate::statement::TrivialClass::cost_follows_size`]):
+/// a run with cheap content earns nothing for costly content of the same
+/// size.
 pub(crate) fn try_inline_trivial(key: TrivialKey) -> Option<Slot> {
     budget()?;
     if !key.params_fit || !trivial_earned(key.key) {
@@ -833,5 +842,181 @@ mod tests {
             short_seen,
             "RETURN $x never finished within the 1 ms budget in 20 runs"
         );
+    }
+
+    /// Runs `copies` of `query` with `params` at once next to a 1 ms ticker
+    /// on the test's runtime: the ticker's worst gap (how long the reads
+    /// held the runtime's workers) and the reads' statuses.
+    async fn ticker_gap(
+        app: &axum::Router,
+        query: &str,
+        params: &serde_json::Value,
+        copies: usize,
+    ) -> (Duration, Vec<axum::http::StatusCode>) {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ticker = {
+            let stop = std::sync::Arc::clone(&stop);
+            tokio::spawn(async move {
+                let mut worst = Duration::ZERO;
+                let mut last = Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    let now = Instant::now();
+                    worst = worst.max(now - last);
+                    last = now;
+                }
+                worst
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let reads: Vec<_> = (0..copies)
+            .map(|_| {
+                let app = app.clone();
+                let query = query.to_string();
+                let params = params.clone();
+                tokio::spawn(async move { post_with(&app, &query, params).await.0 })
+            })
+            .collect();
+        let mut statuses = Vec::new();
+        for read in reads {
+            statuses.push(read.await.unwrap());
+        }
+        stop.store(true, Ordering::Relaxed);
+        (ticker.await.unwrap(), statuses)
+    }
+
+    /// rQ911-1 (second pass): a trivial statement that earned its inline
+    /// runs with cheap parameter content must not run inline with costly
+    /// content of the same size class. `run` sends `cheap` until the
+    /// statement has earned (a short run on the blocking pool), then 4 x
+    /// `costly` at once, 3 times over, and requires no 1 ms-ticker gap of
+    /// 50 ms or more.
+    async fn same_class_other_content(
+        name: &str,
+        query: &str,
+        cheap: serde_json::Value,
+        costly: serde_json::Value,
+    ) {
+        let (store, paths) = namidb_storage::parse_uri(&format!("memory://{name}")).unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        let app = crate::build_router(crate::AppState::new(writer, None, name.into()));
+        let plan = plan(query);
+        assert!(
+            crate::statement::plan_is_trivial(&plan),
+            "{name}: the statement is in the trivial class"
+        );
+        let statement = crate::short_reads::statement_key(query);
+        let key_of = |params: &serde_json::Value| {
+            trivial_key(
+                statement,
+                &crate::params_from_json(params.as_object().unwrap()).unwrap(),
+            )
+        };
+        let key = key_of(&cheap);
+        assert_eq!(key, key_of(&costly), "{name}: one size class");
+        assert!(key.params_fit);
+        assert_eq!(
+            crate::statement::trivial_class(&plan),
+            Some(crate::statement::TrivialClass {
+                cost_follows_size: false
+            }),
+            "{name}: its cost depends on what the parameters hold"
+        );
+
+        // The costly content alone, on the blocking pool (learns nothing).
+        set_inline_reads_for_tests(Some(false));
+        let started = Instant::now();
+        let (status, body) = post_with(&app, query, costly.clone()).await;
+        let costly_took = started.elapsed();
+        set_inline_reads_for_tests(None);
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "{name}: {}",
+            String::from_utf8_lossy(&body[..body.len().min(300)])
+        );
+
+        // The cheap content earns the statement's inline runs.
+        let mut earned = false;
+        for _ in 0..20 {
+            let (status, _) = post_with(&app, query, cheap.clone()).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            if trivial_earned(key.key) {
+                earned = true;
+                break;
+            }
+        }
+        assert!(
+            earned,
+            "{name}: the cheap content never ran within the 1 ms budget in 20 runs"
+        );
+
+        let mut worst = Duration::ZERO;
+        for _ in 0..3 {
+            let (gap, statuses) = ticker_gap(&app, query, &costly, 4).await;
+            assert!(
+                statuses.iter().all(|s| *s == axum::http::StatusCode::OK),
+                "{name}: {statuses:?}"
+            );
+            worst = worst.max(gap);
+        }
+        eprintln!(
+            "rq911 {name}: costly content alone {costly_took:?}; after earning with the cheap \
+             content, worst 1 ms-ticker gap {worst:?}"
+        );
+        assert!(
+            worst < Duration::from_millis(50),
+            "{name}: a statement that earned inline runs with cheap parameters stalled the \
+             runtime for {worst:?} with costly ones of the same size class (one costly run \
+             takes {costly_took:?})"
+        );
+    }
+
+    /// rQ911-1 (second pass, skeptic probe 1): `=~` compiles its pattern
+    /// on every evaluation, and what that costs depends on the pattern,
+    /// not on its length: `'a'` takes microseconds, `'\w{100}'` hundreds of
+    /// milliseconds. Both are in size class 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rq911_regex_pattern_content_does_not_stall_the_runtime() {
+        let _serial = serial_async().await;
+        set_inline_reads_for_tests(None);
+        if budget().is_none() {
+            eprintln!("rq911: inline reads are off in this environment; nothing to check");
+            return;
+        }
+        let items: Vec<String> = (0..21).map(|i| format!("$s =~ $p AS m{i}")).collect();
+        let query = format!("RETURN {}", items.join(", "));
+        same_class_other_content(
+            "rq911-regex",
+            &query,
+            serde_json::json!({ "s": "a", "p": "a" }),
+            serde_json::json!({ "s": "a", "p": "\\w{100}" }),
+        )
+        .await;
+    }
+
+    /// rQ911-1 (second pass, skeptic probe 2): how many pieces `split`
+    /// returns depends on the delimiter and on the string, not on their
+    /// size: 30 KB split by itself is two empty strings, 60 KB split by
+    /// `''` is 60,000 strings (here concatenated ten times over).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rq911_split_content_does_not_stall_the_runtime() {
+        let _serial = serial_async().await;
+        set_inline_reads_for_tests(None);
+        if budget().is_none() {
+            eprintln!("rq911: inline reads are off in this environment; nothing to check");
+            return;
+        }
+        let pieces = vec!["split($s, $d)"; 10].join(" + ");
+        let query = format!("RETURN size({pieces}) AS n");
+        same_class_other_content(
+            "rq911-split",
+            &query,
+            serde_json::json!({ "s": "x".repeat(30_000), "d": "x".repeat(30_000) }),
+            serde_json::json!({ "s": "x".repeat(60_000), "d": "" }),
+        )
+        .await;
     }
 }

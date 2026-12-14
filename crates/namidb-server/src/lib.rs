@@ -3502,8 +3502,12 @@ pub const OVERLOAD_RETRY_AFTER_SECS: u64 = 2;
 #[doc(hidden)]
 pub struct ReadAdmission {
     /// 3.6 fw2: a storage-free read's permit on the trivial-read gate, held
-    /// instead of the read slots ([`statement::try_trivial_admission`]).
-    _trivial: Option<tokio::sync::SemaphorePermit<'static>>,
+    /// instead of the read slots ([`statement::try_trivial_admission`]),
+    /// with what admission learned of its plan.
+    _trivial: Option<(
+        tokio::sync::SemaphorePermit<'static>,
+        statement::TrivialClass,
+    )>,
     _namespace: Option<tokio::sync::OwnedSemaphorePermit>,
     _admission: Option<tokio::sync::SemaphorePermit<'static>>,
     _scan: Option<tokio::sync::SemaphorePermit<'static>>,
@@ -3528,6 +3532,15 @@ impl ReadAdmission {
     /// read ([`statement::try_trivial_admission`]).
     pub(crate) fn is_trivial(&self) -> bool {
         self._trivial.is_some()
+    }
+
+    /// rQ911-1: whether this trivial read may run inline once it earned it:
+    /// what it costs follows the size of its parameters, not what they
+    /// hold ([`statement::TrivialClass::cost_follows_size`]).
+    pub(crate) fn trivial_cost_follows_size(&self) -> bool {
+        self._trivial
+            .as_ref()
+            .is_some_and(|(_, class)| class.cost_follows_size)
     }
 
     /// Whether this read holds a permit of the scan gate.
@@ -7870,11 +7883,17 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         // 3.8 (Q9): so does a trivial read (storage-free, bounded
         // expressions) with small parameters, once a run of it was short
         // (rQ911-1: measured, like an anchored read).
-        // A trivial read is learned per statement and parameter size class.
+        // A trivial read is learned per statement and parameter size class,
+        // and one whose cost depends on what its parameters hold (`=~`,
+        // `split`, ...) never runs inline.
         let trivial = admission.is_trivial();
         let (inline, inline_key) = if trivial {
             let key = inline_reads::trivial_key(statement_key, &params);
-            (inline_reads::try_inline_trivial(key), key.key)
+            let slot = admission
+                .trivial_cost_follows_size()
+                .then(|| inline_reads::try_inline_trivial(key))
+                .flatten();
+            (slot, key.key)
         } else {
             (
                 inline_reads::try_inline(&plan, statement_key),
