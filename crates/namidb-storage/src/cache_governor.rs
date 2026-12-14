@@ -1455,7 +1455,7 @@ mod tests {
             let saw = move |t: usize| sb / 2 + (sb / 25) * (t % 5);
             let churn = move |t: usize| {
                 let ws = sb * 7 / 10;
-                if t % 5 == 0 {
+                if t.is_multiple_of(5) {
                     ws * 2 / 3
                 } else {
                     ws
