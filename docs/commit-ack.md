@@ -108,8 +108,15 @@ namespace:
 
    ```
    namidb-server --store 's3://bucket/prefix?ns=prod' --prepare-rollback
-   namidb-server --store 's3://bucket/prefix' --multi-tenant --prepare-rollback
+   namidb-server --store 's3://bucket' --multi-tenant --prepare-rollback
    ```
+
+   Give it the `--store` the servers ran with, and `--multi-tenant` exactly
+   when they ran with it: a `--multi-tenant` server keeps every namespace
+   at the top of the store (a path in an `s3://` URI is not used), while a
+   single-tenant `s3://bucket?ns=prod` keeps its namespace under
+   `tenants/prod`, so the step in the other mode finds no namespace
+   (exit code 3, below).
 
    It does not start a server. Without `--multi-tenant` it handles the URI's
    namespace; with it, every namespace of the store, whether or not a
