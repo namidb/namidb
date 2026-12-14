@@ -78,10 +78,13 @@ These invariants keep readers, followers and the repair unchanged:
 - **The janitor keeps unpublished bodies' objects.** Manifest bodies above the
   current pointer count as live whatever their age, so the WAL segments and
   SSTs they reference are kept.
-- **Eviction waits for the owed pointer.** When a multi-tenant server evicts
-  a namespace, the owed pointer is settled first, so the next open does not
-  need the repair. After a crash or a kill, the next claim's repair publishes
-  it.
+- **Eviction and shutdown wait for the owed pointer.** When a multi-tenant
+  server evicts a namespace, and when a single-tenant server shuts down
+  (SIGTERM or Ctrl-C, after the HTTP and Bolt drains, for at most 3 s), the
+  owed pointer is settled first, so other processes see the last
+  acknowledged commit and the next open does not need the repair. After a
+  crash, a kill, or a pointer that does not land within those 3 s, the next
+  claim's repair publishes it.
 
 ## Storage format 5
 

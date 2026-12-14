@@ -227,6 +227,13 @@ impl DrainTick {
     }
 }
 
+impl DrainTick {
+    /// The admission was given back unused (rW67-4): not a drained read.
+    pub(crate) fn disarm(self) {
+        std::mem::forget(self);
+    }
+}
+
 impl Drop for DrainTick {
     fn drop(&mut self) {
         DRAINED.fetch_add(1, Ordering::Relaxed);
@@ -739,8 +746,13 @@ fn timeout_refusal(e: &ExecError, ctx: &ExecContext) -> Refusal {
 
 // ── the HTTP response layer ─────────────────────────────────────────────
 
-/// Largest error body [`normalize`] rewrites; larger ones only get the
-/// header rule.
+/// Largest error body [`normalize`] rewrites. A larger one (or one that is
+/// not JSON, or whose stream breaks) passes through byte for byte: the layer
+/// may take its `Retry-After` away but never adds one, because it cannot
+/// read what the body says about retrying (rW67-1: a statement list that
+/// stopped after committed writes carries their results and says
+/// `retryable: false`; dropping that body and advising a retry made a
+/// client apply the writes twice).
 const NORMALIZE_MAX_BODY: usize = 256 * 1024;
 
 /// Response layer for every HTTP route (see the module docs).
@@ -752,7 +764,32 @@ pub(crate) async fn normalize(
     normalize_response(response).await
 }
 
+/// Mark `response` as already following the contract: [`normalize`] leaves
+/// it alone. For answers whose producer completed the body itself with
+/// [`normalize_decided`].
+pub(crate) fn mark_normalized(response: &mut Response) {
+    response.extensions_mut().insert(Normalized);
+}
+
+/// Complete the top-level object of an error answer the way [`normalize`]
+/// would (code, `neo4j_code`/`gql_status`, `retryable`, `retry_after_ms`
+/// and the matching header), without reading the rest of the body. An
+/// explicit `retryable` in `object` wins. Used by answers that append large
+/// results after the object (statement lists), so the layer never has to
+/// buffer them.
+pub(crate) fn normalize_decided(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    headers: &mut axum::http::HeaderMap,
+    status: StatusCode,
+) {
+    if status.as_u16() >= 400 {
+        normalize_body(object, headers, status);
+    }
+}
+
 pub(crate) async fn normalize_response(response: Response) -> Response {
+    use futures::StreamExt;
+
     let status = response.status();
     if status.as_u16() < 400 || response.extensions().get::<Normalized>().is_some() {
         return response;
@@ -763,14 +800,39 @@ pub(crate) async fn normalize_response(response: Response) -> Response {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/json"));
     let (mut parts, body) = response.into_parts();
-    let bytes = match axum::body::to_bytes(body, NORMALIZE_MAX_BODY).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            // Too large (or a broken stream): keep the status and drop the
-            // body rather than send half of it.
-            apply_header_rule(&mut parts.headers, status, None);
-            return Response::from_parts(parts, axum::body::Body::empty());
+    let mut stream = body.into_data_stream();
+    let mut chunks: Vec<axum::body::Bytes> = Vec::new();
+    let mut total = 0usize;
+    let pass_through = loop {
+        match stream.next().await {
+            None => break None,
+            Some(Ok(chunk)) => {
+                total = total.saturating_add(chunk.len());
+                chunks.push(chunk);
+                if total > NORMALIZE_MAX_BODY {
+                    // Too large to rewrite: send what was read, then the rest.
+                    break Some(Ok(()));
+                }
+            }
+            // A broken stream: send what was read, then the error.
+            Some(Err(e)) => break Some(Err(e)),
         }
+    };
+    if let Some(rest) = pass_through {
+        keep_retry_after_only_if_set(&mut parts.headers, status);
+        let head = futures::stream::iter(chunks.into_iter().map(Ok::<_, axum::Error>));
+        let body = match rest {
+            Ok(()) => axum::body::Body::from_stream(head.chain(stream)),
+            Err(e) => axum::body::Body::from_stream(head.chain(futures::stream::once(
+                std::future::ready(Err::<axum::body::Bytes, _>(e)),
+            ))),
+        };
+        return Response::from_parts(parts, body);
+    }
+    let bytes: axum::body::Bytes = match chunks.len() {
+        0 => axum::body::Bytes::new(),
+        1 => chunks.pop().unwrap_or_default(),
+        _ => chunks.concat().into(),
     };
     let parsed: Option<serde_json::Map<String, serde_json::Value>> = if bytes.is_empty() {
         fallback_code(status).map(|code| {
@@ -785,7 +847,7 @@ pub(crate) async fn normalize_response(response: Response) -> Response {
         None
     };
     let Some(mut body) = parsed else {
-        apply_header_rule(&mut parts.headers, status, None);
+        keep_retry_after_only_if_set(&mut parts.headers, status);
         return Response::from_parts(parts, axum::body::Body::from(bytes));
     };
     normalize_body(&mut body, &mut parts.headers, status);
@@ -848,7 +910,7 @@ fn normalize_body(
             .unwrap_or(Duration::from_secs(1))
             .max(Duration::from_millis(1));
         body.insert("retry_after_ms".into(), duration_ms(after).into());
-        apply_header_rule(headers, status, Some(after));
+        headers.insert(header::RETRY_AFTER, retry_after_header(after));
     } else {
         body.remove("retry_after_ms");
         headers.remove(header::RETRY_AFTER);
@@ -863,27 +925,16 @@ fn header_retry_after(headers: &axum::http::HeaderMap) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-/// The header rule for a body that cannot be read as JSON: a response whose
-/// status maps to a retryable fallback code keeps (or gets) Retry-After,
-/// every other response loses it.
-fn apply_header_rule(
-    headers: &mut axum::http::HeaderMap,
-    status: StatusCode,
-    after: Option<Duration>,
-) {
-    let after = after.or_else(|| {
-        fallback_code(status)
-            .and_then(lookup)
-            .filter(|row| row.retryable)
-            .map(|row| header_retry_after(headers).unwrap_or(row.default_retry_after))
-    });
-    match after {
-        Some(after) => {
-            headers.insert(header::RETRY_AFTER, retry_after_header(after));
-        }
-        None => {
-            headers.remove(header::RETRY_AFTER);
-        }
+/// The header rule for a body that cannot be read (too large, not JSON or
+/// a broken stream): a `Retry-After` the producer set stays only when the
+/// status maps to a retryable fallback code; the layer never adds one,
+/// because the unread body may say the request is not safe to repeat.
+fn keep_retry_after_only_if_set(headers: &mut axum::http::HeaderMap, status: StatusCode) {
+    let retryable_status = fallback_code(status)
+        .and_then(lookup)
+        .is_some_and(|row| row.retryable);
+    if !retryable_status {
+        headers.remove(header::RETRY_AFTER);
     }
 }
 

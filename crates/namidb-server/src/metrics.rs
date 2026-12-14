@@ -4822,14 +4822,9 @@ mod tests {
         assert!(with_memory.contains("namidb_memory_resident_bytes "));
         assert!(with_memory.contains("namidb_memory_reclaims_total 0"));
         assert!(with_memory.contains("namidb_memory_rejected_queries_total 0"));
-        // auto: half of the ceiling per query (3.8 W9: a quarter on a small
-        // plan, which 123,456 bytes is), three quarters shared.
-        let per_query = if crate::memory::small_plan(123_456) {
-            30_864
-        } else {
-            61_728
-        };
-        assert!(with_memory.contains(&format!("namidb_query_memory_limit_bytes {per_query}")));
+        // auto: half of the ceiling per query on every plan (xDefaults-1),
+        // three quarters shared.
+        assert!(with_memory.contains("namidb_query_memory_limit_bytes 61728"));
         // 3.8 W9: the guard's measures and counters.
         assert!(with_memory.contains("namidb_memory_guard_basis{basis=\"rss\"} 1"));
         assert!(with_memory.contains("namidb_memory_in_use_bytes "));

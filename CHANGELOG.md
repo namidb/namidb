@@ -94,6 +94,10 @@ crates.io release will establish and document that API explicitly.
   doubling to 2 s) and never resolved by deleting the body. If it cannot
   land, the session is poisoned, the next write answers
   `commit_outcome_unknown`, and the reopen publishes the pointer.
+  - Multi-tenant eviction and a single-tenant shutdown (after the HTTP and
+    Bolt drains, for at most 3 s) wait for the owed pointer, so other
+    processes see the last acknowledged commit without waiting for the next
+    claim.
   - The default stays `pointer`, the 3.7 commit. Any other value stops the
     start-up.
   - `/v0/version` has a new field, `build_commit_ack`.
@@ -494,8 +498,11 @@ crates.io release will establish and document that API explicitly.
   would come more than 1.2 x after its admission window ends; a queue that
   drains fast still serves everyone. `NAMIDB_READ_QUEUE_MAX` (default 0,
   none) is an optional hard bound, and `NAMIDB_READ_QUEUE_COLD_MAX` (default
-  16 x read slots, at least 64) bounds the queue only while the drain rate is
-  not yet known (a just-started engine); both answer `reason: queue_full`.
+  0, none) bounds the queue while the meter has no rate: after a start and
+  after any 10 s in which the gate was not saturated; both answer
+  `reason: queue_full`. With no rate and no cold bound the window decides,
+  as in 3.7 (a 16 x slots default refused 75-85% of a burst from idle that
+  3.7.0 served).
   `NAMIDB_ADMISSION_EARLY_REFUSE=0` turns the early refusals off.
   **Behaviour change:** the default admission window
   (`NAMIDB_QUERY_ADMISSION_WAIT_MS`) is 10 s (was 30 s), still at most half
@@ -521,12 +528,17 @@ crates.io release will establish and document that API explicitly.
   container limit or physical memory), new reads wait while at least one
   read runs and are refused at the end of their window with
   `memory_pressure` (`reason: live_memory`).
-- **The HTTP request cap refuses instead of queueing (W7).** A request over
-  `NAMIDB_HTTP_MAX_CONCURRENCY` gets 503 `overloaded` (`gate: http`,
-  `reason: queue_full`) at once; before, it waited without a bound in front
-  of the request timeout. `NAMIDB_HTTP_SHED=0` restores the waiting cap.
+- **The HTTP request cap waits a bounded time, then refuses (W7).** A
+  request over `NAMIDB_HTTP_MAX_CONCURRENCY` (1024) waits for a permit at
+  most the admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, 10 s; `0`
+  refuses at once) and then gets 503 `overloaded` (`gate: http`,
+  `reason: queue_full`); before, it waited without a bound in front of the
+  request timeout. `NAMIDB_HTTP_SHED=0` restores the unbounded wait.
   `/v0/livez`, `/v0/health`, `/v0/version` and `/v0/metrics` are outside the
-  cap and answer while it is full. The HTTP and Bolt listeners accept with a
+  cap and answer while it is full, and so are the operator routes
+  (`/v0/admin/flush`, `compact`, `sweep`, `backup`, `restore-points`,
+  `restore`, `queries` and `queries/:id/cancel`), which have a waiting cap of
+  their own (`NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY`, 64). The HTTP and Bolt listeners accept with a
   backlog of `NAMIDB_HTTP_LISTEN_BACKLOG` (4096; tokio's default was 1024),
   and the runtime's blocking-thread ceiling is sized above the most reads
   admission can run at once (at least tokio's 512).
@@ -570,8 +582,7 @@ crates.io release will establish and document that API explicitly.
   2,516/s counting, 2,491/s with the wrapper only forwarding and 2,487/s
   before W9 (3 rounds each, spread about 2%).
 - **Small plans (W9).** Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0`
-  turns it off): mimalloc purge delay 1 s (was 10 s), the `auto`
-  per-query budget is 25% of the ceiling (was 50%), a statement's
+  turns it off): mimalloc purge delay 1 s (was 10 s), a statement's
   guaranteed share of the query pool is min(budget/8, pool/16, 64 MiB),
   caches are reclaimed at 85% (was 90%) and idle runtime threads leave
   after 10 s (was 60 s). For every plan a concurrent write's fork reserves
@@ -1281,10 +1292,24 @@ crates.io release will establish and document that API explicitly.
 
 - **The fixed cost of an HTTP statement is lower (Q9).**
   - A storage-free statement (`RETURN 1`, `RETURN $p`, the admission's
-    trivial class) runs on the connection's runtime worker straight away,
-    instead of hopping to a thread of its own and back, when its parameters
-    are at most 64 KiB. It uses the same bounded inline slots as the 3.7
-    inline reads (at most half the workers at once), and
+    trivial class) runs on the connection's runtime worker, instead of
+    hopping to a thread of its own and back, when its parameters are at
+    most 64 KiB and a run of the same statement text, with parameters of
+    the same size (rounded up to a power of two), finished within the
+    inline budget (`NAMIDB_HTTP_INLINE_READ_US`, 1 ms); after a run over
+    the budget it needs four fast runs in a row again. Its parameters do
+    not bound its cost (`split($s, '')` turns one string into thousands of
+    values), so it is measured like an anchored read; running it inline
+    from its first run let one client stall half the runtime workers for
+    hundreds of milliseconds per read, and so would a fast run with a
+    one-byte `$s` followed by one with a 60 KB `$s`. A statement whose
+    cost depends on what its parameters hold, not only on their size
+    (`=~`, which compiles its pattern on every evaluation: `'a'` in
+    microseconds, `'\w{100}'` in about 600 ms; `split`, `bm25`,
+    `normalize`), never runs inline: a fast run with cheap content would
+    otherwise earn inline runs for costly content of the same size. It
+    uses the same bounded inline
+    slots as the 3.7 inline reads (at most half the workers at once), and
     `NAMIDB_HTTP_INLINE_READ_US=0` still runs every read on its own thread.
     Anchored reads keep the 3.7 rule (four fast runs in a row first).
   - The read path no longer copies the whole server state three times per

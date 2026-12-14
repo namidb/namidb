@@ -94,8 +94,8 @@ depends on where the statement was:
 |---|---|
 | Waiting for a read slot past the admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, 10 s since 3.8, at most half the time limit) | 503 `overloaded`, `details.reason: "window"`, `details.gate: "read_slots"`, `"long"` or `"namespace"` |
 | About to queue for a read slot when, at the rate reads have been leaving the full gate, its turn would come more than 1.2 x after its window ends (3.8) | 503 `overloaded` at once, `details.reason: "expected_wait"`, `details.gate: "read_slots"` |
-| About to queue when the queue holds `NAMIDB_READ_QUEUE_MAX` reads, or, before the drain rate is known (a just-started engine), `NAMIDB_READ_QUEUE_COLD_MAX` reads (3.8) | 503 `overloaded` at once, `details.reason: "queue_full"` |
-| An HTTP request over `NAMIDB_HTTP_MAX_CONCURRENCY` requests in flight (3.8; before, it waited) | 503 `overloaded` at once, `details.reason: "queue_full"`, `details.gate: "http"` |
+| About to queue when the queue holds `NAMIDB_READ_QUEUE_MAX` reads, or, while the drain meter has no rate (after a start, or after 10 s in which the gate was not saturated), `NAMIDB_READ_QUEUE_COLD_MAX` reads (3.8; both off by default) | 503 `overloaded` at once, `details.reason: "queue_full"` |
+| An HTTP request over `NAMIDB_HTTP_MAX_CONCURRENCY` requests in flight that gets no permit within `NAMIDB_QUERY_ADMISSION_WAIT_MS` (3.8; before, it waited without a bound). The operator routes are outside this cap | 503 `overloaded`, `details.reason: "queue_full"`, `details.gate: "http"` |
 | Live memory (resident outside the caches) at its read bound for the whole window while other reads run (3.8) | 503 `memory_pressure`, `details.reason: "live_memory"` |
 | Waiting for a scan permit (`NAMIDB_MAX_CONCURRENT_SCANS`) past the same window | 503 `overloaded`, `details.gate: "scan"`. Before 3.8 this wait had no bound but the HTTP request ceiling (a 408). |
 | Admitted with less than 20 ms of its limit left after waiting in the queue (a limit shorter than 20 ms to begin with runs and gets its 504) | 503 `overloaded`, `details.reason: "deadline_in_queue"` |
@@ -124,8 +124,8 @@ could use. Every wait ends at the same admission deadline.
   cannot drain in time answers in milliseconds instead of after the window.
   `NAMIDB_ADMISSION_EARLY_REFUSE=0` turns it off. `NAMIDB_READ_QUEUE_MAX`
   (default 0, none) is a hard bound; `NAMIDB_READ_QUEUE_COLD_MAX` (default
-  16 x read slots, at least 64) bounds the queue only while the drain rate
-  is not known yet.
+  0, none) bounds the queue while the drain meter has no rate: after a
+  start, and after any 10 s in which the gate was not saturated.
 - **Adaptive read slots.** Unless `NAMIDB_MAX_CONCURRENT_QUERIES` is set
   (`NAMIDB_ADAPTIVE_READ_SLOTS=1` forces it on, `0` off), every second the
   server adds an eighth more slots while reads queue and its CPUs are below
@@ -183,8 +183,9 @@ and `namidb_read_live_memory_bytes{kind}`. A read whose client left stays in
 - The scan permit's wait is bounded by the admission window.
 - `/v0/health?ready=warm` answers 503 `warming` while the open-time warm-up
   holds readiness; see `docs/readiness.md`.
-- Admission refuses early (`expected_wait`, `queue_full`), the HTTP request
-  cap refuses instead of queueing, the default admission window is 10 s
+- Admission refuses early (`expected_wait`, `queue_full`), a request over
+  the HTTP request cap waits at most the admission window and is then
+  refused (it waited without a bound before), the default admission window is 10 s
   (was 30 s), and the live-memory bound refuses with `memory_pressure`
   (`live_memory`); see "Read admission (3.8)".
 - `Retry-After` of `overloaded` and `memory_pressure` is computed from the

@@ -423,6 +423,98 @@ async fn a_refusal_response_passes_the_layer_unchanged() {
     assert_eq!(headers.get(header::RETRY_AFTER).unwrap(), "2");
 }
 
+/// rW67-1: an error body larger than the layer buffers passes through byte
+/// for byte, and the layer never adds `Retry-After` to it: the unread body
+/// (here a statement list that ran a write) may say retrying is unsafe.
+#[tokio::test]
+async fn the_layer_passes_a_large_error_body_through_without_adding_retry_after() {
+    let results: Vec<serde_json::Value> = (0..2_000)
+        .map(
+            |i| serde_json::json!({"columns": ["pad"], "rows": [{"pad": "x".repeat(200), "i": i}]}),
+        )
+        .collect();
+    let object = serde_json::json!({
+        "error": "the HTTP request time limit is nearly spent",
+        "failed_statement": 1,
+        "retryable": false,
+        "results": results,
+    });
+    let raw = serde_json::to_vec(&object).unwrap();
+    assert!(raw.len() > NORMALIZE_MAX_BODY, "{}", raw.len());
+    // In several chunks, as a streamed body arrives.
+    let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = raw
+        .chunks(64 * 1024)
+        .map(|c| Ok(axum::body::Bytes::copy_from_slice(c)))
+        .collect();
+    let mut response = Response::new(axum::body::Body::from_stream(futures::stream::iter(chunks)));
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let out = normalize_response(response).await;
+    assert_eq!(out.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !out.headers().contains_key(header::RETRY_AFTER),
+        "{:?}",
+        out.headers()
+    );
+    let bytes = to_bytes(out.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.len(), raw.len(), "the body is intact");
+    assert_eq!(&bytes[..], &raw[..]);
+
+    // A large body that is not JSON passes through as well, without a header.
+    let text = "e".repeat(NORMALIZE_MAX_BODY + 1);
+    let response = (StatusCode::TOO_MANY_REQUESTS, text.clone()).into_response();
+    let out = normalize_response(response).await;
+    assert!(!out.headers().contains_key(header::RETRY_AFTER));
+    let bytes = to_bytes(out.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.len(), text.len());
+
+    // A small body that is not JSON: no header is invented either, and a
+    // producer's own header on a retryable status stays.
+    let response = (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
+    let out = normalize_response(response).await;
+    assert!(!out.headers().contains_key(header::RETRY_AFTER));
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(3));
+    let out = normalize_response(response).await;
+    assert_eq!(out.headers().get(header::RETRY_AFTER).unwrap(), "3");
+    let mut response = (StatusCode::BAD_REQUEST, "bad").into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(3));
+    let out = normalize_response(response).await;
+    assert!(!out.headers().contains_key(header::RETRY_AFTER));
+}
+
+/// rW67-1: a statement-list error object completed at its source is left
+/// alone by the layer, results and all.
+#[tokio::test]
+async fn a_decided_answer_passes_the_layer_unchanged() {
+    let mut object = serde_json::Map::new();
+    object.insert("error".into(), "stopped".into());
+    object.insert("retryable".into(), false.into());
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::RETRY_AFTER, HeaderValue::from(2));
+    normalize_decided(&mut object, &mut headers, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(object["code"], "unavailable");
+    assert_eq!(object["retryable"], false);
+    assert!(object.get("neo4j_code").is_some());
+    assert!(!headers.contains_key(header::RETRY_AFTER));
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(serde_json::Value::Object(object.clone())),
+    )
+        .into_response();
+    mark_normalized(&mut response);
+    let (_, headers, body) = normalized(response).await;
+    assert!(!headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(body, serde_json::Value::Object(object));
+}
+
 /// `docs/error-contract.md` lists every code of the table with its status,
 /// retryability and Bolt class.
 #[test]

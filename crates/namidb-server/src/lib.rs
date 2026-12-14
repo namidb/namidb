@@ -38,6 +38,8 @@ pub use maintenance::{configure_sweep_guards, SweepGuards};
 #[doc(hidden)]
 pub use read_body::set_read_body_on_query_thread_for_tests;
 pub(crate) mod admission; // 3.8 W7
+#[doc(hidden)]
+pub use admission::set_live_over_for_tests;
 pub mod alloc_count; // 3.8 W9
 mod maintenance;
 pub mod memory;
@@ -975,8 +977,8 @@ pub fn build_router(state: AppState) -> Router {
     // flush restores its frozen memtable on cancellation. Compaction is
     // excluded for the same reason and one more: draining a post-bulk-load L0
     // legitimately runs for minutes, so the outer 120s ceiling would cut every
-    // call that was worth making. The outer global
-    // concurrency cap bounds clients waiting for that gate.
+    // call that was worth making. Their own waiting cap
+    // ([`admin_limit_router`]) bounds clients waiting for that gate.
     let maintenance = Router::new()
         .route("/v0/admin/flush", post(admin_flush))
         .route("/v0/admin/compact", post(admin_compact))
@@ -1006,15 +1008,18 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state.clone());
 
     // 3.8 W7: the probes and metrics sit outside the request cap, so they
-    // answer while it is full (a full cap now refuses at once).
+    // answer while it is full (a full cap refuses).
+    // xConc-3 / rW67-2: so do the operator routes, behind a waiting cap of
+    // their own, so listing and cancelling statements and the relief flush
+    // stay reachable while Cypher fills the request cap.
     let probes = timeout_router(public).with_state(state.clone());
     normalize_router(
         limit_router(
             Router::new()
                 .merge(timeout_router(admitted))
-                .merge(maintenance)
-                .with_state(state),
+                .with_state(state.clone()),
         )
+        .merge(admin_limit_router(maintenance.with_state(state)))
         .merge(probes)
         .merge(replication),
     )
@@ -1172,17 +1177,16 @@ fn normalize_router(router: Router) -> Router {
     router.layer(middleware::from_fn(refusal::normalize))
 }
 
-/// Keep one process-wide in-flight request cap, including maintenance.
+/// Keep one process-wide in-flight cap on the Cypher route.
 ///
-/// This bounds authenticated clients queuing behind the single-flight flush
-/// semaphore. Memory-pressure query rejections complete quickly and release
-/// their permits, so the relief route remains reachable without admitting an
-/// unbounded number of waiting tasks.
-///
-/// 3.8 W7: a request over the cap is refused at once (503 `overloaded`,
-/// `details.gate: "http"`, `reason: "queue_full"`) instead of waiting, with
-/// no bound, in front of the request timeout; `NAMIDB_HTTP_SHED=0` restores
-/// the waiting cap. The probes and metrics are outside it.
+/// 3.8 W7: a request over the cap waits for a permit at most the read
+/// admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, default 10 s; `0`
+/// refuses at once) and is then refused (503 `overloaded`,
+/// `details.gate: "http"`, `reason: "queue_full"`), instead of waiting with
+/// no bound in front of the request timeout. rW67-2: an immediate refusal
+/// turned away bursts over the cap that 3.7 queued and served within
+/// seconds. `NAMIDB_HTTP_SHED=0` restores the 3.7 waiting cap. The probes,
+/// metrics and operator routes are outside it ([`admin_limit_router`]).
 fn limit_router(router: Router) -> Router {
     let cap = http_max_concurrency();
     if !http_shed() {
@@ -1193,13 +1197,27 @@ fn limit_router(router: Router) -> Router {
         move |request: axum::extract::Request, next: middleware::Next| {
             let permits = Arc::clone(&permits);
             async move {
-                match permits.try_acquire_owned() {
-                    Ok(permit) => {
+                let permit = match Arc::clone(&permits).try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        let wait = http_cap_wait();
+                        if wait.is_zero() {
+                            None
+                        } else {
+                            tokio::time::timeout(wait, permits.acquire_owned())
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                        }
+                    }
+                };
+                match permit {
+                    Some(permit) => {
                         let response = next.run(request).await;
                         drop(permit);
                         response
                     }
-                    Err(_) => {
+                    None => {
                         admission::count_refusal("http", "queue_full");
                         refusal::Refusal::new(
                             "overloaded",
@@ -1216,6 +1234,42 @@ fn limit_router(router: Router) -> Router {
                 }
             }
         },
+    ))
+}
+
+/// How long a request over the HTTP cap waits for a permit: the read
+/// admission window, never more than the HTTP request ceiling.
+fn http_cap_wait() -> Duration {
+    let wait = read_admission_wait();
+    let ceiling = http_request_timeout();
+    if ceiling.is_zero() {
+        wait
+    } else {
+        wait.min(ceiling)
+    }
+}
+
+/// Default of `NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY`.
+pub const DEFAULT_HTTP_ADMIN_MAX_CONCURRENCY: usize = 64;
+
+fn http_admin_max_concurrency() -> usize {
+    std::env::var("NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_HTTP_ADMIN_MAX_CONCURRENCY)
+}
+
+/// The operator routes (flush, compact, sweep, backup, restore points,
+/// restore, the statement list and cancel): outside the Cypher cap, so they
+/// answer while Cypher fills it (xConc-3), behind a waiting cap of their
+/// own (`NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY`, default 64). It bounds the
+/// clients queuing behind the flush and compaction single-flight gates;
+/// excess requests wait, in order, as all requests did in 3.7. Not under
+/// the request timeout (a flush or compaction may run for minutes).
+fn admin_limit_router(router: Router) -> Router {
+    router.layer(tower::limit::GlobalConcurrencyLimitLayer::new(
+        http_admin_max_concurrency(),
     ))
 }
 
@@ -1330,16 +1384,17 @@ pub fn build_multi_tenant_router(shared: SharedAppState) -> Router {
         ))
         .with_state(shared.clone());
 
-    // 3.8 W7: probes and metrics outside the request cap (see build_router).
+    // 3.8 W7: probes and metrics outside the request cap (see build_router),
+    // and (xConc-3) the operator routes behind their own waiting cap.
     let probes = timeout_router(Router::new().merge(public).merge(namespace_public))
         .with_state(shared.clone());
     normalize_router(
         limit_router(
             Router::new()
                 .merge(timeout_router(namespace_admitted))
-                .merge(namespace_maintenance)
-                .with_state(shared),
+                .with_state(shared.clone()),
         )
+        .merge(admin_limit_router(namespace_maintenance.with_state(shared)))
         .merge(probes)
         .merge(namespace_replication),
     )
@@ -1695,7 +1750,7 @@ pub async fn run_with_memory_limits(
             .with_admission_wait(admission_window(config.query_timeout)),
     );
     if memory.query_memory_max_bytes() > 0 {
-        // `auto` is 50% of the process ceiling (25% on a 3.8 W9 small plan;
+        // `auto` is 50% of the process ceiling (on every plan, xDefaults-1;
         // 25% of the available memory without a ceiling); log the ceiling
         // too so the ratio is visible.
         info!(
@@ -2516,6 +2571,7 @@ pub async fn run_with_memory_limits(
         })
     });
 
+    let settle_state = state.clone();
     let app = build_router(state);
     // 3.6 gate r3 (F4): leases go first, the drains after.
     replica_answer::release_leases_on_shutdown(shutdown_rx.clone());
@@ -2548,9 +2604,79 @@ pub async fn run_with_memory_limits(
                 }
             }
         }
-        None => await_bolt_drain(bolt_task, &bolt_drain_rx).await,
+        None => {
+            await_bolt_drain(bolt_task, &bolt_drain_rx).await;
+            // rW1011-3: no request can commit any more; let the last commit
+            // settle, as multi-tenant eviction does (a replica has no writer).
+            settle_writer_on_shutdown(&settle_state, SHUTDOWN_SETTLE_BOUND).await;
+        }
     }
     served
+}
+
+/// rW1011-3: how long a single-tenant shutdown waits for the writer's last
+/// commit to settle, well inside the runtime's own shutdown grace (5 s) and a
+/// supervisor's (30 s). An owed pointer create retries for longer than this
+/// (eight attempts, back-off up to 2 s), so the wait has to be bounded.
+pub const SHUTDOWN_SETTLE_BOUND: Duration = Duration::from_secs(3);
+
+/// rW1011-3: settle the writer of a single-tenant server once the HTTP and
+/// Bolt drains are over, as the multi-tenant registry's eviction does before
+/// a namespace leaves: answer the group batch's durable waiters, let a sealed
+/// batch still in flight reach its outcome, and wait for the pointer a
+/// body-acknowledged commit (`NAMIDB_COMMIT_ACK=body`) still owes. Without
+/// it the runtime's shutdown dropped that pointer create, so replicas,
+/// backups and read-only opens missed the last acknowledged commit until a
+/// writer claimed the namespace again (nothing was lost: that claim
+/// publishes it). Bounded by `bound`; returns whether everything settled.
+#[doc(hidden)]
+pub async fn settle_writer_on_shutdown(state: &AppState, bound: Duration) -> bool {
+    let settle = async {
+        let mut writer = state.writer.lock().await;
+        if let Some(group) = &state.group_commit {
+            if state.snapshot.manifest_version() != writer.manifest_version() {
+                state.snapshot.store(writer.owned_snapshot());
+            }
+            group.settle(&writer);
+        }
+        if writer.in_flight_last_lsn().is_some() {
+            let installed = writer.settle_in_flight().await;
+            if let Some(group) = &state.group_commit {
+                match installed {
+                    Ok(_) => {
+                        state.snapshot.store(writer.owned_snapshot());
+                        group.settle(&writer);
+                    }
+                    Err(e) => group.wake_all_err(SharedCommitError(Arc::new(
+                        namidb_query::exec::ExecError::Storage(e),
+                    ))),
+                }
+            }
+        }
+        if writer.manifest_store().has_owed_pointer() {
+            if let Err(error) = writer.settle_owed_pointer().await {
+                warn!(
+                    namespace = %state.namespace,
+                    %error,
+                    "owed manifest pointer at shutdown did not land; the next claim publishes it"
+                );
+                return false;
+            }
+        }
+        true
+    };
+    match tokio::time::timeout(bound, settle).await {
+        Ok(settled) => settled,
+        Err(_) => {
+            warn!(
+                namespace = %state.namespace,
+                bound_ms = bound.as_millis() as u64,
+                "the writer did not settle within the shutdown bound; the next claim publishes \
+                 any owed manifest pointer"
+            );
+            false
+        }
+    }
 }
 
 /// How long shutdown waits for the Bolt drain before it releases a
@@ -3376,8 +3502,12 @@ pub const OVERLOAD_RETRY_AFTER_SECS: u64 = 2;
 #[doc(hidden)]
 pub struct ReadAdmission {
     /// 3.6 fw2: a storage-free read's permit on the trivial-read gate, held
-    /// instead of the read slots ([`statement::try_trivial_admission`]).
-    _trivial: Option<tokio::sync::SemaphorePermit<'static>>,
+    /// instead of the read slots ([`statement::try_trivial_admission`]),
+    /// with what admission learned of its plan.
+    _trivial: Option<(
+        tokio::sync::SemaphorePermit<'static>,
+        statement::TrivialClass,
+    )>,
     _namespace: Option<tokio::sync::OwnedSemaphorePermit>,
     _admission: Option<tokio::sync::SemaphorePermit<'static>>,
     _scan: Option<tokio::sync::SemaphorePermit<'static>>,
@@ -3404,12 +3534,40 @@ impl ReadAdmission {
         self._trivial.is_some()
     }
 
+    /// rQ911-1: whether this trivial read may run inline once it earned it:
+    /// what it costs follows the size of its parameters, not what they
+    /// hold ([`statement::TrivialClass::cost_follows_size`]).
+    pub(crate) fn trivial_cost_follows_size(&self) -> bool {
+        self._trivial
+            .as_ref()
+            .is_some_and(|(_, class)| class.cost_follows_size)
+    }
+
     /// Whether this read holds a permit of the scan gate.
     #[doc(hidden)]
     pub fn holds_scan_permit(&self) -> bool {
         self._scan.is_some()
     }
+
+    /// rW67-4: give every permit back without having run: the learning
+    /// tickets (hold time, short-read streak, drain rate) record nothing.
+    fn give_back(mut self) {
+        if let Some(hold) = self._hold.take() {
+            hold.disarm();
+        }
+        if let Some(drain) = self._drain.take() {
+            drain.disarm();
+        }
+        if let Some(short) = self._short.take() {
+            short.returned_unused();
+        }
+    }
 }
+
+/// rW67-4: a slot wait at least this long makes the read check memory
+/// again once it has the slot (a shorter one keeps the check it passed a
+/// moment before, so the common path takes no second sample).
+const RECHECK_MEMORY_AFTER: Duration = Duration::from_millis(1);
 
 /// Admit one read: bounded wait on the namespace's own gate (when one is
 /// configured) and then the process-wide concurrency gate, then the scan
@@ -3495,18 +3653,49 @@ pub async fn acquire_read_admission_for_statement(
 ) -> Result<ReadAdmission, AdmissionRefused> {
     // 3.8 W7: memory first, so a read waiting for memory headroom does not
     // hold a read slot another read could use meanwhile.
-    if let Some(memory) = memory {
-        memory
-            .await_query_headroom(deadline)
+    // rW67-4: the slot wait can last the whole window, so once the slot is
+    // taken memory is checked again (without waiting); a read that fails it
+    // gives every permit back and waits for memory again, slot-less, within
+    // the same deadline.
+    let mut live_waited = false;
+    loop {
+        if let Some(memory) = memory {
+            memory
+                .await_query_headroom(deadline)
+                .await
+                .map_err(AdmissionRefused::Memory)?;
+        }
+        let live_over = !admission::live_memory_lets_admitted_read_run();
+        admission::await_live_memory(deadline, live_waited)
             .await
-            .map_err(AdmissionRefused::Memory)?;
+            .map_err(|()| AdmissionRefused::Queue(LIVE_MEMORY_KNOB))?;
+        live_waited |= live_over;
+        let slot_wait = std::time::Instant::now();
+        let admission = acquire_read_slots(plan, statement_key, namespace_gate, deadline, catalog)
+            .await
+            .map_err(AdmissionRefused::Queue)?;
+        let waited = slot_wait.elapsed() >= RECHECK_MEMORY_AFTER;
+        let memory_refused = memory.filter(|_| waited).and_then(|memory| {
+            memory
+                .headroom_after_slot_wait()
+                .err()
+                .map(|pressure| (memory, pressure))
+        });
+        let live_refused = !admission::live_memory_lets_admitted_read_run();
+        if memory_refused.is_none() && !live_refused {
+            return Ok(admission);
+        }
+        admission.give_back();
+        if tokio::time::Instant::now() >= deadline {
+            return Err(match memory_refused {
+                Some((memory, pressure)) => {
+                    AdmissionRefused::Memory(memory.refuse_after_recheck(pressure))
+                }
+                None => AdmissionRefused::Queue(LIVE_MEMORY_KNOB),
+            });
+        }
+        live_waited |= live_refused;
     }
-    admission::await_live_memory(deadline)
-        .await
-        .map_err(|()| AdmissionRefused::Queue(LIVE_MEMORY_KNOB))?;
-    acquire_read_slots(plan, statement_key, namespace_gate, deadline, catalog)
-        .await
-        .map_err(AdmissionRefused::Queue)
 }
 
 /// 3.8 W6: admit one read of a statement whose time limit is `timeout`.
@@ -7188,10 +7377,11 @@ async fn run_write_section(
 /// parse/plan/execute logic is intentionally parallel.
 async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal) -> ObservedQuery {
     let started = std::time::Instant::now();
-    // 3.8 (Q9): the read's phases, from the request's arrival.
-    let mut clock = statement_overhead::Clock::since(
+    // 3.8 (Q9): the read's phases, from the request's arrival (rQ911-3: a
+    // later statement of a list, from the end of the one before it).
+    let mut clock = statement_overhead::Clock::since(statement_overhead::intake_from(
         RequestAdmission::current_or_now(admission_window(state.query_timeout)).arrived,
-    );
+    ));
     clock.lap(statement_overhead::Phase::Intake);
     let parsed = match state.statement_cache.parse(&req.query) {
         Ok(p) => p,
@@ -7691,11 +7881,24 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         // 3.7 (`inline_reads`): a statement whose recent runs were very
         // short runs on this worker; every other read on its own thread.
         // 3.8 (Q9): so does a trivial read (storage-free, bounded
-        // expressions) with small parameters, from its first run.
-        let inline = if admission.is_trivial() {
-            inline_reads::try_inline_trivial(&params)
+        // expressions) with small parameters, once a run of it was short
+        // (rQ911-1: measured, like an anchored read).
+        // A trivial read is learned per statement and parameter size class,
+        // and one whose cost depends on what its parameters hold (`=~`,
+        // `split`, ...) never runs inline.
+        let trivial = admission.is_trivial();
+        let (inline, inline_key) = if trivial {
+            let key = inline_reads::trivial_key(statement_key, &params);
+            let slot = admission
+                .trivial_cost_follows_size()
+                .then(|| inline_reads::try_inline_trivial(key))
+                .flatten();
+            (slot, key.key)
         } else {
-            inline_reads::try_inline(&plan, statement_key)
+            (
+                inline_reads::try_inline(&plan, statement_key),
+                statement_key,
+            )
         };
         let read = {
             let plan = Arc::clone(&plan);
@@ -7709,7 +7912,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             async move {
                 let _admission = admission;
                 let mut laps = statement_overhead::ThreadLaps::enter();
-                let timing = inline_reads::Timing::start(&plan, statement_key);
+                let timing = inline_reads::Timing::start(&plan, inline_key, trivial);
                 let rows = {
                     let snap = owned.borrow();
                     // 3.8 (Q9): boxed, so the request's own future stays
@@ -12251,10 +12454,9 @@ mod tests {
         assert_eq!(resolve("auto", big), Ok(big / 2));
         assert_eq!(resolve(" AUTO ", big), Ok(big / 2));
         assert_eq!(resolve("", big), Ok(big / 2));
-        // ... and a quarter of a small plan's (under 8 GiB).
-        if memory::small_plan(1000) {
-            assert_eq!(resolve("auto", 1000), Ok(250));
-        }
+        // ... and of a small plan's (under 8 GiB) too (xDefaults-1: a
+        // quarter on 3.8 before the fix, half on 3.7.0).
+        assert_eq!(resolve("auto", 1000), Ok(500));
         assert_eq!(resolve("0", 1000), Ok(0));
         assert_eq!(resolve("4096", 0), Ok(4096));
         assert!(resolve("64MiB", 0)

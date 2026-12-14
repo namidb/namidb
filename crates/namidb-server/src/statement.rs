@@ -505,21 +505,40 @@ fn group_commit_inline_skips_in_flight() -> bool {
 /// or a large expression can run CPU-bound for the whole query timeout, so
 /// such a plan is not trivial and queues like any read. So is a plan with
 /// more than [`TRIVIAL_MAX_STAGES`] operators or
-/// [`TRIVIAL_MAX_EXPRESSION_NODES`] expression nodes.
+/// [`TRIVIAL_MAX_EXPRESSION_NODES`] expression nodes. Admission asks
+/// [`trivial_class`], which also says whether the plan may run inline.
+#[cfg(test)]
 pub(crate) fn plan_is_trivial(plan: &LogicalPlan) -> bool {
+    trivial_class(plan).is_some()
+}
+
+/// What admission knows of a trivial plan ([`plan_is_trivial`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrivialClass {
+    /// rQ911-1: what the plan's expressions cost follows the size of its
+    /// parameters, whatever they hold: no `=~` and no
+    /// [`CONTENT_COST_FUNCTIONS`] call. Only such a plan may earn inline
+    /// runs ([`crate::inline_reads::try_inline_trivial`]), which are
+    /// learned per statement and parameter size class.
+    pub(crate) cost_follows_size: bool,
+}
+
+/// [`TrivialClass`] of `plan`, `None` when it is not trivial.
+pub(crate) fn trivial_class(plan: &LogicalPlan) -> Option<TrivialClass> {
     let mut stages = 0usize;
     if !plan_is_storage_free(plan, &mut stages) || stages > TRIVIAL_MAX_STAGES {
-        return false;
+        return None;
     }
     // The plan is a handful of operators: walking its serialized form is
     // cheap and sees every expression, whatever operator holds it.
-    match serde_json::to_value(plan) {
-        Ok(tree) => {
-            let mut nodes = 0usize;
-            expressions_bounded(&tree, &mut nodes)
-        }
-        Err(_) => false,
+    let tree = serde_json::to_value(plan).ok()?;
+    let mut nodes = 0usize;
+    if !expressions_bounded(&tree, &mut nodes) {
+        return None;
     }
+    Some(TrivialClass {
+        cost_follows_size: cost_follows_size(&tree),
+    })
 }
 
 /// Operators (above the leaf) a trivial plan may have.
@@ -559,6 +578,40 @@ const UNBOUNDED_EXPRESSION_KINDS: &[&str] = &[
 /// Functions whose output can be far larger than their arguments.
 const AMPLIFYING_FUNCTIONS: &[&str] = &["range", "replace"];
 
+/// Functions whose work depends on what their arguments hold, not only on
+/// how large they are (rQ911-1): `split` returns one piece or one per
+/// character of the same string depending on the delimiter (60 KB: about
+/// 40 times the work), `bm25` tokenizes into as many terms as the text has
+/// words, `normalize` expands some characters up to 18 times. Like `=~`
+/// (whose pattern is compiled on every evaluation: `'a'` in microseconds,
+/// `'\w{100}'`, as short, in hundreds of milliseconds), a trivial plan
+/// that calls one never runs inline ([`TrivialClass::cost_follows_size`]).
+const CONTENT_COST_FUNCTIONS: &[&str] = &["split", "bm25", "normalize"];
+
+/// Walk a serialized plan: false at a regular-expression match or a call
+/// of a [`CONTENT_COST_FUNCTIONS`] function.
+fn cost_follows_size(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().all(|(key, child)| {
+            if key == "Binary" && child.get("op").and_then(|op| op.as_str()) == Some("RegexMatch") {
+                return false;
+            }
+            if key == "FunctionCall"
+                && function_name(child).is_none_or(|name| {
+                    CONTENT_COST_FUNCTIONS
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(name))
+                })
+            {
+                return false;
+            }
+            cost_follows_size(child)
+        }),
+        serde_json::Value::Array(items) => items.iter().all(cost_follows_size),
+        _ => true,
+    }
+}
+
 /// Walk a serialized plan: false at a loop, an amplifying (or qualified,
 /// so unknown here) function call, or past the expression-node limit.
 fn expressions_bounded(value: &serde_json::Value, nodes: &mut usize) -> bool {
@@ -591,22 +644,25 @@ fn expressions_bounded(value: &serde_json::Value, nodes: &mut usize) -> bool {
 }
 
 fn function_call_bounded(call: &serde_json::Value) -> bool {
-    let Some(segments) = call
-        .get("name")
-        .and_then(|name| name.get("segments"))
-        .and_then(|segments| segments.as_array())
-    else {
-        return false;
-    };
-    let [only] = segments.as_slice() else {
-        return false;
-    };
-    let Some(name) = only.get("name").and_then(|name| name.as_str()) else {
+    let Some(name) = function_name(call) else {
         return false;
     };
     !AMPLIFYING_FUNCTIONS
         .iter()
         .any(|f| f.eq_ignore_ascii_case(name))
+}
+
+/// The name of a serialized function call with a single-segment name
+/// (`None` for a qualified one, unknown here).
+fn function_name(call: &serde_json::Value) -> Option<&str> {
+    let segments = call
+        .get("name")
+        .and_then(|name| name.get("segments"))
+        .and_then(|segments| segments.as_array())?;
+    let [only] = segments.as_slice() else {
+        return None;
+    };
+    only.get("name").and_then(|name| name.as_str())
 }
 
 /// Concurrent trivial reads admitted without a read slot
@@ -632,13 +688,14 @@ fn trivial_gate() -> &'static tokio::sync::Semaphore {
 /// bypass is on and a permit is free right now.
 pub(crate) fn try_trivial_admission(
     plan: &LogicalPlan,
-) -> Option<tokio::sync::SemaphorePermit<'static>> {
-    if !trivial_read_bypass() || !plan_is_trivial(plan) {
+) -> Option<(tokio::sync::SemaphorePermit<'static>, TrivialClass)> {
+    if !trivial_read_bypass() {
         return None;
     }
+    let class = trivial_class(plan)?;
     let permit = trivial_gate().try_acquire().ok()?;
     TRIVIAL_READS_BYPASSED.fetch_add(1, Ordering::Relaxed);
-    Some(permit)
+    Some((permit, class))
 }
 
 // ─── Bounded point reads ─────────────────────────────────────────────────
@@ -827,7 +884,7 @@ pub fn spawn_group_committer(state: &crate::AppState) {
 
 #[cfg(test)]
 mod trivial_tests {
-    use super::plan_is_trivial;
+    use super::{plan_is_trivial, trivial_class, TrivialClass};
 
     fn trivial(query: &str) -> bool {
         let parsed = namidb_query::parse(query).unwrap();
@@ -867,6 +924,53 @@ mod trivial_tests {
             big.as_str(),
         ] {
             assert!(!trivial(query), "{query} must not be trivial");
+        }
+    }
+
+    fn class(query: &str) -> Option<TrivialClass> {
+        let parsed = namidb_query::parse(query).unwrap();
+        let plan = namidb_query::plan(&parsed, &namidb_query::StatsCatalog::empty()).unwrap();
+        trivial_class(&plan)
+    }
+
+    /// rQ911-1 (second pass): a trivial plan whose cost depends on what its
+    /// parameters hold, not only on their size, stays trivial (admitted
+    /// without a read slot, as in 3.7) but is marked so it never runs
+    /// inline; the others may.
+    #[test]
+    fn content_dependent_trivial_reads_are_marked() {
+        for query in [
+            "RETURN 1",
+            "RETURN $x AS x",
+            "RETURN toUpper($s) AS s, size($list) AS n, $s CONTAINS $t AS c",
+            "RETURN substring($s, 1, 3) AS s, $x IN $list AS i, $a + $b AS v",
+            "RETURN date() AS d, 'a =~ b' AS s, 'split' AS t",
+        ] {
+            assert_eq!(
+                class(query),
+                Some(TrivialClass {
+                    cost_follows_size: true
+                }),
+                "{query}"
+            );
+        }
+        for query in [
+            "RETURN $s =~ $p AS m",
+            "RETURN $s =~ 'a.*' AS m",
+            "RETURN 'abc' =~ $p AS m",
+            "RETURN size(split($s, $d)) AS n",
+            "RETURN SPLIT($s, ',') AS parts",
+            "RETURN bm25($doc, $q) AS score",
+            "RETURN normalize($s, NFKD) AS s",
+            "WITH $s AS s RETURN CASE WHEN s =~ $p THEN 1 ELSE 0 END AS m",
+        ] {
+            assert_eq!(
+                class(query),
+                Some(TrivialClass {
+                    cost_follows_size: false
+                }),
+                "{query}"
+            );
         }
     }
 }

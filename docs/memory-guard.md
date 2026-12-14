@@ -95,14 +95,16 @@ A ceiling under 8 GiB is a small plan. Unless `NAMIDB_MEMORY_SMALL_PLAN=0`:
 | setting | small plan | otherwise |
 |---|---|---|
 | mimalloc purge delay (`MIMALLOC_PURGE_DELAY` still wins) | 1 s | 10 s |
-| `NAMIDB_QUERY_MEMORY_MAX_BYTES=auto` | 25% of the ceiling | 50% |
 | a statement's guaranteed share of the shared query pool | min(per-query budget / 8, pool / 16, 64 MiB) | min(per-query budget / 8, pool / 8) |
 | cache reclaim threshold | 85% of the ceiling | 90% |
 | idle runtime thread kept for | 10 s | 60 s |
 
 For every plan a concurrent write's fork reserves at most 1/16 of the
 ceiling for its projected growth (it reserved up to the whole projection
-before).
+before). The per-query `auto` budget (`NAMIDB_QUERY_MEMORY_MAX_BYTES`) is
+half the ceiling on every plan, as in 3.7 (a 3.8 candidate used a quarter
+on small plans, which refused statements 3.7.0 answered on every hosted
+plan).
 
 ## Settings
 

@@ -15,9 +15,11 @@
 //!   exceeds the time left in its admission window by more than
 //!   [`EXPECTED_WAIT_MARGIN`]; `queue_full` when the queue already holds
 //!   `NAMIDB_READ_QUEUE_MAX` reads (off by default: a bound by slot count
-//!   would refuse a fast-draining queue that serves everyone), or, before
-//!   the meter has [`MIN_DRAIN_SAMPLES`] saturated completions (a cold or
-//!   just restarted engine), more than the cold bound.
+//!   would refuse a fast-draining queue that serves everyone), or, while
+//!   the meter lacks [`MIN_DRAIN_SAMPLES`] saturated completions in its
+//!   last 10 s (a just-started engine, or one whose gate was not saturated
+//!   for 10 s), more than `NAMIDB_READ_QUEUE_COLD_MAX` (off by default:
+//!   a burst from idle drains like any other, and 3.7 served it).
 //! - **Adaptive read slots.** [`spawn_controller`] grows the gate while
 //!   reads queue and the CPUs are idle (reads waiting on store I/O), keeps
 //!   growth only while it raises the drain rate, and shrinks it when the
@@ -52,7 +54,12 @@ use tokio::sync::Semaphore;
 pub const EARLY_REFUSE_ENV: &str = "NAMIDB_ADMISSION_EARLY_REFUSE";
 /// Hard bound on reads queued for a read slot (`0`, the default: none).
 pub const QUEUE_MAX_ENV: &str = "NAMIDB_READ_QUEUE_MAX";
-/// Bound on the queue while the drain rate is not yet known (`0`: none).
+/// Bound on the queue while the drain meter holds too few saturated
+/// completions in its last 10 s to give a rate: right after start, and
+/// again after any 10 s in which the gate was not saturated (`0`, the
+/// default: none, the window decides as in 3.7). rW67-2 / xDefaults-2: a
+/// default of 16 x slots refused 75-85% of a burst from idle that 3.7.0
+/// served within the window.
 pub const COLD_QUEUE_MAX_ENV: &str = "NAMIDB_READ_QUEUE_COLD_MAX";
 /// `1` / `0` forces adaptive read slots on / off. Default: on unless
 /// `NAMIDB_MAX_CONCURRENT_QUERIES` is set.
@@ -152,8 +159,7 @@ impl Settings {
             base_slots,
             early_refuse: flag(EARLY_REFUSE_ENV).unwrap_or(true),
             queue_max: num(QUEUE_MAX_ENV).unwrap_or(0),
-            cold_queue_max: num(COLD_QUEUE_MAX_ENV)
-                .unwrap_or_else(|| base_slots.saturating_mul(16).max(64)),
+            cold_queue_max: num(COLD_QUEUE_MAX_ENV).unwrap_or(0),
             adaptive,
             max_slots,
             long_slots,
@@ -394,7 +400,7 @@ pub fn drain_view() -> (u64, Option<f64>) {
 pub(crate) enum EarlyRefusal {
     /// `NAMIDB_READ_QUEUE_MAX` reads already queued.
     QueueFull,
-    /// The drain rate is not known yet and the cold bound is reached.
+    /// The meter gives no rate and `NAMIDB_READ_QUEUE_COLD_MAX` is reached.
     ColdQueueFull,
     /// Its turn would come after its admission window.
     ExpectedWait,
@@ -497,6 +503,13 @@ impl HoldTicket {
             key,
             admitted: Instant::now(),
         }
+    }
+}
+
+impl HoldTicket {
+    /// The admission was given back unused (rW67-4): record nothing.
+    pub(crate) fn disarm(self) {
+        std::mem::forget(self);
     }
 }
 
@@ -673,12 +686,17 @@ pub fn live_memory() -> (usize, usize, bool) {
 }
 
 /// Wait, until `deadline`, while live memory is over its bound and some
-/// read is running. `Err` at the deadline.
-pub(crate) async fn await_live_memory(deadline: tokio::time::Instant) -> Result<(), ()> {
+/// read is running. `Err` at the deadline. `already_counted`: this read
+/// waited for live memory before (it gave a slot back after
+/// [`live_memory_lets_admitted_read_run`]), so it is not counted again.
+pub(crate) async fn await_live_memory(
+    deadline: tokio::time::Instant,
+    already_counted: bool,
+) -> Result<(), ()> {
     if !LIVE_OVER.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let mut counted = false;
+    let mut counted = already_counted;
     let mut queued: Option<namidb_storage::load::QueuedRead> = None;
     loop {
         // One read always runs, so the bound can never stall the engine.
@@ -696,6 +714,20 @@ pub(crate) async fn await_live_memory(deadline: tokio::time::Instant) -> Result<
         queued.get_or_insert_with(namidb_storage::load::QueuedRead::enter);
         tokio::time::sleep_until(deadline.min(now + Duration::from_millis(10))).await;
     }
+}
+
+/// rW67-4: the live-memory check repeated by a read that already holds its
+/// slot (and so counts itself among the admitted reads): it may run unless
+/// live memory is over its bound and another read is running too (one read
+/// always runs, so the bound never stalls the engine).
+pub(crate) fn live_memory_lets_admitted_read_run() -> bool {
+    !LIVE_OVER.load(Ordering::Relaxed) || namidb_storage::load::admitted_reads() <= 1
+}
+
+/// Test hook: force the live-memory "over" flag.
+#[doc(hidden)]
+pub fn set_live_over_for_tests(over: bool) {
+    LIVE_OVER.store(over, Ordering::Relaxed);
 }
 
 /// Reads that waited for live memory.

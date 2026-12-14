@@ -16,12 +16,20 @@
 //! [`live_heap_bytes`] sums the shards.
 //!
 //! What a thread has not flushed yet (less than [`FLUSH_BYTES`] per thread)
-//! is missing from the sum. The runtime's threads flush when they stop
-//! (`on_thread_stop` in `main.rs`, see [`flush_thread`]); a thread started
-//! outside the runtime that exits leaves at most [`FLUSH_BYTES`] uncounted,
-//! of either sign. Thread-local destructors are deliberately not used: the
-//! first access would register one from inside the allocator, and on some
-//! platforms that registration allocates.
+//! is missing from the sum while the thread runs. Every thread flushes when
+//! it exits, wherever it was started (rW89-1, xConc-2: threads outside the
+//! runtime, such as a parallel `search.hybrid` leg or a maintenance job,
+//! used to exit with their delta, and the sum drifted without bound, a few
+//! KiB per thread): on its first counted allocation a thread sets a POSIX
+//! thread-specific value whose destructor flushes it. Those destructors run
+//! after the thread's Rust thread-local destructors, so the frees those do
+//! are counted too, and the destructor re-arms itself for the next rounds
+//! in case another one frees after it. Rust thread-local destructors are
+//! deliberately not used: the first access would register one from inside
+//! the allocator, and that registration allocates through this allocator.
+//! `pthread_key_create` and `pthread_setspecific` never call it (at most
+//! the C library's own `malloc`). The runtime's threads also flush in
+//! `on_thread_stop` (`main.rs`, see [`flush_thread`]).
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
@@ -56,16 +64,18 @@ thread_local! {
 }
 
 /// Add `delta` bytes to this thread's running count, flushing it into the
-/// thread's shard when it reaches [`FLUSH_BYTES`] either way.
+/// thread's shard when it reaches [`FLUSH_BYTES`] either way. A thread's
+/// first call takes its shard and arranges its flush at exit.
 #[inline]
 fn note(delta: isize) {
     let flushed = STATE.try_with(|state| {
         let (mut pending, mut shard) = state.get();
+        if shard == UNASSIGNED {
+            shard = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
+            exit_flush::arm();
+        }
         pending = pending.wrapping_add(delta);
         if !(-FLUSH_BYTES..FLUSH_BYTES).contains(&pending) {
-            if shard == UNASSIGNED {
-                shard = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
-            }
             COUNTERS[shard].0.fetch_add(pending, Ordering::Relaxed);
             pending = 0;
         }
@@ -78,8 +88,88 @@ fn note(delta: isize) {
     }
 }
 
-/// Flush this thread's unflushed delta into the process counters. The
-/// runtime calls it as each of its threads stops; anyone may call it.
+/// Every thread flushes its delta when it exits (see the module docs).
+#[cfg(unix)]
+mod exit_flush {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The key's state: not created yet, being created, creation failed,
+    /// or `KEY_BASE + key`.
+    static KEY: AtomicUsize = AtomicUsize::new(UNINIT);
+    const UNINIT: usize = 0;
+    const BUSY: usize = 1;
+    const FAILED: usize = 2;
+    const KEY_BASE: usize = 3;
+    /// Destructor rounds that flush (POSIX runs at least four while a value
+    /// is set again).
+    const ROUNDS: usize = 4;
+
+    extern "C" fn at_exit(value: *mut libc::c_void) {
+        super::flush_thread();
+        let round = value as usize;
+        if round < ROUNDS {
+            if let Some(key) = key() {
+                // SAFETY: `key` came from pthread_key_create; the value is
+                // a round number, never dereferenced.
+                unsafe {
+                    libc::pthread_setspecific(key, std::ptr::without_provenance(round + 1));
+                }
+            }
+        }
+    }
+
+    fn key() -> Option<libc::pthread_key_t> {
+        let state = KEY.load(Ordering::Acquire);
+        (state >= KEY_BASE).then(|| (state - KEY_BASE) as libc::pthread_key_t)
+    }
+
+    /// Arrange this thread's flush at exit (called once per thread, from
+    /// its first counted allocation).
+    pub(super) fn arm() {
+        let key = loop {
+            match KEY.load(Ordering::Acquire) {
+                UNINIT => {
+                    if KEY
+                        .compare_exchange(UNINIT, BUSY, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let mut key: libc::pthread_key_t = 0;
+                    // SAFETY: a valid out pointer and a destructor of the
+                    // signature POSIX expects.
+                    let rc = unsafe { libc::pthread_key_create(&mut key, Some(at_exit)) };
+                    if rc != 0 {
+                        KEY.store(FAILED, Ordering::Release);
+                        return;
+                    }
+                    KEY.store(KEY_BASE + key as usize, Ordering::Release);
+                    break key;
+                }
+                // Another thread is creating the key (once per process).
+                BUSY => std::hint::spin_loop(),
+                FAILED => return,
+                state => break (state - KEY_BASE) as libc::pthread_key_t,
+            }
+        };
+        // SAFETY: `key` came from pthread_key_create; the value is the
+        // first round number, never dereferenced.
+        unsafe {
+            libc::pthread_setspecific(key, std::ptr::without_provenance(1));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod exit_flush {
+    /// No portable thread-exit hook: a thread that exits leaves at most
+    /// [`super::FLUSH_BYTES`] uncounted.
+    pub(super) fn arm() {}
+}
+
+/// Flush this thread's unflushed delta into the process counters. Every
+/// thread does so when it exits, and the runtime as each of its threads
+/// stops; anyone may call it.
 pub fn flush_thread() {
     let _ = STATE.try_with(|state| {
         let (pending, shard) = state.get();
@@ -239,9 +329,9 @@ mod tests {
     }
 
     /// The design's test: allocating and freeing 1 GiB across 64 threads
-    /// returns the count to where it started, within one flush threshold
-    /// per thread when the threads exit without flushing, and exactly when
-    /// they flush.
+    /// returns the count to where it started, exactly, whether the threads
+    /// flush themselves or leave it to their exit (rW89-1: before, within
+    /// one flush threshold per exited thread).
     #[test]
     fn a_gibibyte_across_64_threads_comes_back_to_the_start() {
         let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -255,8 +345,8 @@ mod tests {
                 t.join().unwrap();
             }
             let drift = counted_bytes() - before;
-            if flush {
-                assert_eq!(drift, 0, "flushed threads leave nothing behind");
+            if flush || cfg!(unix) {
+                assert_eq!(drift, 0, "exited threads leave nothing behind");
             } else {
                 assert!(
                     drift.abs() <= 64 * FLUSH_BYTES,

@@ -192,10 +192,16 @@ async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
     assert!(text.contains("namidb_read_slots{kind=\"max\"} 1"), "{text}");
     assert!(text.contains("namidb_read_admission_wait_seconds_count"));
 
-    // The HTTP cap refuses at once when full, and the probes and metrics
-    // still answer. A router built with a cap of two: two queued reads
-    // hold both request permits.
+    // A request over the full HTTP cap waits for a permit at most the
+    // admission window (1 s here) and is then refused (rW67-2: refusing at
+    // once turned away bursts 3.7 served); the probes, the metrics and the
+    // operator routes (xConc-3) still answer. A router built with a cap of
+    // two: two queued reads hold both request permits.
     std::env::set_var("NAMIDB_HTTP_MAX_CONCURRENCY", "2");
+    // The two reads that fill the cap get a 6 s admission window, so they
+    // are still queued (and then served) after the 1 s the refused request
+    // waits for a permit.
+    std::env::set_var("NAMIDB_QUERY_ADMISSION_WAIT_MS", "6000");
     let capped = namidb_server::build_router(state);
     let in_flight: Vec<_> = (0..2)
         .map(|_| tokio::spawn(cypher(capped.clone(), GATED)))
@@ -209,9 +215,13 @@ async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
         assert!(started.elapsed() < Duration::from_secs(5), "never queued");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    std::env::set_var("NAMIDB_QUERY_ADMISSION_WAIT_MS", "1000");
     let shed = cypher(capped.clone(), GATED).await;
     assert_eq!(shed.status, StatusCode::SERVICE_UNAVAILABLE, "{shed:?}");
-    assert!(shed.elapsed < Duration::from_millis(500), "{shed:?}");
+    assert!(
+        shed.elapsed >= Duration::from_millis(950) && shed.elapsed < Duration::from_secs(3),
+        "refused after waiting the 1 s window for a permit: {shed:?}"
+    );
     assert!(shed.body.contains("\"gate\":\"http\""), "{shed:?}");
     assert!(shed.body.contains("\"reason\":\"queue_full\""), "{shed:?}");
     assert!(shed.retry_after.is_some(), "{shed:?}");
@@ -222,6 +232,26 @@ async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
             "{probe} must answer while the cap is full: {answer:?}"
         );
     }
+    // xConc-3: the operator escape hatches are outside the Cypher cap.
+    let listed = send(capped.clone(), "GET", "/v0/admin/queries", None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{listed:?}");
+    assert!(listed.elapsed < Duration::from_millis(500), "{listed:?}");
+    let cancel = send(
+        capped.clone(),
+        "POST",
+        "/v0/admin/queries/999999/cancel",
+        None,
+    )
+    .await;
+    assert!(
+        !cancel.body.contains("\"gate\":\"http\"") && cancel.elapsed < Duration::from_millis(500),
+        "cancel must not wait for or be refused by the Cypher cap: {cancel:?}"
+    );
+    let flush = send(capped.clone(), "POST", "/v0/admin/flush", None).await;
+    assert!(
+        !flush.body.contains("\"gate\":\"http\""),
+        "flush must not be refused by the Cypher cap: {flush:?}"
+    );
     let text = send(capped.clone(), "GET", "/v0/metrics", None).await.body;
     assert!(
         metric(
