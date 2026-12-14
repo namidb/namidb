@@ -216,12 +216,18 @@ pub(crate) struct TrivialKey {
 /// evaluation (`'a'` in microseconds, `'\w{100}'` in hundreds of
 /// milliseconds, both class 0), and `split` returns one piece or one per
 /// character depending on the delimiter. Such a plan never runs inline
-/// (rQ911-1, second pass: [`crate::statement::TrivialClass`]); for the
-/// others, without loops or amplifying functions (they keep a plan out of
-/// the trivial class), a run with parameters of the same class does work
-/// of the same order as the run that earned (measured on the 3.8 build
-/// box, 12 calls over 60 KB: at most 8 times, `toUpper` of `'ß'` against
-/// ASCII; `toLower` 4.5, `IN` 4.0 times; the others probed under 2).
+/// (rQ911-1, second pass: [`crate::statement::TrivialClass`], which lets
+/// only functions on an audited list of size-following ones run inline);
+/// for the others, without loops or amplifying functions (they keep a plan
+/// out of the trivial class), a run with parameters of the same class and
+/// the same types does work of the same order as the run that earned
+/// (measured on the 3.8 build box, 12 calls over 60 KB: at most 8 times,
+/// `toUpper` of `'ß'` against ASCII; `toLower` 4.5, `IN` 4.0 times; the
+/// others probed under 2). Parameters of another type can be far cheaper
+/// than the class suggests (`toUpper` of an integer is NULL at once), so a
+/// statement that earned on them can run a same-class string inline once:
+/// that run is bounded by the class size (60 KB `toUpper`: 11-16 ms) and
+/// its overrun demotes the key.
 pub(crate) fn trivial_key(key: u64, params: &namidb_query::Params) -> TrivialKey {
     let mut bytes = 0usize;
     let mut params_fit = true;
@@ -951,10 +957,11 @@ mod tests {
         );
 
         // The cheap content earns the statement's inline runs. Under a
-        // loaded test run its runs may all miss the 1 ms wall-clock budget
-        // (integration failure 4): then one short run is recorded as the
+        // loaded test run its runs may miss the 1 ms wall-clock budget
+        // (integration failure 4): then short runs are recorded as the
         // timing would, so the state under test (earned) does not depend
-        // on how fast this machine is right now.
+        // on how fast this machine is right now. One run over the budget
+        // demotes the key, which then needs [`STREAK`] short runs, not one.
         let mut earned_by_runs = false;
         for _ in 0..20 {
             let (status, _) = post_with(&app, query, cheap.clone()).await;
@@ -964,7 +971,10 @@ mod tests {
                 break;
             }
         }
-        if !earned_by_runs {
+        for _ in 0..STREAK {
+            if trivial_earned(key.key) {
+                break;
+            }
             timing(key.key, true).finish_after(Duration::ZERO);
         }
         assert!(trivial_earned(key.key), "{name}: earned");

@@ -516,8 +516,8 @@ pub(crate) fn plan_is_trivial(plan: &LogicalPlan) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TrivialClass {
     /// rQ911-1: what the plan's expressions cost follows the size of its
-    /// parameters, whatever they hold: no `=~` and no
-    /// [`CONTENT_COST_FUNCTIONS`] call. Only such a plan may earn inline
+    /// parameters, whatever they hold: no `=~` and only
+    /// [`SIZE_COST_FUNCTIONS`] calls. Only such a plan may earn inline
     /// runs ([`crate::inline_reads::try_inline_trivial`]), which are
     /// learned per statement and parameter size class.
     pub(crate) cost_follows_size: bool,
@@ -578,18 +578,108 @@ const UNBOUNDED_EXPRESSION_KINDS: &[&str] = &[
 /// Functions whose output can be far larger than their arguments.
 const AMPLIFYING_FUNCTIONS: &[&str] = &["range", "replace"];
 
-/// Functions whose work depends on what their arguments hold, not only on
-/// how large they are (rQ911-1): `split` returns one piece or one per
-/// character of the same string depending on the delimiter (60 KB: about
-/// 40 times the work), `bm25` tokenizes into as many terms as the text has
-/// words, `normalize` expands some characters up to 18 times. Like `=~`
+/// Functions whose work follows the size of their arguments, whatever they
+/// hold (rQ911-1): a trivial plan may run inline only when every function
+/// it calls is on this list ([`TrivialClass::cost_follows_size`]). It is an
+/// allow-list, so a function added later stays off the inline path until
+/// it is audited. Left off on purpose: `split` (one piece or one per
+/// character of the same string depending on the delimiter: 60 KB, about
+/// 40 times the work), `bm25` (as many terms as the text has words),
+/// `normalize` (some characters expand up to 18 times); `range` and
+/// `replace` keep a plan out of the trivial class altogether. `btrim` with
+/// a character set is on it: it looks characters up in a set built once,
+/// so its work follows `|s| + |chars|` (it scanned the set for every
+/// character of the string: 30 KB of each, 175 ms). Like these, `=~`
 /// (whose pattern is compiled on every evaluation: `'a'` in microseconds,
-/// `'\w{100}'`, as short, in hundreds of milliseconds), a trivial plan
-/// that calls one never runs inline ([`TrivialClass::cost_follows_size`]).
-const CONTENT_COST_FUNCTIONS: &[&str] = &["split", "bm25", "normalize"];
+/// `'\w{100}'`, as short, in hundreds of milliseconds) never runs inline.
+const SIZE_COST_FUNCTIONS: &[&str] = &[
+    // values and lists
+    "id",
+    "elementid",
+    "labels",
+    "type",
+    "keys",
+    "properties",
+    "nodes",
+    "relationships",
+    "size",
+    "length",
+    "head",
+    "last",
+    "tail",
+    "coalesce",
+    "valuetype",
+    "isempty",
+    "tostringlist",
+    "tointegerlist",
+    "tofloatlist",
+    "tobooleanlist",
+    // strings
+    "tolower",
+    "lower",
+    "toupper",
+    "upper",
+    "char_length",
+    "character_length",
+    "btrim",
+    "trim",
+    "ltrim",
+    "rtrim",
+    "reverse",
+    "left",
+    "right",
+    "substring",
+    // conversions
+    "tostring",
+    "tointeger",
+    "tofloat",
+    "toboolean",
+    // numbers
+    "abs",
+    "floor",
+    "ceil",
+    "round",
+    "sqrt",
+    "sign",
+    "isnan",
+    "exp",
+    "log",
+    "log10",
+    "log2",
+    "cbrt",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "cot",
+    "haversin",
+    "degrees",
+    "radians",
+    "e",
+    "pi",
+    "rand",
+    // vectors
+    "vector",
+    "cosine_similarity",
+    "dot_product",
+    "euclidean_distance",
+    // time and space
+    "timestamp",
+    "datetime",
+    "localdatetime",
+    "date",
+    "time",
+    "localtime",
+    "duration",
+    "point",
+    "distance",
+];
 
 /// Walk a serialized plan: false at a regular-expression match or a call
-/// of a [`CONTENT_COST_FUNCTIONS`] function.
+/// of a function not on [`SIZE_COST_FUNCTIONS`].
 fn cost_follows_size(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => map.iter().all(|(key, child)| {
@@ -598,7 +688,7 @@ fn cost_follows_size(value: &serde_json::Value) -> bool {
             }
             if key == "FunctionCall"
                 && function_name(child).is_none_or(|name| {
-                    CONTENT_COST_FUNCTIONS
+                    !SIZE_COST_FUNCTIONS
                         .iter()
                         .any(|f| f.eq_ignore_ascii_case(name))
                 })
@@ -945,6 +1035,7 @@ mod trivial_tests {
             "RETURN toUpper($s) AS s, size($list) AS n, $s CONTAINS $t AS c",
             "RETURN substring($s, 1, 3) AS s, $x IN $list AS i, $a + $b AS v",
             "RETURN date() AS d, 'a =~ b' AS s, 'split' AS t",
+            "RETURN size(btrim($s, $c)) AS n, trim($s) AS t, round($x) AS r",
         ] {
             assert_eq!(
                 class(query),
@@ -963,6 +1054,8 @@ mod trivial_tests {
             "RETURN bm25($doc, $q) AS score",
             "RETURN normalize($s, NFKD) AS s",
             "WITH $s AS s RETURN CASE WHEN s =~ $p THEN 1 ELSE 0 END AS m",
+            // not on the audited list (an unknown name is never assumed cheap)
+            "RETURN notAuditedFunction($s) AS v",
         ] {
             assert_eq!(
                 class(query),

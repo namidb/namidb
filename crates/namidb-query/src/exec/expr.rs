@@ -1457,9 +1457,9 @@ fn call_scalar_function(
             })
         }
         "btrim" if args.len() == 2 => match (args[0], args[1]) {
-            (RuntimeValue::String(s), RuntimeValue::String(chars)) => Ok(RuntimeValue::String(
-                s.trim_matches(|c| chars.contains(c)).to_string(),
-            )),
+            (RuntimeValue::String(s), RuntimeValue::String(chars)) => {
+                Ok(RuntimeValue::String(btrim_chars(s, chars).to_string()))
+            }
             _ => Ok(RuntimeValue::Null),
         },
         "btrim" => single_arg(name, args, span).map(|v| match v {
@@ -1787,6 +1787,19 @@ fn call_scalar_function(
                 })
         }
     }
+}
+
+/// `btrim(s, chars)`: `s` without the leading and trailing characters found
+/// in `chars`. The set is built once, so the work follows `|s| + |chars|`
+/// whatever they hold (rQ911-1: a scan of `chars` per character of `s` made
+/// 30 KB of each take 175 ms when every character of `s` was in `chars`
+/// near its end).
+fn btrim_chars<'a>(s: &'a str, chars: &str) -> &'a str {
+    if chars.len() <= 16 {
+        return s.trim_matches(|c| chars.contains(c));
+    }
+    let set: std::collections::HashSet<char> = chars.chars().collect();
+    s.trim_matches(|c| set.contains(&c))
 }
 
 /// Microseconds since the Unix epoch, read from the wall clock. Shared by the
@@ -2675,6 +2688,31 @@ mod tests {
     use super::super::value::NodeValue;
     use super::*;
     use crate::parser::parse;
+
+    /// rQ911-1: `btrim` with a character set answers as before, with a
+    /// short set (scanned) and a long one (hashed), and a 30 KB string
+    /// whose every character is in a 30 KB set no longer costs
+    /// `|s| x |chars|` (175 ms before; generous bound for a loaded box).
+    #[test]
+    fn btrim_with_a_character_set_follows_the_size_of_its_arguments() {
+        assert_eq!(btrim_chars("xxaxx", "x"), "a");
+        assert_eq!(btrim_chars("--a-b--", "-"), "a-b");
+        assert_eq!(btrim_chars("aaa", "a"), "");
+        let long_set: String = ('a'..='z').chain('A'..='Z').collect();
+        assert_eq!(btrim_chars("abc123xyz", &long_set), "123");
+        assert_eq!(btrim_chars("ßaß", "ßxyzxyzxyzxyzxyzxyz"), "a");
+        let s = "a".repeat(30_000);
+        let chars = format!("{}a", "b".repeat(29_999));
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            assert_eq!(btrim_chars(&s, &chars), "");
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "10 runs took {:?}",
+            started.elapsed()
+        );
+    }
 
     fn row_with(bindings: &[(&str, RuntimeValue)]) -> Row {
         let mut r = Row::new();
