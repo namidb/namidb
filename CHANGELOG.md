@@ -871,8 +871,9 @@ crates.io release will establish and document that API explicitly.
   507.0-510.8, and 483.0-493.3 against 495.5-500.3), with 0.5-6 % more
   object-store reads per statement. The cause is the cache-budget floors
   below, which shrink the range tier from 41.9 to 38.8 MiB at that maximum,
-  not the eviction policy: at that size LRU over 8 shards was 0-4.5 %
-  behind S3-FIFO over 64 per phase (single run).
+  not the eviction policy: at that size LRU over 8 shards was 0-4.7 %
+  behind S3-FIFO over 64 per phase (one LRU run against the first S3-FIFO
+  run; 2.3-4.3 % against the second).
   `NAMIDB_RANGE_CACHE_EVICTION=lru` and `NAMIDB_RANGE_CACHE_SHARDS=8`
   restore 3.7.
 - Cache budget (S6): when the tier requests do not fit
