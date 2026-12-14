@@ -30,18 +30,25 @@
 //! 1. bytes no tier holds (given up by idle decay, below);
 //! 2. when the hungry tier is below its planned share, bytes of tiers above
 //!    theirs, evicting if need be;
-//! 3. free room of the other tiers: a lender keeps the capacity its
-//!    entries fill to 85 % (below the 90 % that makes a tier full, so
-//!    lending alone never makes a lender hungry again: it takes a share
-//!    back only when its entries grow), and is never taken below its floor
-//!    (a quarter of its share) or below its demand.
+//! 3. free room of the other tiers: a lender keeps the capacity the most
+//!    its entries held over the last 30 s would fill to 85 % (below the
+//!    90 % that makes a tier full, so lending alone never makes a lender
+//!    hungry again: it takes a share back only when its entries grow), and
+//!    is never taken below its floor (a quarter of its share) or below its
+//!    demand. The 30 s peak spans several dead-generation sweeps: a tier
+//!    whose use saw-tooths (superseded node views dropped every 5 s) is not
+//!    lent out on each dip and taken back on each regrowth, evicting range
+//!    pages every few ticks (review rS89-3, pass 2).
 //!
 //! The sum of the targets never exceeds the sum of the planned shares, so
 //! the process bound is unchanged. A lender that fills its lowered target
 //! and starts missing, or refuses an entry that fit its share, takes its
 //! bytes back through rule 2 (review rS89-2/3: before, it did so only when
 //! its misses outweighed the borrower's, and a CSR tier lent below one CSR
-//! never filled, so it never got its share back).
+//! never filled, so it never got its share back). A tier that takes back
+//! because it is full takes what brings its fill to 85 %, at most a step,
+//! not a whole step whatever it needs: the excess would be lent again on
+//! the next tick (review rS89-3, pass 2).
 //!
 //! **Idle ageing** ([`NAMIDB_CACHE_IDLE_SECS`](CACHE_IDLE_SECS_ENV), 900 s,
 //! `0` = off): node views, decoded text blocks and CSRs carry the epoch of
@@ -112,6 +119,9 @@ const IDLE_MISS_RATIO: u64 = 1_000;
 /// one tick and lent it again on the next, for good: review c1-f4.)
 const LEND_FILL_PERCENT: usize = 85;
 const _: () = assert!(LEND_FILL_PERCENT < FULL_PERCENT);
+/// How far back a lender's peak use counts (rule 3; review rS89-3, pass 2):
+/// six dead-generation sweeps at their default period.
+const LEND_PEAK_WINDOW: Duration = Duration::from_secs(30);
 /// A tier's floor: a quarter of its planned share.
 const FLOOR_DIVISOR: usize = 4;
 /// Idle decay of the range tier: a tenth of its share per idle period.
@@ -326,6 +336,9 @@ pub(crate) struct TierView {
     /// planned share (`0`: none). It may not be lent below this, and is
     /// hungry while its capacity is under it.
     pub demand: usize,
+    /// The most bytes its entries held over the last [`LEND_PEAK_WINDOW`]
+    /// (`0`: only `used` counts). What it keeps when it lends follows this.
+    pub peak_used: usize,
 }
 
 impl TierView {
@@ -357,6 +370,38 @@ impl TierView {
     fn value(&self) -> u64 {
         self.misses.saturating_mul(self.weight)
     }
+
+    /// The capacity its entries would fill to [`LEND_FILL_PERCENT`] at their
+    /// recent peak: what it keeps when it lends.
+    fn lend_keep(&self) -> usize {
+        self.used
+            .max(self.peak_used)
+            .saturating_mul(100)
+            .div_ceil(LEND_FILL_PERCENT)
+    }
+}
+
+/// A tier's use over the last ticks ([`LEND_PEAK_WINDOW`]).
+#[derive(Debug, Default)]
+struct UsedWindow {
+    recent: std::collections::VecDeque<usize>,
+}
+
+impl UsedWindow {
+    /// Record `used` and return the most of the last `ticks` (at least this
+    /// one).
+    fn observe(&mut self, used: usize, ticks: usize) -> usize {
+        self.recent.push_back(used);
+        while self.recent.len() > ticks.max(1) {
+            self.recent.pop_front();
+        }
+        self.recent.iter().copied().max().unwrap_or(used)
+    }
+}
+
+/// Ticks in [`LEND_PEAK_WINDOW`] at one tick per `tick`.
+fn lend_window_ticks(tick: Duration) -> usize {
+    (LEND_PEAK_WINDOW.as_millis() / tick.as_millis().max(1)).max(1) as usize
 }
 
 /// One rebalancing step: the new targets, or `None` when nothing moves.
@@ -384,6 +429,17 @@ pub(crate) fn rebalance(tiers: &[TierView], step: usize) -> Option<Vec<usize>> {
     let owed = tiers[borrower]
         .base
         .saturating_sub(targets[borrower].saturating_add(got));
+    // A tier hungry because it is full (not for a refused entry) takes back
+    // from tiers above their share what brings its fill to
+    // LEND_FILL_PERCENT, not a whole step: those bytes are evicted from the
+    // other tier, and the rest would be lent again on the next tick
+    // (review rS89-3, pass 2).
+    let owed = match &tiers[borrower] {
+        tier if tier.demand <= tier.capacity => {
+            owed.min(tier.lend_keep().saturating_sub(tier.capacity).max(1))
+        }
+        _ => owed,
+    };
     if want > 0 && owed > 0 {
         let mut owed = owed;
         let mut over: Vec<usize> = (0..tiers.len())
@@ -405,8 +461,7 @@ pub(crate) fn rebalance(tiers: &[TierView], step: usize) -> Option<Vec<usize>> {
     if want > 0 {
         let lendable = |j: usize, target: usize| -> usize {
             let tier = &tiers[j];
-            let keep = tier.used.saturating_mul(100).div_ceil(LEND_FILL_PERCENT);
-            let free = tier.capacity.saturating_sub(keep);
+            let free = tier.capacity.saturating_sub(tier.lend_keep());
             free.min(target.saturating_sub(tier.floor.max(tier.demand)))
         };
         let mut lenders: Vec<usize> = (0..tiers.len())
@@ -704,9 +759,20 @@ struct Governor {
     last: [Option<(u64, u64)>; ELASTIC_TIER_COUNT],
     /// Counters at the start of the current idle period, per tier.
     period: [Option<(u64, u64)>; ELASTIC_TIER_COUNT],
+    /// Each tier's use over the last [`LEND_PEAK_WINDOW`].
+    used: [UsedWindow; ELASTIC_TIER_COUNT],
+    /// Ticks in [`LEND_PEAK_WINDOW`].
+    window_ticks: usize,
 }
 
 impl Governor {
+    fn new(tick: Duration) -> Self {
+        Self {
+            window_ticks: lend_window_ticks(tick),
+            ..Self::default()
+        }
+    }
+
     fn views(&mut self, observed: &[Option<Observation>; ELASTIC_TIER_COUNT]) -> Vec<TierView> {
         ElasticTier::ALL
             .iter()
@@ -716,6 +782,7 @@ impl Governor {
                 let target = effective_capacity(tier, base);
                 let Some(seen) = observed[index] else {
                     self.last[index] = None;
+                    self.used[index] = UsedWindow::default();
                     return TierView {
                         base,
                         target,
@@ -747,6 +814,7 @@ impl Governor {
                     lookups,
                     weight: tier.miss_weight(),
                     demand: seen.demand.min(base),
+                    peak_used: self.used[index].observe(seen.used, self.window_ticks),
                 };
                 LAST_VALUE[index].store(view.value(), Ordering::Relaxed);
                 view
@@ -882,7 +950,7 @@ pub fn start() {
         let spawned = std::thread::Builder::new()
             .name("namidb-cache-governor".into())
             .spawn(move || {
-                let mut governor = Governor::default();
+                let mut governor = Governor::new(tick);
                 let mut last_idle = Instant::now();
                 let mut last_dead = Instant::now();
                 loop {
@@ -909,7 +977,9 @@ pub fn start() {
 pub fn run_ticks_for_tests(ticks: usize) {
     static GOVERNOR: OnceLock<std::sync::Mutex<Governor>> = OnceLock::new();
     let mut governor = GOVERNOR
-        .get_or_init(Default::default)
+        .get_or_init(|| {
+            std::sync::Mutex::new(Governor::new(Duration::from_millis(DEFAULT_REBALANCE_MS)))
+        })
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for _ in 0..ticks {
@@ -941,6 +1011,7 @@ mod tests {
             lookups,
             weight: 1,
             demand: 0,
+            peak_used: 0,
         }
     }
 
@@ -978,7 +1049,7 @@ mod tests {
     fn a_tier_below_its_share_takes_it_back_even_from_a_full_borrower() {
         // Node views lent 40 MiB to range, then filled what they kept.
         let range = tier(100 * MIB, 140 * MIB, 140 * MIB, 100, 10_000);
-        let mut nodes = tier(100 * MIB, 60 * MIB, 59 * MIB, 500, 2_000);
+        let mut nodes = tier(100 * MIB, 60 * MIB, 60 * MIB, 500, 2_000);
         nodes.weight = 1;
         let range_heavy = TierView { weight: 8, ..range };
         // Range misses are worth more, but the nodes are below their share
@@ -1280,5 +1351,138 @@ mod tests {
         assert!(is_idle(15, 10));
         assert!(is_idle(2, 253));
         assert!(!is_idle(1, 253));
+    }
+
+    /// Review rS89-3 (pass 2): an owed tier full and missing takes back what
+    /// brings its fill to 85 %, at most a step, not a whole step.
+    #[test]
+    fn an_owed_full_tier_takes_back_what_it_needs_not_a_whole_step() {
+        let range = TierView {
+            weight: 8,
+            ..tier(100 * MIB, 140 * MIB, 140 * MIB, 100, 10_000)
+        };
+        let nodes = tier(100 * MIB, 60 * MIB, 59 * MIB, 500, 2_000);
+        let targets = rebalance(&[range, nodes], 30 * MIB).expect("moves");
+        let need = (59 * MIB * 100).div_ceil(LEND_FILL_PERCENT) - 60 * MIB;
+        assert_eq!(targets, vec![140 * MIB - need, 60 * MIB + need]);
+        // Next tick, with the same entries: nothing is lent back.
+        let range = TierView {
+            target: targets[0],
+            capacity: targets[0],
+            used: targets[0],
+            ..range
+        };
+        let nodes = TierView {
+            target: targets[1],
+            capacity: targets[1],
+            misses: 0,
+            ..nodes
+        };
+        assert_eq!(rebalance(&[range, nodes], 30 * MIB), None);
+        // A refused entry (demand) still takes up to a whole step.
+        let csr = TierView {
+            demand: 90 * MIB,
+            ..tier(100 * MIB, 60 * MIB, 10 * MIB, 0, 0)
+        };
+        let range = TierView {
+            weight: 8,
+            ..tier(100 * MIB, 140 * MIB, 140 * MIB, 100, 10_000)
+        };
+        let targets = rebalance(&[range, csr], 20 * MIB).expect("moves");
+        assert_eq!(targets, vec![120 * MIB, 80 * MIB]);
+    }
+
+    /// Two tiers as the governor runs them: range pages always full and
+    /// missing (weight 8), and a small tier of share `small` whose entries
+    /// hold `ws(tick)` (capped by its capacity), missing 2,000 a tick, with
+    /// the governor's peak window. Returns (range drops after `warm`, MiB
+    /// of range pages evicted after `warm`, take-backs lent again on the
+    /// next tick).
+    fn simulate(
+        small: usize,
+        step: usize,
+        warm: usize,
+        ws: &dyn Fn(usize) -> usize,
+    ) -> (usize, usize, usize) {
+        let range_base = 1_000 * MIB;
+        let window = lend_window_ticks(Duration::from_millis(DEFAULT_REBALANCE_MS));
+        let mut used_window = UsedWindow::default();
+        let mut targets = [range_base, small];
+        let mut history = vec![targets];
+        for t in 0..4_000 {
+            let used = ws(t).min(targets[1]);
+            let views = [
+                TierView {
+                    weight: 8,
+                    ..tier(range_base, targets[0], targets[0], 100_000, 100_000)
+                },
+                TierView {
+                    peak_used: used_window.observe(used, window),
+                    ..tier(small, targets[1], used, 2_000, 100_000)
+                },
+            ];
+            if let Some(next) = rebalance(&views, step) {
+                targets = [next[0], next[1]];
+            }
+            assert!(targets[0] + targets[1] <= range_base + small);
+            history.push(targets);
+        }
+        let tail = &history[warm..];
+        let drops = tail.windows(2).filter(|w| w[1][0] < w[0][0]).count();
+        let evicted: usize = tail
+            .windows(2)
+            .map(|w| w[0][0].saturating_sub(w[1][0]))
+            .sum();
+        let relent = tail
+            .windows(3)
+            .filter(|w| w[1][1] > w[0][1] && w[2][1] < w[1][1])
+            .count();
+        (drops, evicted / MIB, relent)
+    }
+
+    /// Review rS89-3 (pass 2, skeptic probe): a lent tier whose use
+    /// saw-tooths (superseded node views dropped by the dead-generation
+    /// sweep every 5 ticks) was lent out on each dip and took a step back
+    /// from the range tier on each regrowth: 600-800 range drops and up to
+    /// 131 GiB of range pages evicted over 2,000 ticks. With the lender's
+    /// 30 s peak and the capped take-back it settles; a growing working set
+    /// is never lent back right after a take-back.
+    #[test]
+    fn a_saw_toothing_tier_settles_and_a_take_back_is_not_lent_again() {
+        let mut bad = Vec::new();
+        for (small, step) in [(100usize, 8usize), (12, 8), (256, 164), (2048, 164)] {
+            let sb = small * MIB;
+            let saw = move |t: usize| sb / 2 + (sb / 25) * (t % 5);
+            let churn = move |t: usize| {
+                let ws = sb * 7 / 10;
+                if t % 5 == 0 {
+                    ws * 2 / 3
+                } else {
+                    ws
+                }
+            };
+            let grow = move |t: usize| sb / 5 + (sb * 4 / 5) * t.min(3_000) / 3_000;
+            let flat = move |t: usize| (t * sb / 500).min(sb * 86 / 100);
+            for (name, ws, warm) in [
+                ("sawtooth", &saw as &dyn Fn(usize) -> usize, 2_000),
+                ("churn5", &churn, 2_000),
+                ("flat86", &flat, 1_000),
+            ] {
+                let (drops, evicted, _) = simulate(sb, step * MIB, warm, ws);
+                if (drops, evicted) != (0, 0) {
+                    bad.push(format!(
+                        "{name} share {small} MiB step {step} MiB: {drops} range drops, \
+                         {evicted} MiB evicted"
+                    ));
+                }
+            }
+            let (_, _, relent) = simulate(sb, step * MIB, 100, &grow);
+            if relent != 0 {
+                bad.push(format!(
+                    "growing share {small} MiB step {step} MiB: {relent} take-backs lent again"
+                ));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }
