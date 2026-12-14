@@ -1373,13 +1373,15 @@ crates.io release will establish and document that API explicitly.
   RETURN DISTINCT f` on a triangle) did not return `a` itself. The walk now
   looks for a closed trail through the seed of at most `max` relationships
   when it has not emitted it.
-- **`OPTIONAL CALL` could set an outer variable to `null` (Q3).** A
-  correlated `CALL` subquery may
-  no longer `RETURN` a column named like a variable of the outer scope
-  (the imported one, an alias reusing an outer name, or one `RETURN *`
-  would add): the statement is refused, as Neo4j refuses it. `RETURN *`
-  leaves out the names it imported. New columns are padded with `null` as
-  before.
+- **`OPTIONAL CALL` could set an outer variable to `null` (Q3).** A `CALL`
+  subquery (correlated or not, optional or not) may no longer `RETURN` a
+  column named like a variable of the outer scope (the imported one, an
+  alias reusing an outer name, or one `RETURN *` would add): the statement
+  is refused (`DoubleBinding`), as Neo4j refuses it. 3.7.0 accepted the
+  non-optional form and silently replaced the outer value (`WITH 1 AS x
+  CALL (l) { ... RETURN 2 AS x }` gave `x = 2`); rename the column.
+  `RETURN *` leaves out the names it imported. New columns are padded with
+  `null` as before.
 - **A correlated writing `CALL` subquery that reads before it writes, or
   `RETURN`s, failed with "not allowed in a FOREACH body" (also in 3.7.0).**
   Its body now runs once per outer row through the write executor, seeded

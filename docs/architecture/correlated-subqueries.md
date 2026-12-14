@@ -116,8 +116,13 @@ user-visible ones the body names (every one of them when the body holds a
 `*` projection): the Argument copies each imported value for every run, and
 a large list the body never reads would be copied for nothing. Internal
 names (anonymous pattern elements, hoisted subquery columns) are never
-imported. As in Neo4j, a `CALL (*)` body may not `RETURN` a column named
-like an outer variable. `CALL (*) { … } IN TRANSACTIONS` imports the
+imported. As in Neo4j, no `CALL` subquery body (`CALL { … }`, an importing
+`WITH`, `CALL (x)`, `CALL (*)`, optional or not, every `UNION` part) may
+`RETURN` a column named like a user-visible outer variable: the statement is
+refused (`DoubleBinding`; 3.8, rQ13-1; 3.7.0 let a non-optional call replace
+the outer value). `RETURN *` leaves out the names the body imported, since
+their values are the outer ones, so an `OPTIONAL CALL` pads only the call's
+new columns. `CALL (*) { … } IN TRANSACTIONS` imports the
 variables bound before it that the body names. `EXISTS`, `COUNT`,
 `COLLECT` and pattern comprehensions import the outer variables they name. A
 whole-pattern `OPTIONAL MATCH` imports (3.8) the outer variables its pattern,
