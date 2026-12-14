@@ -653,8 +653,12 @@ crates.io release will establish and document that API explicitly.
 - Vector search (S1): `ef` below the default 64 now narrows the probe in
   proportion (`ef: 16` probes a quarter of the 128-leaf floor), as the
   procedure documentation always allowed; before, the floor hid every `ef`
-  up to 512. `ef` 64 and above probe exactly what 3.7 probed, so the default
-  answers and a large `k` are unchanged.
+  up to 512. With the 128-leaf floor, `ef` 64 and above probe exactly what
+  3.7 probed. (S10 then made a floor in rows the default of an index with
+  RaBitQ codes for a search of fewer than 32 neighbours, which probes fewer
+  rows at `ef` 64; see below. A search of 32 or more neighbours, an
+  int8-only index, `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages` and
+  `NAMIDB_VECTOR_MIN_NPROBE` keep 3.7's width.)
 - Vector search (S1): `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` sets the probe floor
   in rows instead of leaf pages (unset keeps the 128-page floor), the setting
   to calibrate a narrower default on a real corpus. (S10 calibrated it and
@@ -1057,18 +1061,29 @@ crates.io release will establish and document that API explicitly.
   `namidb_memory_reclaim_passes_total{outcome="shed"}`.
 
 - Vector search (S10): the default probe of a vector index with RaBitQ
-  codes is a floor in rows, calibrated on the real Cohere 200k x 768 set
-  (1,000 queries, exact top-100): at least 28,000 rows of the nearest leaves
-  at `ef = 64`, scaled with `ef` both ways, never wider than 3.7's 128-leaf
-  floor (so `k = 100`, whose `ef` is 100, probes what 3.7 did). The first
+  codes, for a search of fewer than 32 neighbours, is a floor in rows,
+  calibrated on the real Cohere 200k x 768 set (1,000 queries, exact
+  top-100) against recall@10 at `k = 10`: at least 28,000 rows of the
+  nearest leaves at `ef = 64`, scaled with `ef` both ways, never wider than
+  3.7's 128-leaf floor. A search of 32 or more neighbours keeps 3.7's
+  128-leaf width: at 28,000 rows recall@k fell to 0.960 at `k = 32`, 0.953
+  at `k = 50` and 0.949 at `k = 64`, under the 0.955 the floor was
+  calibrated against (with 3.7's width: 0.977, 0.973, 0.971). A filtered
+  search asks the index for an over-fetch of its `k` (8x on its first
+  round), so most filtered searches keep 3.7's width. The row floor was not
+  calibrated on a larger, production-shaped set. The first
   exact re-rank wave defaults to `half` (`4k` plus every candidate whose
   bound reaches the `k`-th estimate, for `k >= 32`; 3.7's `8k` below).
   Through the server, against the 3.7.0 image on the same data: recall@10
   at `k = 10` 0.9715 (3.7.0: 0.9851), and at `k = 100` recall@10 0.9857
   and recall@100 0.9676 (3.7.0: 0.9855 / 0.9685); the Neo4j HNSW index
   measured 0.9552 / 0.9415 on this set in the 3.7 paid test. Single thread
-  (`rabitq-eval`, warm): `k = 10` 1.21 to 1.00 ms, `k = 50` 2.64 to 1.66 ms
-  (recall@50 0.975 to 0.953), `k = 100` 4.09 to 2.85 ms. End to end the
+  (`rabitq-eval`, warm p50 on one core of the build box, re-measured on the
+  final default), 3.7's probe and wave against the default, recall@k and
+  time: `k = 10` 0.984 / 1.08 ms against 0.971 / 0.87-0.88 ms, `k = 20`
+  0.981 / 1.36 ms against 0.964 / 1.13-1.17 ms, `k = 50` 0.975 / 2.20 ms
+  against 0.973 / 1.61-1.63 ms, `k = 100` (recall@100) 0.967 / 3.44 ms
+  against 0.965 / 2.35-2.39 ms. End to end (`k = 10`) the
   default used 11-15 % less CPU per vector statement than the same build
   with `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages NAMIDB_VECTOR_RERANK_FIRST=legacy`
   (3.7's probe floor and first re-rank wave). Those two alone are not a
