@@ -12156,7 +12156,10 @@ mod tests {
         }
         // The handler goes away; its section waits on.
         handler.abort();
-        assert!(handler.await.unwrap_err().is_cancelled());
+        match handler.await {
+            Err(error) => assert!(error.is_cancelled(), "{error}"),
+            Ok(_) => panic!("the handler ended before it was dropped"),
+        }
         // A read statement runs now.
         let statement = namidb_storage::background::Foreground::new();
         assert!(
