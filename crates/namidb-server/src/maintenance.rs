@@ -90,7 +90,118 @@ pub(crate) struct CompactionScheduler {
     /// lane, an admin drain) are not held back by the waiting sweep.
     sweeps_waiting: std::sync::atomic::AtomicUsize,
     sweep_wait_changed: tokio::sync::Notify,
+    /// The worker's Nodes merge in flight and the first-build lane's base
+    /// installs (review rW3-2), see [`MergeActivationHandshake`].
+    merge_activation: StdMutex<MergeActivationHandshake>,
+    merge_activation_changed: tokio::sync::Notify,
 }
+
+/// Keeps the first-build lane from activating a generation under a Nodes
+/// merge the worker prepared while that generation was Building (review
+/// rW3-2). Such a merge captured the generation as Building, so its install
+/// is abandoned once the lane's base has activated it, and minutes of L0
+/// relief are redone. A base installed after the merge is rebased over it
+/// and activates with exact answers, and a merge whose basis already holds
+/// the active generation installs after the base. So:
+/// - without write pressure, a Nodes merge does not take its basis while a
+///   first base is being built (the index goes active first; the merge is
+///   not urgent). It re-checks the pressure while it waits and goes ahead
+///   as soon as there is some;
+/// - a first base whose generation a Nodes merge in flight captured as
+///   Building (under pressure, or a merge that started before the base)
+///   waits for that merge to install or fail before it installs;
+/// - while a first base waits to install or installs, no Nodes merge takes
+///   its basis, so the merge after it cannot capture the generation as
+///   Building either.
+/// A merge that captured none of the base's generations (one prepared
+/// before the DDL, which the catalog change abandons anyway) does not hold
+/// the base back.
+#[derive(Debug, Default)]
+struct MergeActivationHandshake {
+    /// Nodes merges in flight (the worker's, an admin drain's), from before
+    /// their basis to their install, by id: the Building generations each
+    /// basis holds (`None` until the basis is taken).
+    merges: Vec<(
+        u64,
+        Option<Vec<(namidb_storage::search_lsm::SearchLsmKind, String)>>,
+    )>,
+    next_merge: u64,
+    /// First-build bases being built (from their plan to their install).
+    lane_builds: usize,
+    /// First-build bases waiting to install or installing.
+    lane_installs: usize,
+}
+
+/// A first-build base being built (see [`MergeActivationHandshake`]).
+struct LaneBuild<'a>(&'a CompactionScheduler);
+
+impl Drop for LaneBuild<'_> {
+    fn drop(&mut self) {
+        self.0
+            .merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .lane_builds -= 1;
+        self.0.merge_activation_changed.notify_waiters();
+    }
+}
+
+/// A Nodes merge in flight (see [`MergeActivationHandshake`]).
+struct NodesMergeInFlight<'a>(&'a CompactionScheduler, u64);
+
+impl NodesMergeInFlight<'_> {
+    /// Record the Building generations the merge's basis holds.
+    fn captured(&self, manifest: &namidb_storage::manifest::Manifest) {
+        let building = manifest
+            .search_lsm
+            .iter()
+            .filter(|state| state.status == namidb_storage::search_lsm::SearchLsmStatus::Building)
+            .map(|state| (state.kind, state.index_name.clone()))
+            .collect();
+        if let Some(entry) = self
+            .0
+            .merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .merges
+            .iter_mut()
+            .find(|(id, _)| *id == self.1)
+        {
+            entry.1 = Some(building);
+        }
+    }
+}
+
+impl Drop for NodesMergeInFlight<'_> {
+    fn drop(&mut self) {
+        self.0
+            .merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .merges
+            .retain(|(id, _)| *id != self.1);
+        self.0.merge_activation_changed.notify_waiters();
+    }
+}
+
+/// A lane base waiting to install or installing (see
+/// [`MergeActivationHandshake`]).
+struct LaneInstall<'a>(&'a CompactionScheduler);
+
+impl Drop for LaneInstall<'_> {
+    fn drop(&mut self) {
+        self.0
+            .merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .lane_installs -= 1;
+        self.0.merge_activation_changed.notify_waiters();
+    }
+}
+
+/// Longest a waiter of the merge handshake sleeps before it looks again (a
+/// missed wake-up only costs this).
+const MERGE_HANDSHAKE_POLL: Duration = Duration::from_millis(100);
 
 /// How often a sweep waiting between passes retries the gate.
 const SWEEP_GATE_POLL: Duration = Duration::from_millis(20);
@@ -433,6 +544,111 @@ impl CompactionScheduler {
                 return guard;
             }
             tokio::time::sleep(SWEEP_GATE_POLL).await;
+        }
+    }
+
+    /// A first-build base is planned: it is being built until the guard
+    /// drops (review rW3-2, [`MergeActivationHandshake`]).
+    fn lane_build(&self) -> LaneBuild<'_> {
+        self.merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .lane_builds += 1;
+        LaneBuild(self)
+    }
+
+    /// A pass is about to take a Nodes merge basis: wait while a first-build
+    /// base waits to install or installs, and, while `under_pressure` says
+    /// no, while one is being built; then mark the merge in flight (review
+    /// rW3-2, [`MergeActivationHandshake`]). `None` when cancelled.
+    async fn begin_nodes_merge(
+        &self,
+        under_pressure: impl Fn() -> bool,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Option<NodesMergeInFlight<'_>> {
+        let mut logged = false;
+        loop {
+            let changed = self.merge_activation_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (installs, builds) = {
+                let handshake = self
+                    .merge_activation
+                    .lock()
+                    .expect("merge handshake poisoned");
+                (handshake.lane_installs, handshake.lane_builds)
+            };
+            // The pressure is read outside the handshake's lock.
+            if installs == 0 && (builds == 0 || under_pressure()) {
+                let mut handshake = self
+                    .merge_activation
+                    .lock()
+                    .expect("merge handshake poisoned");
+                if handshake.lane_installs == 0 {
+                    let id = handshake.next_merge;
+                    handshake.next_merge += 1;
+                    handshake.merges.push((id, None));
+                    return Some(NodesMergeInFlight(self, id));
+                }
+            }
+            if is_cancelled(cancel) {
+                return None;
+            }
+            if !logged {
+                logged = true;
+                info!(
+                    "Nodes merge waits for the first base of a new search index to install \
+                     (no write pressure)"
+                );
+            }
+            let _ = tokio::time::timeout(MERGE_HANDSHAKE_POLL, changed).await;
+        }
+    }
+
+    /// A first-build base for `keys` is ready to install: wait while a Nodes
+    /// merge in flight captured one of those generations as Building
+    /// (or has not taken its basis yet), so the base installs after it
+    /// (review rW3-2, [`MergeActivationHandshake`]). `None` when cancelled.
+    async fn lane_install_slot(
+        &self,
+        keys: &[(namidb_storage::search_lsm::SearchLsmKind, String)],
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Option<LaneInstall<'_>> {
+        self.merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .lane_installs += 1;
+        let slot = LaneInstall(self);
+        let mut logged = false;
+        loop {
+            let changed = self.merge_activation_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let conflict = self
+                .merge_activation
+                .lock()
+                .expect("merge handshake poisoned")
+                .merges
+                .iter()
+                .any(|(_, building)| match building {
+                    None => true,
+                    Some(building) => building.iter().any(|key| keys.contains(key)),
+                });
+            if !conflict {
+                return Some(slot);
+            }
+            if is_cancelled(cancel) {
+                return None;
+            }
+            if !logged {
+                logged = true;
+                info!(
+                    indexes = ?keys,
+                    "first search base waits for the Nodes merge in flight to install before it \
+                     activates (the merge captured the index as building)"
+                );
+            }
+            let _ = tokio::time::timeout(MERGE_HANDSHAKE_POLL, changed).await;
         }
     }
 
@@ -1432,8 +1648,11 @@ const FIRST_BUILD_LANE_MAX_PASSES: usize = 16;
 /// registered in [`CompactionScheduler::search_in_flight`], so the two never
 /// build the same one. The install is an ordinary search compaction install:
 /// it rebases over whatever the worker installed meanwhile. A Nodes merge
-/// the worker prepared before the activation is abandoned at its install
-/// (its captured generation changed status) and redone by its next pass.
+/// that captured the generation as Building is not thrown away by the
+/// activation: the base installs after it, and without write pressure no
+/// such merge starts while the base builds (review rW3-2,
+/// [`MergeActivationHandshake`]). A merge prepared before the DDL is still
+/// abandoned by the catalog change and redone by the worker's next pass.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 #[allow(clippy::too_many_arguments)]
 async fn run_first_build_lane(
@@ -1573,6 +1792,17 @@ async fn run_worker(
             }
             Ok(CompactionPass::Cancelled) => return,
             Ok(CompactionPass::Noop) => {}
+            // A prepare abandoned at its install because the manifest moved
+            // under it (another pass, a DDL) is expected and redone by the
+            // next pass: not an error (review rW3-2).
+            Err(error @ namidb_storage::Error::Precondition(_)) => {
+                warn!(
+                    namespace = %namespace,
+                    ?trigger,
+                    %error,
+                    "background compaction pass abandoned at its install; the next pass redoes it"
+                );
+            }
             Err(error) => {
                 error!(
                     namespace = %namespace,
@@ -2544,6 +2774,22 @@ async fn run_scoped_pass(
     in_flight: &StdMutex<SearchKeys>,
     write_pressure: bool,
 ) -> namidb_storage::Result<CompactionPass> {
+    // The worker's Nodes merge, from before its basis to its install, and
+    // the lane's base install wait for each other (review rW3-2).
+    let nodes_merge = if scope == PassScope::WithoutSearch {
+        match scheduler
+            .begin_nodes_merge(|| write_pressure_now(snapshot).is_some(), cancel)
+            .await
+        {
+            Some(merge) => Some(merge),
+            None => {
+                metrics.observe_compaction_result(trigger, CompactionStatus::Cancelled, 0, 0, 0, 0);
+                return Ok(CompactionPass::Cancelled);
+            }
+        }
+    } else {
+        None
+    };
     let basis = {
         let wait_started = Instant::now();
         let writer = writer.lock().await;
@@ -2557,9 +2803,13 @@ async fn run_scoped_pass(
             metrics.observe_compaction_result(trigger, CompactionStatus::Cancelled, 0, 0, 0, 0);
             return Ok(CompactionPass::Cancelled);
         }
-        writer
+        let basis = writer
             .compaction_basis()
-            .under_write_pressure(write_pressure)
+            .under_write_pressure(write_pressure);
+        if let Some(merge) = &nodes_merge {
+            merge.captured(basis.base_manifest());
+        }
+        basis
     };
     // A search pass leaves alone the segment prefix another in-flight pass is
     // building a base over; a SearchOnly pass registers its own for the delta
@@ -2620,6 +2870,9 @@ async fn run_scoped_pass(
         );
         return Ok(CompactionPass::Noop);
     }
+    // Without write pressure, a Nodes merge waits for this first base
+    // (review rW3-2).
+    let _lane_build = (scope == PassScope::FirstBuilds).then(|| scheduler.lane_build());
 
     // A long pass started at the memory ceiling would only add its working
     // set to what the governor is already trying to give back.
@@ -2733,6 +2986,32 @@ async fn run_scoped_pass(
                 .filter(|path| !base.contains(path))
                 .collect()
         }
+    };
+
+    // A first-build lane base installs after a Nodes merge in flight that
+    // captured its generation as Building (review rW3-2).
+    let _lane_install = if scope == PassScope::FirstBuilds {
+        let keys: Vec<_> = basis
+            .planned_search_bases()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        match scheduler.lane_install_slot(&keys, cancel).await {
+            Some(slot) => Some(slot),
+            None => {
+                metrics.observe_compaction_result(
+                    trigger,
+                    CompactionStatus::Cancelled,
+                    l0_before,
+                    l0_before,
+                    0,
+                    0,
+                );
+                return Ok(CompactionPass::Cancelled);
+            }
+        }
+    } else {
+        None
     };
 
     // A long prepare may make foreground tasks runnable. Yield before joining
@@ -4128,6 +4407,214 @@ mod tests {
                 "every node survives both passes"
             );
         }
+    }
+
+    /// Review rW3-2: the worker's Nodes merge, prepared while a new index's
+    /// generation is Building (the first-build lane had it in flight, so the
+    /// worker's own search step left it alone), is not thrown away when the
+    /// lane's base activates that generation: the base installs after the
+    /// merge. Both install, the index goes active with every document, and
+    /// L0 is merged.
+    #[cfg(feature = "text-index")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_first_build_lane_does_not_throw_away_the_workers_nodes_merge() {
+        use namidb_storage::manifest::{SstKind, SstLevel, TextIndexDescriptor};
+        use namidb_storage::search_lsm::{SearchLsmKind, SearchLsmStatus};
+
+        let (_unused, paths) = namidb_storage::parse_uri("memory://rw3-2-lane-merge").unwrap();
+        let blocking = Arc::new(BlockFirstSstGet {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            should_block: AtomicBool::new(false),
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        let store: Arc<dyn ObjectStore> = blocking.clone();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        let state = AppState::new(writer, None, "rw3-2-lane-merge".into());
+        let mut ids = Vec::new();
+        for flush in 0..2 {
+            let mut writer = state.writer.lock().await;
+            for n in 0..50 {
+                let id = NodeId::new();
+                ids.push(id);
+                writer
+                    .upsert_node(
+                        "Doc",
+                        id,
+                        &NodeWriteRecord {
+                            properties: BTreeMap::from([(
+                                "body".into(),
+                                Value::Str(format!("pension {flush} {n}")),
+                            )]),
+                            schema_version: 0,
+                            labels: vec![],
+                        },
+                    )
+                    .unwrap();
+            }
+            writer.commit_batch().await.unwrap();
+            writer.flush(Schema::empty()).await.unwrap();
+            state.snapshot.store(writer.owned_snapshot());
+        }
+        // The DDL: the generation is Building before the worker's merge.
+        {
+            let mut writer = state.writer.lock().await;
+            writer
+                .register_text_index(
+                    TextIndexDescriptor::new("doc_ft".into(), "Doc".into(), vec!["body".into()]),
+                    false,
+                )
+                .await
+                .unwrap();
+            writer.start_idle_search_generations().await.unwrap();
+            state.snapshot.store(writer.owned_snapshot());
+        }
+        let key = (SearchLsmKind::Text, "doc_ft".to_string());
+        let scheduler = Arc::clone(&state.compaction_scheduler);
+        // As if the lane had the base in flight: the worker's search step
+        // leaves it alone, and its Nodes merge captures it as Building.
+        scheduler
+            .search_in_flight
+            .lock()
+            .unwrap()
+            .insert(key.clone(), 0);
+        blocking.should_block.store(true, Ordering::SeqCst);
+        let worker = request_for_state(&state, &scheduler, CompactionTrigger::Reactive)
+            .expect("the trigger starts the worker");
+        tokio::time::timeout(Duration::from_secs(10), blocking.started.notified())
+            .await
+            .expect("the worker's merge reaches its first input GET");
+        scheduler.search_in_flight.lock().unwrap().remove(&key);
+
+        // The lane builds the base beside the blocked merge.
+        schedule_new_search_index_build(
+            &scheduler,
+            &state.writer,
+            &state.snapshot,
+            &state.writer_health,
+            &state.namespace,
+            &state.metrics,
+            None,
+        );
+        let status = || async {
+            state
+                .writer
+                .lock()
+                .await
+                .current_manifest()
+                .search_lsm
+                .iter()
+                .find(|g| g.kind == SearchLsmKind::Text && g.index_name == "doc_ft")
+                .map(|g| g.status)
+        };
+        // The base must not activate under the merge in flight.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            status().await,
+            Some(SearchLsmStatus::Building),
+            "the lane activated the generation under the worker's Nodes merge"
+        );
+        assert!(!worker.is_finished(), "the worker must still be blocked");
+
+        blocking.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), worker)
+            .await
+            .expect("the worker ends once released")
+            .unwrap();
+        let started = Instant::now();
+        while status().await != Some(SearchLsmStatus::Active) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the index goes active after the merge: {:?}",
+                status().await
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let l0_nodes = state
+            .writer
+            .lock()
+            .await
+            .current_manifest()
+            .ssts
+            .iter()
+            .filter(|sst| sst.kind == SstKind::Nodes && sst.level == SstLevel::L0)
+            .count();
+        assert_eq!(l0_nodes, 0, "the worker's Nodes merge was abandoned");
+        let pinned = state.snapshot.load();
+        for id in ids {
+            assert!(
+                pinned
+                    .borrow()
+                    .lookup_node("Doc", id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "every node survives both installs"
+            );
+        }
+    }
+
+    /// Review rW3-2: without write pressure a Nodes merge waits for a first
+    /// base being built; under pressure it goes ahead. While a first base
+    /// waits to install or installs, no merge starts at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nodes_merge_waits_for_a_first_base_only_without_write_pressure() {
+        let scheduler = CompactionScheduler::new();
+        let short = Duration::from_millis(300);
+        let long = Duration::from_secs(5);
+
+        let build = scheduler.lane_build();
+        assert!(
+            tokio::time::timeout(short, scheduler.begin_nodes_merge(|| false, None))
+                .await
+                .is_err(),
+            "without pressure the merge waits for the first base"
+        );
+        let merge = tokio::time::timeout(long, scheduler.begin_nodes_merge(|| true, None))
+            .await
+            .expect("under pressure the merge goes ahead")
+            .expect("not cancelled");
+        drop(merge);
+        let (cancel_tx, cancel) = watch::channel(false);
+        cancel_tx.send(true).unwrap();
+        assert!(
+            tokio::time::timeout(long, scheduler.begin_nodes_merge(|| false, Some(&cancel)))
+                .await
+                .expect("a cancelled wait ends")
+                .is_none()
+        );
+        drop(build);
+        let merge = tokio::time::timeout(long, scheduler.begin_nodes_merge(|| false, None))
+            .await
+            .expect("once the base is installed the merge goes ahead")
+            .expect("not cancelled");
+        drop(merge);
+
+        let slot = tokio::time::timeout(long, scheduler.lane_install_slot(&[], None))
+            .await
+            .expect("no merge in flight")
+            .expect("not cancelled");
+        assert!(
+            tokio::time::timeout(short, scheduler.begin_nodes_merge(|| true, None))
+                .await
+                .is_err(),
+            "no merge starts while a first base installs"
+        );
+        drop(slot);
+        let merge = tokio::time::timeout(long, scheduler.begin_nodes_merge(|| false, None))
+            .await
+            .expect("the install is done")
+            .expect("not cancelled");
+        // A merge that has not taken its basis yet holds the install back.
+        let waiting = tokio::time::timeout(short, scheduler.lane_install_slot(&[], None)).await;
+        assert!(
+            waiting.is_err(),
+            "the install waits for the merge in flight"
+        );
+        drop(merge);
+        assert!(scheduler.merge_activation.lock().unwrap().merges.is_empty());
+        assert_eq!(scheduler.merge_activation.lock().unwrap().lane_installs, 0);
+        assert_eq!(scheduler.merge_activation.lock().unwrap().lane_builds, 0);
     }
 
     /// 3.8 W11: `NAMIDB_SWEEP_IDLE_WAIT` parses durations; anything else
