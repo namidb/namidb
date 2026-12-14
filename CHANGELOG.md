@@ -1346,8 +1346,10 @@ crates.io release will establish and document that API explicitly.
   visited, emitted, per-level and neighbour-memo sets use the executor's
   node-id hasher instead of SipHash; the binding names a hop sets on every
   row are interned once per hop instead of once per edge; the cooperative
-  memory check reads the clock on every 64th call instead of every call (a
-  due process probe still runs within 64 checks); aggregation group keys
+  memory check reads a coarse monotonic clock on every
+  call and the precise clock on every 64th, instead of the precise clock on
+  every call (rQ911-2: a first version read no clock between those 64 calls,
+  so a statement with few checks was never probed); aggregation group keys
   write node and relationship ids without `format!` (same text, so group
   order is unchanged); the edge decode limit
   (`NAMIDB_EDGE_DECODE_MAX_BYTES`) is read once per process instead of once
