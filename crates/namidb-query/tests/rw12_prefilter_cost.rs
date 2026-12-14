@@ -410,6 +410,13 @@ async fn small_labels_fresh_store_per_run() {
                 "RW12 fresh small rows={rows} merge={merge}: {work:?} kinds {:?}",
                 f.counting.paths.lock().unwrap()
             );
+            // rW12-2: with or without a RAM page cache (and in 256-id
+            // batches), the batch's dense record reads are a few block
+            // requests, not one GET per record (776-2,518 GETs before).
+            assert!(
+                work.gets <= 64,
+                "rows={rows} merge={merge}: {work:?} (one GET per record?)"
+            );
         }
     }
 }
