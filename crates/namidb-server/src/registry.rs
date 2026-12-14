@@ -3506,6 +3506,23 @@ mod tests {
             }
         }
 
+        /// Only a namespace without live readers is evictable. A
+        /// maintenance read of `state` may still be running when the test
+        /// evicts it: in a test process shared with other tests, the
+        /// process-wide build slots and foreground duty cycle slow such reads
+        /// down. Wait for them to end instead of racing them.
+        async fn wait_for_no_live_readers(state: &NamespaceState) {
+            let quiet_by = tokio::time::Instant::now() + Duration::from_secs(30);
+            while state.snapshot.has_live_readers() {
+                assert!(
+                    tokio::time::Instant::now() < quiet_by,
+                    "{:?} still has live readers after 30 s",
+                    state.namespace
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_ddl_started_base_build_does_not_outlive_eviction() {
             let (inner, _) = namidb_storage::parse_uri("memory://xconc-evict").unwrap();
@@ -3565,6 +3582,8 @@ mod tests {
 
             // Evict acme (cap 1): open beta. Eviction quiesces acme.
             tokio::time::sleep(Duration::from_millis(1_100)).await;
+            // The blocked GET holds no reader of acme.
+            wait_for_no_live_readers(&acme).await;
             let beta = tokio::time::timeout(Duration::from_secs(10), reg.get_or_open("beta"))
                 .await
                 .expect("eviction finished while the DDL build is blocked")
@@ -3578,10 +3597,11 @@ mod tests {
                 !still_active,
                 "the DDL-started worker of the retired incarnation outlived eviction"
             );
-            drop(beta);
 
             // Reopen acme: the replacement incarnation claims the namespace.
             tokio::time::sleep(Duration::from_millis(1_100)).await;
+            wait_for_no_live_readers(&beta).await;
+            drop(beta);
             let acme2 = tokio::time::timeout(Duration::from_secs(10), reg.get_or_open("acme"))
                 .await
                 .expect("reopen")
