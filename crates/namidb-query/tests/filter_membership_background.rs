@@ -152,7 +152,7 @@ async fn one_background_build_answers_every_statement_and_every_value() {
     let mut docs = BTreeMap::new();
     for n in 0..4_000usize {
         let id = NodeId::new();
-        // Skewed like the paid test's tenants: low values are common.
+        // Skewed like the load test's tenants: low values are common.
         let tenant = (n * n) % TENANTS;
         let vigente = n % 3 == 0;
         writer

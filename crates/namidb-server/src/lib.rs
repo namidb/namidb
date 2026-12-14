@@ -4410,7 +4410,7 @@ where
         // L0 debt gets compaction going even when no other write flushes.
         // Over L0 debt alone, once, then every `L0_STALL_RENOTIFY`: the worker
         // is already running its pass, and a wake every poll only turned into
-        // coalesced compaction requests (68,543 in one AWS load).
+        // coalesced compaction requests (68,543 in one three-node load test).
         if memtable_full || l0_notified.is_none_or(|at| at.elapsed() >= L0_STALL_RENOTIFY) {
             flush_notify.notify_one();
             if l0_full {

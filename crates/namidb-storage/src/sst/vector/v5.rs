@@ -338,7 +338,7 @@ const PROBE_MAX_ROWS_FACTOR: usize = 8;
 /// 768 set (1,000 queries, exact top-100) against recall@10 at k = 10:
 /// 3.7's floor probed 39.9k rows for recall@10 0.984; 28k rows give 0.971
 /// at k = 10 and recall@20 0.964 at k = 20 (the Neo4j HNSW index measured
-/// recall@10 0.955 on that set in the 3.7 paid test). Not calibrated on a
+/// recall@10 0.955 on that set in the 3.7 three-node load test). Not calibrated on a
 /// larger production-shaped set.
 const DEFAULT_RABITQ_PROBE_FLOOR_ROWS: usize = 28_000;
 /// 3.8 (review rS10-2): a search for at least this many neighbours keeps

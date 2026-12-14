@@ -90,7 +90,7 @@ const DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS: u64 = 32 * 1024;
 /// (O(N^2 / 32k)) but not linear (review rW45-2). Removing the cap needs a
 /// clustered tier for the tail so queries do not scan it exactly, a storage
 /// format change 3.8 does not make. 3.7 rebuilt every 32k rows, whatever
-/// the base size: 0.58 ms per stored row on every rebuild at AWS scale.
+/// the base size: 0.58 ms per stored row on every rebuild in the three-node load test.
 const DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT: u64 = 25;
 /// The flat tail never grows past this many rows (every query scans the
 /// deltas exactly): 4x the 3.7 row bound. It bounds the rebuild interval

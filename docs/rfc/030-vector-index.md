@@ -537,7 +537,7 @@ form):
 - **Filtered cold start (3.8).** After a restart the first search for each
   filter value built that value's member set from the filter's column over
   the whole label (about 1 s per value at 20 ms store latency on a 450k-node
-  label; tens of seconds on the paid test's larger labels, where it outlasted
+  label; tens of seconds on the three-node load test's larger labels, where it outlasted
   the 30 s statement timeout and the read was thrown away). Three changes:
   1. *Native filters skip the set.* When the vector index applies the
      filter natively (`vector_filter_groups_native == Some(true)`: every

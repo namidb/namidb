@@ -15,7 +15,259 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
-## [3.8.0] - Unreleased
+## [3.8.0] - 2026-12-14
+
+3.8.0 is a minor release. It closes the findings of the 3.7 three-node load
+test and a set of search defects. Writes say where
+their time goes, and sustained ingest no longer stalls: a new full-text or
+vector index starts building at once and its first base is built faster,
+the L0 merge keeps going under write pressure, vector base builds run on
+several threads, the periodic orphan sweep also runs during a long load,
+and the relationship endpoints of a batch are resolved with fewer object
+reads. Every refusal now answers in one error contract (code, retryable,
+`Retry-After` only when retrying helps), read admission refuses early and
+gracefully instead of queueing past its deadline, the memory guard compares
+the memory in use instead of the resident set, `/v0/health?ready=warm`
+reports when a namespace answers at normal latency, and a one-round-trip
+commit is available as an opt-in. Search is faster: RaBitQ probes scan
+pages with byte lookup tables, full-text MaxScore scores whole windows over
+decoded posting columns and serves queries of up to 256 terms, a search no
+longer waits for its read-ahead, filtered vector searches build their
+member sets once in the background, and the cache tiers lend unused room to
+a tier that is full and missing. Cypher gains `OPTIONAL CALL`, `CALL (*)`
+and subqueries in more positions; correlated subqueries, relationship
+predicates, `DISTINCT` endpoints, list comprehensions, top-k and grouping
+reads do less work; node views take a third less memory; and the fixed
+cost of a short HTTP statement is lower. Several answers that were wrong in
+3.7.0 are fixed (see **Fixed**).
+
+Every changed default and released surface is listed under **Breaking and
+behaviour changes**, with the switch that restores 3.7 where there is one.
+They change status codes and error classes of the HTTP and Bolt surfaces,
+which the semver rule above would make a major release; 3.8.0 keeps the
+minor number, as 3.6.0 did: a client that reads `code` and retries on
+`retryable` needs no change, and the storage stays readable by 3.7.0 (see
+**Upgrade and rollback**).
+
+### Breaking and behaviour changes
+
+These are the changes a 3.7.0 client or operator can observe without
+changing anything on its side. Each one names its switch, if it has one;
+the entries under Added, Changed and Fixed have the detail.
+
+**Error answers (HTTP and Bolt; `docs/error-contract.md`)**
+
+- Every JSON error body carries `retryable` (and `retry_after_ms` when it is
+  retryable); refusals carry a `details` object. `Retry-After` is sent if
+  and only if the answer is retryable. Codes are added to answers that had
+  none: `writer_busy`, `writer_unavailable` (the text `writer_not_claimed`
+  is kept), `namespace_unavailable`, `storage_degraded` (507),
+  `storage_error`, `internal_error`, `unavailable` (any other uncoded 503),
+  `request_timeout` (408, now with a JSON body) and `timeout` (an uncoded
+  504). A statement list or `CALL ... IN TRANSACTIONS` that stops after
+  something ran answers `retryable: false` without `Retry-After`, and its
+  failure body carries `code`, `neo4j_code`, `gql_status` and `retryable`
+  at the top level. The error layer never drops or truncates a body. No
+  switch.
+- Status changes: `search_workspace_capacity` 503 -> 413 (not retryable);
+  `search_index_cache_capacity` 503 -> 500 (not retryable); a deadline
+  passed while waiting for search workspace 504 -> 503 `overloaded`
+  (`deadline_in_queue`, gate `search_workspace`); a deadline passed on a
+  running count seed 504 -> 503 `warming`; a read whose queue wait left
+  less than 20 ms 504 -> 503 `overloaded`; a scan-permit wait past the
+  admission window is refused with 503 `overloaded` (gate `scan`; 3.7
+  waited until the permit freed or the request ceiling cut it). New
+  `query_too_expensive` (422, GQL 54000, Bolt `ResourceLimitExceeded`).
+  `replica_behind` advises 1 s (was 2 s); `overloaded` and
+  `memory_pressure` advise a wait computed from the queue's drain rate
+  (1-30 s). No switch.
+- Bolt: refusal messages start with `[code] `, retryable ones end with
+  `; retry after N ms`; storage degraded, corruption, invariant failures and
+  `search_index_cache_capacity` are no longer `TransientError`;
+  `search_workspace_capacity` is `ResourceLimitExceeded`; a deadline in a
+  queue is `TransientError` `[overloaded]` instead of
+  `TransactionTimedOut`. No switch.
+
+**Admission and memory**
+
+- `NAMIDB_QUERY_ADMISSION_WAIT_MS` defaults to 10 s (was 30 s); set
+  `30000` for the 3.7 window.
+- A read is refused at once with 503 `overloaded` (`expected_wait`, gate
+  `read_slots`) when the queue's measured drain rate says it cannot be
+  admitted within its window (`NAMIDB_ADMISSION_EARLY_REFUSE=0` turns this
+  off); `NAMIDB_READ_QUEUE_MAX` is an optional hard bound (0, none, by
+  default) and `NAMIDB_READ_QUEUE_COLD_MAX` defaults to 0 (no bound before
+  the first drain sample).
+- Read slots are adaptive when `NAMIDB_MAX_CONCURRENT_QUERIES` is unset
+  (they grow while reads queue with CPUs idle, up to
+  `NAMIDB_ADAPTIVE_READ_SLOTS_MAX`); a set value stays fixed, as in 3.7.
+  Long statements get their own slot class (off when slots are set). The
+  scan permit is taken before the read slot.
+- New 503 `memory_pressure` with `reason: live_memory` when resident memory
+  outside the caches reaches `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of what
+  the process may use (`0` turns it off); a read that waited for its slot
+  checks memory again before it runs.
+- A request over `NAMIDB_HTTP_MAX_CONCURRENCY` (1024) waits at most the
+  admission window, then gets 503 `overloaded` (gate `http`, `queue_full`);
+  3.7 waited without a bound (`NAMIDB_HTTP_SHED=0` restores that). The
+  health, readiness, version and metrics probes are outside that cap, and
+  `/v0/admin/*` has its own cap, `NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY` (64).
+- The memory guard compares `NAMIDB_MEMORY_MAX_BYTES` with the memory in
+  use (live heap plus shared pages plus the start-up baseline), with RSS as
+  a backstop at 105 % (`NAMIDB_MEMORY_GUARD_BASIS=rss` restores the 3.7
+  comparison; any other value refuses to start). At the ceiling only the
+  largest running query budget is stopped first. The automatic per-query
+  budget stays 50 % of the ceiling, as in 3.7.
+- Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0` turns this off): the
+  allocator purges after 1 s (was 10 s), caches are reclaimed at 85 % (was
+  90 %), idle runtime threads leave after 10 s (was 60 s) and a statement's
+  guaranteed share of the query pool is smaller. On every plan a
+  concurrent write's fork reserves at most 1/16 of the ceiling, and the
+  watchdog returns retained memory (`NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`,
+  `NAMIDB_MEMORY_PURGE_IDLE_MS=0`).
+- Statements hold each node once in their memory budget
+  (`NAMIDB_NODE_CHARGE=holder` restores 3.7's per-holder charge), so fewer
+  413 `query_memory_limit` and 503 `memory_pressure` refusals.
+
+**Cypher and schema**
+
+- `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` first flushes the
+  memtable (up to `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES`, 128 MiB, without
+  holding the writer), so it takes seconds instead of milliseconds and the
+  base build starts at once (`NAMIDB_INDEX_DDL_FLUSH_FIRST=0` restores the
+  3.7 behaviour).
+- `SHOW INDEXES` has three more columns after `migrationPercent`:
+  `analyzer`, `analyzerState`, `options` (HTTP, Bolt, CLI, Python). No
+  switch.
+- A `CALL` subquery may not `RETURN` a column named like an outer variable:
+  refused with `DoubleBinding` (3.7.0 silently replaced the outer value).
+- Writing `CALL` subqueries follow openCypher: a unit subquery (no
+  `RETURN`) keeps each outer row once and exposes none of its variables, a
+  body that imports nothing runs once per incoming row (3.7.0: once per
+  statement), and a `CREATE` / `MERGE` / `FOREACH` after a writing `CALL`
+  runs (3.7.0 answered success and wrote nothing). A correlated writing
+  body that reads first, or `RETURN`s, runs instead of failing. No switch.
+- `DISTINCT` over an undirected variable-length hop of three or more hops
+  returns the seed when it lies on a closed trail, and a seed reached back
+  through a parallel relationship (3.7.0 omitted it). No switch.
+- `ORDER BY` a projected expression after an aggregation now works; a
+  function named `__keep_on_error` is refused.
+- New 400 refusals around the new syntax (`OPTIONAL CALL` without `YIELD`
+  or with a writing body, a `CALL` with hoisted arguments but no `YIELD`,
+  a `CREATE` / `MERGE` value that reads a variable the same clause
+  introduces) and reworded parse and evaluation errors (Q3).
+- A node a late-bound plan proved but cannot read inside its snapshot
+  fails the statement (`late binding: node ... was proven but cannot be
+  read`) instead of returning a stub (`NAMIDB_LATE_BIND=0` restores the
+  3.7 route).
+
+**Search**
+
+- Full-text: a search above `NAMIDB_SEARCH_TEXT_MAX_TERMS` (1024) distinct
+  terms, or one that would walk more than
+  `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB) of one segment's postings,
+  fails before any posting is read with 422 `query_too_expensive` (`0`
+  removes each limit); so does a query whose term statistics do not fit
+  the search workspace (3.7 ran the exact flat scan of the whole label).
+  MaxScore takes up to `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` (256; 3.7: 64)
+  terms. Hits and scores are unchanged.
+- Vector, with RaBitQ codes: a search of fewer than 32 neighbours probes a
+  floor of 28,000 rows at `ef` 64 (recall@10 at `k = 10` on the Cohere
+  200k x 768 set 0.971 against 3.7.0's 0.985, with less CPU);
+  `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages` restores the page floor. The first
+  exact re-rank wave defaults to `half` (`NAMIDB_VECTOR_RERANK_FIRST=legacy`
+  restores 3.7's). `ef` below 64 narrows the probe in proportion (no
+  switch; pass `ef >= 64`). `NAMIDB_VECTOR_FASTSCAN=0` restores the 3.7
+  probe scan; estimates match it up to float rounding.
+- Vector, under sustained writes: the flat tail may grow to
+  `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS` (131,072; 3.7 rebuilt at
+  32,768) and a rebuild is due at 25 % of the base
+  (`NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT=0` restores 3.7's rule).
+  A tail larger than the resident tail caches (about 43,000 rows at 768
+  dimensions with the defaults) answers in about 0.6-0.75 s instead of
+  about 27 ms: raise `NAMIDB_VECTOR_CODE_CACHE_BYTES` and
+  `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES` or lower the cap (see the W4
+  entry).
+- A search no longer waits for its read-ahead
+  (`NAMIDB_SEARCH_READAHEAD_WAIT=1` restores the wait); a query whose full
+  read-ahead exceeds the pool now runs trimmed instead of failing.
+- Filtered vector searches answer from member sets built once in the
+  background (`NAMIDB_FILTER_MEMBERSHIP_BACKGROUND=0`,
+  `NAMIDB_VECTOR_NATIVE_SKIP_MEMBERSHIP=0` restore 3.7).
+
+**Readiness, caches and operations**
+
+- Every `/v0/health` body has a `warm` object, and `?ready=warm` answers
+  503 `warming` until the namespace's warm-up is done (the plain probe is
+  unchanged). The open-time warm-up also seeds label counts
+  (`NAMIDB_WARM_COUNT_SEED_MAX_ROWS=0` turns it off) and builds vector
+  filter partitions (`NAMIDB_WARM_FILTER_SETS=0`): new background reads at
+  open, each bounded.
+- The cache tiers inside `NAMIDB_CACHE_MAX_BYTES` lend unused room
+  (`NAMIDB_CACHE_ELASTIC=off` restores the fixed 3.7 shares), unused cache
+  entries age out after `NAMIDB_CACHE_IDLE_SECS` (900; `0` off), and the
+  memory guard sheds part of the caches before it clears them all
+  (`NAMIDB_CACHE_RECLAIM_SHED=0`). In a replica process the followers'
+  node views share one node-view share inside the maximum (3.7 gave each
+  follower a share of its own outside it; no switch). The range-page
+  request is the larger of 1.5 GiB and a quarter of the maximum, evicted
+  with S3-FIFO over 64 shards (`NAMIDB_RANGE_CACHE_EVICTION=lru`,
+  `NAMIDB_RANGE_CACHE_SHARDS=8`).
+- Metrics whose meaning changed: `namidb_range_cache_lookups_total{outcome="disk_hit"}`
+  includes small reads served from a device span;
+  `namidb_range_cache_remote_fetches_total` counts one per object-store
+  read (each span GET of a small read across extents);
+  `namidb_object_store_reads_total{path="range"}` includes coalesced
+  fine-page runs; candidates the label sidecars drop are counted as
+  `namidb_equality_confirmations_total{outcome="label_filtered"}`, no longer
+  `other_label`; `namidb_store_request_seconds{class="write"}` excludes the
+  write limiter's wait; node views weigh about half of what 3.7 reported
+  (`node_views` tier, `NodeView::estimated_bytes`); the capacities of the
+  `range_pages`, `text_blocks`, `node_views` and `adjacency` tiers move at
+  runtime; a replica's `replica_node_views` tier is `budget="cache_max"`.
+  Many metrics are new (see Added).
+- Start-up refuses a malformed `NAMIDB_SEARCH_LSM_*` value (3.7 failed every
+  compaction pass instead), an invalid `NAMIDB_COMMIT_ACK` and an invalid
+  `NAMIDB_MEMORY_GUARD_BASIS`.
+- Very short storage-free statements run on the connection's worker once
+  they have shown they are short (`NAMIDB_HTTP_INLINE_READ_US=0` turns
+  inline reads off).
+- A single-tenant graceful shutdown waits up to 3 s for the writer to
+  settle.
+- The NVMe tier stores small reads as extents: the warm spans a 3.7 device
+  holds age out (one re-fetch after the upgrade;
+  `NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS=off` keeps the 3.7 spans).
+
+**Storage**
+
+- `/v0/version` reports `build_newest_storage_format` 5 and a
+  `build_commit_ack` field. Only `NAMIDB_COMMIT_ACK=body` (opt-in) writes
+  storage format 5, which 3.7.0 refuses; with the default `pointer`,
+  nothing 3.8.0 writes needs a format newer than 3.7.0's.
+- Opt-in key-range merges may leave several disjoint node or relationship
+  SSTs in one level; 3.7.0 reads them and merges them back.
+- A pending `ALTER FULLTEXT INDEX` analyzer change is a new optional
+  manifest field; 3.7.0 ignores it and drops it when it rewrites the
+  manifest, which only cancels the pending change.
+
+### Upgrade and rollback
+
+- **Back up every database before the upgrade**, as for every release.
+- **Upgrade.** 3.8.0 opens a 3.7.0 database (storage format 4 or earlier)
+  as it is: no conversion, no migration step. It keeps the storage format
+  the database has.
+- **Rollback to 3.7.0 (default `pointer` commit acknowledgement).** Stop
+  every 3.8.0 process and start the 3.7.0 image on the same store. 3.7.0
+  opens, reads and writes what 3.8.0 wrote, and 3.8.0 reads it again
+  afterwards (checked by the release smoke test in both directions).
+  Settings 3.7.0 does not know are ignored by it.
+- **Rollback after `NAMIDB_COMMIT_ACK=body`.** Stop every server, then run
+  `namidb-server --store <uri> [--multi-tenant] --prepare-rollback` with the
+  servers' own `--store` (and `--multi-tenant` exactly when they used it)
+  in `pointer` mode. It exits 0 only when 3.7.0 can open every namespace
+  (2: a namespace still needs format 5 or failed; 3: no namespace found;
+  1: an error before any namespace was checked). See
+  `docs/commit-ack.md`.
 
 ### Added
 
@@ -717,7 +969,9 @@ crates.io release will establish and document that API explicitly.
   (a queued sweep would hold back the first base of a new index), it
   waits for the running pass to install, and the compaction worker starts
   no further pass while it waits; an admin drain or the first-build lane
-  lets it in after its current pass. Every pass holds that guard from its
+  lets it in after its current pass (the sweep then runs under the budget
+  below, also when the compaction worker is idle). Every pass holds that
+  guard from its
   basis to its install, so no pass is between an upload and its install
   while the sweep deletes. A sweep taken between passes runs for at most
   `NAMIDB_SWEEP_BUSY_BUDGET` (default `5s`) and the next tick resumes it:
@@ -834,8 +1088,8 @@ crates.io release will establish and document that API explicitly.
   walk more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB; `0` = no limit)
   of one segment's postings, or when the query's term statistics do not fit
   the search workspace (3.7 sent that last case to the exact flat scan of the
-  whole label). Its HTTP/Bolt mapping (422 `query_too_expensive`) belongs to
-  the error contract (W6); until it is wired the server answers 500. Every
+  whole label). It answers 422 `query_too_expensive` over HTTP (Bolt
+  `ResourceLimitExceeded`; the error contract, W6). Every
   posting store round now checks the statement deadline and cancel flag
   first.
 - Full-text search (S3): the decoded-block cache takes read locks for
@@ -1059,7 +1313,7 @@ crates.io release will establish and document that API explicitly.
   label. In 3.7 a filter's exact member set was built from that column the
   first time a value was seen on a process, inside the statement and its
   deadline. Concurrent statements read the same column side by side, and a
-  statement that timed out threw its half-built set away; on the paid test's
+  statement that timed out threw its half-built set away; on the three-node load test's
   labels this read outlasted the 30 s statement timeout. Three changes:
   - A filter the vector index decides natively (every conjunct a String/Bool
     equality or `IN` on a property the index keeps postings for,
@@ -1084,7 +1338,12 @@ crates.io release will establish and document that API explicitly.
     1024, within `NAMIDB_FILTER_CACHE_MAX_BYTES`), so a 64-value tenant column
     costs one read instead of 64. A kept set whose carry runs past the carry
     wait is answered by whichever finishes first, the carry or a build of the
-    new corpus. In 3.7 the statement read the column itself.
+    new corpus. In 3.7 the statement read the column itself. Builds wait
+    in a bounded queue (`NAMIDB_FILTER_MEMBERSHIP_QUEUE_MAX`, 64, and
+    `NAMIDB_FILTER_MEMBERSHIP_QUEUE_MAX_PER_NAMESPACE`, 16) and start in
+    arrival order, their deadline counting from the queue; past the bound
+    a statement reads its filter set itself, as in 3.7, and a build is
+    cancelled when every statement waiting for it has gone.
     `NAMIDB_FILTER_MEMBERSHIP_BACKGROUND=0` restores 3.7.
   - At open, after the existing warm-up and in the background, the
     partition of every vector index's native filter properties is built
@@ -1120,17 +1379,22 @@ crates.io release will establish and document that API explicitly.
   `namidb_filter_membership_builds{state}`.
 - Elastic cache budget (S9): the cache tiers inside
   `NAMIDB_CACHE_MAX_BYTES` now lend unused room to a tier that is full and
-  missing. In 3.7 each tier kept a fixed share: in the paid 3-node test's
+  missing. In 3.7 each tier kept a fixed share: in the 3-node load test's
   text cell on 64 GiB nodes, 17 GiB of the 24 GiB cache maximum sat idle,
   most of it in the empty node-view and CSR shares, while the range tier was
   full. A governor thread moves at most 2 % of the maximum per second
   (`NAMIDB_CACHE_REBALANCE_MS`) between the RAM range pages, decoded
   full-text blocks, node views and CSR adjacency. Only free room is lent, never below a quarter of a tier's
-  planned share, and a lender keeps the room its entries fill to 85 %
-  (below the 90 % that makes a tier full). A lender whose entries grow to
-  fill what it kept and that misses, or that refuses a CSR that fits its
-  planned share, takes its share back before any other tier borrows
-  (whatever the borrower's misses). Lending alone never makes a lender
+  planned share, and a lender keeps the room its entries would fill to
+  85 % at their peak of the last 30 s (below the 90 % that makes a tier
+  full; the window spans several dead-generation sweeps, so a tier whose
+  superseded node views are dropped every 5 s is not lent out on each dip
+  and taken back on each regrowth, evicting range pages every few ticks).
+  A lender whose entries grow to fill what it kept and that misses, or
+  that refuses a CSR that fits its planned share, takes its share back
+  before any other tier borrows (whatever the borrower's misses), and only
+  what brings its fill back to 85 %, at most a step, so nothing it takes
+  back is lent again on the next tick. Lending alone never makes a lender
   full, so it is not hungry again until its entries grow, and the targets
   settle instead of oscillating. A CSR refused while its tier was lent out is built again once
   the room is back, and the tier is not lent below it again. The sum never exceeds the
@@ -1224,7 +1488,7 @@ crates.io release will establish and document that API explicitly.
   Through the server, against the 3.7.0 image on the same data: recall@10
   at `k = 10` 0.9715 (3.7.0: 0.9851), and at `k = 100` recall@10 0.9857
   and recall@100 0.9676 (3.7.0: 0.9855 / 0.9685); the Neo4j HNSW index
-  measured 0.9552 / 0.9415 on this set in the 3.7 paid test. Single thread
+  measured 0.9552 / 0.9415 on this set in the 3.7 three-node load test. Single thread
   (`rabitq-eval`, warm p50 on one core of the build box, re-measured on the
   final default), 3.7's probe and wave against the default, recall@k and
   time: `k = 10` 0.984 / 1.08 ms against 0.971 / 0.87-0.88 ms, `k = 20`
@@ -1257,8 +1521,8 @@ crates.io release will establish and document that API explicitly.
   statement into the range-cache fetch it started and into the hybrid's
   second-thread leg.
 - Measured (S10), end to end through the server: 200k Cohere 768-d vectors
-  and 200k NQ passages, engine on 16 Graviton4 cores with the 3.7 paid
-  test's settings, object store behind 20 ms, load generator on 8 other
+  and 200k NQ passages, engine on 16 arm64 cores with the 3.7 three-node
+  load test's settings, object store behind 20 ms, load generator on 8 other
   cores, 30 s per point after a 60 s warm-up, the same data loaded by each
   build. Queries per second at 1 / 16 / 64 connections (two runs each, one
   for the last row; `search.vector` `k = 10` `ef` 64, `search.text`
@@ -1495,7 +1759,12 @@ crates.io release will establish and document that API explicitly.
     (`=~`, which compiles its pattern on every evaluation: `'a'` in
     microseconds, `'\w{100}'` in about 600 ms; `split`, `bm25`,
     `normalize`), never runs inline: a fast run with cheap content would
-    otherwise earn inline runs for costly content of the same size. It
+    otherwise earn inline runs for costly content of the same size. Only
+    functions audited as following the size of their arguments may run
+    inline (an allow-list: a function added later stays off the inline path
+    until it is audited), and `btrim($s, $chars)` now looks characters up in
+    a set, so its work follows `|s| + |chars|` (it scanned `$chars` for
+    every character: 30 KB of each took 175 ms). It
     uses the same bounded inline
     slots as the 3.7 inline reads (at most half the workers at once), and
     `NAMIDB_HTTP_INLINE_READ_US=0` still runs every read on its own thread.
@@ -1623,8 +1892,11 @@ crates.io release will establish and document that API explicitly.
   CREATE (:IT {x: x}) } CREATE (:After {x: x})` answered success and
   created no `:After` node: the body's anonymous node leaked into the outer
   row under the internal name the trailing `CREATE` also used, which then
-  took it as already bound. Fixed by the unit-subquery rule above; `FOREACH`,
-  `SET`, `REMOVE` and `DELETE` after the call are covered by the same tests.
+  took it as already bound. Fixed by the unit-subquery rule above, also when
+  the `CALL` is the first clause and its body only updates (`CALL { CREATE
+  (:IT) } CREATE (:After)` wrote no `:After`: such a body was planned as
+  the bare body, whose bindings stayed on the row); `FOREACH`, `SET`,
+  `REMOVE` and `DELETE` after the call are covered by the same tests.
 - **A writing `CALL` subquery that imports nothing ran once for the whole
   statement (also in 3.7.0).** `UNWIND [1, 2, 3] AS x CALL { CREATE (:A) }`
   created one node; a `CALL` subquery runs for each incoming row, so it now
@@ -11158,7 +11430,8 @@ Change License: Apache License 2.0).
 - LDBC-shaped synthetic benchmark harness with a paired Kùzu runner
   under [`bench/`](./bench/).
 
-[Unreleased]: https://github.com/namidb/namidb/compare/v3.7.0...HEAD
+[Unreleased]: https://github.com/namidb/namidb/compare/v3.8.0...HEAD
+[3.8.0]: https://github.com/namidb/namidb/compare/v3.7.0...v3.8.0
 [3.7.0]: https://github.com/namidb/namidb/compare/v3.6.1...v3.7.0
 [3.6.1]: https://github.com/namidb/namidb/compare/v3.6.0...v3.6.1
 [3.6.0]: https://github.com/namidb/namidb/compare/v3.5.5...v3.6.0

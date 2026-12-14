@@ -190,7 +190,7 @@ actually waited for.
 
 The engine ran on 16 cores of the build box. Its store was a local rustfs
 behind a 30 ms netem delay on every response, so each store request took
-about 50 to 60 ms. Group commit used a 5 ms window, as in the paid AWS test.
+about 50 to 60 ms. Group commit used a 5 ms window, as in the three-node load test.
 Each run is a 30 s closed loop with the `lg` load generator, on 3.8 lane W
 before W10 and on W10 in each mode. The CHANGELOG entry for 3.8.0 has the
 figures; the raw outputs are kept with the 3.8 work notes.

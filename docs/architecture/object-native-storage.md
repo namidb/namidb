@@ -148,7 +148,7 @@ for recall@10 0.984 at `k = 10`; 28k rows give 0.971 at `k = 10` and recall@20
 width, because 28k rows cut recall@k to 0.953 at `k = 50` (0.973 at the 3.7
 width with the `half` first wave; recall@100 0.965 at `k = 100`). The Neo4j
 HNSW index measured 0.955 recall@10 and 0.942 recall@100 on the same set in
-the 3.7 paid test. Single thread, warm p50 (`rabitq-eval`, build box), 3.7
+the 3.7 three-node load test. Single thread, warm p50 (`rabitq-eval`, build box), 3.7
 against the default: 1.08 to 0.87-0.88 ms at `k = 10`, 2.20 to 1.61-1.63 ms
 at `k = 50`, 3.44 to 2.35-2.39 ms at `k = 100`.
 Measured under a simulated 30 ms object store, 200 queries, `k = 10` (3.7
@@ -309,7 +309,7 @@ gates.
 
 The plan in `cache_budget` gives each tier a fixed share of
 `NAMIDB_CACHE_MAX_BYTES`. A workload rarely needs every tier at once: in the
-paid 3-node test's text cell on 64 GiB nodes, 17 GiB of the 24 GiB cache
+3-node load test's text cell on 64 GiB nodes, 17 GiB of the 24 GiB cache
 maximum sat idle, most of it in the empty node-view and CSR shares, while the
 range tier was full. Since 3.8 a governor
 thread (`cache_governor`) lets four tiers lend and borrow inside the same sum:
@@ -327,13 +327,17 @@ CSR, 1 for a decode) does. It gets up to 2 % of the cache maximum, from, in
 order: bytes no tier holds (given up by idle decay); when it is below its
 planned share, the bytes of tiers above theirs, evicting if need be; the free
 room of the other tiers, never below a tier's floor of a quarter of its share
-or below its demand. A lender keeps the capacity its entries fill to 85 %,
-below the 90 % that makes a tier full, so lending alone never makes a lender
-hungry again (it takes a share back only when its entries grow). The sum
-of the targets never exceeds the sum of the shares. A lender whose entries
-grow to fill what it kept and that starts missing takes its share back
-through the second rule; nothing else moves, so the system settles instead
-of oscillating. Targets are reported as the tiers' capacities and as
+or below its demand. A lender keeps the capacity its entries would fill to
+85 % at their peak of the last 30 s, below the 90 % that makes a tier full,
+so lending alone never makes a lender hungry again (it takes a share back
+only when its entries grow); the window spans several dead-generation
+sweeps, so a tier whose use saw-tooths (superseded node views dropped every
+5 s) is not lent out on each dip. The sum of the targets never exceeds the
+sum of the shares. A lender whose entries grow to fill what it kept and that
+starts missing takes its share back through the second rule, only what
+brings its fill back to 85 % (at most a step; a refused CSR takes what it
+needs), so what it takes back is not lent again on the next tick; nothing
+else moves, so the system settles instead of oscillating. Targets are reported as the tiers' capacities and as
 `namidb_cache_tier_target_bytes`.
 
 Idle ageing (`NAMIDB_CACHE_IDLE_SECS`, 900 s): node views, decoded text blocks
