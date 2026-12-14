@@ -3892,7 +3892,30 @@ async fn numeric_unique_match_ryow(batched: bool) {
 
 #[tokio::test]
 async fn unique_endpoint_matches_batch_for_relationship_merge_loader() {
-    let mut writer = WriterSession::open(store(), paths("w-match-unique-string-sidecar"))
+    // rW12-3: the two endpoint MATCHes resolve their String keys in one
+    // storage batch (the sibling-lookup merge, on by default).
+    relationship_merge_loader_endpoint_batches(true).await;
+}
+
+#[tokio::test]
+async fn unique_endpoint_matches_batch_for_relationship_merge_loader_without_merge() {
+    // NAMIDB_SIBLING_LOOKUP_MERGE=0: one storage batch per endpoint (3.7).
+    relationship_merge_loader_endpoint_batches(false).await;
+}
+
+/// The relationship MERGE loader over unique String endpoint keys, with the
+/// sibling-lookup merge on (`merge`, one storage batch for both endpoints) or
+/// off (one batch per endpoint). Sets the merge for the current thread
+/// (`#[tokio::test]` runs on one).
+async fn relationship_merge_loader_endpoint_batches(merge: bool) {
+    namidb_query::exec::writer::set_sibling_lookup_merge_for_tests(Some(merge));
+    let batches = if merge { 1 } else { 2 };
+    let namespace = if merge {
+        "w-match-unique-string-sidecar"
+    } else {
+        "w-match-unique-string-sidecar-nomerge"
+    };
+    let mut writer = WriterSession::open(store(), paths(namespace))
         .await
         .unwrap();
     write_q(
@@ -3991,8 +4014,9 @@ async fn unique_endpoint_matches_batch_for_relationship_merge_loader() {
     );
     assert_eq!(
         writer.property_index_cache().unique_lookup_calls() - point_reads_before,
-        2,
-        "all correlated String keys must use one storage batch per endpoint"
+        batches,
+        "all correlated String keys must use one storage batch per endpoint, \
+         or one for both endpoints with the sibling-lookup merge"
     );
 
     let repeat_point_reads_before = writer.property_index_cache().unique_lookup_calls();
@@ -4004,8 +4028,9 @@ async fn unique_endpoint_matches_batch_for_relationship_merge_loader() {
     );
     assert_eq!(
         writer.property_index_cache().unique_lookup_calls() - repeat_point_reads_before,
-        2,
-        "existing-edge MERGE must still use one node batch per endpoint"
+        batches,
+        "existing-edge MERGE must still use one node batch per endpoint \
+         (one for both with the sibling-lookup merge)"
     );
 
     let read_query =
@@ -4045,6 +4070,7 @@ async fn unique_endpoint_matches_batch_for_relationship_merge_loader() {
         1,
         "read-only correlated MATCH must use one storage batch"
     );
+    namidb_query::exec::writer::set_sibling_lookup_merge_for_tests(None);
 }
 
 #[tokio::test]

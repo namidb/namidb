@@ -1966,13 +1966,18 @@ impl PagedRangeSource for PinnedObjectRangeSource {
     /// reads only those; a bulk probe (a batched MERGE over hundreds of keys)
     /// lands many pages in each cache page, so it reads whole cache pages
     /// and issues a fraction of the requests.
+    ///
+    /// Without a range cache (`NAMIDB_RAM_PAGE_CACHE_MAX_BYTES=0` and no
+    /// device tier) there are no cache pages to share: a dense batch read
+    /// "as pages" would be one GET per range. It is coalesced into block
+    /// requests instead, as a sparse batch is (rW12-2).
     async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         if ranges.len() <= NARROW_PROBE_PAGES {
             return self
                 .read_ranges_as(ranges, crate::range_cache::ReadGranularity::Block)
                 .await;
         }
-        if !sparse_ranges(ranges) {
+        if self.caches_ranges() && !sparse_ranges(ranges) {
             return self
                 .read_ranges_as(ranges, crate::range_cache::ReadGranularity::Pages)
                 .await;
@@ -4096,6 +4101,67 @@ mod tests {
             (0..300u64).map(|i| i * 4096..(i + 1) * 4096).collect();
         assert!(!super::sparse_ranges(&dense));
         assert!(!super::sparse_ranges(&[]));
+    }
+
+    /// rW12-2: a dense batch of ranges (a one-batch equality confirm's
+    /// records) over a source with no range cache is coalesced into a few
+    /// block requests instead of one GET per range, and each range comes
+    /// back exactly. With a cache it still reads cache pages, which then
+    /// serve the same batch again without a GET.
+    #[tokio::test]
+    async fn dense_batches_without_a_range_cache_are_coalesced() {
+        let body: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let store = RangeProbeStore::new(Duration::ZERO);
+        let path = Path::from("records/dense.nloc2");
+        store
+            .put(&path, PutPayload::from(body.clone()))
+            .await
+            .unwrap();
+        // 400 records of 300 bytes, 1 KiB apart (dense: not sparse_ranges),
+        // out of order, plus a duplicate.
+        let mut ranges: Vec<Range<u64>> = (0..400u64)
+            .map(|i| {
+                let start = 4096 + ((i * 37) % 400) * 1024;
+                start..start + 300
+            })
+            .collect();
+        ranges.push(ranges[3].clone());
+        assert!(!sparse_ranges(&ranges));
+        let check = |bodies: &[Bytes]| {
+            assert_eq!(bodies.len(), ranges.len());
+            for (range, bytes) in ranges.iter().zip(bodies) {
+                assert_eq!(&bytes[..], &body[range.start as usize..range.end as usize]);
+            }
+        };
+
+        let uncached = pinned_test_source(store.clone(), &path, None).await;
+        assert!(!uncached.caches_ranges());
+        let before = store.state.range_gets.load(Ordering::SeqCst);
+        let bodies = PagedRangeSource::read_ranges(&uncached, &ranges)
+            .await
+            .unwrap();
+        check(&bodies);
+        let gets = store.state.range_gets.load(Ordering::SeqCst) - before;
+        assert!(gets <= 2, "{gets} GETs for a dense uncached batch");
+
+        let cache = ImmutableRangeCache::open(page_cache_config())
+            .await
+            .unwrap();
+        let cached = pinned_test_source(store.clone(), &path, Some(cache)).await;
+        let before = store.state.range_gets.load(Ordering::SeqCst);
+        let bodies = PagedRangeSource::read_ranges(&cached, &ranges)
+            .await
+            .unwrap();
+        check(&bodies);
+        assert!(store.state.range_gets.load(Ordering::SeqCst) > before);
+        // Served from the cache's pages the second time.
+        let before = store.state.range_gets.load(Ordering::SeqCst);
+        check(
+            &PagedRangeSource::read_ranges(&cached, &ranges)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(store.state.range_gets.load(Ordering::SeqCst), before);
     }
 
     #[test]

@@ -511,6 +511,20 @@ struct Cli {
     )]
     multi_tenant: bool,
 
+    /// Run the rollback preparation instead of the server, then exit: after
+    /// a 3.8 server ran with `NAMIDB_COMMIT_ACK=body`, claim every namespace
+    /// of `--store` stamped storage format 5 (exactly 5/5/5, on the current
+    /// manifest or on a body above the current pointer) with a pointer-mode
+    /// writer, which lowers the stamp so 3.7 can open it again, and print one
+    /// line per namespace. With `--multi-tenant` it walks every
+    /// namespace of the store, opened by a request or not; otherwise the
+    /// URI's `ns`. Stop every server on the store first. Exit code 0 when
+    /// every namespace can be opened by 3.7, 2 when one cannot, 3 when no
+    /// namespace was found (wrong store URI or `ns`, empty store; see
+    /// docs/commit-ack.md).
+    #[arg(long, default_value_t = false)]
+    prepare_rollback: bool,
+
     /// Default namespace for backward compatibility. When `multi_tenant` is
     /// `false`, this namespace is opened at boot and all requests go to it.
     /// When `multi_tenant` is `true`, this is the fallback when no namespace
@@ -737,6 +751,17 @@ fn main() -> anyhow::Result<()> {
     namidb_query::exec::routing_cache::enable_from_env();
 
     let cli = Cli::parse();
+    if cli.prepare_rollback {
+        // xCompat-1: a one-shot step, not a server.
+        let code = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(namidb_server::prepare_rollback::run_cli(
+                &cli.store,
+                cli.multi_tenant,
+            ))?;
+        std::process::exit(code);
+    }
     namidb_server::configure_sweep_guards(namidb_server::SweepGuards {
         max_clock_skew: cli.sweep_max_clock_skew,
         every_ticks: cli.sweep_every_ticks,

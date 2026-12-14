@@ -1067,7 +1067,7 @@ fn execute_write_inner_mode<'a>(
             } => {
                 // 3.8 W2: two stacked lookups of the same label and property
                 // (`MATCH (a:L {k: r.x}) MATCH (b:L {k: r.y})`) resolve their
-                // non-String keys in one batched lookup.
+                // keys in one batched lookup (rW12-3: String keys too).
                 if let LogicalPlan::NodeByPropertyValue {
                     input: inner_input,
                     label: inner_label,
@@ -1823,21 +1823,31 @@ fn sibling_lookup_merge_enabled() -> bool {
     })
 }
 
-/// Non-String key answers one batched lookup made for two stacked
-/// `NodeByPropertyValue` operators of the same label and property (3.8 W2).
+/// The key answers one batched lookup made for two stacked
+/// `NodeByPropertyValue` operators of the same label and property (3.8 W2):
+/// the non-String keys' (`write_key_batch`), and the String keys' by exact
+/// value (rW12-3), from the same batched storage call each operator would
+/// make for its own String keys.
 pub(crate) enum SharedKeyAnswers {
-    Unique(crate::exec::write_key_batch::UniqueAnswers),
-    Multi(crate::exec::write_key_batch::MultiAnswers),
+    Unique(
+        crate::exec::write_key_batch::UniqueAnswers,
+        HashMap<String, Option<namidb_storage::NodeView>>,
+    ),
+    Multi(
+        crate::exec::write_key_batch::MultiAnswers,
+        HashMap<String, Vec<namidb_storage::NodeView>>,
+    ),
 }
 
-/// Resolve the non-String keys of two stacked lookups of `label.property`
-/// (the outer one keyed by `outer_value`, the inner one by `inner_value`)
-/// in one batch over the inner lookup's input rows. Each answer is exact for
-/// its value whichever operator asks for it, so each operator takes the
-/// answer of every value it meets that the batch answered and the per-row
-/// route for the others (a key that reads the inner binding, an expression
-/// error). `None` when the snapshot carries staged node mutations: each
-/// operator then resolves its own keys as before.
+/// Resolve the keys of two stacked lookups of `label.property` (the outer
+/// one keyed by `outer_value`, the inner one by `inner_value`) in one batch
+/// over the inner lookup's input rows. Each answer is exact for its value
+/// whichever operator asks for it, so each operator takes the answer of
+/// every value it meets that the batch answered and its own route for the
+/// others (a key that reads the inner binding, an expression error). `None`
+/// when the snapshot carries staged node mutations or the statement reads
+/// through its transactional overlay: each operator then resolves its own
+/// keys as before.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_sibling_lookups(
     writer: &WriterSession,
@@ -1861,37 +1871,73 @@ async fn resolve_sibling_lookups(
             }
         }
     }
+    // rW12-3: both operators' String keys, once each, in one call.
+    let strings: Vec<String> = values
+        .iter()
+        .filter_map(|value| match value {
+            RuntimeValue::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<String>>()
+        .into_iter()
+        .collect();
     let snap = snapshot_for_write_read(writer, routing);
     Ok(Some(if multi {
-        SharedKeyAnswers::Multi(
-            crate::exec::write_key_batch::resolve_multi(
-                &snap,
-                label,
-                property,
-                false,
-                values.iter(),
-            )
-            .await?,
+        let non_string = crate::exec::write_key_batch::resolve_multi(
+            &snap,
+            label,
+            property,
+            false,
+            values.iter(),
         )
+        .await?;
+        let found = if strings.is_empty() {
+            Vec::new()
+        } else {
+            snap.batch_lookup_nodes_by_property_multi(label, property, &strings)
+                .await
+                .map_err(ExecError::from)?
+        };
+        if found.len() != strings.len() {
+            return Err(ExecError::Runtime(format!(
+                "batched property lookup returned {} results for {} values",
+                found.len(),
+                strings.len()
+            )));
+        }
+        SharedKeyAnswers::Multi(non_string, strings.into_iter().zip(found).collect())
     } else {
-        SharedKeyAnswers::Unique(
-            crate::exec::write_key_batch::resolve_unique(
-                writer,
-                &snap,
-                label,
-                property,
-                outer_value,
-                false,
-                values.iter(),
-            )
-            .await?,
+        let non_string = crate::exec::write_key_batch::resolve_unique(
+            writer,
+            &snap,
+            label,
+            property,
+            outer_value,
+            false,
+            values.iter(),
         )
+        .await?;
+        let found = if strings.is_empty() {
+            Vec::new()
+        } else {
+            snap.batch_lookup_nodes_by_property(label, property, &strings)
+                .await
+                .map_err(ExecError::from)?
+        };
+        if found.len() != strings.len() {
+            return Err(ExecError::Runtime(format!(
+                "batch property lookup returned {} results for {} values",
+                found.len(),
+                strings.len()
+            )));
+        }
+        SharedKeyAnswers::Unique(non_string, strings.into_iter().zip(found).collect())
     }))
 }
 
 /// The rows of a `NodeByPropertyValue` inside a write, over its input rows.
-/// `shared`: non-String key answers resolved once for this operator and a
-/// stacked sibling (3.8 W2).
+/// `shared`: key answers resolved once for this operator and a stacked
+/// sibling (3.8 W2); a String key it answered is not looked up again.
 #[allow(clippy::too_many_arguments)]
 async fn node_by_property_value_rows(
     writer: &WriterSession,
@@ -2021,10 +2067,21 @@ async fn node_by_property_value_rows(
                     Ok::<_, ExecError>((row, lookup_value))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            // rW12-3: String keys the sibling batch answered.
+            let shared_strings = match shared {
+                Some(SharedKeyAnswers::Unique(_, strings)) => Some(strings),
+                _ => None,
+            };
+            let shared_string = |lookup_value: &RuntimeValue| match lookup_value {
+                RuntimeValue::String(s) => shared_strings.and_then(|strings| strings.get(s)),
+                _ => None,
+            };
             let string_values = evaluated_rows
                 .iter()
                 .filter_map(|(_, lookup_value)| match lookup_value {
-                    RuntimeValue::String(value) => Some(value.clone()),
+                    RuntimeValue::String(value) if shared_string(lookup_value).is_none() => {
+                        Some(value.clone())
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -2058,7 +2115,7 @@ async fn node_by_property_value_rows(
             // it does not answer keeps the per-row lookup below.
             let resolved;
             let non_string = match shared {
-                Some(SharedKeyAnswers::Unique(answers)) => answers,
+                Some(SharedKeyAnswers::Unique(answers, _)) => answers,
                 _ => {
                     resolved = crate::exec::write_key_batch::resolve_unique(
                         writer,
@@ -2080,6 +2137,8 @@ async fn node_by_property_value_rows(
             for (row, lookup_value) in evaluated_rows {
                 let found = if let Some(found) = non_string.get(&lookup_value) {
                     found
+                } else if let Some(found) = shared_string(&lookup_value) {
+                    found.clone()
                 } else if matches!(&lookup_value, RuntimeValue::String(_)) {
                     if let Some(results) = &mut batch_results {
                         results.next().ok_or_else(|| {
@@ -2127,12 +2186,22 @@ async fn node_by_property_value_rows(
         // Same statement-level batching as the read walker's multi arm
         // (item 63); the transactional overlay is handled inside the
         // batched storage call.
+        // rW12-3: String keys the sibling batch answered.
+        let shared_multi_strings = match (multi, shared) {
+            (true, Some(SharedKeyAnswers::Multi(_, strings))) => Some(strings),
+            _ => None,
+        };
         let batched_multi: Option<Vec<Vec<namidb_storage::NodeView>>> =
             if multi && !label.is_empty() {
                 let string_values: Vec<String> = input_rows
                     .iter()
                     .filter_map(|row| match evaluate(value, row, params) {
-                        Ok(RuntimeValue::String(s)) => Some(s),
+                        Ok(RuntimeValue::String(s))
+                            if !shared_multi_strings
+                                .is_some_and(|strings| strings.contains_key(&s)) =>
+                        {
+                            Some(s)
+                        }
                         _ => None,
                     })
                     .collect();
@@ -2153,7 +2222,7 @@ async fn node_by_property_value_rows(
         // indexed lookup in one batch (see `write_key_batch`).
         let multi_resolved;
         let multi_non_string =
-            if let (true, Some(SharedKeyAnswers::Multi(answers))) = (multi, shared) {
+            if let (true, Some(SharedKeyAnswers::Multi(answers, _))) = (multi, shared) {
                 Some(answers)
             } else if multi {
                 let evaluated: Vec<RuntimeValue> = input_rows
@@ -2180,7 +2249,16 @@ async fn node_by_property_value_rows(
         for row in input_rows {
             let lookup_val = evaluate(value, &row, params)?;
             if multi {
+                let shared_views = match &lookup_val {
+                    RuntimeValue::String(s) => {
+                        shared_multi_strings.and_then(|strings| strings.get(s))
+                    }
+                    _ => None,
+                };
                 let views = match (&lookup_val, &mut batched_multi) {
+                    (RuntimeValue::String(_), _) if shared_views.is_some() => {
+                        shared_views.cloned().unwrap_or_default()
+                    }
                     (RuntimeValue::String(_), Some(groups)) => groups.next().ok_or_else(|| {
                         ExecError::Runtime("batched property lookup alignment was lost".into())
                     })?,

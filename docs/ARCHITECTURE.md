@@ -429,10 +429,14 @@ retaining exact residual confirmation.
 
 Equality sidecars are per property across every label, so a labelled lookup
 (`MATCH (p:Person {id: $k})` when `Event` nodes also carry `id`) is posted
-the other labels' nodes too. Since 3.8 the lookup first asks the per-SST
-label sidecars (`(LabelId, NodeId)` trees, resident ids when loaded, else a
-paged probe) which candidates hold the label, and confirms by their records
-only the rest. A candidate is dropped only when no SST that posted it holds
+the other labels' nodes too. Since 3.8 the lookup first asks the label ids
+of the per-SST label sidecars (`(LabelId, NodeId)` trees) that are resident
+in memory which candidates hold the label, and confirms by their records
+only the rest. An SST whose label ids are not resident keeps its candidates
+and has the label loaded in the background: reading the sidecar in the
+request path costs more dependent round trips on a cold store than
+confirming the other labels' records, which share the record pages the
+batch reads anyway (`NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED=1` reads it). A candidate is dropped only when no SST that posted it holds
 it under the label and the memtable has no entry for it; a missing,
 unreadable or legacy sidecar keeps every candidate, so the answer is the
 exact one in every case and the prefilter only saves reads
@@ -442,8 +446,8 @@ of one lookup are confirmed in one batched record read
 one batch after the other), and a write statement whose two endpoint
 `MATCH`es look up the same label and property
 (`UNWIND $rows AS r MATCH (a:L {k: r.s}) MATCH (b:L {k: r.d}) CREATE ...`)
-resolves both endpoint key lists in one batched lookup
-(`NAMIDB_SIBLING_LOOKUP_MERGE=0` resolves them one after the other).
+resolves both endpoint key lists, String and non-String, in one batched
+lookup (`NAMIDB_SIBLING_LOOKUP_MERGE=0` resolves them one after the other).
 
 ### Ranged reads and pushdown (RFC-003/011/013/015)
 

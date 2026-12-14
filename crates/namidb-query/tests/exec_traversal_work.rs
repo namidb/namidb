@@ -501,9 +501,21 @@ async fn skip_over_relationships_hydrates_only_the_page() {
         );
         // An unlabelled endpoint sort key still reads one record per
         // candidate (keeping only the key); everything else reads the page.
+        // rW12-2: with no range cache (this file runs without one) a dense
+        // record batch is read in coalesced blocks, so the 3.5.5 path that
+        // hydrates every row no longer costs a read per row either (89 GETs
+        // for 3,000 rows, 3,087 before; with ORDER BY r.w 55 GETs against
+        // the page's 70). The page is held to a fifth of a read per skipped
+        // row: the bound the 3.5.5 comparison gave (5 x 3,053-3,087 GETs).
         if !q.contains("(b) RETURN") || !q.contains("ORDER BY b.") {
+            let skipped: u64 = q
+                .split(" SKIP ")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|n| n.parse().ok())
+                .expect("every shape has a SKIP");
             assert!(
-                new_work.gets * 5 < old_work.gets,
+                new_work.gets * 5 < skipped,
                 "{q}: the skipped rows still cost a read each: {new_work:?} vs {old_work:?}"
             );
         }

@@ -273,7 +273,9 @@ crates.io release will establish and document that API explicitly.
   search consolidations (logged as an error).
 - **Per-object read cap is a setting.** `NAMIDB_STORE_OBJECT_RANGE_READS`
   (default 16, as before) bounds the concurrent page-range and coalesced
-  span GETs of one SST object, and `namidb_store_object_cap_waits_total{cap}`
+  span GETs of one SST object, `NAMIDB_STORE_OBJECT_SMALL_READS` (default
+  128, as before) its block reads (point-index probes, record confirms), and
+  `namidb_store_object_cap_waits_total{cap}`
   / `namidb_store_object_cap_wait_seconds_total{cap}` count the reads that
   waited for it. The read limiter defaults are unchanged: on 2 CPUs with a
   30 ms store, a cold 121-term BM25 query never waited for one of the 64
@@ -286,16 +288,35 @@ crates.io release will establish and document that API explicitly.
 - **Relationship endpoint lookups read less (W2).** An equality lookup of
   one label (a write statement's `MATCH (a:Person {id: row.s})`, `MERGE`,
   correlated `MATCH`) no longer confirms the nodes of other labels that hold
-  the same value by reading their records: the per-SST label sidecars drop
-  them first (`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns this off). The
-  remaining candidates are confirmed in one batched read instead of 256 at a
-  time, one batch after the other (`NAMIDB_EQUALITY_CONFIRM_BATCH=256` gives
-  the 3.7 behaviour); a lookup of 64 nodes or fewer probes the record
+  the same value by reading their records once that label's ids are in
+  memory: the per-SST label sidecars drop them first
+  (`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns this off). A lookup never waits
+  for a label sidecar read to do so: an SST whose label ids are not in memory
+  yet keeps its candidates and has the label loaded in the background, so
+  the next lookups are filtered without any read.
+  `NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED=1` reads the sidecar before the
+  confirm instead (the first 3.8 build did this by default). Measured with a
+  10 ms delay per GET on a cold store (`rw12_prefilter_cost.rs`, a 400-pair
+  batch over 40,000 nodes per label, RAM page cache on), reading it first
+  cost 55 GETs / 22 dependent round trips against 15 / 15 without the
+  prefilter, both when no candidate had another label and when every key
+  had an other-label twin; the background load costs no round trip of the
+  lookup (15 rounds either way) and the next batch is filtered from memory.
+  The remaining candidates are confirmed in one batched read instead of 256
+  at a time, one batch after the other (`NAMIDB_EQUALITY_CONFIRM_BATCH=256`
+  gives the 3.7 behaviour). Without a RAM page cache
+  (`NAMIDB_RAM_PAGE_CACHE_MAX_BYTES=0`) a dense batch of records is now
+  read as coalesced block requests instead of one GET per record: the
+  400-pair batch of 2,000 nodes per label took 776 GETs / 58 rounds in one
+  batch and 70 / 22 in 256-id batches, and now takes 11 / 11 and 53 / 21. A
+  lookup of 64 nodes or fewer probes the record
   locators of up to 32 SSTs at once instead of 8
   (`NAMIDB_BATCH_LOOKUP_SMALL_FAN_OUT`); the two endpoint `MATCH`es of
   `UNWIND $rows AS r MATCH (a:L {k: r.s}) MATCH (b:L {k: r.d}) CREATE ...`
-  resolve both key lists in one batched lookup
-  (`NAMIDB_SIBLING_LOOKUP_MERGE=0` turns this off); and a correlated batch
+  resolve both key lists in one batched lookup, String keys (UUID strings)
+  as well as numeric ones (`NAMIDB_SIBLING_LOOKUP_MERGE=0` turns this off;
+  a 400-pair batch on unique String keys went from 98 GETs / 40 rounds to
+  66 / 31 with a 10 ms delay per GET); and a correlated batch
   lookup no longer reads the nodes it matched a second time
   (`NAMIDB_CORRELATED_SINGLE_HYDRATION=0` turns this off). Answers are
   unchanged. `/v0/metrics` gains the `label_filtered` outcome of
@@ -307,6 +328,14 @@ crates.io release will establish and document that API explicitly.
   2,742-2,875 rows/s; at 4 connections, where that store's throughput was the
   limit, they did not change (about 900-1,100 rows/s before and after); a
   single `MERGE` update kept its p50 (274 ms before, 266 ms after).
+  Against 3.7.0 with 100,000 Person and 300,000 Event nodes (rustfs 30 ms
+  away, 500-row Person relationship batches, 3.8 defaults): with the RAM
+  page cache, 16 statements right after a start took 14.1 s against 25.9 s
+  (median of 5; every Person key also held by an Event) and 10.6 s against
+  17.2 s (no shared keys), with 27% and 51% of the GETs, and 16
+  connections went from 4,983 to 7,900 rows/s; with
+  `NAMIDB_RAM_PAGE_CACHE_MAX_BYTES=0`, 4 connections went from 258 to
+  1,667 rows/s and 16 connections from 1,267 to 7,042.
 - **A new full-text or vector index starts building at once (W3).**
   `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` first flushes the rows
   still in the memtable (up to `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES`, default
@@ -657,8 +686,18 @@ crates.io release will establish and document that API explicitly.
   manifest is stamped format 5, so 3.7 refuses a namespace whose newest
   commits may still lack their pointer. A 3.8 writer started in `pointer`
   mode relaxes an exact 5/5/5 stamp back to what the contents need, at its
-  claim (`NAMIDB_STORAGE_FORMAT_RELAX=0` keeps it). Rolling back to 3.7 from
-  `body` mode therefore takes one 3.8 start in `pointer` mode first.
+  claim (`NAMIDB_STORAGE_FORMAT_RELAX=0` keeps it). A server claims a
+  namespace only when it opens it (a `--multi-tenant` server when a request
+  does, after the first reads), and a body-mode server stopped mid-claim can
+  leave a format-5 body above the pointer, so rolling back to 3.7 from `body`
+  mode takes the new one-shot step `namidb-server --store <uri>
+  [--multi-tenant] --prepare-rollback` (pointer mode, every server stopped):
+  it claims every namespace whose current manifest or a body above its
+  pointer is stamped exactly 5/5/5, opened by a request or not, prints one
+  line per namespace and exits 0 only when 3.7 can open them all (2 when
+  one still needs format 5 or failed, 3 when it found no namespace: a
+  wrong store URI or `ns=`, or an empty store). See
+  `docs/commit-ack.md`.
   - `NEWEST_STORAGE_FORMAT_VERSION` is now 5, so `/v0/version`
     `build_newest_storage_format` reports 5. With the setting off, nothing 3.8
     writes needs format 5.

@@ -665,10 +665,7 @@ impl ObjectStore for LimitedStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        let _timer = crate::op_timing::RequestTimer::start(
-            false,
-            crate::op_timing::RequestSize::of(payload.content_length() as u64),
-        );
+        let size = crate::op_timing::RequestSize::of(payload.content_length() as u64);
         let _permit = if self.limits.bypasses_put(payload.content_length()) {
             let i = StoreClass::Write.index();
             STATS.requests[i].fetch_add(1, Ordering::Relaxed);
@@ -677,6 +674,10 @@ impl ObjectStore for LimitedStore {
         } else {
             self.limits.acquire(StoreClass::Write).await?
         };
+        // `namidb_store_request_seconds` runs from the permit, as for every
+        // other request: the limiter wait is counted in the class stats
+        // (`wait_nanos`), not as store latency.
+        let _timer = crate::op_timing::RequestTimer::start(false, size);
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -1442,6 +1443,56 @@ mod tests {
             store.get_ranges(&path, &[0..10, 10..20]).await.unwrap();
             assert!(store_request(true, RequestSize::Small).count() > small);
         }
+    }
+
+    /// rW12-5: a PUT that waits for a write slot is timed from the slot,
+    /// as a GET is: the limiter wait is not reported as store latency.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_is_timed_after_its_write_slot() {
+        use crate::op_timing::{store_request, RequestSize};
+        let delay = Duration::from_millis(400);
+        let slow = SlowPeakStore::new(delay, Duration::ZERO);
+        // One write slot, no small-put bypass: the second PUT waits for the
+        // first one's slot for about `delay`, then takes `delay` itself.
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LimitedStore::new(slow.clone(), StoreLimits::new(4, 1)));
+        let first = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .put(
+                        &Path::from("rw12-5/first"),
+                        PutPayload::from(vec![1u8; 4096]),
+                    )
+                    .await
+            })
+        };
+        while slow.inflight.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // A size class no other request of this test uses (> 1 MiB).
+        let histogram = store_request(false, RequestSize::Large);
+        let (count, sum) = (histogram.count(), histogram.sum());
+        let waits = store_class_stats(StoreClass::Write).waits;
+        let started = Instant::now();
+        store
+            .put(
+                &Path::from("rw12-5/second"),
+                PutPayload::from(vec![2u8; 1536 * 1024]),
+            )
+            .await
+            .unwrap();
+        let total = started.elapsed();
+        first.await.unwrap().unwrap();
+        assert!(total >= delay * 2 - Duration::from_millis(50), "{total:?}");
+        assert!(store_class_stats(StoreClass::Write).waits > waits);
+        assert!(histogram.count() > count);
+        let timed = histogram.sum() - sum;
+        // Its own `delay`, not `delay` of waiting plus `delay`.
+        assert!(
+            timed < delay + delay * 3 / 4,
+            "the PUT histogram counted the limiter wait: {timed:?} of {total:?}"
+        );
     }
 
     #[test]
