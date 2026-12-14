@@ -276,15 +276,19 @@ impl PeriodicSweepEntry<'_> {
 pub(crate) const DEFAULT_SWEEP_BUSY_BUDGET: Duration = Duration::from_secs(5);
 
 /// Retired manifest versions one sweep between passes loads at most
-/// (review rW1011-1); the next one loads the next ones.
-pub(crate) const BUSY_SWEEP_MAX_RETIRED_VERSIONS: usize = 64;
+/// (review rW1011-1); the next one loads the next ones. Loading also stops
+/// at the middle of the budget; this cap bounds the memory of the
+/// superseded set. At 64, with one deletion at a time, the sweeps of W11's
+/// 1.5 M-document ingest fell behind (12 GB in the store after the idle).
+pub(crate) const BUSY_SWEEP_MAX_RETIRED_VERSIONS: usize = 1024;
 
 /// How long a periodic sweep that runs between two compaction passes may go
 /// on deleting (`NAMIDB_SWEEP_BUSY_BUDGET`, a duration such as `5s`; default
 /// 5 s; `0s` = no budget, the 3.8 W11 behaviour). Such a sweep holds the
-/// maintenance gate, so every pass waits for it: it stops deleting at the
-/// budget, loads at most [`BUSY_SWEEP_MAX_RETIRED_VERSIONS`] retired
-/// manifests, and the next tick resumes it. Review rW1011-1: unbounded, the
+/// maintenance gate, so every pass waits for it: it deletes in concurrent
+/// batches and stops at the budget, starts no retired-manifest load past
+/// the middle of the budget (and loads at most
+/// [`BUSY_SWEEP_MAX_RETIRED_VERSIONS`]), and the next tick resumes it. Review rW1011-1: unbounded, the
 /// sweeps of W11's 1.5 M-document ingest held the gate 7.6 to 41.2 s each.
 pub(crate) fn sweep_busy_budget() -> Duration {
     static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
