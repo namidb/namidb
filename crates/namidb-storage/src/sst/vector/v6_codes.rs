@@ -96,10 +96,16 @@ fn code_cache_bytes() -> usize {
 }
 
 /// Default process-wide budget for the decoded f32 rows kept next to the
-/// codes: a whole unclustered tail below the base-rebuild threshold
-/// (32Ki rows) at 1024 dimensions. Shared-cache reclamation under memory
-/// pressure empties it with the codes; `0` keeps no rows (the 3.7 page
-/// re-score).
+/// codes: a 3.7-sized unclustered tail (32Ki rows) at 1024 dimensions,
+/// about 43k rows at 768. 3.8 lets the tail grow to 128Ki rows before the
+/// base is rebuilt (`NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`), so a
+/// tail under sustained writes can outgrow this and the code budget; its
+/// searches then re-score from pages (measured at 768 dims, base 200k,
+/// 128Ki-row tail: 0.75 s p50 with these defaults, 54 ms with 512 MiB codes
+/// and 1 GiB rows). The defaults stay at their 3.7 size so no plan's memory
+/// grows by default; the CHANGELOG gives the settings. Shared-cache
+/// reclamation under memory pressure empties it with the codes; `0` keeps
+/// no rows (the 3.7 page re-score).
 const DEFAULT_EXACT_ROW_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 fn exact_row_cache_bytes() -> usize {
