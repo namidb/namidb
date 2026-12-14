@@ -223,6 +223,10 @@ pub fn carry_statement<F: std::future::Future>(
     fut: F,
 ) -> impl std::future::Future<Output = F::Output> {
     let statement = current_statement();
+    // Boxed: the futures spawned this way (a write section) are large, and
+    // both arms below would otherwise hold one inline; it is built and moved
+    // on the spawning thread's stack.
+    let fut = Box::pin(fut);
     async move {
         match statement {
             Some(statement) => STATEMENT.scope(statement, fut).await,
