@@ -113,16 +113,24 @@ namespace:
 
    It does not start a server. Without `--multi-tenant` it handles the URI's
    namespace; with it, every namespace of the store, whether or not a
-   request ever opened it. For each namespace stamped exactly 5/5/5 it
-   claims the namespace with a pointer-mode writer and waits until the claim
-   has finished: the claim's repair publishes every pointer body mode still
-   owed, and the claim's own manifest carries the relaxed stamp. It then
-   reads the stamp again and prints one line per namespace:
+   request ever opened it. For each namespace it reads the stamps 3.7 would
+   meet: the current manifest's, and those of any manifest body above the
+   current pointer (a body-mode commit or claim whose pointer never landed
+   because the server stopped or crashed; 3.7 reads such a body when it
+   claims the namespace and refuses it if it is format 5, even when the
+   pointer still names a format-2 manifest). Where one of them is exactly
+   5/5/5, it claims the namespace with a pointer-mode writer and waits until
+   the claim has finished: the claim's repair publishes every pointer body
+   mode still owed, and the claim's own manifest carries the relaxed stamp.
+   It then reads the stamps again and prints one line per namespace
+   (`before`/`after` show the newest manifest 3.7 would read; `detail` lists
+   bodies above the pointer):
 
    ```
    namespace=a before=5/5/5 after=2/2/2 action=relaxed
    namespace=c before=2/2/2 after=2/2/2 action=unchanged
-   prepare-rollback: 2 namespaces, 1 relaxed, 0 still need format 5 or failed
+   namespace=d before=5/5/5 after=2/2/2 action=relaxed detail="manifest bodies above the current pointer: v3 5/5/5"
+   prepare-rollback: 3 namespaces, 2 relaxed, 0 still need format 5 or failed
    ```
 
    Exit code 0 means 3.7 can open every namespace listed. Exit code 2 means
@@ -135,13 +143,14 @@ Do not start 3.8 in body mode again between steps 2 and 3: its next claim
 stamps the namespace 5/5/5 again.
 
 Starting a 3.8 server in pointer mode also relaxes a namespace, but only when
-the server claims it: a single-tenant server claims its namespace at start (so
-`/v0/health` reporting a `namespace_storage_format` below 5 is enough there),
+the server claims it: a single-tenant server claims its namespace at start,
 while a `--multi-tenant` server claims a namespace only when a request opens
-it, and only after the first reads were served. On a multi-tenant store use
-`--prepare-rollback`. To check one namespace by hand on a running 3.8 server,
-`GET /<ns>/v0/health` reports its `namespace_storage_format`;
-`/v0/version` on a multi-tenant server has no namespace and does not.
+it, and only after the first reads were served, so a stop can come before the
+claim finished. `GET /<ns>/v0/health` reports the `namespace_storage_format`
+of the manifest the server serves, not of a body above the pointer that a
+stopped body-mode server left, and `/v0/version` on a multi-tenant server has
+no namespace at all. Use `--prepare-rollback` (its exit code is the check) on
+single-tenant and multi-tenant stores alike.
 
 ## Metrics
 
@@ -184,7 +193,9 @@ figures; the raw outputs are kept with the 3.8 work notes.
 - format 5 refuses older readers until a pointer-mode claim relaxes it;
 - (`crates/namidb-server/tests/x_compat_prepare_rollback.rs`) on a
   multi-tenant store, `--prepare-rollback` relaxes every body-mode namespace,
-  including those no request opened, and leaves the others as they were;
+  including those no request opened and one whose body-mode claim died
+  before its pointer landed (pointer at 2/2/2, a 5/5/5 body above it), and
+  leaves the others as they were;
 - a crash matrix: the writer dies at every object-store mutation of a run of
   commits, with the write landed or lost, and is reopened in either mode.
   Every acknowledged row is recovered, no row appears that was never written,

@@ -513,9 +513,10 @@ struct Cli {
 
     /// Run the rollback preparation instead of the server, then exit: after
     /// a 3.8 server ran with `NAMIDB_COMMIT_ACK=body`, claim every namespace
-    /// of `--store` stamped storage format 5 (exactly 5/5/5) with a
-    /// pointer-mode writer, which lowers the stamp so 3.7 can open it again,
-    /// and print one line per namespace. With `--multi-tenant` it walks every
+    /// of `--store` stamped storage format 5 (exactly 5/5/5, on the current
+    /// manifest or on a body above the current pointer) with a pointer-mode
+    /// writer, which lowers the stamp so 3.7 can open it again, and print one
+    /// line per namespace. With `--multi-tenant` it walks every
     /// namespace of the store, opened by a request or not; otherwise the
     /// URI's `ns`. Stop every server on the store first. Exit code 0 when
     /// every namespace can be opened by 3.7, 2 when one cannot (see

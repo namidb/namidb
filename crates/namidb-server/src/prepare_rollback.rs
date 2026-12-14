@@ -13,17 +13,21 @@
 //!
 //! This step does not depend on what a server opens: it walks every namespace
 //! of the store (or the URI's one namespace without `--multi-tenant`), reads
-//! its current stamp, claims each one stamped exactly 5/5/5 with a pointer-mode
-//! writer, waits for the claim to finish, and reads the stamp again. It prints
-//! one line per namespace and reports whether any is still at format 5.
+//! the stamps a 3.7 claim would meet (the current manifest's, and those of
+//! any manifest body above the current pointer: a body-acknowledged commit or
+//! claim whose pointer never landed, which 3.7's stall repair reads and
+//! refuses), claims each namespace where one of them is exactly 5/5/5 with a
+//! pointer-mode writer, waits for the claim to finish, and reads the stamps
+//! again. It prints one line per namespace and reports whether any is still
+//! at format 5.
 
 use std::sync::Arc;
 
 use namidb_core::id::NamespaceId;
 use namidb_storage::format::{StorageFormat, BODY_ACK_COMMIT_FORMAT};
-use namidb_storage::manifest::ManifestStore;
+use namidb_storage::manifest::{Manifest, ManifestStore};
 use namidb_storage::{NamespacePaths, SessionCaches, WriterSession};
-use object_store::ObjectStore;
+use object_store::{ObjectStore, ObjectStoreExt};
 
 /// What happened to one namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,18 +72,11 @@ pub struct Outcome {
 impl Outcome {
     /// `namespace=<ns> before=<v/r/w> after=<v/r/w> action=<action>`.
     pub fn line(&self) -> String {
-        let stamp = |stamp: &Option<StorageFormat>| match stamp {
-            Some(s) => format!(
-                "{}/{}/{}",
-                s.version, s.min_reader_version, s.min_writer_version
-            ),
-            None => "none".to_string(),
-        };
         let mut line = format!(
             "namespace={} before={} after={} action={}",
             self.namespace,
-            stamp(&self.before),
-            stamp(&self.after),
+            stamp_text(&self.before),
+            stamp_text(&self.after),
             self.action.as_str()
         );
         if let Some(detail) = &self.detail {
@@ -137,6 +134,122 @@ pub async fn namespaces_in(store: &Arc<dyn ObjectStore>) -> anyhow::Result<Vec<S
     Ok(names)
 }
 
+/// The stamps a 3.7 claim of a namespace meets: the current manifest's (the
+/// one the pointer family names) and those of the manifest bodies above it,
+/// which a body-acknowledged commit or claim leaves when its pointer never
+/// landed (a stop or crash in body mode). 3.7's stall repair reads those
+/// bodies and refuses a format-5 one, so they count as much as the current
+/// manifest (xCompat-1, found on a body-mode server that opened a namespace
+/// and stopped before the claim's pointer landed: its pointer still named a
+/// 2/2/2 manifest above which sat a 5/5/5 body).
+#[derive(Debug, Clone)]
+struct Stamps {
+    current: Option<StorageFormat>,
+    /// `(version, stamp)` of every parsable body above the current version.
+    unpublished: Vec<(u64, Option<StorageFormat>)>,
+}
+
+impl Stamps {
+    /// The stamp a reader meets last: the newest unpublished body's, else
+    /// the current manifest's.
+    fn newest(&self) -> Option<StorageFormat> {
+        match self.unpublished.last() {
+            Some((_, stamp)) => stamp.clone(),
+            None => self.current.clone(),
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Option<StorageFormat>> {
+        std::iter::once(&self.current).chain(self.unpublished.iter().map(|(_, stamp)| stamp))
+    }
+
+    /// One of them is the body-mode stamp: a pointer-mode claim relaxes it.
+    fn any_body_ack(&self) -> bool {
+        self.all()
+            .any(|stamp| stamp.as_ref().is_some_and(exact_body_ack))
+    }
+
+    /// One of them needs format 5 or newer: 3.7 refuses the namespace.
+    fn needs_format5(&self) -> bool {
+        self.all().any(needs_format5)
+    }
+
+    fn detail(&self) -> Option<String> {
+        (!self.unpublished.is_empty()).then(|| {
+            format!(
+                "manifest bodies above the current pointer: {}",
+                self.unpublished
+                    .iter()
+                    .map(|(version, stamp)| format!("v{version} {}", stamp_text(stamp)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+    }
+}
+
+fn stamp_text(stamp: &Option<StorageFormat>) -> String {
+    match stamp {
+        Some(s) => format!(
+            "{}/{}/{}",
+            s.version, s.min_reader_version, s.min_writer_version
+        ),
+        None => "none".to_string(),
+    }
+}
+
+/// `manifest/v<16 hex>.json` -> its version.
+fn body_version(name: &str) -> Option<u64> {
+    let hex = name.strip_prefix('v')?.strip_suffix(".json")?;
+    (hex.len() == 16)
+        .then(|| u64::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+/// The namespace's [`Stamps`]; `Ok(None)` when it has no manifest pointer.
+async fn stamps(
+    store: &Arc<dyn ObjectStore>,
+    paths: &NamespacePaths,
+    manifests: &ManifestStore,
+) -> Result<Option<Stamps>, String> {
+    let loaded = match manifests.load_current().await {
+        Ok(loaded) => loaded,
+        Err(namidb_storage::Error::ObjectStore(object_store::Error::NotFound { .. })) => {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let current_version = loaded.manifest.version;
+    let listing = store
+        .list_with_delimiter(Some(&paths.manifest_dir()))
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut above: Vec<u64> = listing
+        .objects
+        .iter()
+        .filter_map(|meta| meta.location.filename().and_then(body_version))
+        .filter(|version| *version > current_version)
+        .collect();
+    above.sort_unstable();
+    let mut unpublished = Vec::new();
+    for version in above {
+        let body = match store.get(&paths.manifest_version(version)).await {
+            Ok(got) => got.bytes().await.map_err(|error| error.to_string())?,
+            // Published or deleted by a claim's repair since the listing.
+            Err(object_store::Error::NotFound { .. }) => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        // Not a manifest: no protocol writer made it, 3.7 ignores it too.
+        if let Ok(manifest) = serde_json::from_slice::<Manifest>(&body) {
+            unpublished.push((version, manifest.storage_format));
+        }
+    }
+    Ok(Some(Stamps {
+        current: loaded.manifest.storage_format.clone(),
+        unpublished,
+    }))
+}
+
 /// Prepare one namespace (see the module docs). `None` when `paths` holds
 /// no namespace (no manifest pointer).
 pub async fn prepare_namespace(
@@ -152,52 +265,56 @@ pub async fn prepare_namespace(
         action: Action::Failed,
         detail: Some(detail),
     };
-    let before = match manifests.load_current().await {
-        Ok(loaded) => loaded.manifest.storage_format.clone(),
-        Err(namidb_storage::Error::ObjectStore(object_store::Error::NotFound { .. })) => {
-            return None
-        }
-        Err(error) => return Some(failed(None, error.to_string())),
+    let before = match stamps(&store, &paths, &manifests).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return None,
+        Err(error) => return Some(failed(None, error)),
     };
-    if !before.as_ref().is_some_and(exact_body_ack) {
-        let action = if needs_format5(&before) {
+    if !before.any_body_ack() {
+        let action = if before.needs_format5() {
             Action::StillFormat5
         } else {
             Action::Unchanged
         };
+        let detail = match (action, before.detail()) {
+            (Action::StillFormat5, _) => {
+                Some("not an exact 5/5/5 stamp: not written by body mode alone".to_string())
+            }
+            (_, detail) => detail,
+        };
         return Some(Outcome {
             namespace,
-            after: before.clone(),
-            before,
+            before: before.newest(),
+            after: before.newest(),
             action,
-            detail: (action == Action::StillFormat5)
-                .then(|| "not an exact 5/5/5 stamp: not written by body mode alone".to_string()),
+            detail,
         });
     }
     // The claim: fences any other writer, runs the stall repair (which
-    // publishes every pointer body mode left owed) and commits the claim's
-    // manifest with the relaxed stamp. `open_if_exists` returns once all of
-    // that has landed.
+    // publishes every pointer body mode left owed, or removes a body that
+    // was never acknowledged) and commits the claim's manifest with the
+    // relaxed stamp. `open_if_exists` returns once all of that has landed.
     match WriterSession::open_if_exists(store.clone(), paths.clone(), SessionCaches::none()).await {
         Ok(Some(writer)) => drop(writer),
         Ok(None) => return None,
-        Err(error) => return Some(failed(before, error.to_string())),
+        Err(error) => return Some(failed(before.newest(), error.to_string())),
     }
-    let after = match manifests.load_current().await {
-        Ok(loaded) => loaded.manifest.storage_format.clone(),
-        Err(error) => return Some(failed(before, error.to_string())),
+    let after = match stamps(&store, &paths, &manifests).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return Some(failed(before.newest(), "the namespace disappeared".into())),
+        Err(error) => return Some(failed(before.newest(), error)),
     };
-    let action = if needs_format5(&after) {
+    let action = if after.needs_format5() {
         Action::StillFormat5
     } else {
         Action::Relaxed
     };
     Some(Outcome {
         namespace,
-        before,
-        after,
+        before: before.newest(),
+        after: after.newest(),
         action,
-        detail: None,
+        detail: after.detail().or_else(|| before.detail()),
     })
 }
 
