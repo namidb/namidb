@@ -647,7 +647,12 @@ known score plus the window's non-essential bound cannot reach the threshold is
 dropped before the per-term bound. Documents are visited in increasing order
 and scored from the same term frequencies in lexical term order, so hits and
 scores are identical, bit for bit, to the 3.7 loop's; the essential set is
-revised between windows. `NAMIDB_TEXT_BULK_SCORER=0` restores the
+revised between windows. Because a window loads its essential blocks before
+it scores them, a term that leaves the essential set as the threshold rises
+inside the window may have had one block loaded that the 3.7 loop, which
+loads lazily, would not read. Skipped windows load nothing, so in total the
+window scorer reads fewer blocks; a per-`k` test bounds the per-query excess.
+`NAMIDB_TEXT_BULK_SCORER=0` restores the
 document-at-a-time loop. `namidb_text_postings_scored_total` counts the
 postings the block-max scorers walk and `namidb_text_bulk_windows_total
 {outcome="scored"|"skipped"}` the windows.

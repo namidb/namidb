@@ -754,19 +754,32 @@ crates.io release will establish and document that API explicitly.
   to the 3.7 loop's, which `NAMIDB_TEXT_BULK_SCORER=0` restores. New metrics
   `namidb_text_postings_scored_total` and `namidb_text_bulk_windows_total
   {outcome="scored"|"skipped"}`.
-- Measured (S4) on BEIR NQ (200,000 passages, 1,000 queries), engine on 2
-  CPUs with a 768 MiB cache (a 19 MiB `text_blocks` tier), warm, k = 10,
-  median of 3 interleaved runs on a loaded shared host (lane head before S4 /
-  after): engine CPU per query 37.7 / 20.5 ms at one connection and 39.6 /
-  19.4 ms at 16; 22.8 / 36.1 q/s at one connection and 45.7 / 88.5 q/s at
-  16; `text_blocks` hit ratio 24.5 % / 74.4 % (k = 100 run). Nearly all of
-  the gain is the compact columns; the window scorer alone (against
-  `NAMIDB_TEXT_BULK_SCORER=0`) is within noise at k = 10 and 5-10 % less CPU
-  per query at k = 100 (3 of 3 pairs), because most of a search's CPU here
+- Measured (S4) on BEIR NQ (200,000 passages, 1,000 queries), engine on 2 CPUs
+  with a 768 MiB cache (a 19 MiB `text_blocks` tier), warm, k = 10, median of
+  3 interleaved runs on a loaded shared host (lane head before S4 / after):
+  engine CPU per query 37.7 / 20.5 ms at one connection and 39.6 / 19.4 ms at
+  16; 22.8 / 36.1 q/s at one connection and 45.7 / 88.5 q/s at 16;
+  `text_blocks` hit ratio 24.5 % / 74.4 % (k = 100 run). Nearly all of the
+  gain is the compact columns; there the window scorer alone (against
+  `NAMIDB_TEXT_BULK_SCORER=0`) changed CPU per query within noise at k = 10
+  and saved 5-10 % at k = 100 (3 of 3 pairs), because most of a search's CPU
   is completing candidates from non-essential blocks, not merging essential
-  lists. Behind a store with 20 ms added latency, 200 cold queries took a
-  median 31.0 / 23.6 s. nDCG@10 stays 0.5718 and every query's top-10 hits
-  and scores are identical.
+  lists. Re-measured on the final build (review rS34-2; same set, engine on 2
+  CPUs of a shared host, 3 interleaved pairs, each run 2,000 queries
+  at one connection and 2,000 at 16). At k = 10 with the same fixed 18 MiB
+  tier (`NAMIDB_CACHE_ELASTIC=off`), the window scorer decodes about 5 % more
+  posting blocks (1.97-1.98 M against 1.88-1.89 M tier misses per run) and
+  walks 11 % fewer postings, and its CPU per query is about the same: 9.8-9.9
+  ms against 9.8-10.0 ms at one connection (one bulk run at 12.6 ms) and
+  10.3-10.4 ms against 10.5-10.7 ms at 16. With the elastic budget, which grew
+  the tier to 79-83 MiB, it used 2.7-2.9 ms against 3.2-3.5 ms at k = 10 and
+  3.5-4.0 ms against 4.6-5.0 ms at k = 100, at either connection count. A
+  window loads its essential blocks up front, so a term that leaves the
+  essential set inside a window may have one block loaded that the 3.7 loop
+  would not have read. In the test corpus a query fetched at most 11 % more
+  blocks than the loop, and every `k` fetched fewer in total. Behind a store
+  with 20 ms added latency, 200 cold queries took a median 31.0 / 23.6 s.
+  nDCG@10 stays 0.5718 and every query's top-10 hits and scores are identical.
 - Search workspace (S5): a search no longer waits for its read-ahead. The
   bytes it cannot do without (one page of each kind, the posting cursors'
   current blocks and windows, a 1 MiB MaxScore fetch round, heaps, filters)
