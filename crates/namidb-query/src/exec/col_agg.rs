@@ -712,7 +712,9 @@ struct Run<'a> {
     state: crate::exec::memory::GrowthMeter,
     state_charged: usize,
     held_cap: bool,
-    distinct: Vec<HashSet<Vec<Cell2>>>,
+    /// Keyed with xxh3 (`fast_keys`), not SipHash: on LDBC ic4 the
+    /// `DISTINCT tag, post` set is a few percent of the statement.
+    distinct: Vec<HashSet<Vec<Cell2>, crate::exec::fast_keys::KeyBuildHasher>>,
     tail_rows: Vec<Row>,
     guard: crate::exec::limits::DeadlineProbe,
 }
@@ -817,7 +819,7 @@ impl<'a> Run<'a> {
             })
             .collect();
         let tail_rows = shape.tail.iter().map(|_| Row::new()).collect();
-        let distinct = shape.tail.iter().map(|_| HashSet::new()).collect();
+        let distinct = shape.tail.iter().map(|_| HashSet::default()).collect();
         Run {
             fold: StreamFold::new(group_by, aggregations, params),
             params,

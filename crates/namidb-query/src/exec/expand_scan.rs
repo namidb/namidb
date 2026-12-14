@@ -30,7 +30,7 @@
 //! whole label, uncharged, before the cap could stop it (PCSB-3).
 //! `NAMIDB_EXPAND_SCAN_TARGETS=0` turns the route off.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use namidb_core::id::NodeId;
@@ -229,7 +229,7 @@ pub(crate) fn targets_from_scan(
     targets: &[NodeId],
 ) -> ExpandTargets {
     let mut views = crate::exec::id_hash::id_map(targets.len());
-    let mut rejected = HashSet::new();
+    let mut rejected = crate::exec::id_hash::id_set(0);
     for id in targets {
         match map.get(id) {
             Some(view) => {

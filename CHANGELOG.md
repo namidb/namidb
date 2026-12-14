@@ -1360,6 +1360,18 @@ crates.io release will establish and document that API explicitly.
   and after: ic3 396.8 to 388.5, ic5 420.0 to 409.5, ic6 390.1 to 374.5,
   ic7 15.8 to 14.7, ic9 404.1 to 389.1, ic11 15.4 to 13.7, ic14 47.5 to
   44.0; every answer of IS1-IS7 and IC1-IC14 equals 3.7.0's.
+- **Interactive 4 5% faster (rQ911-4).** On the columnar grouping route, the
+  set of endpoints a hop proved lack the target label (on Interactive 4 the
+  `Comment`s that `HAS_CREATOR` also reaches) uses the node-id hasher, and
+  the `DISTINCT` key set uses xxh3, both instead of SipHash
+  (`NAMIDB_EXPAND_ID_HASH=0` still selects SipHash for the first). Measured
+  on the box (full LDBC SF1, 20 official parameters, 3 passes x 4 rounds
+  alternating the two builds, 12 cores): ic4 7.88 to 7.56 ms p50, faster on
+  20 of 20 parameters (5% at the median); ic5, ic7 and ic11 within 0.5%.
+  Answers unchanged. Interactive 4 remains about level with Neo4j at the
+  median and up to 1.27x its time on the heaviest parameters; the reason is
+  written down in `docs/architecture/relationship-reads.md`, with ic7 and
+  ic11.
 
 ### Fixed
 

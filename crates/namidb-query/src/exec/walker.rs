@@ -18257,7 +18257,7 @@ pub(crate) enum ExpandTargets {
     /// are skipped without reading the node.
     Views(
         crate::exec::id_hash::IdMap<namidb_storage::NodeView>,
-        std::collections::HashSet<NodeId>,
+        crate::exec::id_hash::IdSet,
     ),
     /// 3.7: a single hop whose consumer keeps only some of the endpoint's
     /// properties. Each endpoint's row value, built once from its projected
@@ -18266,11 +18266,11 @@ pub(crate) enum ExpandTargets {
     /// pointer. The set is as in `Views`.
     Bound(
         crate::exec::id_hash::IdMap<RuntimeValue>,
-        std::collections::HashSet<NodeId>,
+        crate::exec::id_hash::IdSet,
     ),
     /// Nothing prepared: each edge resolves its own endpoint, except the
     /// endpoints a single hop already proved lack the target label.
-    Cold(std::collections::HashSet<NodeId>),
+    Cold(crate::exec::id_hash::IdSet),
     /// Identity-only route of a variable-length hop: per distinct endpoint,
     /// whether it EXISTS (may be traversed through) and whether it is a
     /// RESULT (carries every target label). Nothing is hydrated.
@@ -18554,7 +18554,7 @@ pub(crate) async fn prepare_expand_targets_filtered(
                 .await?
             {
                 crate::exec::graph_routes::record_expand_hydration(unique_targets.len());
-                let mut rejected = std::collections::HashSet::new();
+                let mut rejected = crate::exec::id_hash::id_set(0);
                 // One shared row value per endpoint is for a single hop: the
                 // levels of a variable-length expansion walk through every
                 // endpoint, whatever its labels, and take views.
@@ -18624,7 +18624,7 @@ pub(crate) async fn prepare_expand_targets_filtered(
     // compact label sidecar first and hydrate only the members: a hub whose
     // neighbours mostly carry other labels no longer decodes every one of
     // them. Multi-hop traverses THROUGH non-members and needs them all.
-    let mut rejected = std::collections::HashSet::new();
+    let mut rejected = crate::exec::id_hash::id_set(0);
     let members: Vec<NodeId>;
     let uncached: Vec<NodeId>;
     let mut candidates = unique_targets;
