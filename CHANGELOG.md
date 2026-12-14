@@ -337,16 +337,21 @@ crates.io release will establish and document that API explicitly.
   the label's share of each Nodes SST; `0` checkpoints every build as in
   3.7) writes no durable checkpoints: it is cheaper to redo than to upload.
   The FT4 output is byte for byte the 3.7 output, and answers are
-  unchanged. Measured locally against an S3-compatible store with
-  30 ms added latency, the engine on 4 CPUs of a shared, busy machine, after
-  loading 200,000 vectors of another label and 200,000 NQ passages:
-  `CREATE FULLTEXT INDEX` to ONLINE went from 208 s (3.7.0: the build
-  started 74 s after the DDL, at the next flush) to 101-128 s over three
-  runs (the build starts within 0.5 s of the DDL; scan 44-67 s and finish
-  47-53 s, beside a Nodes merge on the same CPUs). The 30 s goal for 200,000
-  passages is not reached: the single-threaded FT4 builder (one record per
-  term occurrence, then posting-block compression) is most of what is left.
-  The DDL statement itself took 3.8-7.8 s, most of it the flush.
+  unchanged. Measured against an S3-compatible store with 30 ms added
+  latency, the engine pinned to 4 CPUs of a 96-CPU build machine that
+  other builds used at the same time, after loading 200,000 vectors of another label and 200,000 NQ passages, three runs of
+  each binary taken alternately: `CREATE FULLTEXT INDEX` to ONLINE took
+  117 s median on 3.7.0 (95-142 s) and 44 s with this code (42-47 s). From
+  the moment the DDL was sent, the index status first showed build progress
+  after 45 s on 3.7.0 (35-97 s; its build starts at the next flush) and
+  after 28 s with this code (22-31 s). The DDL statement took 0.2 s on
+  3.7.0 and 2.8 s with this code (1.7-5.3 s, most of it the flush, built
+  without holding the writer); the build started 0.2-0.3 s after the DDL
+  returned, then scanned for 29-34 s and finished in 7-9 s. Answers were
+  the same on both (nDCG@10 0.5718 over 1,000 queries). Earlier single runs
+  of intermediate builds on a shared 4-CPU machine measured 101-128 s
+  against 208 s for 3.7.0. The 30 s goal for 200,000 passages is not
+  reached: the single-threaded FT4 scan is most of what is left.
 - **Sustained ingest keeps the L0 merge going (W4).** Under a sustained
   load the compaction pass now does the work that frees writes first:
   - When a bucket is at the soft write stall (`NAMIDB_WRITE_STALL_L0`, or
