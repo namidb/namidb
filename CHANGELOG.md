@@ -301,16 +301,24 @@ crates.io release will establish and document that API explicitly.
 - **A new full-text or vector index starts building at once (W3).**
   `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` first flushes the rows
   still in the memtable (up to `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES`, default
-  1 GiB; `NAMIDB_INDEX_DDL_FLUSH_FIRST=0` turns this off), so the index's
+  128 MiB; `NAMIDB_INDEX_DDL_FLUSH_FIRST=0` turns this off), so the index's
   Building generation starts with the DDL instead of at the next flush, and
-  its first base covers every row without a delta build. The DDL then
+  its first base covers every row without a delta build. The flush builds
+  and uploads its SSTs without holding the writer, as the background flush
+  does, so writes go on while it runs; only its install and the catalog
+  change hold the writer. A flush that another flush overtook is skipped
+  and the index is created anyway. The DDL then
   requests compaction; when the compaction worker is busy (a Nodes merge
   after a bulk load can take minutes) the first base is built in a lane of
   its own beside it (`NAMIDB_SEARCH_FIRST_BUILD_LANE=0` turns the lane
   off). Only the first base of a Building generation goes to the lane; the
-  two never build the same base. A Nodes merge prepared before the
-  activation is abandoned at its install and redone, as before when a DDL
-  changed the catalog. The DDL statement now takes as long as that flush.
+  two never build the same base. A lane base whose index a running Nodes
+  merge saw as building installs after that merge, so the merge is not
+  thrown away (a merge prepared before the DDL is still abandoned at its
+  install and redone, as before when a DDL changed the catalog). The lane
+  and the compaction worker it starts belong to the namespace: eviction
+  stops them, and an evicted namespace's writer is never reopened. The DDL
+  statement now takes as long as that flush.
 - **Faster full-text base builds (W3).** The base scan decides from the raw
   labels whether a row belongs to the index before decoding it, decodes a
   member without re-encoding its properties, tokenizes each member once
