@@ -640,10 +640,17 @@ crates.io release will establish and document that API explicitly.
   refresh and the read-fence probe of the same loop stopped with it. Now
   the sweep waits at most
   `NAMIDB_SWEEP_IDLE_WAIT` (default `30s`) for idle. After that it takes the
-  same fair guard as before, which comes as soon as the running pass has
-  installed. The sweep then runs between two passes, and the next pass
-  waits for it. Every pass holds that guard from its basis to its install,
-  so no pass is between an upload and its install while the sweep deletes.
+  maintenance guard between two passes: it does not queue on the guard
+  (a queued sweep would hold back the first base of a new index), it
+  waits for the running pass to install, and the compaction worker starts
+  no further pass while it waits. Every pass holds that guard from its
+  basis to its install, so no pass is between an upload and its install
+  while the sweep deletes. A sweep taken between passes runs for at most
+  `NAMIDB_SWEEP_BUSY_BUDGET` (default `5s`) and the next tick resumes it:
+  it deletes up to 16 objects at once (never past a pin re-check) and
+  starts no retired-manifest load past the middle of the budget. Listing
+  the store is not cut short, so with very many objects such a sweep can
+  run past the budget.
   The retention horizon, the age guards and the restore point window are
   unchanged. New metrics: `namidb_sweep_periodic_total{entry="idle"|"between_passes"}`,
   `namidb_sweep_periodic_wait_seconds_total` and
