@@ -183,8 +183,9 @@ and `namidb_read_live_memory_bytes{kind}`. A read whose client left stays in
 - The scan permit's wait is bounded by the admission window.
 - `/v0/health?ready=warm` answers 503 `warming` while the open-time warm-up
   holds readiness; see `docs/readiness.md`.
-- Admission refuses early (`expected_wait`, `queue_full`), the HTTP request
-  cap refuses instead of queueing, the default admission window is 10 s
+- Admission refuses early (`expected_wait`, `queue_full`), a request over
+  the HTTP request cap waits at most the admission window and is then
+  refused (it waited without a bound before), the default admission window is 10 s
   (was 30 s), and the live-memory bound refuses with `memory_pressure`
   (`live_memory`); see "Read admission (3.8)".
 - `Retry-After` of `overloaded` and `memory_pressure` is computed from the
