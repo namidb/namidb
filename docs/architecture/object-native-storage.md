@@ -319,16 +319,21 @@ word as the NVMe index reservation), decoded full-text blocks, node views
 
 Every second (`NAMIDB_CACHE_REBALANCE_MS`) a tier is hungry when it holds at
 least 90 % of its capacity and missed at least `max(16, lookups / 100)`
-lookups since the last tick. The hungry tier with the highest miss cost
-(misses times a fixed weight: 8 for a range page, 4 for a CSR, 1 for a decode)
-gets up to 2 % of the cache maximum, from, in order: bytes no tier holds
-(given up by idle decay); when it is below its planned share, the bytes of
-tiers above theirs, evicting if need be; the free room of the other tiers
-(capacity not in use, less a sixteenth), never below a tier's floor of a
-quarter of its share. The sum of the targets never exceeds the sum of the
-shares. A lender that fills what it kept and starts missing takes its share
-back through the second rule; nothing else moves, so the system settles
-instead of oscillating. Targets are reported as the tiers' capacities and as
+lookups since the last tick (16 when it is below its planned share), or when
+it refused a CSR that fits its planned share (its demand). A hungry tier
+below its planned share borrows first; otherwise the hungry tier with the
+highest miss cost (misses times a fixed weight: 8 for a range page, 4 for a
+CSR, 1 for a decode) does. It gets up to 2 % of the cache maximum, from, in
+order: bytes no tier holds (given up by idle decay); when it is below its
+planned share, the bytes of tiers above theirs, evicting if need be; the free
+room of the other tiers, never below a tier's floor of a quarter of its share
+or below its demand. A lender keeps the capacity its entries fill to 85 %,
+below the 90 % that makes a tier full, so lending alone never makes a lender
+hungry again (it takes a share back only when its entries grow). The sum
+of the targets never exceeds the sum of the shares. A lender whose entries
+grow to fill what it kept and that starts missing takes its share back
+through the second rule; nothing else moves, so the system settles instead
+of oscillating. Targets are reported as the tiers' capacities and as
 `namidb_cache_tier_target_bytes`.
 
 Idle ageing (`NAMIDB_CACHE_IDLE_SECS`, 900 s): node views, decoded text blocks

@@ -30,9 +30,11 @@
 //! 1. bytes no tier holds (given up by idle decay, below);
 //! 2. when the hungry tier is below its planned share, bytes of tiers above
 //!    theirs, evicting if need be;
-//! 3. free room of the other tiers (capacity not in use, less a sixteenth),
-//!    never taking a tier below its floor (a quarter of its share) or below
-//!    its demand.
+//! 3. free room of the other tiers: a lender keeps the capacity its
+//!    entries fill to 85 % (below the 90 % that makes a tier full, so
+//!    lending alone never makes a lender hungry again: it takes a share
+//!    back only when its entries grow), and is never taken below its floor
+//!    (a quarter of its share) or below its demand.
 //!
 //! The sum of the targets never exceeds the sum of the planned shares, so
 //! the process bound is unchanged. A lender that fills its lowered target
@@ -102,8 +104,14 @@ const MIN_HUNGRY_MISSES: u64 = 16;
 const HUNGRY_MISS_RATIO: u64 = 100;
 /// The range tier decays while it misses at most one lookup in this many.
 const IDLE_MISS_RATIO: u64 = 1_000;
-/// Free room a lender keeps: a sixteenth of its capacity.
-const SLACK_MARGIN_DIVISOR: usize = 16;
+/// A lender lends only down to the capacity its entries fill to this
+/// percentage. It is below [`FULL_PERCENT`], so lending never leaves a tier
+/// full: it is full again only when its entries grow. (With a sixteenth of
+/// free room kept, a lender ended at 93.75 %, full; a tier lent below its
+/// share that kept missing a little took a step back from the borrower on
+/// one tick and lent it again on the next, for good: review c1-f4.)
+const LEND_FILL_PERCENT: usize = 85;
+const _: () = assert!(LEND_FILL_PERCENT < FULL_PERCENT);
 /// A tier's floor: a quarter of its planned share.
 const FLOOR_DIVISOR: usize = 4;
 /// Idle decay of the range tier: a tenth of its share per idle period.
@@ -397,10 +405,8 @@ pub(crate) fn rebalance(tiers: &[TierView], step: usize) -> Option<Vec<usize>> {
     if want > 0 {
         let lendable = |j: usize, target: usize| -> usize {
             let tier = &tiers[j];
-            let free = tier
-                .capacity
-                .saturating_sub(tier.used)
-                .saturating_sub(tier.capacity / SLACK_MARGIN_DIVISOR);
+            let keep = tier.used.saturating_mul(100).div_ceil(LEND_FILL_PERCENT);
+            let free = tier.capacity.saturating_sub(keep);
             free.min(target.saturating_sub(tier.floor.max(tier.demand)))
         };
         let mut lenders: Vec<usize> = (0..tiers.len())
@@ -1122,6 +1128,65 @@ mod tests {
                 history[1_000..].iter().all(|t| *t == last),
                 "settled, no oscillation"
             );
+        }
+    }
+
+    /// Review c1-f4 (second pass of rS89-3): a tier lent below its planned
+    /// share whose working set is smaller than that share (60 of 100 MiB)
+    /// and that keeps missing a little every tick (views invalidated by
+    /// steady writes and read again, so its bytes stay flat), beside a
+    /// range tier that misses on a dataset larger than the cache. Lending
+    /// must not leave the lender full: before the fix it ended at 93.75 %
+    /// of its capacity, took a step back from the range tier (evicting
+    /// range pages), lent it again on the next tick, and so on for good.
+    #[test]
+    fn a_lent_tier_with_a_working_set_below_its_share_and_a_miss_trickle_settles() {
+        let base = 100 * MIB;
+        let step = 2 * base / STEP_DIVISOR;
+        let node_working_set = 60 * MIB;
+        for node_misses in [16u64, 20, 200, 2_000] {
+            let mut targets = [base, base];
+            let mut history = Vec::new();
+            for tick in 0..3_000usize {
+                // Node views warm at 1 MiB per tick up to their working set.
+                let node_used = (tick * MIB).min(node_working_set).min(targets[1]);
+                let views = [
+                    TierView {
+                        weight: 8,
+                        ..tier(base, targets[0], targets[0], 100_000, 100_000)
+                    },
+                    tier(base, targets[1], node_used, node_misses, 100_000),
+                ];
+                if let Some(next) = rebalance(&views, step) {
+                    targets = [next[0], next[1]];
+                }
+                assert!(targets[0] + targets[1] <= 2 * base);
+                assert!(targets[1] >= base / FLOOR_DIVISOR);
+                history.push(targets);
+            }
+            let last = *history.last().unwrap();
+            // Warm-up is over well before tick 500 (60 ticks of filling).
+            let steady = &history[500..];
+            let range_drops = steady.windows(2).filter(|w| w[1][0] < w[0][0]).count();
+            assert_eq!(
+                range_drops,
+                0,
+                "{node_misses} node misses a tick: range pages evicted in steady state, last {:?} MiB",
+                last.map(|t| t / MIB)
+            );
+            assert!(
+                steady.iter().all(|t| *t == last),
+                "{node_misses} node misses a tick: settled, last {:?} MiB",
+                last.map(|t| t / MIB)
+            );
+            // The nodes keep room for their working set and are not full
+            // (so not hungry); the range tier got the rest.
+            assert!(last[1] >= node_working_set, "{last:?}");
+            assert!(
+                node_working_set * 100 < last[1] * FULL_PERCENT,
+                "{node_misses}: lent nodes left full at {last:?}"
+            );
+            assert!(last[0] >= 125 * MIB, "{last:?}");
         }
     }
 
