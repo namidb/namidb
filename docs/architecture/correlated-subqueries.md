@@ -131,7 +131,7 @@ the statement's earlier writes.
   `MATCH (p:L) WITH p, 1 AS x CALL (x) { MATCH (p:P {i: x}) CREATE ... }
   RETURN p.name` saw the body's `p`, and a `CREATE` right after the call
   found the body's anonymous node bound under its own internal name and
-  created nothing (rQ13-2).
+  created nothing.
 
 ## What is imported
 
@@ -144,7 +144,7 @@ names (anonymous pattern elements, hoisted subquery columns) are never
 imported. As in Neo4j, no `CALL` subquery body (`CALL { … }`, an importing
 `WITH`, `CALL (x)`, `CALL (*)`, optional or not, every `UNION` part) may
 `RETURN` a column named like a user-visible outer variable: the statement is
-refused (`DoubleBinding`; 3.8, rQ13-1; 3.7.0 let a non-optional call replace
+refused (`DoubleBinding`; 3.8; 3.7.0 let a non-optional call replace
 the outer value). `RETURN *` leaves out the names the body imported, since
 their values are the outer ones, so an `OPTIONAL CALL` pads only the call's
 new columns. `CALL (*) { … } IN TRANSACTIONS` imports the

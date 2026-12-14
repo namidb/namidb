@@ -75,7 +75,7 @@ lookup 2.7% and 5.2%. Skipping the verification (an experiment, not shipped)
 saved 0.4-0.7 ms of ic11's 14 ms and 0.6-1.1 ms of ic7's 14 ms (two builds,
 two rounds each).
 
-This is the remaining structural gap to Neo4j on these two queries (box
+This is the remaining structural gap to Neo4j on these two queries (test-machine
 measurement, Neo4j 2026.10.2 over HTTP on the same cores: ic7 12.3 ms, ic11
 10.7 ms p50, against 14.7 ms and 13.7 ms in 3.8): Neo4j reads a relationship's
 properties from a fixed-size record in its page cache with no per-read
@@ -88,27 +88,27 @@ both are left for a later release. The other half of the difference is
 per-row work in the executor (binding maps, row values and the reference
 counts they copy), which 3.8 trims but does not remove.
 
-A second measurement on the same box (rQ911-4; full LDBC SF1, the first 20
+A second measurement on the same machine (full LDBC SF1, the first 20
 official parameters, warm, NamiDB pinned to 12 cores and Neo4j to 14, each
 over HTTP and over Bolt with the Neo4j 5.28 Python driver) puts 3.8 at
 ic7 16.7 ms and ic11 14.9 ms p50 against Neo4j's 12.3-12.5 ms and
 12.8-13.0 ms: per parameter 1.33-1.36x and 1.11x Neo4j's time, behind on
 every parameter. The first measurement gave NamiDB 30 cores.
 
-## Interactive 4 (3.8, rQ911-4)
+## Interactive 4 (3.8)
 
 Interactive 4 (`(person)-[:KNOWS]-(friend)<-[:HAS_CREATOR]-(post:Post)
 -[:HAS_TAG]->(tag)`, `WITH DISTINCT tag, post`, two `CASE` sums per tag,
 top 10) reads no relationship property, so the gap above does not explain it,
-and it was not counted among the queries behind Neo4j until rQ911-4. On the
-box (setup as above) it is about level with Neo4j on the pooled median and
+and it was not counted among the queries behind Neo4j until 3.8. On the
+machine (setup as above) it is about level with Neo4j on the pooled median and
 behind on the heavy parameters: 3.8 7.6 ms p50 against Neo4j's 7.4 ms over
 HTTP and 7.3 ms over Bolt, per parameter 1.04x (HTTP) and 1.06x (Bolt) at the
 median, from 0.85x to 1.27x, ahead on 9 of 20 parameters over HTTP; the
 heaviest parameters take 10.8-11.1 ms against Neo4j's 8.7-9.0 ms. NamiDB over
 Bolt was about 4% slower than over HTTP on this statement. (Neo4j was measured
 in a separate session; the same NamiDB build moved by up to 10% between
-sessions on the shared box.)
+sessions on the shared test machine.)
 
 A sampling profile of the warm statement (frame-pointer build of 3.8 before
 the change below, 20 s) puts

@@ -148,7 +148,7 @@ for recall@10 0.984 at `k = 10`; 28k rows give 0.971 at `k = 10` and recall@20
 width, because 28k rows cut recall@k to 0.953 at `k = 50` (0.973 at the 3.7
 width with the `half` first wave; recall@100 0.965 at `k = 100`). The Neo4j
 HNSW index measured 0.955 recall@10 and 0.942 recall@100 on the same set in
-the 3.7 three-node load test. Single thread, warm p50 (`rabitq-eval`, build box), 3.7
+the 3.7 three-node load test. Single thread, warm p50 (`rabitq-eval`, test machine), 3.7
 against the default: 1.08 to 0.87-0.88 ms at `k = 10`, 2.20 to 1.61-1.63 ms
 at `k = 50`, 3.44 to 2.35-2.39 ms at `k = 100`.
 Measured under a simulated 30 ms object store, 200 queries, `k = 10` (3.7

@@ -188,7 +188,7 @@ actually waited for.
 
 ## Measured
 
-The engine ran on 16 cores of the build box. Its store was a local rustfs
+The engine ran on 16 cores of a test machine. Its store was a local rustfs
 behind a 30 ms netem delay on every response, so each store request took
 about 50 to 60 ms. Group commit used a 5 ms window, as in the three-node load test.
 Each run is a 30 s closed loop with the `lg` load generator, on 3.8 lane W

@@ -84,8 +84,7 @@ properties the statement reads. Seeds go 256 at a time.
 Undirected, the BFS proved the seed is its own endpoint only through two
 relationships between the seed and one neighbour: a longer cycle back to
 the seed (a triangle under `*1..3`) was pruned by the visited set, so
-`MATCH (a)-[:R*1..3]-(f) RETURN DISTINCT f` missed `a` itself (3.7 too,
-rQ46-1). When an undirected range of three hops or more has not emitted
+`MATCH (a)-[:R*1..3]-(f) RETURN DISTINCT f` missed `a` itself (3.7 too). When an undirected range of three hops or more has not emitted
 the seed, it is now decided once per seed: a self-loop or two
 relationships to one neighbour, or else a closed trail found by one
 labelled BFS from the seed's neighbours in the graph without the seed (two

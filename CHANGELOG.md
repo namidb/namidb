@@ -365,7 +365,7 @@ the entries under Added, Changed and Fixed have the detail.
     `namidb_commit_owed_pointer_waits_total` and
     `namidb_commit_owed_pointer_wait_seconds_total`.
 
-  Measurements were taken on the build box against a local rustfs with a
+  Measurements were taken on a test machine against a local rustfs with a
   30 ms netem delay (50-60 ms per request), group commit at 5 ms, 30 s closed
   loops, two rounds each. Throughput, before W10 then with `body`:
 
@@ -381,7 +381,7 @@ the entries under Added, Changed and Fixed have the detail.
   p50 is mostly its read: the 3.8 target of under 100 ms is not reached with
   a store 30 ms away. With the store 10 ms away it was 79 ms against 104 ms,
   but that is a single round, because the second round was disturbed by load
-  on the box.
+  on the test machine.
 
   A kill -9 test killed the engine 45 times during 8-connection writes in
   `body` mode, then reopened it, in `body` mode and in `pointer` mode. Not
@@ -1136,7 +1136,7 @@ the entries under Added, Changed and Fixed have the detail.
   `NAMIDB_TEXT_BULK_SCORER=0`) changed CPU per query within noise at k = 10
   and saved 5-10 % at k = 100 (3 of 3 pairs), because most of a search's CPU
   is completing candidates from non-essential blocks, not merging essential
-  lists. Re-measured on the final build (review rS34-2; same set, engine on 2
+  lists. Re-measured on the final build (same set, engine on 2
   CPUs of a shared host, 3 interleaved pairs, each run 2,000 queries
   at one connection and 2,000 at 16). At k = 10 with the same fixed 18 MiB
   tier (`NAMIDB_CACHE_ELASTIC=off`), the window scorer decodes about 5 % more
@@ -1182,7 +1182,7 @@ the entries under Added, Changed and Fixed have the detail.
   run still had 11 % contended reservations (7 s of waiting) at about the
   same throughput: on 2 CPUs the CPUs, not the pool, bound once the
   reservations fit. Every hybrid, vector and BM25 result was identical.
-  At the big-set size (review rS10-4: 825,000 synthetic documents with 768-d
+  At the big-set size (825,000 synthetic documents with 768-d
   vectors and about 900-word bodies, engine on 12 CPUs, a 2 GiB workspace, a
   local file store, 60 s runs), a 70/30 BM25/hybrid mix at 64 connections had
   0 contended of 114,932 reservations and no waits, trimmed read-ahead 8,041
@@ -1354,7 +1354,7 @@ the entries under Added, Changed and Fixed have the detail.
   scan, flushed, with unflushed writes and after compaction, for
   `search.vector` and the hybrid dense leg.
 
-  Measured on the build box against a store with 20 ms added latency, using
+  Measured on a test machine against a store with 20 ms added latency, using
   450k `:Doc` nodes with 768-d embeddings and a 64-value skewed `tenant`
   property that the vector index filters natively. The smallest tenant is
   about 1 % of the label, so every seek declines. The engine ran on 16 cores
@@ -1429,7 +1429,7 @@ the entries under Added, Changed and Fixed have the detail.
     records. It stays off: on the set below the route declined every top-k
     chunk, and the attempt cost 2-7 % of engine CPU.
 
-  Measured on the build box against a store with 20 ms added latency: 200k NQ
+  Measured on a test machine against a store with 20 ms added latency: 200k NQ
   passages paired with 768-d Cohere embeddings, FULLTEXT and VECTOR indexes, a
   1 GiB cache with a RAM-only range tier, the engine on 16 cores, 16
   connections, 40 s per kind after a warm pass. Before is the lane head
@@ -1489,7 +1489,7 @@ the entries under Added, Changed and Fixed have the detail.
   at `k = 10` 0.9715 (3.7.0: 0.9851), and at `k = 100` recall@10 0.9857
   and recall@100 0.9676 (3.7.0: 0.9855 / 0.9685); the Neo4j HNSW index
   measured 0.9552 / 0.9415 on this set in the 3.7 three-node load test. Single thread
-  (`rabitq-eval`, warm p50 on one core of the build box, re-measured on the
+  (`rabitq-eval`, warm p50 on one core of a test machine, re-measured on the
   final default), 3.7's probe and wave against the default, recall@k and
   time: `k = 10` 0.984 / 1.08 ms against 0.971 / 0.87-0.88 ms, `k = 20`
   0.981 / 1.36 ms against 0.964 / 1.13-1.17 ms, `k = 50` 0.975 / 2.20 ms
@@ -1682,10 +1682,10 @@ the entries under Added, Changed and Fixed have the detail.
   restores 3.7. A meet-in-the-middle walk (reading the last hop backwards
   from the listed nodes) was tried and measured 1.4x slower on the heaviest
   parameter, so it is not in.
-- Measured for the three entries above. Interactive 5 on the 3.8 build
-  box (full LDBC SF1, file store, warm, the first 20 official parameters x
+- Measured for the three entries above. Interactive 5 on the 3.8 test
+  machine (full LDBC SF1, file store, warm, the first 20 official parameters x
   3 passes x 3 rounds, servers alternated one at a time, pinned to 12
-  cores, rQ78-2): from 480 ms to 440 ms p50 (per parameter 8% faster at the
+  cores): from 480 ms to 440 ms p50 (per parameter 8% faster at the
   median, from 1% slower to 16% faster, faster on 18 of 20), and its
   `OPTIONAL MATCH ... WHERE friend IN friends` stage from 458 ms to 418 ms
   (9% at the median, 18 of 20). With the three switches off, 488 ms and
@@ -1825,7 +1825,7 @@ the entries under Added, Changed and Fixed have the detail.
   row are interned once per hop instead of once per edge; the cooperative
   memory check reads a coarse monotonic clock on every
   call and the precise clock on every 64th, instead of the precise clock on
-  every call (rQ911-2: a first version read no clock between those 64 calls,
+  every call (a first version read no clock between those 64 calls,
   so a statement with few checks was never probed); aggregation group keys
   write node and relationship ids without `format!` (same text, so group
   order is unchanged); the edge decode limit
@@ -1837,12 +1837,12 @@ the entries under Added, Changed and Fixed have the detail.
   and after: ic3 396.8 to 388.5, ic5 420.0 to 409.5, ic6 390.1 to 374.5,
   ic7 15.8 to 14.7, ic9 404.1 to 389.1, ic11 15.4 to 13.7, ic14 47.5 to
   44.0; every answer of IS1-IS7 and IC1-IC14 equals 3.7.0's.
-- **Interactive 4 5% faster (rQ911-4).** On the columnar grouping route, the
+- **Interactive 4 5% faster.** On the columnar grouping route, the
   set of endpoints a hop proved lack the target label (on Interactive 4 the
   `Comment`s that `HAS_CREATOR` also reaches) uses the node-id hasher, and
   the `DISTINCT` key set uses xxh3, both instead of SipHash
   (`NAMIDB_EXPAND_ID_HASH=0` still selects SipHash for the first). Measured
-  on the box (full LDBC SF1, 20 official parameters, 3 passes x 4 rounds
+  on the test machine (full LDBC SF1, 20 official parameters, 3 passes x 4 rounds
   alternating the two builds, 12 cores): ic4 7.88 to 7.56 ms p50, faster on
   20 of 20 parameters (5% at the median); ic5, ic7 and ic11 within 0.5%.
   Answers unchanged. Interactive 4 remains about level with Neo4j at the
