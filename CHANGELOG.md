@@ -305,16 +305,29 @@ crates.io release will establish and document that API explicitly.
 - **A new full-text or vector index starts building at once (W3).**
   `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` first flushes the rows
   still in the memtable (up to `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES`, default
-  1 GiB; `NAMIDB_INDEX_DDL_FLUSH_FIRST=0` turns this off), so the index's
+  128 MiB; `NAMIDB_INDEX_DDL_FLUSH_FIRST=0` turns this off), so the index's
   Building generation starts with the DDL instead of at the next flush, and
-  its first base covers every row without a delta build. The DDL then
+  its first base covers every row without a delta build. The flush builds
+  and uploads its SSTs without holding the writer, as the background flush
+  does, so writes go on while it runs; only its install and the catalog
+  change hold the writer. One such flush build runs per namespace at a
+  time: a DDL that finds the periodic flush building waits for it to
+  install and then flushes what is left, instead of building the same rows
+  a second time. A flush that another flush overtook is skipped and the
+  index is created anyway. The DDL then
   requests compaction; when the compaction worker is busy (a Nodes merge
   after a bulk load can take minutes) the first base is built in a lane of
   its own beside it (`NAMIDB_SEARCH_FIRST_BUILD_LANE=0` turns the lane
   off). Only the first base of a Building generation goes to the lane; the
-  two never build the same base. A Nodes merge prepared before the
-  activation is abandoned at its install and redone, as before when a DDL
-  changed the catalog. The DDL statement now takes as long as that flush.
+  two never build the same base. A lane base whose index a running Nodes
+  merge saw as building installs after that merge, so the merge is not
+  thrown away, and without write pressure a Nodes merge waits for a first
+  base being built instead of starting beside it (a merge prepared before
+  the DDL is still abandoned at its
+  install and redone, as before when a DDL changed the catalog). The lane
+  and the compaction worker it starts belong to the namespace: eviction
+  stops them, and an evicted namespace's writer is never reopened. The DDL
+  statement now takes as long as that flush.
 - **Faster full-text base builds (W3).** The base scan decides from the raw
   labels whether a row belongs to the index before decoding it, decodes a
   member without re-encoding its properties, tokenizes each member once
@@ -328,16 +341,21 @@ crates.io release will establish and document that API explicitly.
   the label's share of each Nodes SST; `0` checkpoints every build as in
   3.7) writes no durable checkpoints: it is cheaper to redo than to upload.
   The FT4 output is byte for byte the 3.7 output, and answers are
-  unchanged. Measured locally against an S3-compatible store with
-  30 ms added latency, the engine on 4 CPUs of a shared, busy machine, after
-  loading 200,000 vectors of another label and 200,000 NQ passages:
-  `CREATE FULLTEXT INDEX` to ONLINE went from 208 s (3.7.0: the build
-  started 74 s after the DDL, at the next flush) to 101-128 s over three
-  runs (the build starts within 0.5 s of the DDL; scan 44-67 s and finish
-  47-53 s, beside a Nodes merge on the same CPUs). The 30 s goal for 200,000
-  passages is not reached: the single-threaded FT4 builder (one record per
-  term occurrence, then posting-block compression) is most of what is left.
-  The DDL statement itself took 3.8-7.8 s, most of it the flush.
+  unchanged. Measured against an S3-compatible store with 30 ms added
+  latency, the engine pinned to 4 CPUs of a 96-CPU build machine that
+  other builds used at the same time, after loading 200,000 vectors of another label and 200,000 NQ passages, three runs of
+  each binary taken alternately: `CREATE FULLTEXT INDEX` to ONLINE took
+  117 s median on 3.7.0 (95-142 s) and 44 s with this code (42-47 s). From
+  the moment the DDL was sent, the index status first showed build progress
+  after 45 s on 3.7.0 (35-97 s; its build starts at the next flush) and
+  after 28 s with this code (22-31 s). The DDL statement took 0.2 s on
+  3.7.0 and 2.8 s with this code (1.7-5.3 s, most of it the flush, built
+  without holding the writer); the build started 0.2-0.3 s after the DDL
+  returned, then scanned for 29-34 s and finished in 7-9 s. Answers were
+  the same on both (nDCG@10 0.5718 over 1,000 queries). Earlier single runs
+  of intermediate builds on a shared 4-CPU machine measured 101-128 s
+  against 208 s for 3.7.0. The 30 s goal for 200,000 passages is not
+  reached: the single-threaded FT4 scan is most of what is left.
 - **Sustained ingest keeps the L0 merge going (W4).** Under a sustained
   load the compaction pass now does the work that frees writes first:
   - When a bucket is at the soft write stall (`NAMIDB_WRITE_STALL_L0`, or
@@ -349,9 +367,38 @@ crates.io release will establish and document that API explicitly.
     `NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST=0` keeps the 3.7 order.
   - A vector base rebuild is due at the larger of 32,768 delta rows and
     `NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT` (default 25, `0` = the 3.7
-    rule) of the base, so a large base is no longer rebuilt every 32k rows.
+    rule) of the base, so a base is no longer rebuilt every 32k rows.
     The flat tail is bounded by `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`
     (default 131,072), which plans a rebuild even under write pressure.
+    That cap also bounds the rebuild interval: above 524,288 base rows (where
+    25% of the base passes the cap) a rebuild comes every 131,072 rows, so
+    total rebuild work over a long load still grows with the square of its
+    size, 4x less than in 3.7. Computed from the rule (the rows each rebuild
+    processes, not a measurement), a load of 1 M vectors rebuilds 4.5 M rows
+    in 13 rebuilds (3.7: 15.2 M in 30), 3 M rebuild 36.5 M (3.7: 137 M) and
+    10 M rebuild 382 M in 82 rebuilds (3.7: 1,529 M in 305; a rule without
+    the cap would rebuild 45 M in 23). Every query scans the flat tail
+    exactly, which is now up to 131,072 rows under sustained writes (32,768
+    in 3.7). Measured with 768-dimension vectors over a 500,000-row base
+    (engine on 4 CPUs, store on the same machine, 6 GiB memory limit and
+    1.5 GiB cache, 300 sequential queries for the 10 nearest each, tail held
+    by turning rebuilds off): vector query p50 / p99 was 17 / 31 ms with no
+    tail, 27 / 37 ms with a 32,768-row tail, 751 / 882 ms at 131,072 rows,
+    2.2 / 2.9 s at 262,144 and 3.9 / 4.1 s at 524,288. The jump between
+    32,768 and 131,072 rows is the resident caches of the flat tail, sized
+    for 3.7's 32,768 rows (the row cache holds about 43,000 rows at 768
+    dimensions; `NAMIDB_VECTOR_CODE_CACHE_BYTES`, default
+    64 MiB, and `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`, default 128 MiB):
+    over a 200,000-row base a 131,072-row tail took 594 / 783 ms with the
+    defaults and 63 / 102 ms with 512 MiB and 1 GiB (it kept 111 MB of
+    codes and 407 MB of rows resident). An index that keeps taking writes
+    with a tail of that size should raise those two settings or lower
+    `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`. A cap proportional to the
+    base would make rebuild work linear without a format change, but the
+    tail, and every query's cost, would grow with the base (base/16 at
+    10 M vectors is a 625,000-row tail), so 3.8 keeps the fixed cap. Making
+    total rebuild work linear with a bounded query cost needs a clustered
+    tier for the tail, a storage format change 3.8 does not make.
   - New, off by default: with `NAMIDB_COMPACTION_TIERED_DRAIN=1`, a bucket
     over `NAMIDB_COMPACTION_MAX_L0_INPUTS` that still holds an earlier
     tiered output (an L0 of at least half the cap times the median L0, in
@@ -365,11 +412,16 @@ crates.io release will establish and document that API explicitly.
     without (590 s against 603 s) and one was slower (876 s).
   - The node and edge buckets of one pass merge concurrently, up to
     `NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (default the build slots, at
-    most 4), and each fetches its inputs up to
+    most 4; a slot goes to the next bucket as soon as any merge ends, so a
+    long first bucket does not hold the others back), and each fetches its
+    inputs up to
     `NAMIDB_COMPACTION_FETCH_CONCURRENCY` (default 8) at once instead of one
     after the other.
   - A statement waiting for the writer or for memtable or L0 room no longer
-    holds maintenance at the foreground duty, and while statements run the
+    holds maintenance at the foreground duty (such a wait never cancels the
+    count of another, running statement: a Bolt `BEGIN`, or a write whose
+    client has already left, neither counts nor cancels while it waits),
+    and while statements run the
     duty in force is the higher of the configured one and the CPU they leave
     idle less 10% (`NAMIDB_INDEX_BUILD_DUTY_ADAPTIVE=0` keeps the fixed
     duty). New metrics: `namidb_maintenance_duty_pauses_total{duty}` and
@@ -617,22 +669,38 @@ crates.io release will establish and document that API explicitly.
   refresh and the read-fence probe of the same loop stopped with it. Now
   the sweep waits at most
   `NAMIDB_SWEEP_IDLE_WAIT` (default `30s`) for idle. After that it takes the
-  same fair guard as before, which comes as soon as the running pass has
-  installed. The sweep then runs between two passes, and the next pass
-  waits for it. Every pass holds that guard from its basis to its install,
-  so no pass is between an upload and its install while the sweep deletes.
+  maintenance guard between two passes: it does not queue on the guard
+  (a queued sweep would hold back the first base of a new index), it
+  waits for the running pass to install, and the compaction worker starts
+  no further pass while it waits; an admin drain or the first-build lane
+  lets it in after its current pass. Every pass holds that guard from its
+  basis to its install, so no pass is between an upload and its install
+  while the sweep deletes. A sweep taken between passes runs for at most
+  `NAMIDB_SWEEP_BUSY_BUDGET` (default `5s`) and the next tick resumes it:
+  it deletes up to 16 objects at once (never past a pin re-check) and
+  starts no retired-manifest load past the middle of the budget. Listing
+  the store is not cut short, so with very many objects such a sweep can
+  run past the budget.
   The retention horizon, the age guards and the restore point window are
   unchanged. New metrics: `namidb_sweep_periodic_total{entry="idle"|"between_passes"}`,
   `namidb_sweep_periodic_wait_seconds_total` and
   `namidb_sweep_periodic_last_start_seconds`.
-  Measured with W5's ingest settings (1.5 M documents with 64-dim vectors,
-  4 engine cores, store 30 ms away, `NAMIDB_COMPACTION_INTERVAL=30s`): the
-  store held 11,758 MB after a 240 s idle on the lane head before the
-  change and 6,381 MB with it (3.17 GB live in both); 7 sweeps ran between
-  passes. A 600 k load: 4,190 MB before, 2,909 MB after. Such a sweep keeps the next pass waiting while it runs (8-41 s
-  in that run), so with a 30 s interval the 1.5 M load took 767 s instead
-  of 639 s (52 L0 refusals instead of 32); a 600 k load in the other slot
-  order took 97 s instead of 150 s. With the default 300 s interval the
+  Measured on a build machine with W5's ingest settings (1.5 M documents
+  with 64-dim vectors, the engine pinned to 4 CPUs, store 30 ms away,
+  `NAMIDB_COMPACTION_INTERVAL=30s`) and
+  `NAMIDB_SWEEP_SUPERSEDED_MIN_AGE=60s` (the default is `1h`), one run
+  each. With the sweep unbounded (the first version of this change) each
+  sweep between passes kept the next pass waiting 10-33 s; the load took
+  745 s with 44 L0 refusals and a p99 of 9.2 s, and the store held
+  4,606 MB after a 240 s idle. With the budget the sweeps held it
+  1.5-5.1 s; the load took 589 s with 20 refusals and a p99 of 1.2 s, and
+  the store held 8,832 MB after the idle. The budget trades space
+  reclaimed during the load for ingest speed; what is left waits for later
+  sweeps. With the default `1h` the same load freed nothing during the load
+  or the idle (so all the 60 s runs freed was superseded objects past that
+  age) and the store held 14,829 MB after it. A load longer than an hour
+  frees what was superseded more than an hour earlier; that was not
+  measured. With the default 300 s interval the
   sweep runs at most once per 5 minutes.
 - **A statement fetches each bloom of a compacted-away SST once (W11).**
   Installing a compaction prunes its inputs from the shared SST cache and

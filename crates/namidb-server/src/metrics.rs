@@ -3343,7 +3343,7 @@ impl QueryRegistry {
             }),
             trace: namidb_storage::op_timing::register_statement(&cancel),
             cancel,
-            _foreground: namidb_storage::background::Foreground::new(),
+            foreground: Arc::new(namidb_storage::background::Foreground::new()),
         }
     }
 
@@ -3421,8 +3421,11 @@ pub struct RegisteredQuery {
     /// 3.8 W1: the statement's write phases and search rounds, recorded
     /// under its cancel flag.
     trace: namidb_storage::op_timing::TraceGuard,
-    /// Background builds yield while a statement runs.
-    _foreground: namidb_storage::background::Foreground,
+    /// Background builds yield while a statement runs. Shared with the
+    /// tasks spawned on the statement's behalf (a shielded write section),
+    /// which keep it counted while they run, and cancelled while the
+    /// statement waits on write admission (`Parked`).
+    foreground: Arc<namidb_storage::background::Foreground>,
 }
 
 impl RegisteredQuery {
@@ -3439,8 +3442,17 @@ impl RegisteredQuery {
 impl RegisteredQuery {
     /// 3.8 W7: run `fut` with this registration as the current one, so an
     /// isolated read it starts keeps the entry listed until it has stopped.
+    ///
+    /// The statement's foreground count is in scope too
+    /// ([`namidb_storage::background::with_statement`]): a write-admission
+    /// wait of this statement cancels its count and nobody else's.
     pub async fn scope<F: std::future::Future>(&self, fut: F) -> F::Output {
-        CURRENT_ENTRY.scope(Arc::clone(&self.keeper), fut).await
+        CURRENT_ENTRY
+            .scope(
+                Arc::clone(&self.keeper),
+                namidb_storage::background::with_statement(Arc::clone(&self.foreground), fut),
+            )
+            .await
     }
 }
 

@@ -301,6 +301,22 @@ impl ServerBackend {
                 result: Err(persistence_degraded_error(&reason)),
             };
         }
+        // The flush before the DDL runs without the writer (rW3-1/xConc-4),
+        // one off-lock flush build of the namespace at a time.
+        let may_create = crate::vector_index_ddl_creates(
+            &self.state.snapshot.load().arc().manifest().manifest,
+            cvi,
+        );
+        let slot = crate::search_ddl_flush_slot(&self.state.compaction_scheduler, may_create).await;
+        let Some(writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(writer_busy_error()),
+            };
+        };
+        let creates = crate::vector_index_ddl_creates(&writer.snapshot().manifest().manifest, cvi);
+        let preflush = crate::begin_flush_before_search_index_ddl(writer, creates, slot).await;
         let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
             return RunObservation {
                 kind: Some(QueryKind::Write),
@@ -308,7 +324,9 @@ impl ServerBackend {
                 result: Err(writer_busy_error()),
             };
         };
-        let result = crate::apply_create_vector_index(&mut writer, &self.state.snapshot, cvi).await;
+        let result =
+            crate::apply_create_vector_index(&mut writer, &self.state.snapshot, cvi, preflush)
+                .await;
         if let Err(e) = &result {
             // Reopen a fenced/poisoned session in place under the held lock
             // (no-op for user errors like a duplicate index name).
@@ -359,9 +377,22 @@ impl ServerBackend {
         }
     }
 
+    /// The registry incarnation a maintenance task started for this session
+    /// belongs to (review xConc-1): `Some(None)` single-tenant, where there
+    /// is none, and `None` when the incarnation was evicted (start nothing).
+    fn build_owner(&self) -> Option<Option<Arc<crate::registry::NamespaceState>>> {
+        match &self.state.incarnation {
+            None => Some(None),
+            Some(incarnation) => incarnation.upgrade().map(Some),
+        }
+    }
+
     /// 3.8 W3: schedule the base build of an index this session created.
     #[cfg(any(feature = "vector-index", feature = "text-index"))]
     fn schedule_new_search_index_build(&self) {
+        let Some(owner) = self.build_owner() else {
+            return;
+        };
         crate::maintenance::schedule_new_search_index_build(
             &self.state.compaction_scheduler,
             &self.state.writer,
@@ -369,6 +400,7 @@ impl ServerBackend {
             &self.state.writer_health,
             &self.state.namespace,
             &self.state.metrics,
+            owner.as_deref(),
         );
     }
 
@@ -411,6 +443,22 @@ impl ServerBackend {
                 result: Err(persistence_degraded_error(&reason)),
             };
         }
+        // The flush before the DDL runs without the writer (rW3-1/xConc-4),
+        // one off-lock flush build of the namespace at a time.
+        let may_create = crate::text_index_ddl_creates(
+            &self.state.snapshot.load().arc().manifest().manifest,
+            cfi,
+        );
+        let slot = crate::search_ddl_flush_slot(&self.state.compaction_scheduler, may_create).await;
+        let Some(writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(writer_busy_error()),
+            };
+        };
+        let creates = crate::text_index_ddl_creates(&writer.snapshot().manifest().manifest, cfi);
+        let preflush = crate::begin_flush_before_search_index_ddl(writer, creates, slot).await;
         let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
             return RunObservation {
                 kind: Some(QueryKind::Write),
@@ -419,7 +467,21 @@ impl ServerBackend {
             };
         };
         let result =
-            crate::apply_create_fulltext_index(&mut writer, &self.state.snapshot, cfi).await;
+            crate::apply_create_fulltext_index(&mut writer, &self.state.snapshot, cfi, preflush)
+                .await;
+        if let Err(e) = &result {
+            // Reopen a fenced/poisoned session in place under the held lock
+            // (no-op for user errors like a duplicate index name), as the
+            // vector DDL does.
+            crate::recovery::recover_writer_if_needed(
+                &mut writer,
+                &self.state.snapshot,
+                &self.state.writer_health,
+                &self.state.namespace,
+                e,
+            )
+            .await;
+        }
         drop(writer);
         if result.is_ok() {
             self.schedule_new_search_index_build();
@@ -976,17 +1038,20 @@ impl ServerBackend {
             Ok(_) => {
                 // Materialize the new index on already-flushed SSTs now
                 // instead of waiting for the periodic tick — same rationale
-                // as the HTTP DDL path (item 38).
-                let _ = crate::maintenance::request_compaction(
-                    &self.state.compaction_scheduler,
-                    crate::metrics::CompactionTrigger::Ddl,
-                    &self.state.writer,
-                    &self.state.snapshot,
-                    &self.state.writer_health,
-                    &self.state.namespace,
-                    &self.state.metrics,
-                    None,
-                );
+                // as the HTTP DDL path (item 38). The worker belongs to the
+                // incarnation this view serves (review xConc-1).
+                if let Some(owner) = self.build_owner() {
+                    let _ = crate::maintenance::request_owned_compaction(
+                        &self.state.compaction_scheduler,
+                        crate::metrics::CompactionTrigger::Ddl,
+                        &self.state.writer,
+                        &self.state.snapshot,
+                        &self.state.writer_health,
+                        &self.state.namespace,
+                        &self.state.metrics,
+                        owner.as_deref(),
+                    );
+                }
                 RunObservation {
                     kind: Some(QueryKind::Write),
                     elapsed,
@@ -1826,7 +1891,7 @@ impl ServerBackend {
                 // The shared write section: lock, stage, commit (grouped or
                 // inline), recover; on its own task so a disconnect cannot
                 // cut a commit in flight.
-                let section = tokio::spawn(crate::run_write_section(
+                let section = crate::spawn_write_section(crate::run_write_section(
                     state.clone(),
                     plan,
                     params,
@@ -2594,11 +2659,16 @@ impl Backend for ServerBackend {
         // to write, it waits for memtable and L0 room first, like
         // any data write: an explicit transaction admitted past the L0 hard
         // bound would add L0 SSTs the bound exists to stop.
-        let Some(writer) = self
+        //
+        // BEGIN registers no query: the admission wait's `Parked` guard then
+        // brings a `Foreground` of its own, so a waiting BEGIN neither counts
+        // nor cancels another running statement's count (review finding
+        // rW45-3).
+        let writer = self
             .state
             .lock_writer_owned_for_write(WriterLockKind::BoltTransaction)
-            .await
-        else {
+            .await;
+        let Some(writer) = writer else {
             return Err(writer_busy_error());
         };
         // Grouped auto-commit writes may have staged rows and released the
@@ -4280,6 +4350,50 @@ mod tests {
             .await
             .unwrap();
         backend.commit_tx().await.unwrap();
+    }
+
+    /// Review finding rW45-3: a BEGIN waiting for the writer takes a
+    /// `Parked` guard. It must not cancel the foreground count of another
+    /// statement that is running, so maintenance keeps yielding to that
+    /// statement while the BEGIN waits. (The counters are process-global:
+    /// other tests can only add to the foreground side, never make this
+    /// assertion fail.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_bolt_begin_does_not_cancel_a_running_statement() {
+        let (store, paths) = namidb_storage::parse_uri("memory://bolt-begin-parked").unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        let state = AppState::new(writer, None, "bolt-begin-parked".into())
+            .with_writer_lock_timeout(std::time::Duration::from_secs(20));
+        let backend = ServerBackend::new(state.clone(), Arc::new(std::sync::Mutex::new(None)));
+        // Another connection holds the writer, so BEGIN parks on admission.
+        let held = state.writer.lock().await;
+        let parked_before = namidb_storage::background::parked_statements();
+        let begin = tokio::spawn(async move {
+            let result = backend.begin_tx().await;
+            (backend, result)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while namidb_storage::background::parked_statements() <= parked_before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "BEGIN never parked on write admission"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // A read statement runs now.
+        let statement = namidb_storage::background::Foreground::new();
+        assert!(
+            namidb_storage::background::foreground_active(),
+            "a parked BEGIN cancelled a running statement: maintenance would run \
+             unthrottled beside it"
+        );
+        drop(statement);
+        drop(held);
+        let (backend, result) = begin.await.unwrap();
+        result.expect("BEGIN runs once the writer is free");
+        backend.rollback_tx().await.unwrap();
     }
 
     #[tokio::test]

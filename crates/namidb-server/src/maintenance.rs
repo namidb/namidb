@@ -83,6 +83,180 @@ pub(crate) struct CompactionScheduler {
     /// pass that merged any: the `Retry-After` of an L0-stall refusal.
     room_pass_started: StdMutex<Option<Instant>>,
     last_room_pass_ms: std::sync::atomic::AtomicU64,
+    /// One off-writer-lock flush build of this namespace at a time, held
+    /// from before the flush's cut to its install (review rW3-1). The
+    /// periodic flush and the flush before a search index DDL would
+    /// otherwise both build the same memtable, and only one of the two can
+    /// install (flush lineage): the DDL waits for a flush in flight to
+    /// install and then flushes what is left.
+    flush_build: Arc<tokio::sync::Mutex<()>>,
+    /// Periodic sweeps (or window refreshes) of this namespace waiting for
+    /// the write side of `maintenance_gate` without queueing on it (review
+    /// rW1011-1): the worker does not start a new pass while one waits, so
+    /// the sweep comes between two passes; other passes (the first-build
+    /// lane, an admin drain) are not held back by the waiting sweep.
+    sweeps_waiting: std::sync::atomic::AtomicUsize,
+    sweep_wait_changed: tokio::sync::Notify,
+    /// Passes holding the read side of `maintenance_gate` now (any kind:
+    /// worker, first-build lane, admin drain; see [`PassGuard`]). A loop of
+    /// back-to-back passes lets a waiting sweep in between two of its passes
+    /// only when no other pass holds the gate (pass 2 of rW1011-1).
+    passes_holding: std::sync::atomic::AtomicUsize,
+    /// The worker's Nodes merge in flight and the first-build lane's base
+    /// installs (review rW3-2), see [`MergeActivationHandshake`].
+    merge_activation: StdMutex<MergeActivationHandshake>,
+    merge_activation_changed: tokio::sync::Notify,
+}
+
+/// Keeps the first-build lane from activating a generation under a Nodes
+/// merge the worker prepared while that generation was Building (review
+/// rW3-2). Such a merge captured the generation as Building, so its install
+/// is abandoned once the lane's base has activated it, and minutes of L0
+/// relief are redone. A base installed after the merge is rebased over it
+/// and activates with exact answers, and a merge whose basis already holds
+/// the active generation installs after the base. So:
+/// - without write pressure, a Nodes merge does not take its basis while a
+///   first base is being built (the index goes active first; the merge is
+///   not urgent). It re-checks the pressure while it waits and goes ahead
+///   as soon as there is some;
+/// - a first base whose generation a Nodes merge in flight captured as
+///   Building (under pressure, or a merge that started before the base)
+///   waits for that merge to install or fail before it installs;
+/// - while a first base waits to install or installs, no Nodes merge takes
+///   its basis, so the merge after it cannot capture the generation as
+///   Building either.
+/// A merge that captured none of the base's generations (one prepared
+/// before the DDL, which the catalog change abandons anyway) does not hold
+/// the base back.
+/// A search generation as the handshake names it: its kind and its key.
+type SearchGenerationKey = (namidb_storage::search_lsm::SearchLsmKind, String);
+
+#[derive(Debug, Default)]
+struct MergeActivationHandshake {
+    /// Nodes merges in flight (the worker's, an admin drain's), from before
+    /// their basis to their install, by id: the Building generations each
+    /// basis holds (`None` until the basis is taken).
+    merges: Vec<(u64, Option<Vec<SearchGenerationKey>>)>,
+    next_merge: u64,
+    /// First-build bases being built (from their plan to their install).
+    lane_builds: usize,
+    /// First-build bases waiting to install or installing.
+    lane_installs: usize,
+}
+
+/// A first-build base being built (see [`MergeActivationHandshake`]).
+struct LaneBuild<'a>(&'a CompactionScheduler);
+
+impl Drop for LaneBuild<'_> {
+    fn drop(&mut self) {
+        self.0
+            .merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .lane_builds -= 1;
+        self.0.merge_activation_changed.notify_waiters();
+    }
+}
+
+/// A Nodes merge in flight (see [`MergeActivationHandshake`]).
+struct NodesMergeInFlight<'a>(&'a CompactionScheduler, u64);
+
+impl NodesMergeInFlight<'_> {
+    /// Record the Building generations the merge's basis holds.
+    fn captured(&self, manifest: &namidb_storage::manifest::Manifest) {
+        let building = manifest
+            .search_lsm
+            .iter()
+            .filter(|state| state.status == namidb_storage::search_lsm::SearchLsmStatus::Building)
+            .map(|state| (state.kind, state.index_name.clone()))
+            .collect();
+        if let Some(entry) = self
+            .0
+            .merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .merges
+            .iter_mut()
+            .find(|(id, _)| *id == self.1)
+        {
+            entry.1 = Some(building);
+        }
+    }
+}
+
+impl Drop for NodesMergeInFlight<'_> {
+    fn drop(&mut self) {
+        self.0
+            .merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .merges
+            .retain(|(id, _)| *id != self.1);
+        self.0.merge_activation_changed.notify_waiters();
+    }
+}
+
+/// A lane base waiting to install or installing (see
+/// [`MergeActivationHandshake`]).
+struct LaneInstall<'a>(&'a CompactionScheduler);
+
+impl Drop for LaneInstall<'_> {
+    fn drop(&mut self) {
+        self.0
+            .merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .lane_installs -= 1;
+        self.0.merge_activation_changed.notify_waiters();
+    }
+}
+
+/// Longest a waiter of the merge handshake sleeps before it looks again (a
+/// missed wake-up only costs this).
+const MERGE_HANDSHAKE_POLL: Duration = Duration::from_millis(100);
+
+/// How often a sweep waiting between passes retries the gate.
+const SWEEP_GATE_POLL: Duration = Duration::from_millis(20);
+
+/// A sweep's announcement that it waits for the gate (see
+/// [`CompactionScheduler::between_passes_sweep_guard`]).
+struct SweepWaiting<'a>(&'a CompactionScheduler);
+
+impl<'a> SweepWaiting<'a> {
+    fn announce(scheduler: &'a CompactionScheduler) -> Self {
+        scheduler
+            .sweeps_waiting
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(scheduler)
+    }
+}
+
+impl Drop for SweepWaiting<'_> {
+    fn drop(&mut self) {
+        self.0
+            .sweeps_waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.sweep_wait_changed.notify_waiters();
+    }
+}
+
+/// One pass's hold on the read side of the maintenance gate
+/// ([`CompactionScheduler::compaction_guard`]), counted in
+/// `passes_holding` while it lives.
+struct PassGuard<'a> {
+    scheduler: &'a CompactionScheduler,
+    _read: RwLockReadGuard<'a, ()>,
+}
+
+impl Drop for PassGuard<'_> {
+    fn drop(&mut self) {
+        // Runs before `_read` is released: a loop that sees no holder left
+        // may find the gate still held for an instant, which only costs the
+        // waiting sweep one of its polls.
+        self.scheduler
+            .passes_holding
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// What [`CompactionScheduler::text_reanalysis`] records about the running
@@ -120,6 +294,69 @@ impl PeriodicSweepEntry<'_> {
             );
         }
     }
+}
+
+/// Default of `NAMIDB_SWEEP_BUSY_BUDGET` (review rW1011-1).
+pub(crate) const DEFAULT_SWEEP_BUSY_BUDGET: Duration = Duration::from_secs(5);
+
+/// Retired manifest versions one sweep between passes loads at most
+/// (review rW1011-1); the next one loads the next ones. Loading also stops
+/// at the middle of the budget; this cap bounds the memory of the
+/// superseded set. At 64, with one deletion at a time, the sweeps of W11's
+/// 1.5 M-document ingest fell behind (12 GB in the store after the idle).
+pub(crate) const BUSY_SWEEP_MAX_RETIRED_VERSIONS: usize = 1024;
+
+/// How long a periodic sweep that runs between two compaction passes may go
+/// on deleting (`NAMIDB_SWEEP_BUSY_BUDGET`, a duration such as `5s`; default
+/// 5 s; `0s` = no budget, the 3.8 W11 behaviour). Such a sweep holds the
+/// maintenance gate, so every pass waits for it: it deletes in concurrent
+/// batches and stops at the budget, starts no retired-manifest load past
+/// the middle of the budget (and loads at most
+/// [`BUSY_SWEEP_MAX_RETIRED_VERSIONS`]), and the next tick resumes it. Review rW1011-1: unbounded, the
+/// sweeps of W11's 1.5 M-document ingest held the gate 7.6 to 41.2 s each.
+pub(crate) fn sweep_busy_budget() -> Duration {
+    static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        parse_sweep_busy_budget(std::env::var("NAMIDB_SWEEP_BUSY_BUDGET").ok().as_deref())
+    })
+}
+
+fn parse_sweep_busy_budget(raw: Option<&str>) -> Duration {
+    match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => DEFAULT_SWEEP_BUSY_BUDGET,
+        Some(raw) => humantime::parse_duration(raw).unwrap_or_else(|e| {
+            warn!(
+                value = raw,
+                error = %e,
+                "NAMIDB_SWEEP_BUSY_BUDGET is not a duration; using the default"
+            );
+            DEFAULT_SWEEP_BUSY_BUDGET
+        }),
+    }
+}
+
+/// `options` for a periodic sweep: one that runs between two passes gets the
+/// busy budget ([`sweep_busy_budget`]) from now; one that found compaction
+/// idle runs to the end.
+pub(crate) fn busy_sweep_options(
+    options: SweepOptions,
+    between_passes: bool,
+    budget: Duration,
+) -> SweepOptions {
+    if !between_passes || budget.is_zero() {
+        return options;
+    }
+    SweepOptions {
+        deadline: Some(std::time::Instant::now() + budget),
+        max_retired_versions: BUSY_SWEEP_MAX_RETIRED_VERSIONS,
+        ..options
+    }
+}
+
+/// Whether a periodic cycle's sweep stopped at its budget, so the next tick
+/// sweeps again instead of waiting for the next due one.
+pub(crate) fn sweep_stopped_by_budget(cycle: &GuardedCycle) -> bool {
+    matches!(cycle, GuardedCycle::Swept(Ok(report)) if report.stopped_by_budget)
 }
 
 /// Default of `NAMIDB_SWEEP_IDLE_WAIT` (3.8 W11).
@@ -310,8 +547,57 @@ impl CompactionScheduler {
     }
 
     /// Guard one compaction pass against an overlapping orphan sweep.
-    async fn compaction_guard(&self) -> RwLockReadGuard<'_, ()> {
-        self.maintenance_gate.read().await
+    async fn compaction_guard(&self) -> PassGuard<'_> {
+        let read = self.maintenance_gate.read().await;
+        self.passes_holding
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        PassGuard {
+            scheduler: self,
+            _read: read,
+        }
+    }
+
+    /// The guard for the next pass of a loop that runs passes back to back
+    /// and re-takes the gate for each one (the first-build lane, an admin
+    /// drain); `after_a_pass` is false for the loop's first pass.
+    ///
+    /// Such a loop drops its guard and takes the next one with nothing in
+    /// between, so a sweep waiting between passes
+    /// ([`Self::between_passes_sweep_guard`], which only polls the gate)
+    /// would wait out the whole loop, up to 128 drain passes, with the worker
+    /// parked meanwhile (pass 2 of rW1011-1). So after each of its passes the
+    /// loop lets a waiting sweep take the gate first, and then waits for the
+    /// sweep itself (bounded by [`sweep_busy_budget`]). It does so only when
+    /// no other pass holds the gate: while one does, the sweep cannot get in
+    /// anyway, and the loop must not queue behind a running pass AND the
+    /// sweep (review rW1011-1); it lets the sweep in after its next pass
+    /// instead (two such loops running at once defer it until one of them
+    /// ends). The loop's first pass never waits for a waiting sweep.
+    async fn back_to_back_pass_guard(&self, after_a_pass: bool) -> PassGuard<'_> {
+        if after_a_pass {
+            self.let_a_waiting_sweep_in().await;
+        }
+        self.compaction_guard().await
+    }
+
+    /// See [`Self::back_to_back_pass_guard`]: returns once no sweep waits
+    /// (one that waited has taken the gate), or once another pass holds the
+    /// gate.
+    async fn let_a_waiting_sweep_in(&self) {
+        use std::sync::atomic::Ordering;
+        loop {
+            let changed = self.sweep_wait_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.sweeps_waiting.load(Ordering::Acquire) == 0
+                || self.passes_holding.load(Ordering::Acquire) > 0
+            {
+                return;
+            }
+            // The sweep takes the gate within one of its polls; a pass that
+            // takes the gate meanwhile is seen within one of these.
+            let _ = tokio::time::timeout(SWEEP_GATE_POLL, changed).await;
+        }
     }
 
     /// Exclude every current or newly-triggered compaction pass while the
@@ -320,17 +606,174 @@ impl CompactionScheduler {
         self.maintenance_gate.write().await
     }
 
+    /// The flush build slot (`flush_build`): one off-lock flush of this
+    /// namespace at a time, from before its cut to its install.
+    pub(crate) async fn flush_build_slot(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.flush_build).lock_owned().await
+    }
+
+    /// The sweep guard for the periodic maintenance loop, taken between two
+    /// passes without queueing on the gate (review rW1011-1).
+    ///
+    /// Queued on the fair gate, a sweep waiting behind a long pass held back
+    /// every pass that asked after it (the first-build lane of a `CREATE
+    /// INDEX`, an admin drain) for the rest of that pass AND the whole sweep.
+    /// Here the sweep only announces that it waits: the compaction worker
+    /// does not start its next pass while a sweep waits
+    /// ([`Self::yield_to_waiting_sweep`]), so the sweep still cannot be
+    /// starved by a trigger stream, and the gate is taken as soon as no pass
+    /// holds it. The first-build lane and admin drains are not held back
+    /// by the waiting sweep and let it in after their current pass
+    /// ([`Self::back_to_back_pass_guard`]).
+    pub(crate) async fn between_passes_sweep_guard(&self) -> RwLockWriteGuard<'_, ()> {
+        if let Ok(guard) = self.maintenance_gate.try_write() {
+            return guard;
+        }
+        let _waiting = SweepWaiting::announce(self);
+        loop {
+            if let Ok(guard) = self.maintenance_gate.try_write() {
+                return guard;
+            }
+            tokio::time::sleep(SWEEP_GATE_POLL).await;
+        }
+    }
+
+    /// A first-build base is planned: it is being built until the guard
+    /// drops (review rW3-2, [`MergeActivationHandshake`]).
+    fn lane_build(&self) -> LaneBuild<'_> {
+        self.merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .lane_builds += 1;
+        LaneBuild(self)
+    }
+
+    /// A pass is about to take a Nodes merge basis: wait while a first-build
+    /// base waits to install or installs, and, while `under_pressure` says
+    /// no, while one is being built; then mark the merge in flight (review
+    /// rW3-2, [`MergeActivationHandshake`]). `None` when cancelled.
+    async fn begin_nodes_merge(
+        &self,
+        under_pressure: impl Fn() -> bool,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Option<NodesMergeInFlight<'_>> {
+        let mut logged = false;
+        loop {
+            let changed = self.merge_activation_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (installs, builds) = {
+                let handshake = self
+                    .merge_activation
+                    .lock()
+                    .expect("merge handshake poisoned");
+                (handshake.lane_installs, handshake.lane_builds)
+            };
+            // The pressure is read outside the handshake's lock.
+            if installs == 0 && (builds == 0 || under_pressure()) {
+                let mut handshake = self
+                    .merge_activation
+                    .lock()
+                    .expect("merge handshake poisoned");
+                if handshake.lane_installs == 0 {
+                    let id = handshake.next_merge;
+                    handshake.next_merge += 1;
+                    handshake.merges.push((id, None));
+                    return Some(NodesMergeInFlight(self, id));
+                }
+            }
+            if is_cancelled(cancel) {
+                return None;
+            }
+            if !logged {
+                logged = true;
+                info!(
+                    "Nodes merge waits for the first base of a new search index to install \
+                     (no write pressure)"
+                );
+            }
+            let _ = tokio::time::timeout(MERGE_HANDSHAKE_POLL, changed).await;
+        }
+    }
+
+    /// A first-build base for `keys` is ready to install: wait while a Nodes
+    /// merge in flight captured one of those generations as Building
+    /// (or has not taken its basis yet), so the base installs after it
+    /// (review rW3-2, [`MergeActivationHandshake`]). `None` when cancelled.
+    async fn lane_install_slot(
+        &self,
+        keys: &[(namidb_storage::search_lsm::SearchLsmKind, String)],
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Option<LaneInstall<'_>> {
+        self.merge_activation
+            .lock()
+            .expect("merge handshake poisoned")
+            .lane_installs += 1;
+        let slot = LaneInstall(self);
+        let mut logged = false;
+        loop {
+            let changed = self.merge_activation_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let conflict = self
+                .merge_activation
+                .lock()
+                .expect("merge handshake poisoned")
+                .merges
+                .iter()
+                .any(|(_, building)| match building {
+                    None => true,
+                    Some(building) => building.iter().any(|key| keys.contains(key)),
+                });
+            if !conflict {
+                return Some(slot);
+            }
+            if is_cancelled(cancel) {
+                return None;
+            }
+            if !logged {
+                logged = true;
+                info!(
+                    indexes = ?keys,
+                    "first search base waits for the Nodes merge in flight to install before it \
+                     activates (the merge captured the index as building)"
+                );
+            }
+            let _ = tokio::time::timeout(MERGE_HANDSHAKE_POLL, changed).await;
+        }
+    }
+
+    /// Called by the compaction worker before each pass: wait while a
+    /// periodic sweep waits for the gate, so it comes between two passes.
+    async fn yield_to_waiting_sweep(&self) {
+        use std::sync::atomic::Ordering;
+        loop {
+            let changed = self.sweep_wait_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.sweeps_waiting.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            // The timeout bounds a missed wake-up; the sweep takes the gate
+            // within one of its own polls once no pass holds it.
+            let _ = tokio::time::timeout(SWEEP_GATE_POLL * 5, changed).await;
+        }
+    }
+
     /// The sweep guard for a periodic sweep (3.8 W11). Waits at most
     /// `idle_wait` for the current burst to drain, then takes the guard
-    /// whether or not it drained.
+    /// whether or not it drained, between two passes and without queueing
+    /// on the gate ([`Self::between_passes_sweep_guard`]). A sweep that runs
+    /// between passes also runs under a budget ([`sweep_busy_budget`]).
     ///
     /// What makes the sweep safe is the guard, not idleness: every pass
     /// (worker, first-build lane, admin drain) holds the read side of
     /// `maintenance_gate` from its basis to its install, or to the discard
     /// of an abandoned prepare's uploads, so while the write side is held no
-    /// pass is between an upload and its install. The gate is fair, so the
-    /// guard comes as soon as the running pass ends and the next pass waits
-    /// only for the sweep itself. Waiting for idle first only spares a short
+    /// pass is between an upload and its install. The worker starts no new
+    /// pass while the sweep waits, so the guard comes as soon as the running
+    /// pass ends and the next pass waits only for the sweep itself, which the
+    /// budget bounds. Waiting for idle first only spares a short
     /// burst that pause. Under sustained ingest the scheduler never goes
     /// idle: 3.7 waited for it without a bound, so the sweep never ran and
     /// superseded objects piled up in the store (and the restore point
@@ -341,7 +784,7 @@ impl CompactionScheduler {
         let drained = tokio::time::timeout(idle_wait, self.wait_idle())
             .await
             .is_ok();
-        let guard = self.sweep_guard().await;
+        let guard = self.between_passes_sweep_guard().await;
         let between_passes = !drained || self.worker_active();
         PeriodicSweepEntry {
             guard,
@@ -712,6 +1155,10 @@ impl SweepSettings {
             now: None,
             pin_recheck_every: self.guards.pin_recheck_every,
             thin: self.guards.thin,
+            // Set by the periodic loop for a sweep between passes
+            // ([`busy_sweep_options`]); the admin sweep runs to the end.
+            deadline: None,
+            max_retired_versions: 0,
         }
     }
 
@@ -966,6 +1413,20 @@ pub(crate) async fn run_sweep(
         // Nothing was listed: keep the previous accounting.
         return Ok(report);
     }
+    if report.stopped_by_budget {
+        // Part of the store was listed: keep the previous accounting.
+        info!(
+            namespace,
+            deleted = report.orphans_deleted,
+            bytes_freed = report.bytes_freed,
+            superseded = report.superseded_reclaimed,
+            retired_versions_loaded = report.retired_versions_loaded,
+            wal_segments = report.wal_segments_reclaimed,
+            manifest_snapshots = report.manifest_snapshots_reclaimed,
+            "orphan sweep between compaction passes stopped at its budget; the next tick resumes it"
+        );
+        return Ok(report);
+    }
     metrics.observe_store_bytes(namespace, &report);
     if report.has_activity() || report.superseded_reclaimed > 0 {
         info!(
@@ -1109,7 +1570,14 @@ pub(crate) fn request_compaction(
 /// created (3.8 W3). The DDL already started its Building generation
 /// (when the memtable was empty after its flush), so a search pass can build
 /// the base now instead of at the next flush or maintenance tick.
+///
+/// `owner` is the registry incarnation the DDL ran on (`None` single-tenant,
+/// where the worker is detached as before). Both the worker and the
+/// first-build lane started here belong to it: they observe its maintenance
+/// cancellation and eviction aborts and joins them, so neither outlives the
+/// incarnation and touches its replacement (review xConc-1).
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_new_search_index_build(
     scheduler: &Arc<CompactionScheduler>,
     writer: &Arc<Mutex<WriterSession>>,
@@ -1117,8 +1585,16 @@ pub(crate) fn schedule_new_search_index_build(
     writer_health: &Arc<WriterHealth>,
     namespace: &str,
     metrics: &Arc<Metrics>,
+    owner: Option<&crate::registry::NamespaceState>,
 ) {
-    let started = request_compaction(
+    if owner.is_some_and(crate::registry::NamespaceState::is_retired) {
+        return;
+    }
+    let cancel = owner.map(crate::registry::NamespaceState::maintenance_cancel);
+    // An idle worker starts with the search passes: the base is built first.
+    // A busy one (a Nodes merge after a bulk load can take minutes) would
+    // build it only after its pass; the first-build lane builds it now.
+    if request_owned_compaction(
         scheduler,
         CompactionTrigger::Ddl,
         writer,
@@ -1126,12 +1602,11 @@ pub(crate) fn schedule_new_search_index_build(
         writer_health,
         namespace,
         metrics,
-        None,
-    );
-    // An idle worker starts with the search passes: the base is built first.
-    // A busy one (a Nodes merge after a bulk load can take minutes) would
-    // build it only after its pass; the first-build lane builds it now.
-    if started.is_some() || !env_flag_on(FIRST_BUILD_LANE_ENV) {
+        owner,
+    ) {
+        return;
+    }
+    if !env_flag_on(FIRST_BUILD_LANE_ENV) {
         return;
     }
     use std::sync::atomic::Ordering;
@@ -1139,23 +1614,103 @@ pub(crate) fn schedule_new_search_index_build(
         scheduler.first_build_again.store(true, Ordering::Release);
         return;
     }
+    let lane_flag = FirstBuildLaneFlag::claimed(Arc::clone(scheduler));
     let scheduler = Arc::clone(scheduler);
     let writer = Arc::clone(writer);
     let snapshot = Arc::clone(snapshot);
     let writer_health = Arc::clone(writer_health);
     let metrics = Arc::clone(metrics);
     let namespace = namespace.to_owned();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         run_first_build_lane(
+            lane_flag,
             &scheduler,
             &writer,
             &snapshot,
             &writer_health,
             &namespace,
             &metrics,
+            cancel.as_ref(),
         )
         .await;
     });
+    if let Some(owner) = owner {
+        owner.adopt_maintenance_task(handle);
+    }
+}
+
+/// [`request_compaction`] on behalf of a request that ran on `owner`, the
+/// registry incarnation (`None` single-tenant, where the worker is detached
+/// as before). The worker it starts observes the incarnation's maintenance
+/// cancellation and is tracked with its maintenance tasks, so eviction
+/// cancels and joins it and it never outlives the incarnation (review
+/// xConc-1). Nothing starts for a retired incarnation. `true` when a worker
+/// started; `false` when the trigger went to a running one (or none ran).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_owned_compaction(
+    scheduler: &Arc<CompactionScheduler>,
+    trigger: CompactionTrigger,
+    writer: &Arc<Mutex<WriterSession>>,
+    snapshot: &Arc<SnapshotCell>,
+    writer_health: &Arc<WriterHealth>,
+    namespace: &str,
+    metrics: &Arc<Metrics>,
+    owner: Option<&crate::registry::NamespaceState>,
+) -> bool {
+    if owner.is_some_and(crate::registry::NamespaceState::is_retired) {
+        return false;
+    }
+    let Some(handle) = request_compaction(
+        scheduler,
+        trigger,
+        writer,
+        snapshot,
+        writer_health,
+        namespace,
+        metrics,
+        owner.map(crate::registry::NamespaceState::maintenance_cancel),
+    ) else {
+        return false;
+    };
+    if let Some(owner) = owner {
+        owner.adopt_maintenance_task(handle);
+    }
+    true
+}
+
+/// The first-build lane's claim on [`CompactionScheduler::first_build_lane`]:
+/// released when the lane is aborted or dropped (eviction aborts it), unless
+/// the lane released it itself on its normal way out.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+struct FirstBuildLaneFlag {
+    scheduler: Arc<CompactionScheduler>,
+    armed: bool,
+}
+
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+impl FirstBuildLaneFlag {
+    fn claimed(scheduler: Arc<CompactionScheduler>) -> Self {
+        Self {
+            scheduler,
+            armed: true,
+        }
+    }
+
+    /// The lane handles the flag from here on (its normal exit path).
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+impl Drop for FirstBuildLaneFlag {
+    fn drop(&mut self) {
+        if self.armed {
+            self.scheduler
+                .first_build_lane
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 /// `NAMIDB_SEARCH_FIRST_BUILD_LANE` (default on): the first base of an index
@@ -1184,16 +1739,22 @@ const FIRST_BUILD_LANE_MAX_PASSES: usize = 16;
 /// registered in [`CompactionScheduler::search_in_flight`], so the two never
 /// build the same one. The install is an ordinary search compaction install:
 /// it rebases over whatever the worker installed meanwhile. A Nodes merge
-/// the worker prepared before the activation is abandoned at its install
-/// (its captured generation changed status) and redone by its next pass.
+/// that captured the generation as Building is not thrown away by the
+/// activation: the base installs after it, and without write pressure no
+/// such merge starts while the base builds (review rW3-2,
+/// [`MergeActivationHandshake`]). A merge prepared before the DDL is still
+/// abandoned by the catalog change and redone by the worker's next pass.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
+#[allow(clippy::too_many_arguments)]
 async fn run_first_build_lane(
+    lane_flag: FirstBuildLaneFlag,
     scheduler: &Arc<CompactionScheduler>,
     writer: &Arc<Mutex<WriterSession>>,
     snapshot: &Arc<SnapshotCell>,
     writer_health: &Arc<WriterHealth>,
     namespace: &str,
     metrics: &Arc<Metrics>,
+    cancel: Option<&watch::Receiver<bool>>,
 ) {
     use std::sync::atomic::Ordering;
     let started = Instant::now();
@@ -1202,8 +1763,16 @@ async fn run_first_build_lane(
         scheduler.first_build_again.store(false, Ordering::Release);
         let mut progress = false;
         while passes < FIRST_BUILD_LANE_MAX_PASSES {
+            if is_cancelled(cancel) {
+                // Evicted: the flag goes with the dropped lane.
+                return;
+            }
+            // A waiting periodic sweep goes between two of the lane's passes.
+            let _maintenance_guard = scheduler.back_to_back_pass_guard(passes > 0).await;
             passes += 1;
-            let _maintenance_guard = scheduler.compaction_guard().await;
+            if is_cancelled(cancel) {
+                return;
+            }
             match run_scoped_pass(
                 scheduler,
                 PassScope::FirstBuilds,
@@ -1213,7 +1782,7 @@ async fn run_first_build_lane(
                 writer_health,
                 namespace,
                 metrics,
-                None,
+                cancel,
                 &scheduler.search_in_flight,
                 false,
             )
@@ -1250,6 +1819,9 @@ async fn run_first_build_lane(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "first search base build lane done"
         );
+        // The flag was released above (or handed to the next round's
+        // claim); the guard must not release a later lane's claim.
+        lane_flag.disarm();
         return;
     }
 }
@@ -1275,6 +1847,8 @@ async fn run_worker(
         // scheduler idle immediately before this trigger, either this read
         // guard wins and the sweep waits for install, or the fair write guard
         // wins and this pass cannot upload an unreferenced body during it.
+        // A periodic sweep waiting for the gate goes first (rW1011-1).
+        scheduler.yield_to_waiting_sweep().await;
         let _maintenance_guard = scheduler.compaction_guard().await;
         if is_cancelled(cancel.as_ref()) {
             metrics.observe_compaction_result(trigger, CompactionStatus::Cancelled, 0, 0, 0, 0);
@@ -1310,6 +1884,17 @@ async fn run_worker(
             }
             Ok(CompactionPass::Cancelled) => return,
             Ok(CompactionPass::Noop) => {}
+            // A prepare abandoned at its install because the manifest moved
+            // under it (another pass, a DDL) is expected and redone by the
+            // next pass: not an error (review rW3-2).
+            Err(error @ namidb_storage::Error::Precondition(_)) => {
+                warn!(
+                    namespace = %namespace,
+                    ?trigger,
+                    %error,
+                    "background compaction pass abandoned at its install; the next pass redoes it"
+                );
+            }
             Err(error) => {
                 error!(
                     namespace = %namespace,
@@ -1408,9 +1993,10 @@ pub(crate) async fn drain_compaction(
         // Same exclusion the scheduler takes around every pass. Without it a
         // concurrent orphan sweep can delete an object this pass is about to
         // reference: the drain reaches the same storage by the same route, so
-        // it needs the same guard. Re-acquired per pass so a queued janitor
-        // is not starved for the whole drain.
-        let _maintenance_guard = scheduler.compaction_guard().await;
+        // it needs the same guard. Re-acquired per pass, and a periodic sweep
+        // waiting for the gate goes between two passes, so the sweep is not
+        // starved for the whole drain.
+        let _maintenance_guard = scheduler.back_to_back_pass_guard(pass > 0).await;
         if is_cancelled(cancel) {
             summary.observe_idle(writer).await;
             return Ok(summary);
@@ -2281,6 +2867,22 @@ async fn run_scoped_pass(
     in_flight: &StdMutex<SearchKeys>,
     write_pressure: bool,
 ) -> namidb_storage::Result<CompactionPass> {
+    // The worker's Nodes merge, from before its basis to its install, and
+    // the lane's base install wait for each other (review rW3-2).
+    let nodes_merge = if scope == PassScope::WithoutSearch {
+        match scheduler
+            .begin_nodes_merge(|| write_pressure_now(snapshot).is_some(), cancel)
+            .await
+        {
+            Some(merge) => Some(merge),
+            None => {
+                metrics.observe_compaction_result(trigger, CompactionStatus::Cancelled, 0, 0, 0, 0);
+                return Ok(CompactionPass::Cancelled);
+            }
+        }
+    } else {
+        None
+    };
     let basis = {
         let wait_started = Instant::now();
         let writer = writer.lock().await;
@@ -2294,9 +2896,13 @@ async fn run_scoped_pass(
             metrics.observe_compaction_result(trigger, CompactionStatus::Cancelled, 0, 0, 0, 0);
             return Ok(CompactionPass::Cancelled);
         }
-        writer
+        let basis = writer
             .compaction_basis()
-            .under_write_pressure(write_pressure)
+            .under_write_pressure(write_pressure);
+        if let Some(merge) = &nodes_merge {
+            merge.captured(basis.base_manifest());
+        }
+        basis
     };
     // A search pass leaves alone the segment prefix another in-flight pass is
     // building a base over; a SearchOnly pass registers its own for the delta
@@ -2357,6 +2963,9 @@ async fn run_scoped_pass(
         );
         return Ok(CompactionPass::Noop);
     }
+    // Without write pressure, a Nodes merge waits for this first base
+    // (review rW3-2).
+    let _lane_build = (scope == PassScope::FirstBuilds).then(|| scheduler.lane_build());
 
     // A long pass started at the memory ceiling would only add its working
     // set to what the governor is already trying to give back.
@@ -2470,6 +3079,32 @@ async fn run_scoped_pass(
                 .filter(|path| !base.contains(path))
                 .collect()
         }
+    };
+
+    // A first-build lane base installs after a Nodes merge in flight that
+    // captured its generation as Building (review rW3-2).
+    let _lane_install = if scope == PassScope::FirstBuilds {
+        let keys: Vec<_> = basis
+            .planned_search_bases()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        match scheduler.lane_install_slot(&keys, cancel).await {
+            Some(slot) => Some(slot),
+            None => {
+                metrics.observe_compaction_result(
+                    trigger,
+                    CompactionStatus::Cancelled,
+                    l0_before,
+                    l0_before,
+                    0,
+                    0,
+                );
+                return Ok(CompactionPass::Cancelled);
+            }
+        }
+    } else {
+        None
     };
 
     // A long prepare may make foreground tasks runnable. Yield before joining
@@ -3818,6 +4453,7 @@ mod tests {
             &state.writer_health,
             &state.namespace,
             &state.metrics,
+            None,
         );
 
         let status = || async {
@@ -3864,6 +4500,214 @@ mod tests {
                 "every node survives both passes"
             );
         }
+    }
+
+    /// Review rW3-2: the worker's Nodes merge, prepared while a new index's
+    /// generation is Building (the first-build lane had it in flight, so the
+    /// worker's own search step left it alone), is not thrown away when the
+    /// lane's base activates that generation: the base installs after the
+    /// merge. Both install, the index goes active with every document, and
+    /// L0 is merged.
+    #[cfg(feature = "text-index")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_first_build_lane_does_not_throw_away_the_workers_nodes_merge() {
+        use namidb_storage::manifest::{SstKind, SstLevel, TextIndexDescriptor};
+        use namidb_storage::search_lsm::{SearchLsmKind, SearchLsmStatus};
+
+        let (_unused, paths) = namidb_storage::parse_uri("memory://rw3-2-lane-merge").unwrap();
+        let blocking = Arc::new(BlockFirstSstGet {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            should_block: AtomicBool::new(false),
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        let store: Arc<dyn ObjectStore> = blocking.clone();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        let state = AppState::new(writer, None, "rw3-2-lane-merge".into());
+        let mut ids = Vec::new();
+        for flush in 0..2 {
+            let mut writer = state.writer.lock().await;
+            for n in 0..50 {
+                let id = NodeId::new();
+                ids.push(id);
+                writer
+                    .upsert_node(
+                        "Doc",
+                        id,
+                        &NodeWriteRecord {
+                            properties: BTreeMap::from([(
+                                "body".into(),
+                                Value::Str(format!("pension {flush} {n}")),
+                            )]),
+                            schema_version: 0,
+                            labels: vec![],
+                        },
+                    )
+                    .unwrap();
+            }
+            writer.commit_batch().await.unwrap();
+            writer.flush(Schema::empty()).await.unwrap();
+            state.snapshot.store(writer.owned_snapshot());
+        }
+        // The DDL: the generation is Building before the worker's merge.
+        {
+            let mut writer = state.writer.lock().await;
+            writer
+                .register_text_index(
+                    TextIndexDescriptor::new("doc_ft".into(), "Doc".into(), vec!["body".into()]),
+                    false,
+                )
+                .await
+                .unwrap();
+            writer.start_idle_search_generations().await.unwrap();
+            state.snapshot.store(writer.owned_snapshot());
+        }
+        let key = (SearchLsmKind::Text, "doc_ft".to_string());
+        let scheduler = Arc::clone(&state.compaction_scheduler);
+        // As if the lane had the base in flight: the worker's search step
+        // leaves it alone, and its Nodes merge captures it as Building.
+        scheduler
+            .search_in_flight
+            .lock()
+            .unwrap()
+            .insert(key.clone(), 0);
+        blocking.should_block.store(true, Ordering::SeqCst);
+        let worker = request_for_state(&state, &scheduler, CompactionTrigger::Reactive)
+            .expect("the trigger starts the worker");
+        tokio::time::timeout(Duration::from_secs(10), blocking.started.notified())
+            .await
+            .expect("the worker's merge reaches its first input GET");
+        scheduler.search_in_flight.lock().unwrap().remove(&key);
+
+        // The lane builds the base beside the blocked merge.
+        schedule_new_search_index_build(
+            &scheduler,
+            &state.writer,
+            &state.snapshot,
+            &state.writer_health,
+            &state.namespace,
+            &state.metrics,
+            None,
+        );
+        let status = || async {
+            state
+                .writer
+                .lock()
+                .await
+                .current_manifest()
+                .search_lsm
+                .iter()
+                .find(|g| g.kind == SearchLsmKind::Text && g.index_name == "doc_ft")
+                .map(|g| g.status)
+        };
+        // The base must not activate under the merge in flight.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            status().await,
+            Some(SearchLsmStatus::Building),
+            "the lane activated the generation under the worker's Nodes merge"
+        );
+        assert!(!worker.is_finished(), "the worker must still be blocked");
+
+        blocking.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), worker)
+            .await
+            .expect("the worker ends once released")
+            .unwrap();
+        let started = Instant::now();
+        while status().await != Some(SearchLsmStatus::Active) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the index goes active after the merge: {:?}",
+                status().await
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let l0_nodes = state
+            .writer
+            .lock()
+            .await
+            .current_manifest()
+            .ssts
+            .iter()
+            .filter(|sst| sst.kind == SstKind::Nodes && sst.level == SstLevel::L0)
+            .count();
+        assert_eq!(l0_nodes, 0, "the worker's Nodes merge was abandoned");
+        let pinned = state.snapshot.load();
+        for id in ids {
+            assert!(
+                pinned
+                    .borrow()
+                    .lookup_node("Doc", id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "every node survives both installs"
+            );
+        }
+    }
+
+    /// Review rW3-2: without write pressure a Nodes merge waits for a first
+    /// base being built; under pressure it goes ahead. While a first base
+    /// waits to install or installs, no merge starts at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nodes_merge_waits_for_a_first_base_only_without_write_pressure() {
+        let scheduler = CompactionScheduler::new();
+        let short = Duration::from_millis(300);
+        let long = Duration::from_secs(5);
+
+        let build = scheduler.lane_build();
+        assert!(
+            tokio::time::timeout(short, scheduler.begin_nodes_merge(|| false, None))
+                .await
+                .is_err(),
+            "without pressure the merge waits for the first base"
+        );
+        let merge = tokio::time::timeout(long, scheduler.begin_nodes_merge(|| true, None))
+            .await
+            .expect("under pressure the merge goes ahead")
+            .expect("not cancelled");
+        drop(merge);
+        let (cancel_tx, cancel) = watch::channel(false);
+        cancel_tx.send(true).unwrap();
+        assert!(
+            tokio::time::timeout(long, scheduler.begin_nodes_merge(|| false, Some(&cancel)))
+                .await
+                .expect("a cancelled wait ends")
+                .is_none()
+        );
+        drop(build);
+        let merge = tokio::time::timeout(long, scheduler.begin_nodes_merge(|| false, None))
+            .await
+            .expect("once the base is installed the merge goes ahead")
+            .expect("not cancelled");
+        drop(merge);
+
+        let slot = tokio::time::timeout(long, scheduler.lane_install_slot(&[], None))
+            .await
+            .expect("no merge in flight")
+            .expect("not cancelled");
+        assert!(
+            tokio::time::timeout(short, scheduler.begin_nodes_merge(|| true, None))
+                .await
+                .is_err(),
+            "no merge starts while a first base installs"
+        );
+        drop(slot);
+        let merge = tokio::time::timeout(long, scheduler.begin_nodes_merge(|| false, None))
+            .await
+            .expect("the install is done")
+            .expect("not cancelled");
+        // A merge that has not taken its basis yet holds the install back.
+        let waiting = tokio::time::timeout(short, scheduler.lane_install_slot(&[], None)).await;
+        assert!(
+            waiting.is_err(),
+            "the install waits for the merge in flight"
+        );
+        drop(merge);
+        assert!(scheduler.merge_activation.lock().unwrap().merges.is_empty());
+        assert_eq!(scheduler.merge_activation.lock().unwrap().lane_installs, 0);
+        assert_eq!(scheduler.merge_activation.lock().unwrap().lane_builds, 0);
     }
 
     /// 3.8 W11: `NAMIDB_SWEEP_IDLE_WAIT` parses durations; anything else
@@ -3966,6 +4810,253 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("namidb_sweep_periodic_last_start_seconds 0\n"));
+    }
+
+    /// Review rW1011-1: a periodic sweep waiting for a running pass does not
+    /// queue on the gate, so a pass that asks after it (the first-build lane
+    /// of a `CREATE INDEX`, an admin drain) starts at once instead of after
+    /// the running pass AND the whole sweep. The sweep still runs between
+    /// passes, once the gate is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_periodic_sweep_does_not_hold_back_the_first_build_lane() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        assert_eq!(
+            scheduler.admit(CompactionTrigger::Reactive),
+            Admission::StartWorker
+        );
+        let (in_pass_tx, in_pass_rx) = tokio::sync::oneshot::channel();
+        let pass_done = Arc::new(AtomicBool::new(false));
+        let pass = {
+            let scheduler = Arc::clone(&scheduler);
+            let pass_done = Arc::clone(&pass_done);
+            tokio::spawn(async move {
+                let _guard = scheduler.compaction_guard().await;
+                in_pass_tx.send(()).unwrap();
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                pass_done.store(true, Ordering::SeqCst);
+            })
+        };
+        in_pass_rx.await.unwrap();
+        let started = Instant::now();
+        let sweep = {
+            let scheduler = Arc::clone(&scheduler);
+            let pass_done = Arc::clone(&pass_done);
+            tokio::spawn(async move {
+                let entry = scheduler.periodic_sweep_guard(Duration::ZERO).await;
+                let after_pass = pass_done.load(Ordering::SeqCst);
+                // The sweep itself.
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                (entry.between_passes, after_pass)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The first-build lane of a DDL (or an admin drain) wants a pass.
+        let asked = started.elapsed();
+        let lane_guard =
+            tokio::time::timeout(Duration::from_secs(10), scheduler.compaction_guard())
+                .await
+                .expect("the lane gets its pass");
+        let got = started.elapsed();
+        drop(lane_guard);
+        pass.await.unwrap();
+        let (between_passes, after_pass) = sweep.await.unwrap();
+        assert!(between_passes, "the sweep ran between passes");
+        assert!(
+            after_pass,
+            "the sweep started while a pass was between its basis and its install"
+        );
+        scheduler.worker_dropped();
+        assert!(
+            got < Duration::from_millis(1200),
+            "the first-build lane waited behind the waiting sweep: asked at {asked:?}, \
+             got the gate at {got:?} (the running pass ends at about 1.5 s)"
+        );
+    }
+
+    /// Review rW1011-1: the sweep no longer queues on the gate, so the worker
+    /// yields to it between two passes: a worker with back-to-back passes
+    /// (sustained ingest) cannot starve it, and no pass runs while it does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_busy_worker_lets_a_waiting_sweep_in_between_two_passes() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let in_pass = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let scheduler = Arc::clone(&scheduler);
+            let stop = Arc::clone(&stop);
+            let in_pass = Arc::clone(&in_pass);
+            tokio::spawn(async move {
+                let mut passes = 0u32;
+                while !stop.load(Ordering::SeqCst) {
+                    // As `run_worker` does before every pass.
+                    scheduler.yield_to_waiting_sweep().await;
+                    let _guard = scheduler.compaction_guard().await;
+                    in_pass.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    in_pass.store(false, Ordering::SeqCst);
+                    passes += 1;
+                }
+                passes
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        for _ in 0..3 {
+            let guard = tokio::time::timeout(
+                Duration::from_secs(5),
+                scheduler.between_passes_sweep_guard(),
+            )
+            .await
+            .expect("a worker with back-to-back passes starved the sweep");
+            assert!(
+                !in_pass.load(Ordering::SeqCst),
+                "a pass ran while the sweep held the gate"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!in_pass.load(Ordering::SeqCst));
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        stop.store(true, Ordering::SeqCst);
+        let passes = worker.await.unwrap();
+        assert!(passes >= 3, "the worker kept running passes: {passes}");
+    }
+
+    /// Pass 2 of rW1011-1 (the check of the first fix): a loop of
+    /// back-to-back passes (an admin drain, up to 128 passes; the
+    /// first-build lane, up to 16) re-takes the gate with nothing in
+    /// between, so a sweep waiting between passes only got the gate once the
+    /// whole loop ended (2.9 s for 30 passes of 100 ms, while the fair gate
+    /// let it in after 51 ms). The loop now lets a waiting sweep in after
+    /// its current pass, and no pass of it runs while the sweep holds the
+    /// gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn back_to_back_drain_passes_let_a_waiting_sweep_in_within_one_pass() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        let in_pass = Arc::new(AtomicBool::new(false));
+        let drain = {
+            let scheduler = Arc::clone(&scheduler);
+            let in_pass = Arc::clone(&in_pass);
+            tokio::spawn(async move {
+                let started = Instant::now();
+                for pass in 0..30 {
+                    // As `drain_compaction` takes the gate for each pass.
+                    let _guard = scheduler.back_to_back_pass_guard(pass > 0).await;
+                    in_pass.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    in_pass.store(false, Ordering::SeqCst);
+                }
+                started.elapsed()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        for round in 0..3 {
+            let asked = Instant::now();
+            let guard = tokio::time::timeout(
+                Duration::from_secs(10),
+                scheduler.between_passes_sweep_guard(),
+            )
+            .await
+            .expect("the sweep gets the gate");
+            let waited = asked.elapsed();
+            assert!(
+                !in_pass.load(Ordering::SeqCst),
+                "a drain pass ran while the sweep held the gate"
+            );
+            // About one 100 ms pass, plus the polls of the sweep and of the
+            // drain; the whole drain is 3 s.
+            assert!(
+                waited < Duration::from_millis(450),
+                "round {round}: the sweep waited {waited:?} for a drain of back-to-back passes"
+            );
+            // The sweep itself; the drain waits for it.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!in_pass.load(Ordering::SeqCst));
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let drain_total = drain.await.unwrap();
+        // 30 passes of 100 ms and three sweeps of 150 ms.
+        assert!(
+            drain_total >= Duration::from_millis(3400),
+            "the drain ran all its passes: {drain_total:?}"
+        );
+    }
+
+    /// Pass 2 of rW1011-1: a loop of back-to-back passes lets a waiting
+    /// sweep in only when no other pass holds the gate. While a long worker
+    /// pass runs, the sweep cannot get in, and the loop's passes go on rather
+    /// than queue behind that pass AND the sweep (the first fix's property,
+    /// now for every pass of the loop, not only its first).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn back_to_back_passes_do_not_wait_for_a_sweep_that_waits_for_another_pass() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        let (in_pass_tx, in_pass_rx) = tokio::sync::oneshot::channel();
+        let pass_done = Arc::new(AtomicBool::new(false));
+        let pass = {
+            let scheduler = Arc::clone(&scheduler);
+            let pass_done = Arc::clone(&pass_done);
+            tokio::spawn(async move {
+                let _guard = scheduler.compaction_guard().await;
+                in_pass_tx.send(()).unwrap();
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                pass_done.store(true, Ordering::SeqCst);
+            })
+        };
+        in_pass_rx.await.unwrap();
+        let started = Instant::now();
+        let sweep = {
+            let scheduler = Arc::clone(&scheduler);
+            let pass_done = Arc::clone(&pass_done);
+            tokio::spawn(async move {
+                let guard = scheduler.between_passes_sweep_guard().await;
+                let after_pass = pass_done.load(Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                drop(guard);
+                after_pass
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The first-build lane: five passes of 100 ms.
+        for pass in 0..5 {
+            let _guard = tokio::time::timeout(
+                Duration::from_secs(10),
+                scheduler.back_to_back_pass_guard(pass > 0),
+            )
+            .await
+            .expect("the lane gets its pass");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let lane_done = started.elapsed();
+        pass.await.unwrap();
+        assert!(
+            sweep.await.unwrap(),
+            "the sweep started while a pass held the gate"
+        );
+        assert!(
+            lane_done < Duration::from_millis(1200),
+            "the lane queued behind the running pass and the waiting sweep: \
+             its five passes ended at {lane_done:?} (the running pass ends at about 1.5 s)"
+        );
+    }
+
+    #[test]
+    fn the_busy_sweep_budget_parses_durations() {
+        assert_eq!(parse_sweep_busy_budget(None), DEFAULT_SWEEP_BUSY_BUDGET);
+        assert_eq!(parse_sweep_busy_budget(Some("")), DEFAULT_SWEEP_BUSY_BUDGET);
+        assert_eq!(parse_sweep_busy_budget(Some("2s")), Duration::from_secs(2));
+        assert_eq!(parse_sweep_busy_budget(Some("0s")), Duration::ZERO);
+        assert_eq!(
+            parse_sweep_busy_budget(Some("soon")),
+            DEFAULT_SWEEP_BUSY_BUDGET
+        );
+        let options = SweepSettings::default().options(7);
+        let idle = busy_sweep_options(options, false, Duration::from_secs(5));
+        assert!(idle.deadline.is_none() && idle.max_retired_versions == 0);
+        let off = busy_sweep_options(options, true, Duration::ZERO);
+        assert!(off.deadline.is_none() && off.max_retired_versions == 0);
+        let busy = busy_sweep_options(options, true, Duration::from_secs(5));
+        assert!(busy.deadline.is_some());
+        assert_eq!(busy.max_retired_versions, BUSY_SWEEP_MAX_RETIRED_VERSIONS);
     }
 
     /// 3.8 W11, end to end: while compaction stays busy, the periodic sweep

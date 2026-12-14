@@ -2173,6 +2173,12 @@ pub async fn run_with_memory_limits(
                 // neither retains a stale manifest nor allocates another task.
                 let mut segment_cap = false;
                 let should_compact = 'flush: {
+                    // One off-lock flush build at a time (a search index
+                    // DDL's flush waits for this one; review rW3-1).
+                    let _flush_slot = state_for_flush
+                        .compaction_scheduler
+                        .flush_build_slot()
+                        .await;
                     let lock_started = std::time::Instant::now();
                     let mut w = state_for_flush.writer.lock().await;
                     state_for_flush.metrics.observe_writer_lock(
@@ -2446,6 +2452,9 @@ pub async fn run_with_memory_limits(
             // G6: ticks counted from open; the sweep runs on the first and
             // then every `--sweep-every-ticks`.
             let mut tick_index: u64 = 0;
+            // A sweep between passes that stopped at its budget resumes on
+            // the next tick (review rW1011-1).
+            let mut resume_sweep = false;
             loop {
                 tick.tick().await;
                 tick_index += 1;
@@ -2473,7 +2482,7 @@ pub async fn run_with_memory_limits(
                     &state_for_maint.namespace,
                     None,
                 );
-                let sweep_due = sweep.sweep_due(tick_index);
+                let sweep_due = sweep.sweep_due(tick_index) || std::mem::take(&mut resume_sweep);
                 // The scheduler's fair write guard keeps every compaction
                 // pass out while the sweep lists and deletes: a pass holds
                 // the read side from its basis to its install, so none is
@@ -2483,15 +2492,23 @@ pub async fn run_with_memory_limits(
                 // and under sustained ingest the sweep never ran). A tick
                 // that only refreshes the window takes the guard too, so
                 // the refresh never races an admin sweep's.
-                let _sweep_guard = if sweep_due {
+                let (_sweep_guard, between_passes) = if sweep_due {
                     let entry = state_for_maint
                         .compaction_scheduler
                         .periodic_sweep_guard(maintenance::sweep_idle_wait())
                         .await;
                     entry.observe(&state_for_maint.namespace, &state_for_maint.metrics);
-                    entry.guard
+                    (entry.guard, entry.between_passes)
                 } else {
-                    state_for_maint.compaction_scheduler.sweep_guard().await
+                    // A window refresh, taken between two passes without
+                    // queueing on the gate (review rW1011-1).
+                    (
+                        state_for_maint
+                            .compaction_scheduler
+                            .between_passes_sweep_guard()
+                            .await,
+                        false,
+                    )
                 };
                 // Orphan sweep — no writer lock. The `max_level` arg is only a
                 // floor now: sweep_orphans scans up to the deepest level any
@@ -2516,19 +2533,24 @@ pub async fn run_with_memory_limits(
                 // window is still refreshed every tick, so it cannot lapse.
                 let horizon = state_for_maint.snapshot.retention_horizon();
                 let options = sweep_due.then(|| {
-                    state_for_maint
-                        .compaction_scheduler
-                        .sweep_options(sweep.options(horizon))
+                    maintenance::busy_sweep_options(
+                        state_for_maint
+                            .compaction_scheduler
+                            .sweep_options(sweep.options(horizon)),
+                        between_passes,
+                        maintenance::sweep_busy_budget(),
+                    )
                 });
-                if let maintenance::GuardedCycle::Swept(Err(e)) = maintenance::guarded_cycle(
+                let cycle = maintenance::guarded_cycle(
                     &maint_manifest_store,
                     &sweep,
                     options,
                     &state_for_maint.namespace,
                     &state_for_maint.metrics,
                 )
-                .await
-                {
+                .await;
+                resume_sweep = maintenance::sweep_stopped_by_budget(&cycle);
+                if let maintenance::GuardedCycle::Swept(Err(e)) = cycle {
                     error!(error = %e, "orphan sweep failed");
                 }
             }
@@ -5665,15 +5687,17 @@ fn vector_index_descriptor_from(
 /// commits (3.8 W3).
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 const INDEX_DDL_FLUSH_FIRST_ENV: &str = "NAMIDB_INDEX_DDL_FLUSH_FIRST";
-/// `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES` (default 1 GiB): a memtable larger than
-/// this is not flushed by the DDL (it would hold the writer too long); the
-/// periodic flush takes it as in 3.7.
+/// `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES` (default 128 MiB): a memtable larger
+/// than this is not flushed by the DDL; the periodic flush takes it as in
+/// 3.7. The flush runs without the writer (review findings rW3-1/xConc-4),
+/// so the bound no longer limits how long writes wait: it bounds how long
+/// the DDL statement itself takes, well below the memtable stall bound.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 const INDEX_DDL_FLUSH_MAX_BYTES_ENV: &str = "NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES";
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
-const DEFAULT_INDEX_DDL_FLUSH_MAX_BYTES: usize = 1024 * 1024 * 1024;
+const DEFAULT_INDEX_DDL_FLUSH_MAX_BYTES: usize = 128 * 1024 * 1024;
 
-/// What [`prepare_search_index_ddl`] did, for the log line of the DDL.
+/// What the flush before a search index DDL did, for the log line of the DDL.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 #[derive(Debug, Default, Clone, Copy)]
 struct SearchDdlFlush {
@@ -5682,21 +5706,69 @@ struct SearchDdlFlush {
     skipped_bytes: usize,
 }
 
-/// Before a search index DDL that creates `name` commits (3.8 W3): flush the
-/// memtable so that every existing row is in a Nodes SST. The index's
+/// A flush built for a search index DDL that creates an index (3.8 W3),
+/// ready to install under the DDL's own writer lock. See
+/// [`begin_flush_before_search_index_ddl`].
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+#[derive(Debug, Default)]
+pub(crate) struct SearchDdlPreflush {
+    built: Option<namidb_storage::BuiltBackgroundFlush>,
+    bytes: usize,
+    skipped_bytes: usize,
+    started: Option<std::time::Instant>,
+    /// The namespace's flush build slot, held until the install.
+    _slot: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// The flush build slot ([`CompactionScheduler::flush_build_slot`]) for a
+/// search index DDL, taken before its writer lock: it waits for a periodic
+/// flush in flight to install, so the two never build the same memtable
+/// (review rW3-1). Taken only when the published snapshot says the DDL
+/// creates an index and the flush is on, so an `IF NOT EXISTS` no-op never
+/// waits for a flush. Without the slot the DDL does not flush.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+pub(crate) async fn search_ddl_flush_slot(
+    scheduler: &CompactionScheduler,
+    may_create: bool,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if !may_create || !env_flag_on(INDEX_DDL_FLUSH_FIRST_ENV) {
+        return None;
+    }
+    Some(scheduler.flush_build_slot().await)
+}
+
+/// Before a search index DDL that creates an index commits (3.8 W3): flush
+/// the memtable so that every existing row is in a Nodes SST. The index's
 /// Building generation then starts at once over a complete corpus and the
 /// base build covers every row; in 3.7 the first flush after the DDL built
 /// a full-text or vector delta of every unflushed row (about a minute for
-/// 200,000 passages), which the base then replaced, and the DDL commit
-/// superseded the background flush in flight. Best effort: a failed or
-/// skipped flush leaves the 3.7 behaviour.
+/// 200,000 passages), which the base then replaced. Best effort: a failed,
+/// superseded or skipped flush leaves the 3.7 behaviour.
+///
+/// The flush runs WITHOUT the writer (review findings rW3-1 and xConc-4):
+/// it takes the caller's guard only to cut the off-lock flush
+/// ([`WriterSession::begin_background_flush`]), drops it, and builds the
+/// SSTs and the search deltas of the indexes that already exist with no lock
+/// held, the way the periodic flush does. Writes keep committing meanwhile.
+/// The caller installs the result under the DDL's own lock
+/// ([`install_flush_before_search_index_ddl`]); rows written after the cut
+/// stay in the memtable and reach the new index through its next flush, as
+/// in 3.7. The caller holds the namespace's flush build slot
+/// ([`search_ddl_flush_slot`]), so no periodic flush builds the same rows
+/// beside it; a flush under the writer lock that commits meanwhile (an
+/// admin flush) supersedes it through the flush lineage, and the DDL goes on.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
-async fn prepare_search_index_ddl(writer: &mut WriterSession, creates: bool) -> SearchDdlFlush {
-    let mut outcome = SearchDdlFlush::default();
-    let bytes = writer.memtable_bytes();
-    if !creates || bytes == 0 || !env_flag_on(INDEX_DDL_FLUSH_FIRST_ENV) {
+pub(crate) async fn begin_flush_before_search_index_ddl(
+    mut guard: tokio::sync::MutexGuard<'_, WriterSession>,
+    creates: bool,
+    slot: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> SearchDdlPreflush {
+    let mut outcome = SearchDdlPreflush::default();
+    let bytes = guard.memtable_bytes();
+    if !creates || bytes == 0 || slot.is_none() || !env_flag_on(INDEX_DDL_FLUSH_FIRST_ENV) {
         return outcome;
     }
+    outcome._slot = slot;
     let max = std::env::var(INDEX_DDL_FLUSH_MAX_BYTES_ENV)
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
@@ -5706,23 +5778,98 @@ async fn prepare_search_index_ddl(writer: &mut WriterSession, creates: bool) -> 
         return outcome;
     }
     let started = std::time::Instant::now();
-    let schema = writer.snapshot().manifest().manifest.schema.clone();
-    match writer.try_flush(schema).await {
-        Ok(_) => {
-            outcome.flushed_bytes = bytes;
-            outcome.flush_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ticket = match guard.begin_background_flush().await {
+        Ok(Some(ticket)) => ticket,
+        Ok(None) => return outcome,
+        Err(error) => {
+            tracing::warn!(%error, "flush before the search index DDL failed; the DDL goes on");
+            return outcome;
+        }
+    };
+    drop(guard);
+    match ticket.build().await {
+        Ok(built) => {
+            outcome.built = Some(built);
+            outcome.bytes = bytes;
+            outcome.started = Some(started);
         }
         Err(error) => {
+            // Nothing changed: the rows are still in the memtable and WAL.
             tracing::warn!(%error, "flush before the search index DDL failed; the DDL goes on");
         }
     }
     outcome
 }
 
+/// Install, under the DDL's writer lock, the flush
+/// [`begin_flush_before_search_index_ddl`] built. A superseded flush (a
+/// compaction, a periodic flush or other DDL committed meanwhile) changes
+/// nothing; its uploads are left for the sweep. A failure that leaves the
+/// session fenced or poisoned is returned, so the DDL answers it and the
+/// caller recovers the writer; any other failure is logged and the DDL goes
+/// on, as before.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+async fn install_flush_before_search_index_ddl(
+    writer: &mut WriterSession,
+    preflush: SearchDdlPreflush,
+) -> Result<SearchDdlFlush, namidb_storage::Error> {
+    let mut outcome = SearchDdlFlush {
+        skipped_bytes: preflush.skipped_bytes,
+        ..SearchDdlFlush::default()
+    };
+    let Some(built) = preflush.built else {
+        return Ok(outcome);
+    };
+    match writer.install_background_flush(built).await {
+        Ok(namidb_storage::BackgroundFlushInstall::Installed(_)) => {
+            outcome.flushed_bytes = preflush.bytes;
+            outcome.flush_ms = preflush
+                .started
+                .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or_default();
+        }
+        Ok(namidb_storage::BackgroundFlushInstall::Superseded) => {
+            tracing::info!("flush before the search index DDL was superseded; the DDL goes on");
+        }
+        Err(error) => {
+            if error.requires_writer_reopen() || writer.is_poisoned() {
+                return Err(error);
+            }
+            tracing::warn!(%error, "flush before the search index DDL failed; the DDL goes on");
+        }
+    }
+    Ok(outcome)
+}
+
+/// Whether `CREATE VECTOR INDEX` `cvi` would create an index (not an
+/// `IF NOT EXISTS` no-op or a duplicate).
+#[cfg(feature = "vector-index")]
+fn vector_index_ddl_creates(
+    manifest: &namidb_storage::manifest::Manifest,
+    cvi: &namidb_query::parser::ast::CreateVectorIndexClause,
+) -> bool {
+    let desc = vector_index_descriptor_from(cvi);
+    !manifest.vector_indexes.iter().any(|existing| {
+        existing.name == desc.name || existing.matches(&desc.label, &desc.property, desc.metric)
+    })
+}
+
+/// Whether `CREATE FULLTEXT INDEX` `cfi` would create an index.
+#[cfg(feature = "text-index")]
+fn text_index_ddl_creates(
+    manifest: &namidb_storage::manifest::Manifest,
+    cfi: &namidb_query::parser::ast::CreateFulltextIndexClause,
+) -> bool {
+    let desc = text_index_descriptor_from(cfi);
+    !manifest.text_indexes.iter().any(|existing| {
+        existing.name == desc.name || existing.matches(&desc.label, &desc.properties)
+    })
+}
+
 /// After a search index DDL committed (3.8 W3): start the Building
 /// generation of every index created over existing nodes now, instead of at
 /// the next flush tick, when the memtable is empty (no flush would start it
-/// otherwise). Best effort, like [`prepare_search_index_ddl`].
+/// otherwise). Best effort, like [`begin_flush_before_search_index_ddl`].
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 async fn start_search_generations_after_ddl(writer: &mut WriterSession) {
     if writer.memtable_bytes() != 0 {
@@ -5752,18 +5899,11 @@ async fn apply_create_vector_index(
     writer: &mut WriterSession,
     snapshot: &SnapshotCell,
     cvi: &namidb_query::parser::ast::CreateVectorIndexClause,
+    preflush: SearchDdlPreflush,
 ) -> Result<u64, namidb_storage::Error> {
     let desc = vector_index_descriptor_from(cvi);
-    let creates = !writer
-        .snapshot()
-        .manifest()
-        .manifest
-        .vector_indexes
-        .iter()
-        .any(|existing| {
-            existing.name == desc.name || existing.matches(&desc.label, &desc.property, desc.metric)
-        });
-    let flush = prepare_search_index_ddl(writer, creates).await;
+    let creates = vector_index_ddl_creates(&writer.snapshot().manifest().manifest, cvi);
+    let flush = install_flush_before_search_index_ddl(writer, preflush).await?;
     let version = writer
         .register_vector_index(desc, cvi.if_not_exists)
         .await?;
@@ -5851,12 +5991,23 @@ async fn run_create_vector_index(
             response: rejection,
         };
     }
-    let mut w = writer.lock().await;
-    if namespace_state.is_some_and(NamespaceState::is_retired) {
+    // The flush before the DDL runs without the writer (rW3-1/xConc-4),
+    // one off-lock flush build of the namespace at a time.
+    let may_create = vector_index_ddl_creates(&snapshot.load().arc().manifest().manifest, cvi);
+    let slot = search_ddl_flush_slot(compaction_scheduler, may_create).await;
+    let w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
         drop(w);
         return namespace_retired_observation(started);
     }
-    let result = apply_create_vector_index(&mut w, snapshot, cvi).await;
+    let creates = vector_index_ddl_creates(&w.snapshot().manifest().manifest, cvi);
+    let preflush = begin_flush_before_search_index_ddl(w, creates, slot).await;
+    let mut w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
+        drop(w);
+        return namespace_retired_observation(started);
+    }
+    let result = apply_create_vector_index(&mut w, snapshot, cvi, preflush).await;
     if let Err(e) = &result {
         // A fenced/poisoned session would fail every later write; reopen it
         // in place under the lock we already hold (no-op for user errors
@@ -5876,6 +6027,7 @@ async fn run_create_vector_index(
             writer_health,
             namespace,
             metrics,
+            namespace_state,
         );
     }
     let elapsed = started.elapsed();
@@ -5936,18 +6088,11 @@ async fn apply_create_fulltext_index(
     writer: &mut WriterSession,
     snapshot: &SnapshotCell,
     cfi: &namidb_query::parser::ast::CreateFulltextIndexClause,
+    preflush: SearchDdlPreflush,
 ) -> Result<u64, namidb_storage::Error> {
     let desc = text_index_descriptor_from(cfi);
-    let creates = !writer
-        .snapshot()
-        .manifest()
-        .manifest
-        .text_indexes
-        .iter()
-        .any(|existing| {
-            existing.name == desc.name || existing.matches(&desc.label, &desc.properties)
-        });
-    let flush = prepare_search_index_ddl(writer, creates).await;
+    let creates = text_index_ddl_creates(&writer.snapshot().manifest().manifest, cfi);
+    let flush = install_flush_before_search_index_ddl(writer, preflush).await?;
     let version = writer.register_text_index(desc, cfi.if_not_exists).await?;
     if creates {
         start_search_generations_after_ddl(writer).await;
@@ -6018,12 +6163,23 @@ async fn run_create_fulltext_index(
             response: rejection,
         };
     }
-    let mut w = writer.lock().await;
-    if namespace_state.is_some_and(NamespaceState::is_retired) {
+    // The flush before the DDL runs without the writer (rW3-1/xConc-4),
+    // one off-lock flush build of the namespace at a time.
+    let may_create = text_index_ddl_creates(&snapshot.load().arc().manifest().manifest, cfi);
+    let slot = search_ddl_flush_slot(compaction_scheduler, may_create).await;
+    let w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
         drop(w);
         return namespace_retired_observation(started);
     }
-    let result = apply_create_fulltext_index(&mut w, snapshot, cfi).await;
+    let creates = text_index_ddl_creates(&w.snapshot().manifest().manifest, cfi);
+    let preflush = begin_flush_before_search_index_ddl(w, creates, slot).await;
+    let mut w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
+        drop(w);
+        return namespace_retired_observation(started);
+    }
+    let result = apply_create_fulltext_index(&mut w, snapshot, cfi, preflush).await;
     if let Err(e) = &result {
         // A fenced/poisoned session would fail every later write; reopen it
         // in place under the lock we already hold (no-op for user errors
@@ -6043,6 +6199,7 @@ async fn run_create_fulltext_index(
             writer_health,
             namespace,
             metrics,
+            namespace_state,
         );
     }
     let elapsed = started.elapsed();
@@ -6963,8 +7120,9 @@ async fn run_create_property_ddl(
                 // periodic compaction is disabled — leaving the "index" at
                 // full-scan speed on already-loaded data (item 38). An
                 // IF NOT EXISTS no-op re-request is harmless: the pass gates on
-                // metadata and answers Noop.
-                let _ = request_compaction(
+                // metadata and answers Noop. The worker belongs to the
+                // incarnation the DDL ran on (review xConc-1).
+                let _ = maintenance::request_owned_compaction(
                     &compaction_scheduler,
                     CompactionTrigger::Ddl,
                     &writer,
@@ -6972,7 +7130,7 @@ async fn run_create_property_ddl(
                     &writer_health,
                     &namespace,
                     &metrics,
-                    None,
+                    namespace_state.as_deref(),
                 );
             }
             end
@@ -7113,6 +7271,25 @@ async fn cypher_one(
         state.replica.as_ref(),
         ticket.as_ref(),
     )
+}
+
+/// Spawn a shielded write section ([`run_write_section`],
+/// [`run_write_section_multi`]) for the current statement.
+///
+/// The section carries the statement's foreground count
+/// ([`namidb_storage::background::carry_statement`]): when it waits for the
+/// writer or for room (a `Parked` wait) it cancels its own statement's count,
+/// and it keeps that count alive while it runs. Without it, a section whose
+/// handler was dropped (client disconnect, request timeout) went on waiting
+/// as `Parked` with no `Foreground` behind it and cancelled the count of
+/// another, running statement, so maintenance ran unthrottled beside that
+/// statement (second pass of review rW45-3).
+pub(crate) fn spawn_write_section<F>(section: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(namidb_storage::background::carry_statement(section))
 }
 
 /// Outcome of the shielded write section.
@@ -7735,7 +7912,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         let section = {
             let state = state.clone();
             let plan = (*plan).clone();
-            tokio::spawn(namidb_storage::cancel::with_cancel_flag(
+            spawn_write_section(namidb_storage::cancel::with_cancel_flag(
                 cancel_flag,
                 run_write_section(state, plan, params, writer, write_timeout),
             ))
@@ -10428,7 +10605,7 @@ async fn run_cypher_multi(
             let ns_state = Arc::clone(ns_state);
             let shared = shared.clone();
             let plan = (*plan).clone();
-            tokio::spawn(namidb_storage::cancel::with_cancel_flag(
+            spawn_write_section(namidb_storage::cancel::with_cancel_flag(
                 cancel_flag,
                 run_write_section_multi(ns_state, shared, plan, params, writer, write_timeout),
             ))
@@ -12128,6 +12305,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "a sane ceiling serves");
+    }
+
+    /// Second pass of review rW45-3: a shielded write section that waits
+    /// for the writer takes a `Parked` guard, which cancels one foreground
+    /// statement. Its handler holds the statement's `Foreground`; once the
+    /// handler is gone (client disconnect, request timeout) the section goes
+    /// on waiting, and it must not cancel the count of another statement
+    /// that runs meanwhile. (The counters are process-global: other tests
+    /// can only add to the foreground side, never make this assertion
+    /// fail.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_section_waiting_after_its_handler_left_cancels_no_running_statement() {
+        let (store, paths) = namidb_storage::parse_uri("memory://section-parked").unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        let state = AppState::new(writer, None, "section-parked".into())
+            .with_writer_lock_timeout(Duration::from_secs(20));
+        // Another statement holds the writer, so the section parks.
+        let held = state.writer.lock().await;
+        let parked_before = namidb_storage::background::parked_statements();
+        let query = "CREATE (:Parked {k: 1})";
+        let plan = namidb_query::lower(&namidb_query::parse(query).unwrap()).unwrap();
+        let handler = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let registered = state.metrics.queries().register(
+                    metrics::Protocol::Http,
+                    &state.namespace,
+                    query,
+                );
+                registered
+                    .scope(async {
+                        // As `run_cypher` spawns the section.
+                        let section = spawn_write_section(run_write_section(
+                            state.clone(),
+                            plan,
+                            namidb_query::Params::new(),
+                            None,
+                            Duration::from_secs(20),
+                        ));
+                        section.await
+                    })
+                    .await
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while namidb_storage::background::parked_statements() <= parked_before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the write section never parked on write admission"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The handler goes away; its section waits on.
+        handler.abort();
+        match handler.await {
+            Err(error) => assert!(error.is_cancelled(), "{error}"),
+            Ok(_) => panic!("the handler ended before it was dropped"),
+        }
+        // A read statement runs now.
+        let statement = namidb_storage::background::Foreground::new();
+        assert!(
+            namidb_storage::background::foreground_active(),
+            "a write section parked after its handler left cancelled a running statement: \
+             maintenance would run unthrottled beside it"
+        );
+        drop(statement);
+        drop(held);
+        // The section reaches its outcome (the write commits).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let owned = state.snapshot.load();
+            let rows = namidb_query::execute(
+                &namidb_query::lower(
+                    &namidb_query::parse("MATCH (p:Parked) RETURN p.k AS k").unwrap(),
+                )
+                .unwrap(),
+                &owned.borrow(),
+                &namidb_query::Params::new(),
+            )
+            .await
+            .unwrap();
+            if rows.len() == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the abandoned section never committed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn post_cypher_json(app: &Router, query: &str) -> (StatusCode, serde_json::Value) {

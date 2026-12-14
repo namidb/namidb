@@ -87,9 +87,25 @@ pub struct WriterHealth {
     /// The namespace is served by a read replica: there is no writer, and
     /// every write intake answers "not the primary".
     read_replica: std::sync::atomic::AtomicBool,
+    /// Set when the registry evicts the namespace incarnation this writer
+    /// belongs to. A retired writer is never reopened: a task of the old
+    /// incarnation that outlived the eviction would otherwise claim the
+    /// namespace again and fence the live incarnation (review xConc-1).
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl WriterHealth {
+    /// Close this writer to recovery for good (see `retired`).
+    pub(crate) fn mark_retired(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the incarnation this writer belongs to was evicted.
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     // 3.6 c-replica
     pub(crate) fn mark_read_replica(&self) {
         self.read_replica
@@ -291,6 +307,16 @@ pub(crate) async fn recover_writer_if_needed(
     if !(err.requires_writer_reopen() || writer.is_poisoned()) {
         return;
     }
+    // An evicted incarnation's writer stays as it is: reopening it would
+    // claim the namespace over the live incarnation (review xConc-1).
+    if health.is_retired() {
+        warn!(
+            namespace,
+            error = %err,
+            "writer of an evicted namespace incarnation failed; not reopening it"
+        );
+        return;
+    }
     let yielding = health.fence_policy == FencePolicy::Yield;
     if yielding {
         if health.yielded.load(std::sync::atomic::Ordering::Acquire) {
@@ -399,6 +425,59 @@ mod tests {
         health.mark_degraded("commit failed: fenced".to_string());
         health.observe_peer_epoch(2, 2);
         assert!(health.is_degraded(), "probe must not clear recovery state");
+    }
+
+    /// Review xConc-1 (defence in depth): the writer of an evicted
+    /// incarnation is never reopened, so a task of the old incarnation cannot
+    /// claim the namespace over the live one. The same failure on a live
+    /// writer still reopens it.
+    #[tokio::test]
+    async fn a_retired_writer_is_not_reopened() {
+        use namidb_core::NamespaceId;
+        use namidb_storage::{NamespacePaths, WriterSession};
+        use std::sync::Arc as StdArc;
+
+        let store: StdArc<dyn object_store::ObjectStore> =
+            StdArc::new(object_store::memory::InMemory::new());
+        let paths = NamespacePaths::new("tenants", NamespaceId::new("retired").unwrap());
+        let mut old = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let cell = SnapshotCell::new(old.owned_snapshot());
+        // The replacement incarnation claims the namespace.
+        let live = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let live_epoch = live.snapshot().manifest().manifest.epoch;
+        let fenced = namidb_storage::Error::Fenced {
+            mine: old.snapshot().manifest().manifest.epoch.as_u64(),
+            current: live_epoch.as_u64(),
+        };
+
+        let health = WriterHealth::with_fence_policy(FencePolicy::Steal);
+        health.mark_retired();
+        recover_writer_if_needed(&mut old, &cell, &health, "retired", &fenced).await;
+        let head = namidb_storage::ManifestStore::new(store.clone(), paths.clone())
+            .load_current()
+            .await
+            .unwrap();
+        assert_eq!(
+            head.manifest.epoch.as_u64(),
+            live_epoch.as_u64(),
+            "a retired writer reopened and claimed the namespace over the live one"
+        );
+
+        // A live (not retired) writer under Steal still reopens.
+        let health = WriterHealth::with_fence_policy(FencePolicy::Steal);
+        recover_writer_if_needed(&mut old, &cell, &health, "retired", &fenced).await;
+        let head = namidb_storage::ManifestStore::new(store, paths)
+            .load_current()
+            .await
+            .unwrap();
+        assert!(
+            head.manifest.epoch.as_u64() > live_epoch.as_u64(),
+            "a live writer recovers"
+        );
     }
 
     #[tokio::test]

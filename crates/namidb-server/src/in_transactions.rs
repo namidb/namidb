@@ -795,7 +795,9 @@ impl HttpHost for crate::AppState {
         // 3.6 fw2 + fcy: each batch is its own transaction under the
         // engine write timeout.
         let write_timeout = state.write_timeout;
-        let section = tokio::spawn(async move {
+        // `spawn_write_section`: the batch carries its statement's
+        // foreground count (second pass of rW45-3).
+        let section = crate::spawn_write_section(async move {
             // Boxed: the write section's state machine is large, and this
             // task must not carry it inline (it is built and moved on the
             // stack of the thread that spawns it).
@@ -893,7 +895,9 @@ impl HttpHost for MultiHost<'_> {
         // 3.6 fw2 + fcy: each batch is its own transaction under the
         // engine write timeout.
         let write_timeout = shared.write_timeout;
-        let section = tokio::spawn(async move {
+        // `spawn_write_section`: the batch carries its statement's
+        // foreground count (second pass of rW45-3).
+        let section = crate::spawn_write_section(async move {
             // Boxed, as in the single-tenant host.
             let section = Box::pin(crate::run_write_section_multi(
                 ns,
