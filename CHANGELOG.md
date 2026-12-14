@@ -655,14 +655,22 @@ crates.io release will establish and document that API explicitly.
   unchanged. New metrics: `namidb_sweep_periodic_total{entry="idle"|"between_passes"}`,
   `namidb_sweep_periodic_wait_seconds_total` and
   `namidb_sweep_periodic_last_start_seconds`.
-  Measured with W5's ingest settings (1.5 M documents with 64-dim vectors,
-  4 engine cores, store 30 ms away, `NAMIDB_COMPACTION_INTERVAL=30s`): the
-  store held 11,758 MB after a 240 s idle on the lane head before the
-  change and 6,381 MB with it (3.17 GB live in both); 7 sweeps ran between
-  passes. A 600 k load: 4,190 MB before, 2,909 MB after. Such a sweep keeps the next pass waiting while it runs (8-41 s
-  in that run), so with a 30 s interval the 1.5 M load took 767 s instead
-  of 639 s (52 L0 refusals instead of 32); a 600 k load in the other slot
-  order took 97 s instead of 150 s. With the default 300 s interval the
+  Measured on a build machine with W5's ingest settings (1.5 M documents
+  with 64-dim vectors, the engine pinned to 4 CPUs, store 30 ms away,
+  `NAMIDB_COMPACTION_INTERVAL=30s`) and
+  `NAMIDB_SWEEP_SUPERSEDED_MIN_AGE=60s` (the default is `1h`), one run
+  each. With the sweep unbounded (the first version of this change) each
+  sweep between passes kept the next pass waiting 10-33 s; the load took
+  745 s with 44 L0 refusals and a p99 of 9.2 s, and the store held
+  4,606 MB after a 240 s idle. With the budget the sweeps held it
+  1.5-5.1 s; the load took 589 s with 20 refusals and a p99 of 1.2 s, and
+  the store held 8,832 MB after the idle. The budget trades space
+  reclaimed during the load for ingest speed; what is left waits for later
+  sweeps. With the default `1h` the same load freed nothing during the load
+  or the idle (so all the 60 s runs freed was superseded objects past that
+  age) and the store held 14,829 MB after it. A load longer than an hour
+  frees what was superseded more than an hour earlier; that was not
+  measured. With the default 300 s interval the
   sweep runs at most once per 5 minutes.
 - **A statement fetches each bloom of a compacted-away SST once (W11).**
   Installing a compaction prunes its inputs from the shared SST cache and
