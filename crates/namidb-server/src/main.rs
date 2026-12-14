@@ -519,7 +519,8 @@ struct Cli {
     /// line per namespace. With `--multi-tenant` it walks every
     /// namespace of the store, opened by a request or not; otherwise the
     /// URI's `ns`. Stop every server on the store first. Exit code 0 when
-    /// every namespace can be opened by 3.7, 2 when one cannot (see
+    /// every namespace can be opened by 3.7, 2 when one cannot, 3 when no
+    /// namespace was found (wrong store URI or `ns`, empty store; see
     /// docs/commit-ack.md).
     #[arg(long, default_value_t = false)]
     prepare_rollback: bool,

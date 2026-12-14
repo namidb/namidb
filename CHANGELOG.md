@@ -626,7 +626,9 @@ crates.io release will establish and document that API explicitly.
   [--multi-tenant] --prepare-rollback` (pointer mode, every server stopped):
   it claims every namespace whose current manifest or a body above its
   pointer is stamped exactly 5/5/5, opened by a request or not, prints one
-  line per namespace and exits 0 only when 3.7 can open them all. See
+  line per namespace and exits 0 only when 3.7 can open them all (2 when
+  one still needs format 5 or failed, 3 when it found no namespace: a
+  wrong store URI or `ns=`, or an empty store). See
   `docs/commit-ack.md`.
   - `NEWEST_STORAGE_FORMAT_VERSION` is now 5, so `/v0/version`
     `build_newest_storage_format` reports 5. With the setting off, nothing 3.8

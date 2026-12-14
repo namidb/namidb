@@ -323,30 +323,63 @@ pub async fn prepare_namespace(
     })
 }
 
+/// Exit code of `--prepare-rollback` when it found no namespace to check: a
+/// wrong store URI, a mistyped `ns=`, or an empty store. Not 0, so a typo
+/// does not pass the check while the real store stays at format 5.
+pub const EXIT_NO_NAMESPACE: i32 = 3;
+
 /// Prepare every namespace of `store` (multi-tenant flat layout).
 pub async fn prepare_store(store: Arc<dyn ObjectStore>) -> anyhow::Result<Vec<Outcome>> {
+    Ok(prepare_listed(store).await?.0)
+}
+
+/// [`prepare_store`], plus how many top-level prefixes were listed.
+async fn prepare_listed(store: Arc<dyn ObjectStore>) -> anyhow::Result<(Vec<Outcome>, usize)> {
+    let names = namespaces_in(&store).await?;
     let mut outcomes = Vec::new();
-    for name in namespaces_in(&store).await? {
-        let paths = NamespacePaths::new("", NamespaceId::new(&name)?);
+    for name in &names {
+        let paths = NamespacePaths::new("", NamespaceId::new(name)?);
         if let Some(outcome) = prepare_namespace(store.clone(), paths).await {
             outcomes.push(outcome);
         }
     }
-    Ok(outcomes)
+    Ok((outcomes, names.len()))
 }
 
 /// `namidb-server --prepare-rollback`: print one line per namespace and a
 /// summary; the process exit code (0 when every namespace can be opened by
-/// 3.7, 2 when one is still at format 5 or failed).
+/// 3.7, 2 when one is still at format 5 or failed, [`EXIT_NO_NAMESPACE`]
+/// when there was no namespace to check).
 pub async fn run_cli(store_uri: &str, multi_tenant: bool) -> anyhow::Result<i32> {
     if let Some(reason) = refusal() {
         anyhow::bail!("--prepare-rollback: {reason}");
     }
     let outcomes = if multi_tenant {
-        prepare_store(namidb_storage::parse_store(store_uri)?).await?
+        let (outcomes, listed) = prepare_listed(namidb_storage::parse_store(store_uri)?).await?;
+        if outcomes.is_empty() {
+            // The URI is not printed: it can carry credentials.
+            eprintln!(
+                "prepare-rollback: no namespace found: the store lists {listed} top-level \
+                 prefixes and none holds a manifest. Check --store (a wrong or empty \
+                 store has nothing this step can check)."
+            );
+            return Ok(EXIT_NO_NAMESPACE);
+        }
+        outcomes
     } else {
         let (store, paths) = namidb_storage::parse_uri(store_uri)?;
-        prepare_namespace(store, paths).await.into_iter().collect()
+        let namespace = paths.namespace().to_string();
+        match prepare_namespace(store, paths).await {
+            Some(outcome) => vec![outcome],
+            None => {
+                eprintln!(
+                    "prepare-rollback: no namespace found: namespace {namespace} has no \
+                     manifest in this store. Check --store and its ns= (add \
+                     --multi-tenant to check every namespace of the store)."
+                );
+                return Ok(EXIT_NO_NAMESPACE);
+            }
+        }
     };
     for outcome in &outcomes {
         println!("{}", outcome.line());

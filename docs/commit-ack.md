@@ -135,7 +135,14 @@ namespace:
 
    Exit code 0 means 3.7 can open every namespace listed. Exit code 2 means
    at least one line says `still_format_5` or `failed` (with a `detail`);
-   fix the cause and run the step again. It refuses to run in body mode or
+   fix the cause and run the step again. Exit code 3 means it found no
+   namespace at all and checked nothing: without `--multi-tenant` the URI's
+   `ns` has no manifest in that store, with it no top-level prefix of the
+   store holds one (a wrong `--store`, a mistyped `ns=`, or an empty store).
+   It prints `prepare-rollback: no namespace found: ...` on stderr; correct
+   the URI and run the step again. Exit code 1 is an error before any
+   namespace was checked (a malformed URI, a store that cannot be listed,
+   or the refusal below). It refuses to run in body mode or
    with `NAMIDB_STORAGE_FORMAT_RELAX=0`, and running it again is harmless.
 3. Start 3.7.
 
