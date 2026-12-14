@@ -81,13 +81,21 @@ const DEFAULT_SEARCH_LSM_TIER_SEGMENTS: usize = 4;
 /// full, so this bounds the per-query cost of the unclustered tail.
 const DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS: u64 = 32 * 1024;
 /// Geometric trigger (3.8 W4): a rebuild is due once the flat tail reaches
-/// this percent of the base, so each rebuild grows the base by a constant
-/// factor and the total rebuild work over a load of N vectors is O(N) times a
-/// constant instead of O(N^2 / 32k). 3.7 rebuilt every 32k rows, whatever
+/// this percent of the base, so while the base holds at most
+/// [`DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`] * 100 / this percent
+/// rows (524,288 with the defaults) each rebuild grows the base by a
+/// constant factor. Above that the flat-tail cap decides: a rebuild comes
+/// every cap rows (131,072 by default), so over a load of N vectors the
+/// total rebuild work is still O(N^2 / cap), 4x less than the 3.7 rule
+/// (O(N^2 / 32k)) but not linear (review rW45-2). Removing the cap needs a
+/// clustered tier for the tail so queries do not scan it exactly, a storage
+/// format change 3.8 does not make. 3.7 rebuilt every 32k rows, whatever
 /// the base size: 0.58 ms per stored row on every rebuild at AWS scale.
 const DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT: u64 = 25;
 /// The flat tail never grows past this many rows (every query scans the
-/// deltas exactly): 4x the 3.7 row bound.
+/// deltas exactly): 4x the 3.7 row bound. It bounds the rebuild interval
+/// too, so above 524,288 base rows rebuild work grows quadratically again
+/// (see [`DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT`]).
 const DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS: u64 = 128 * 1024;
 /// A generation whose newest delta is at least this old has stopped taking
 /// writes: its remaining flat tail is folded into the base even below

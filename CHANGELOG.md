@@ -345,9 +345,21 @@ crates.io release will establish and document that API explicitly.
     `NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST=0` keeps the 3.7 order.
   - A vector base rebuild is due at the larger of 32,768 delta rows and
     `NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT` (default 25, `0` = the 3.7
-    rule) of the base, so a large base is no longer rebuilt every 32k rows.
+    rule) of the base, so a base is no longer rebuilt every 32k rows.
     The flat tail is bounded by `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`
     (default 131,072), which plans a rebuild even under write pressure.
+    That cap also bounds the rebuild interval: above 524,288 base rows (where
+    25% of the base passes the cap) a rebuild comes every 131,072 rows, so
+    total rebuild work over a long load still grows with the square of its
+    size, 4x less than in 3.7. Computed from the rule (the rows each rebuild
+    processes, not a measurement), a load of 1 M vectors rebuilds 4.5 M rows
+    in 13 rebuilds (3.7: 15.2 M in 30), 3 M rebuild 36.5 M (3.7: 137 M) and
+    10 M rebuild 382 M in 82 rebuilds (3.7: 1,529 M in 305; a rule without
+    the cap would rebuild 45 M in 23). Every query scans the flat tail
+    exactly, which is now up to 131,072 rows under sustained writes (32,768
+    in 3.7); query latency with a tail that large was not measured. Making
+    total rebuild work linear needs a clustered tier for the tail, a storage
+    format change 3.8 does not make.
   - New, off by default: with `NAMIDB_COMPACTION_TIERED_DRAIN=1`, a bucket
     over `NAMIDB_COMPACTION_MAX_L0_INPUTS` that still holds an earlier
     tiered output (an L0 of at least half the cap times the median L0, in
