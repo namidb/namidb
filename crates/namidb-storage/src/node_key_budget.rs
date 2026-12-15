@@ -126,7 +126,8 @@ impl NodeKeyBudget {
             return Err(Error::PropertyKeyLimit {
                 detail: format!(
                     "this write would give the namespace's nodes {count} distinct property \
-                     names; at most {} can be stored",
+                     names; at most {} can be stored (the names of removed properties are \
+                     freed when the namespace is next opened)",
                     limits.max_properties
                 ),
                 limit: limits.max_properties as u64,
@@ -138,7 +139,8 @@ impl NodeKeyBudget {
             return Err(Error::PropertyKeyLimit {
                 detail: format!(
                     "this write would make the namespace's node property names take {bytes} \
-                     bytes of catalog; at most {} can be stored",
+                     bytes of catalog; at most {} can be stored (the names of removed properties are \
+                     freed when the namespace is next opened)",
                     limits.max_catalog_bytes
                 ),
                 limit: limits.max_catalog_bytes,

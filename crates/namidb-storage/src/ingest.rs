@@ -2921,6 +2921,9 @@ impl WriterSession {
         )?;
         // Likewise a name the property page catalog cannot hold.
         self.node_keys.check(&record.properties)?;
+        // Likewise a value the property pages cannot hold (a Map key past
+        // the name limit, too many elements, too many encoded bytes).
+        crate::sst::nodes::property_pages::check_node_property_values(&record.properties)?;
         self.ensure_claimed_for_staging()?;
         let lsn = self.alloc_lsn();
         let mut label_ids: Vec<u32> = labels

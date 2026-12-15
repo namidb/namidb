@@ -782,6 +782,63 @@ fn append_canonical_value(
     Ok(ValueExtent { offset, len, crc32 })
 }
 
+/// Refuse, before a node write is staged, a property value the property
+/// pages would refuse at flush ([`Error::PropertyKeyLimit`], naming the
+/// ceiling and its setting): a Map key longer than the property name limit,
+/// more elements than the element limit, or an encoded value larger than the
+/// value limit. 3.7.0 acknowledged such a value, then failed every flush of
+/// the namespace. The same bounded measure the flush runs (it stops at the
+/// first ceiling crossed, and encodes nothing), under the same settings.
+pub fn check_node_property_values(properties: &BTreeMap<String, Value>) -> Result<()> {
+    static CONFIG: std::sync::OnceLock<NodePropertyPageConfig> = std::sync::OnceLock::new();
+    let config = CONFIG.get_or_init(|| NodePropertyPageConfig::from_env().unwrap_or_default());
+    for (name, value) in properties {
+        if matches!(
+            value,
+            Value::Null
+                | Value::Bool(_)
+                | Value::I64(_)
+                | Value::F64(_)
+                | Value::Date(_)
+                | Value::DateTime(_)
+        ) {
+            continue;
+        }
+        let mut elements = 0u64;
+        let Err(error) = measure_value(value, 0, &mut elements, config) else {
+            continue;
+        };
+        let text = error.to_string();
+        let (setting, limit) = if text.contains("Map key") {
+            (
+                "NAMIDB_NODE_PROPERTY_MAX_NAME_BYTES",
+                config.max_property_name_bytes as u64,
+            )
+        } else if text.contains("elements exceed") {
+            (
+                "NAMIDB_NODE_PROPERTY_MAX_VALUE_ELEMENTS",
+                config.max_value_elements,
+            )
+        } else if text.contains("depth exceeds") {
+            (
+                "NAMIDB_NODE_PROPERTY_MAX_VALUE_DEPTH",
+                u64::from(config.max_value_depth),
+            )
+        } else {
+            (
+                "NAMIDB_NODE_PROPERTY_MAX_VALUE_BYTES",
+                config.max_value_bytes as u64,
+            )
+        };
+        return Err(Error::PropertyKeyLimit {
+            detail: format!("node property `{name}` cannot be stored: {text}"),
+            limit,
+            setting,
+        });
+    }
+    Ok(())
+}
+
 fn measure_value(
     value: &Value,
     depth: u16,

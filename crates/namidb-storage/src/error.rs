@@ -169,7 +169,9 @@ pub enum Error {
     /// A node write would take the namespace's distinct node property names
     /// past what the property pages hold (`setting`, at `limit`), or names
     /// a property the catalog cannot keep (empty, or longer than its name
-    /// limit). Refused before the write is staged, so every acknowledged
+    /// limit), or holds a value the property pages cannot store (a Map key
+    /// past the name limit, more elements or encoded bytes than their
+    /// limits). Refused before the write is staged, so every acknowledged
     /// write can be flushed and compacted (3.7.0 acknowledged such a write,
     /// then failed every flush and compaction of the namespace).
     /// Deterministic: the statement is rolled back.
