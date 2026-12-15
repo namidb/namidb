@@ -166,6 +166,20 @@ pub enum Error {
     )]
     RelationshipLimit { cap: usize, rel_type: String },
 
+    /// A node write would take the namespace's distinct node property names
+    /// past what the property pages hold (`setting`, at `limit`), or names
+    /// a property the catalog cannot keep (empty, or longer than its name
+    /// limit). Refused before the write is staged, so every acknowledged
+    /// write can be flushed and compacted (3.7.0 acknowledged such a write,
+    /// then failed every flush and compaction of the namespace).
+    /// Deterministic: the statement is rolled back.
+    #[error("{detail} ({setting}={limit})")]
+    PropertyKeyLimit {
+        detail: String,
+        limit: u64,
+        setting: &'static str,
+    },
+
     /// A write would store a property value that nests lists or maps deeper
     /// than the storage keeps ([`crate::flush::MAX_PROPERTY_VALUE_DEPTH`]
     /// levels). Refused before the write is staged, so every acknowledged

@@ -143,6 +143,8 @@ impl WriterSession {
             // flush releases meanwhile stay counted (`retire_memtable_rows`).
             memtable_pin: self.memtable_pin(),
             pending_types: PendingTypes::default(),
+            // Unchecked: the writer checks the fork's rows as it stages them.
+            node_keys: Default::default(),
             label_dict: self.label_dict.clone(),
             // 3.6 fedge: the writer's staged parallel types (its overlay reads
             // must see those rows as parallel).

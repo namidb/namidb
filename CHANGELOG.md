@@ -141,6 +141,20 @@ the entries under Added, Changed and Fixed have the detail.
   which 3.7.0 could store, is refused too. No switch: the property pages
   of 3.7.0 and 3.8.0 hold at most 32 levels. A record of 62 levels or more
   that 3.7.0 wrote is readable and deletable again.
+- A node write that would give a namespace more distinct node property
+  names than its property pages hold (65,536,
+  `NAMIDB_NODE_PROPERTY_MAX_PROPERTIES`, or 16 MiB of names,
+  `NAMIDB_NODE_PROPERTY_MAX_CATALOG_BYTES`), or a property name that is
+  empty or longer than 1,024 bytes, is refused with 400 `eval_error`
+  naming the limit, before anything is staged: `CREATE`, `SET`, `SET +=`,
+  `MERGE`, `UNWIND` batches and Parquet loads, over HTTP and Bolt. 3.7.0
+  acknowledged such a write and then failed every flush and compaction of
+  the namespace. The names are counted as nodes are written (one lookup
+  per property, nothing read from the store); a name whose last value was
+  removed stays counted until the namespace is opened again. A namespace
+  that 3.7.0 already took past the limit opens and reads; new names are
+  refused there, and removing the extra properties (or the nodes holding
+  them) lets the next flush through.
 - A list or map literal that would nest more than 32,768 levels (built
   level by level at run time, such as `reduce(acc = [], i IN range(1, n) |
   [acc])`) is refused with 400 `eval_error`. 3.7.0 aborted the whole

@@ -50,6 +50,7 @@ pub mod mem_estimate;
 pub mod memtable;
 pub mod ndv_fold; // 3.6 c-write
 pub mod node_cache;
+pub(crate) mod node_key_budget; // 3.8 g5
 pub mod node_properties; // 3.8 (Q10)
 pub mod op_timing; // 3.8 W1
 pub mod parallel_edges;

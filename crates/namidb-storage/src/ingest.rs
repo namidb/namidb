@@ -444,6 +444,9 @@ pub struct WriterSession {
     /// First value type written for each DDL placeholder
     /// ([`PropertyDef::type_pending`]); the next flush commits them.
     pending_types: PendingTypes,
+    /// 3.8: distinct node property names, checked before a node is staged
+    /// ([`crate::node_key_budget`]).
+    node_keys: crate::node_key_budget::NodeKeyBudget,
     /// Namespace label dictionary. Seeded from the manifest at `open` and
     /// extended as `upsert_node*` interns new label names; stamped onto every
     /// committed manifest so a node's on-row `LabelId`s always resolve to names.
@@ -1221,6 +1224,9 @@ impl WriterSession {
             rebuilt.dropped_batches = dropped_batches;
             *self = rebuilt;
         }
+        // Boxed: keeps the open future's type shallow (its layout nests
+        // every awaited future).
+        Box::pin(self.seed_node_property_keys()).await;
         report.total = started.elapsed();
         self.open_report = report;
         self.open_report.log_opened(
@@ -1435,7 +1441,7 @@ impl WriterSession {
         // A reopen therefore cannot collide in the process-wide NodeView cache
         // with an older session that started its counter at zero.
         let property_index_generation = current.manifest.version;
-        Self::assemble(OpenParts {
+        let mut session = Self::assemble(OpenParts {
             store,
             manifest_store,
             wal_store,
@@ -1447,8 +1453,9 @@ impl WriterSession {
             property_index_generation,
             report,
             claim: ClaimState::Claimed,
-        })
-        .map(Some)
+        })?;
+        Box::pin(session.seed_node_property_keys()).await;
+        Ok(Some(session))
     }
 
     /// Build a session from an open's parts: LSN and WAL-sequence counters,
@@ -1529,6 +1536,7 @@ impl WriterSession {
             staged_unique_overlay_rows_scanned: AtomicU64::new(0),
             memtable_pin: Arc::default(),
             pending_types: PendingTypes::default(),
+            node_keys: crate::node_key_budget::NodeKeyBudget::from_env()?,
             open_report: report,
             claim,
             fw1: Default::default(),
@@ -2360,6 +2368,7 @@ impl WriterSession {
         self.staged_memtable = rebuilt;
         self.unique_index.rollback_request();
         self.pending_types.rollback_to(mark.records);
+        self.node_keys.rollback_to(mark.records);
         // 3.6 review: the rolled-back rows' parallel types must not reach
         // the next commit's manifest (format stamp, fast-path reroute).
         self.recount_parallel_staging(true);
@@ -2637,6 +2646,7 @@ impl WriterSession {
         // next MERGE pay a full corpus scan (amplified by any L0 backlog).
         self.unique_index.rollback_staged();
         self.pending_types.rollback_to(0);
+        self.node_keys.rollback_to(0);
         self.reset_point_seeds();
         discarded
     }
@@ -2909,6 +2919,8 @@ impl WriterSession {
             &record.properties,
             crate::flush::MAX_PROPERTY_VALUE_DEPTH,
         )?;
+        // Likewise a name the property page catalog cannot hold.
+        self.node_keys.check(&record.properties)?;
         self.ensure_claimed_for_staging()?;
         let lsn = self.alloc_lsn();
         let mut label_ids: Vec<u32> = labels
@@ -2950,6 +2962,8 @@ impl WriterSession {
             &names,
             &record.properties,
         );
+        self.node_keys
+            .observe(self.pending.records.len() - 1, &record.properties);
         Ok(lsn)
     }
 
@@ -4804,6 +4818,30 @@ impl WriterSession {
         self.pending_types.apply(&mut schema);
         self.pending_types.committed.clear();
         Ok(schema)
+    }
+
+    /// Seed [`Self::node_keys`] with every node property name a durable row
+    /// holds: the node SSTs' catalogs and the memtable replayed at open.
+    /// A failed read leaves the names counted so far (the flush keeps its
+    /// own check), with a warning.
+    async fn seed_node_property_keys(&mut self) {
+        match self.snapshot().flushed_node_property_names().await {
+            Ok(flushed) => self.node_keys.extend_known(&flushed),
+            Err(error) => {
+                tracing::warn!(%error, "could not read the flushed node property names at open")
+            }
+        }
+        for (key, entry) in self.memtable.iter() {
+            let (MemKey::Node { .. }, MemOp::Upsert(payload)) = (key, &entry.op) else {
+                continue;
+            };
+            match NodeWriteRecord::decode(payload) {
+                Ok(record) => self.node_keys.extend_known(record.properties.keys()),
+                Err(error) => {
+                    tracing::warn!(%error, "could not count a replayed node's property names");
+                }
+            }
+        }
     }
 
     /// Seed [`Self::pending_types`] from the memtable replayed at open: rows
