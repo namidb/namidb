@@ -1876,8 +1876,8 @@ the entries under Added, Changed and Fixed have the detail.
   crediting a node is one plain counter update each: an earlier 3.8 build
   made node-heavy reads slower than 3.7.0 with its stricter updates (on
   one LDBC SF1 store, paired with 3.7.0 on the same cores, IC6 6% and IC12
-  7% slower; now IC6 0-5% slower, about 2% on average over eight paired
-  rounds, and IC12 level with 3.7.0 within noise, answers unchanged).
+  7% slower; with the final 3.8.0 build IC6 took 0.2-3.3% longer and IC12
+  -1.5% to +0.9% in two paired rounds, answers unchanged).
 
 - **`size()` of a pattern comprehension or of `COLLECT { }` counts the
   matches instead of building the list.** `size([(l)-[:T]->(a) | a.num])`
@@ -2458,19 +2458,23 @@ affects 3.7.0 unless it says otherwise.
   searches over 1,800 index builds at 16 dimensions (the widening route was
   exact every time). A bound that cannot fail cost 1.1-4.6 times the member
   scan's latency at 16-64 dimensions, so it is not in 3.8.0.
-- **LDBC Interactive 1 and 2 are slower than on 3.7.0.** On one LDBC SF1
-  store, paired with 3.7.0 on the same cores (20 official parameters,
-  warm, eight paired rounds in both orders), IC1 took 3-10% longer than
-  on 3.7.0 and IC2 3-10% longer, typically 5-6% each; IC6 0-5% longer
-  (about 2% on average), IC12 level within noise, and IC4, IC5, IC7, IC10
-  and IC11 are 30% to 3.4 times faster. The short reads IS1, IS3 and IS5
-  (under a millisecond) were 5-14% slower in some rounds and level or
-  faster in a 10-pass round; that difference is 20-30 microseconds per
-  request and was not settled. Most of what is left on IC2 is the memory guard's
-  count of the memory in use (a wrapper around every allocation and
-  free): `NAMIDB_MEMORY_GUARD_BASIS=rss` turns the count off (and restores
-  the 3.7 guard) and recovered most of the difference on IC2 in these
-  runs. This one is specific to 3.8.0.
+- **LDBC Interactive 1 and 2, and short reads 3-5, are slower than on
+  3.7.0.** On one LDBC SF1 store, the final 3.8.0 build paired with two
+  3.7.0 servers on the same cores (20 official parameters, warm, 6 passes
+  per round, two rounds in different orders), IC1 took 1.7-2.7% and IC2
+  2.5-2.8% longer than 3.7.0 (the second 3.7.0 server, as a control,
+  moved -2.6% to -0.1% and -0.8% to -0.3%), IC6 0.2-3.3% longer and IC12
+  -1.5% to +0.9%; an earlier 3.8 build was 3-10% slower on IC1 and IC2
+  over eight rounds. IC4, IC5, IC7, IC10 and IC11 are 30% to 3.4 times
+  faster. Of the short reads (under a millisecond), IS3, IS4 and IS5 took
+  4-6% longer than on 3.7.0 in two 10-pass rounds (7-16 microseconds per
+  request), IS2, IS6 and IS7 2-4% less, and IS1 was level on average
+  (passes from -19% to +26%). Part of what is left on IC2 is the memory
+  guard's count of the memory in use (a wrapper around every allocation
+  and free): `NAMIDB_MEMORY_GUARD_BASIS=rss` turns the count off (and
+  restores the 3.7 guard) and recovered part of the difference on IC2 in
+  earlier rounds; what is left on IC1 is not explained. This one is
+  specific to 3.8.0.
 - **A deep record 3.7.0 acknowledged before the upgrade.** A node property
   value nested more than 32 levels that 3.7.0 acknowledged but could not
   flush keeps every flush of its namespace failing under 3.8.0 too, until
