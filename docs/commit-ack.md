@@ -188,12 +188,12 @@ actually waited for.
 
 ## Measured
 
-The engine ran on 16 cores of a test machine. Its store was a local rustfs
-behind a 30 ms netem delay on every response, so each store request took
-about 50 to 60 ms. Group commit used a 5 ms window, as in the three-node load test.
-Each run is a 30 s closed loop with the `lg` load generator, on 3.8 lane W
-before W10 and on W10 in each mode. The CHANGELOG entry for 3.8.0 has the
-figures; the raw outputs are kept with the 3.8 work notes.
+The engine ran on 16 cores. Its store was an S3-compatible store with
+30 ms added to every response, so each store request took about 50 to
+60 ms. Group commit used a 5 ms window, as in the three-node load test.
+Each run is a 30 s closed loop with the `lg` load generator, on the 3.8
+build before this commit mode and with it in each mode. The CHANGELOG
+entry for 3.8.0 has the figures.
 
 ## Tests
 

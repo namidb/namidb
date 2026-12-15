@@ -115,7 +115,7 @@ plan).
 | `NAMIDB_MEMORY_PURGE_IDLE_MS` | `2000` | Idle time before the once-per-idle-period purge; `0` turns it off. |
 | `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` | `10` | Retained memory (RSS minus in use), as a share of the ceiling, above which the watchdog purges. |
 
-The live bound of read admission (`NAMIDB_READ_LIVE_MEMORY_PERCENT`, 3.8 W7)
+The live bound of read admission (`NAMIDB_READ_LIVE_MEMORY_PERCENT`, 3.8)
 compares the same memory in use minus the caches.
 
 ## Metrics
@@ -144,23 +144,23 @@ connections, engine on 16 cores, 3 rounds of 30 s each, rotating order):
 
 | build | statements/s (mean of 3) |
 |---|---|
-| 3.8 before W9 | 2,487 |
-| W9, counting on (`in_use`) | 2,516 |
-| W9, wrapper only forwarding (`rss`) | 2,491 |
+| 3.8 before this guard | 2,487 |
+| this guard, counting on (`in_use`) | 2,516 |
+| this guard, wrapper only forwarding (`rss`) | 2,491 |
 
 The spread between rounds was about 2%, so the cost is below what this
 measures.
 
 ## Measured
 
-All on 2 CPUs (cores 64-65), local file store, sequential or closed-loop
-HTTP clients on other cores. Baseline: the 3.8 lane before W9. Raw outputs
-in the W9 results folder of the 3.8 bench.
+All on 2 CPUs, local file store, sequential or closed-loop HTTP clients on
+other cores. Baseline ("before"): the 3.8 build before this guard; "after":
+the guard as released.
 
 Tiny ceilings, 50,000 NQ passages with a full-text index, 60 sequential
 `search.bm25` k=40 then 20 `RETURN 1`, admission window 1 s:
 
-| ceiling | before: BM25 / RETURN 1 answered | W9 |
+| ceiling | before: BM25 / RETURN 1 answered | after |
 |---|---|---|
 | 20,000,000 B | 0/60, 18/20 | 0/60, 0/20 (`rss_backstop`) |
 | 64 MiB | 6/60, 20/20 | 60/60, 20/20 |
@@ -168,27 +168,27 @@ Tiny ceilings, 50,000 NQ passages with a full-text index, 60 sequential
 
 A 20 MB ceiling is under the process's own footprint: the idle resident set
 stays at 21.3-21.9 MB with the caches cleared, above the 21 MB backstop, so
-W9 refuses every statement where the old guard let most `RETURN 1` through
+the guard refuses every statement where the old one let most `RETURN 1` through
 when RSS dipped under 20 MB. Give the process at least 64 MiB.
 
 The 6 GiB plan (ceiling 4.8 GiB, `NAMIDB_CACHE_MAX_BYTES` 1.5 GiB),
 200,000 passages with embeddings, closed loop for 60 s:
 
-| clients | before: refusals, peak / final RSS | W9 |
+| clients | before: refusals, peak / final RSS | after |
 |---|---|---|
 | 4 hybrid k=40 + 1 chained OPTIONAL MATCH | 0, 1,888 / 1,792 MiB | 0, 1,375 / 1,212 MiB (in use at most 801 MiB) |
 | 8 hybrid k=40 + 2 chained OPTIONAL MATCH | 0, 1,733 / 1,658 MiB | 0, 1,663 / 1,409 MiB |
 
-The baseline refused nothing here either, so the refusals the application
-report saw on this plan did not reproduce with this data.
+The baseline refused nothing here either, so the refusals reported earlier
+on this plan did not reproduce with this data.
 
 After a 20 s burst of 8 hybrid k=40 clients on the same plan:
 
 | | at the burst's end | +1 s | +5 s | +30 s |
 |---|---|---|---|---|
 | before, RSS | 1,078 MiB | 1,083 | 1,025 | 937 |
-| W9, RSS | 943 MiB | 860 | 860 | 730 |
-| W9, in use | 483 MiB | 494 | 473 | 421 |
+| after, RSS | 943 MiB | 860 | 860 | 730 |
+| after, in use | 483 MiB | 494 | 473 | 421 |
 
 About 300 MiB of resident memory above what is in use stayed after more
 purges. It is most likely pages that still hold a live block, which
