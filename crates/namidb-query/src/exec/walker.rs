@@ -20479,8 +20479,16 @@ impl<'a> StreamFold<'a> {
                 keyed.key.value(&v);
                 self.scratch_vals.push(v);
             }
-            let slot = match keyed.index.get(keyed.key.key()) {
-                Some(&slot) => slot,
+            // Without grouping keys every row belongs to the one group, made
+            // by the first row: no key lookup per row (3.7 found it with
+            // one comparison of an empty fingerprint).
+            let known = if self.group_by.is_empty() && !keyed.slots.is_empty() {
+                Some(0)
+            } else {
+                keyed.index.get(keyed.key.key()).copied()
+            };
+            let slot = match known {
+                Some(slot) => slot,
                 None => {
                     let key_vals: Vec<RuntimeValue> = std::mem::take(&mut self.scratch_vals);
                     if self.meter.active() {
