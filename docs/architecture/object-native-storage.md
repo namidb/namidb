@@ -120,8 +120,14 @@ read whether or not its bound holds. 3.8 measured smaller first waves
 200k × 768 set `bound` re-ranks 425 rows instead of 799, with recall@k
 0.1-0.5% lower. On the real Cohere 200k × 768 set `half` (the best `4k`
 estimates plus the bound-reaching candidates, for `k >= 32`) re-ranks 423
-rows instead of 676 at `k = 100` for recall@100 0.966 instead of 0.967, so
-since 3.8 S10 `half` is the default (`legacy` restores `8k`). A page
+rows instead of 676 at `k = 100` for recall@100 0.966 instead of 0.967.
+3.8 S10 made `half` the default; the release verification measured it
+less accurate than 3.7.0 (through the server over one Cohere 200k index,
+recall@100 0.9667 at `k = 100` against 3.7.0's 0.9682; over the first
+20,000 rows the exact top 32 for 91 % of queries against 99.7 %; on a
+40,000-row 8-dimension store it missed neighbours at `k >= 32` that 3.7.0
+returns), so 3.8.0 keeps 3.7's `8k` first wave by default and `half` is
+opt-in. A page
 stored at exactly the raw-frame length of its rows is read as raw without
 first reading its frame header; every row is checked against its code, and
 a page whose rows do not check out is re-read whole. Since 3.8 a re-ranked
@@ -138,8 +144,10 @@ A base with the section probed at least 128 leaf pages in 3.7 (`ef / 4`
 above that; 3.8: below `ef = 64` the floor shrinks in proportion, so `ef: 16`
 probes 32 pages, and `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` replaces the page floor
 with a floor in rows), twice the int8 floor, because a probed page costs a 140-byte code row
-per row instead of a 1,044-byte int8 row. Since 3.8 S10 the default of a
-search for fewer than 32 neighbours is a floor in rows: 28,000 rows of the
+per row instead of a 1,044-byte int8 row. 3.8.0 keeps that floor for every
+`k` by default. 3.8 S10 measured an opt-in alternative
+(`NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast`) for a search for fewer than 32
+neighbours: a floor in rows, 28,000 rows of the
 nearest leaves at `ef = 64`, scaled with `ef` and never wider than the
 128-page floor, calibrated on the real Cohere 200k × 768 set (1,000 queries,
 exact top-100) against recall@10 at `k = 10`: 3.7's floor probed 39.9k rows
@@ -148,9 +156,13 @@ for recall@10 0.984 at `k = 10`; 28k rows give 0.971 at `k = 10` and recall@20
 width, because 28k rows cut recall@k to 0.953 at `k = 50` (0.973 at the 3.7
 width with the `half` first wave; recall@100 0.965 at `k = 100`). The Neo4j
 HNSW index measured 0.955 recall@10 and 0.942 recall@100 on the same set in
-the 3.7 three-node load test. Single thread, warm p50 (`rabitq-eval`, test machine), 3.7
-against the default: 1.08 to 0.87-0.88 ms at `k = 10`, 2.20 to 1.61-1.63 ms
-at `k = 50`, 3.44 to 2.35-2.39 ms at `k = 100`.
+the 3.7 three-node load test. Single thread, warm p50 (`rabitq-eval`, test machine), 3.7's
+probe and wave against `fast` with `half`: 1.08 to 0.87-0.88 ms at `k = 10`,
+2.20 to 1.61-1.63 ms at `k = 50`, 3.44 to 2.35-2.39 ms at `k = 100`. It is
+not the default because it answers less accurately than 3.7.0 (recall@10 at
+`k = 10` 0.970 against 3.7.0's 0.983 through the server over one index), and
+it does not probe whole a store of more than 28,000 rows in at most 128
+leaves, which the page floor probes whole.
 Measured under a simulated 30 ms object store, 200 queries, `k = 10` (3.7
 floor):
 
