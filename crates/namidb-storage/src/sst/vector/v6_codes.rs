@@ -250,6 +250,25 @@ pub fn resident_exact_row_cache_bytes() -> (usize, usize) {
     (exact_row_cache_bytes(), resident)
 }
 
+/// Drop the resident codes (and decoded rows) of `segments`, which a
+/// compaction just merged away. Every live delta is read by every query, so
+/// an entry is otherwise only dropped once idle for [`CODE_IDLE`]; until
+/// then merged-away entries hold budget a new merge output needs, and that
+/// output is re-scored from pages on every query (measured under sustained
+/// writes: plateaus of about 110 ms at a 20k-row 768-dim tail, on 3.7.0
+/// too). A query still reading such a segment from an older snapshot gets
+/// the same hits by the exact scan.
+pub(crate) fn forget_resident_codes(segments: impl IntoIterator<Item = Uuid>) {
+    if let Ok(mut cache) = cache().lock() {
+        for id in segments {
+            if let Some((forgotten, _)) = cache.entries.remove(&id) {
+                cache.bytes -= forgotten.bytes;
+                cache.exact_bytes -= forgotten.exact_bytes;
+            }
+        }
+    }
+}
+
 /// Drop every resident code; the next query per segment rebuilds them.
 pub(crate) fn clear_resident_codes() {
     if let Ok(mut cache) = cache().lock() {
@@ -549,6 +568,29 @@ fn record_exact_rows_served() {
 #[cfg(test)]
 pub(crate) fn exact_rows_served() -> u64 {
     EXACT_ROWS_SERVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Install empty codes of `bytes` for segment `id` in the process cache.
+#[cfg(test)]
+pub(crate) fn install_resident_codes_for_tests(id: Uuid, bytes: usize, exact_bytes: usize) {
+    let codes = SegmentCodes {
+        metric: VectorMetric::Cosine,
+        dim: 4,
+        rows: Vec::new(),
+        bytes,
+        exact: Some(ExactRows::default()),
+        exact_bytes,
+    };
+    cache()
+        .lock()
+        .unwrap()
+        .insert(id, codes, usize::MAX, usize::MAX);
+}
+
+/// Whether segment `id` has resident codes in the process cache.
+#[cfg(test)]
+pub(crate) fn has_resident_codes(id: Uuid) -> bool {
+    cache().lock().unwrap().entries.contains_key(&id)
 }
 
 /// Bytes of decoded VG6 rows held resident next to their codes.

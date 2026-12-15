@@ -7276,6 +7276,43 @@ mod tests {
         }
     }
 
+    /// rW45-2: a manifest that no longer lists a vector segment (merged away
+    /// by a compaction) releases its resident codes and rows at once, so the
+    /// tail caches are not held by dead entries until they idle out.
+    #[cfg(feature = "vector-index")]
+    #[test]
+    fn merged_away_vector_segments_leave_the_tail_caches_at_install() {
+        use crate::sst::vector::v6::{has_resident_codes, install_resident_codes_for_tests};
+        let before = sized_delta_fixture(&[(1, 100), (1, 100), (1, 100)], 0);
+        let ids: Vec<Uuid> = before.search_lsm[0]
+            .segments
+            .iter()
+            .map(|segment| segment.sst_id)
+            .collect();
+        // The fixture's segment ids are not used by any reader test, so the
+        // process-wide cache holds them only for this test.
+        let mut after = before.clone();
+        after.search_lsm[0].segments.truncate(1);
+        for id in &ids {
+            install_resident_codes_for_tests(*id, 10, 20);
+        }
+        crate::ingest::forget_retired_vector_segments(&before, &after);
+        assert!(has_resident_codes(ids[0]), "a live segment keeps its codes");
+        assert!(!has_resident_codes(ids[1]));
+        assert!(!has_resident_codes(ids[2]));
+        // A manifest change that retires nothing forgets nothing.
+        crate::ingest::forget_retired_vector_segments(&after, &after);
+        assert!(has_resident_codes(ids[0]));
+        crate::ingest::forget_retired_vector_segments(
+            &after,
+            &Manifest::empty(Epoch::ZERO, Uuid::nil()),
+        );
+        assert!(
+            !has_resident_codes(ids[0]),
+            "a dropped index forgets them all"
+        );
+    }
+
     /// rW45-2: the derived cap follows the index's dimension; an explicit
     /// `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS` wins over it at every
     /// dimension (still never below the fixed row bound).
