@@ -171,11 +171,13 @@ the entries under Added, Changed and Fixed have the detail.
   returns the seed when it lies on a closed trail, and a seed reached back
   through a parallel relationship (3.7.0 omitted it). No switch.
 - `ORDER BY` a projected expression after an aggregation now works; a
-  function named `__keep_on_error` is refused.
+  function named `__keep_on_error` is refused. No switch (3.7.0 answered
+  the first with an error; the name is reserved).
 - New 400 refusals around the new syntax (`OPTIONAL CALL` without `YIELD`
   or with a writing body, a `CALL` with hoisted arguments but no `YIELD`,
   a `CREATE` / `MERGE` value that reads a variable the same clause
-  introduces) and reworded parse and evaluation errors.
+  introduces) and reworded parse and evaluation errors. No switch: a client
+  that matches error text should match `code` instead.
 - A node a late-bound plan proved but cannot read inside its snapshot
   fails the statement (`late binding: node ... was proven but cannot be
   read`) instead of returning a stub (`NAMIDB_LATE_BIND=0` restores the
@@ -251,7 +253,8 @@ the entries under Added, Changed and Fixed have the detail.
   `k = 100` at one connection (95-99 against 64 q/s). The opt-in
   `NAMIDB_VECTOR_RERANK_FIRST=half` re-ranks fewer rows and was faster
   than 3.7.0 at this point in an earlier 3.8 build, at the accuracy cost
-  given below. Memory use is the same (peaks 0.93-1.07 GB, no errors).
+  given below. Memory use is the same (peaks 0.93-1.07 GB, no errors). No
+  switch restores 3.7.0's rate for this shape (see **Known limits**).
 - A search no longer waits for its read-ahead
   (`NAMIDB_SEARCH_READAHEAD_WAIT=1` restores the wait); a query whose full
   read-ahead exceeds the pool now runs trimmed instead of failing.
@@ -297,7 +300,7 @@ the entries under Added, Changed and Fixed have the detail.
   they have shown they are short (`NAMIDB_HTTP_INLINE_READ_US=0` turns
   inline reads off).
 - A single-tenant graceful shutdown waits up to 3 s for the writer to
-  settle.
+  settle. No switch.
 - The NVMe tier stores small reads as extents: the warm spans a 3.7 device
   holds age out (one re-fetch after the upgrade;
   `NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS=off` keeps the 3.7 spans).
@@ -2175,6 +2178,11 @@ affects 3.7.0 unless it says otherwise.
   and plain queries while a 600,000-document load was still committing
   178 errors and 5,358 answers (3.7.0: 102 and 57). The early flush ends
   it; `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound.
+- **`k = 100` vector searches on a 256 MiB cache** (a 1 GiB engine)
+  answered up to 7-16 % fewer queries per second than 3.7.0 at 16 and 64
+  connections (see **Breaking and behaviour changes**); this one is
+  specific to 3.8.0. The opt-in `NAMIDB_VECTOR_RERANK_FIRST=half` was
+  faster than 3.7.0 here in an earlier 3.8 build, at lower recall.
 - **Long patterns on a 1 GiB engine.** Planning a pattern keeps its
   relationships pairwise distinct, in time and memory quadratic in its
   steps. A `MATCH` of 2,048 steps (the most a statement may have) was
