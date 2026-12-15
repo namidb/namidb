@@ -197,7 +197,7 @@ entry for 3.8.0 has the figures.
 
 ## Tests
 
-`crates/namidb-storage/tests/w10_one_round_trip_commit.rs` covers:
+`crates/namidb-storage/tests/one_round_trip_commit.rs` covers:
 
 - acknowledgement before the pointer lands;
 - back-to-back commits keep a contiguous pointer family;
@@ -208,7 +208,7 @@ entry for 3.8.0 has the figures.
 - a zombie writer's acknowledged commit survives the claim;
 - the janitor keeps the WAL segment of an unpublished commit;
 - format 5 refuses older readers until a pointer-mode claim relaxes it;
-- (`crates/namidb-server/tests/x_compat_prepare_rollback.rs`) on a
+- (`crates/namidb-server/tests/prepare_rollback.rs`) on a
   multi-tenant store, `--prepare-rollback` relaxes every body-mode namespace,
   including those no request opened and one whose body-mode claim died
   before its pointer landed (pointer at 2/2/2, a 5/5/5 body above it), and

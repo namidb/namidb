@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! W5_VECTORS=/path/vectors.f32 W5_DIM=768 W5_ROWS=200000 W5_THREADS=1,4 \
-//!   cargo test --release -p namidb-storage --test w5_vector_build_bench -- --ignored --nocapture
+//!   cargo test --release -p namidb-storage --test vector_build_bench -- --ignored --nocapture
 //! ```
 
 #![cfg(feature = "vector-index")]

@@ -2822,7 +2822,7 @@ mod tests {
     // rQ911-2 (the reviewer's test, kept as written): one early check, then
     // checks 50 ms apart; the first check after the interval must probe.
     #[test]
-    fn rq911_due_process_probe_trips_on_the_next_check_after_the_interval() {
+    fn due_process_probe_trips_on_the_next_check_after_the_interval() {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&calls);
         // The process is over its ceiling for the whole statement.

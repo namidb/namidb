@@ -3466,10 +3466,10 @@ mod tests {
 
     static W9_RSS: AtomicUsize = AtomicUsize::new(0);
     static W9_IN_USE: AtomicUsize = AtomicUsize::new(0);
-    fn w9_rss() -> Option<usize> {
+    fn guard_rss() -> Option<usize> {
         Some(W9_RSS.load(Ordering::SeqCst))
     }
-    fn w9_in_use() -> Option<usize> {
+    fn guard_in_use() -> Option<usize> {
         Some(W9_IN_USE.load(Ordering::SeqCst))
     }
 
@@ -3494,7 +3494,7 @@ mod tests {
             return;
         }
         let max = 1usize << 30;
-        let governor = Arc::new(MemoryGovernor::new(max).with_samplers(w9_rss, w9_in_use));
+        let governor = Arc::new(MemoryGovernor::new(max).with_samplers(guard_rss, guard_in_use));
         assert_eq!(governor.basis(), GuardBasis::InUse);
         W9_IN_USE.store(max / 2, Ordering::SeqCst);
         W9_RSS.store(max + max / 50, Ordering::SeqCst); // 102% of the ceiling
@@ -3532,7 +3532,7 @@ mod tests {
 
         // The rss basis refuses the first sample above (102%).
         W9_IN_USE.store(max / 2, Ordering::SeqCst);
-        let rss = Arc::new(MemoryGovernor::new(max).with_resident_sampler(w9_rss));
+        let rss = Arc::new(MemoryGovernor::new(max).with_resident_sampler(guard_rss));
         assert_eq!(rss.basis(), GuardBasis::Rss);
         let refused = rss.admit_query().await.expect_err("rss basis");
         assert_eq!(refused.basis, PressureBasis::Rss);
@@ -3540,19 +3540,19 @@ mod tests {
 
     static W9V_RSS: AtomicUsize = AtomicUsize::new(0);
     static W9V_IN_USE: AtomicUsize = AtomicUsize::new(0);
-    fn w9v_rss() -> Option<usize> {
+    fn vector_guard_rss() -> Option<usize> {
         Some(W9V_RSS.load(Ordering::SeqCst))
     }
-    fn w9v_in_use() -> Option<usize> {
+    fn vector_guard_in_use() -> Option<usize> {
         Some(W9V_IN_USE.load(Ordering::SeqCst))
     }
 
     static W9B_RSS: AtomicUsize = AtomicUsize::new(0);
     static W9B_IN_USE: AtomicUsize = AtomicUsize::new(0);
-    fn w9b_rss() -> Option<usize> {
+    fn backstop_guard_rss() -> Option<usize> {
         Some(W9B_RSS.load(Ordering::SeqCst))
     }
-    fn w9b_in_use() -> Option<usize> {
+    fn backstop_guard_in_use() -> Option<usize> {
         Some(W9B_IN_USE.load(Ordering::SeqCst))
     }
 
@@ -3565,7 +3565,8 @@ mod tests {
         let max = 1usize << 30;
         W9B_IN_USE.store(max / 10, Ordering::SeqCst);
         W9B_RSS.store(max / 100 * 90, Ordering::SeqCst);
-        let governor = MemoryGovernor::new(max).with_samplers(w9b_rss, w9b_in_use);
+        let governor =
+            MemoryGovernor::new(max).with_samplers(backstop_guard_rss, backstop_guard_in_use);
         // Resident over the reclaim threshold, under the backstop: purge
         // only, the caches stay.
         let _ = governor.reclaim_if_needed();
@@ -3590,7 +3591,8 @@ mod tests {
         let max = 1usize << 30;
         W9V_RSS.store(max / 10, Ordering::SeqCst);
         W9V_IN_USE.store(max / 10, Ordering::SeqCst);
-        let mut governor = MemoryGovernor::new(max).with_samplers(w9v_rss, w9v_in_use);
+        let mut governor =
+            MemoryGovernor::new(max).with_samplers(vector_guard_rss, vector_guard_in_use);
         // As if up for a while, so the grace below can be back-dated.
         if let Some(earlier) = Instant::now().checked_sub(Duration::from_secs(60)) {
             governor.created_at = earlier;

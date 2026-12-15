@@ -4427,7 +4427,7 @@ mod tests {
     /// compared byte for byte.
     #[test]
     #[ignore = "measurement; needs NAMIDB_W3_CORPUS"]
-    fn w3_corpus_build_timing() {
+    fn corpus_build_timing() {
         use std::io::BufRead;
         use std::time::Instant;
         let path = std::env::var("NAMIDB_W3_CORPUS").expect("NAMIDB_W3_CORPUS");

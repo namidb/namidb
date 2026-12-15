@@ -100,7 +100,7 @@ async fn label_prefilter_keeps_the_answer_and_drops_other_label_twins() {
     let snapshot = w.snapshot();
     // rW12-1: request-path label reads are off by default; this test checks
     // the drop rule itself, so it has the first lookup read the sidecars
-    // (rw12_label_prefilter_gate.rs covers the default route).
+    // (label_prefilter_gate.rs covers the default route).
     namidb_storage::set_equality_label_prefilter_paged_for_tests(Some(true));
     let mut answers = Vec::new();
     for prefilter in [false, true] {

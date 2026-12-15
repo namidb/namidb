@@ -662,7 +662,7 @@ pub fn set_equality_label_prefilter_paged_for_tests(enabled: Option<bool>) {
 /// loaded in the background, so the next lookups are filtered with no read.
 /// Reading the sidecar in the request path costs a chain of dependent reads
 /// before the confirm: measured on a cold store with 10 ms per GET
-/// (rw12_prefilter_cost.rs, 400-pair relationship batch, 40,000 nodes per
+/// (prefilter_cost.rs, 400-pair relationship batch, 40,000 nodes per
 /// label), 15 GETs / 15 rounds without it against 55 / 22 with it when no
 /// candidate had another label, and still 15 / 15 against 55 / 22 when
 /// every key had an other-label twin: confirming the twins' records shares

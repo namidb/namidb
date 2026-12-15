@@ -1,4 +1,4 @@
-//! rW12 (review of 3.8 W2), derived from w2_endpoint_resolution.rs: what
+//! rW12 (review of 3.8 W2), derived from endpoint_resolution.rs: what
 //! the label prefilter and the one-batch confirm cost on a cold store, with
 //! and without other-label twins, with the RAM page cache off (default here)
 //! or on (`RW12_KEEP_PAGE_CACHE=1`); the numbers are printed as `RW12` lines.
