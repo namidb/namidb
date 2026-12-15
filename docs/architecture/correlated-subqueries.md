@@ -123,8 +123,8 @@ the statement's earlier writes.
   is kept exactly once and unchanged, whether the body yields no row, one
   or many, and none of the body's variables reach the outer row: a body
   variable named like an outer one it did not import is a different
-  variable. As the first clause, a unit body that may yield other than one
-  row runs under an `Apply` over one empty row.
+  variable. As the first clause, every unit body runs under an `Apply`
+  over one empty row.
 - A body with `RETURN` adds one row per returned row, with the returned
   columns only.
 - Before 3.8 the rows of a unit body were merged into the outer row:

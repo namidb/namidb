@@ -269,3 +269,41 @@ async fn in_transactions_followed_by_another_clause() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(count(&app, "MATCH (n:After) RETURN count(n) AS c").await, 3);
 }
+
+/// A writing unit CALL as the first clause runs once over one empty row,
+/// and the clause after it runs once too, whether the body yields one row,
+/// many or none (3.7.0 dropped the trailing write).
+#[tokio::test]
+async fn first_clause_unit_call_then_a_write() {
+    let (app, _) = app("rq132-first").await;
+    for (q, it, after) in [
+        ("CALL { CREATE (:IT) } CREATE (:After)", 1, 1),
+        (
+            "CALL { UNWIND [1, 2, 3] AS k CREATE (:IT {k: k}) } CREATE (:After)",
+            4,
+            2,
+        ),
+        (
+            "CALL { MATCH (n:Missing) CREATE (:IT) } CREATE (:After)",
+            4,
+            3,
+        ),
+    ] {
+        let (status, body) = query(&app, q).await;
+        assert_eq!(status, StatusCode::OK, "{q}: {body}");
+        assert_eq!(
+            count(&app, "MATCH (n:IT) RETURN count(n) AS c").await,
+            it,
+            "{q}"
+        );
+        assert_eq!(
+            count(&app, "MATCH (n:After) RETURN count(n) AS c").await,
+            after,
+            "{q}"
+        );
+    }
+    let (status, body) = query(&app, "CALL { CREATE (:IT) } RETURN 1 AS c").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().map(Vec::len), Some(1), "{body}");
+    assert_eq!(count(&app, "MATCH (n:IT) RETURN count(n) AS c").await, 5);
+}

@@ -8063,6 +8063,14 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let mut config = hybrid_config(directory.path());
             config.device = options;
+            // One RAM shard with room for every block and the span: with
+            // several shards, which shard each key lands in follows the
+            // store token (new for every run), and a shard holding the span
+            // and some blocks could evict the span (seen once in a full
+            // run: 63,060 bytes resident, the blocks without the span).
+            config.memory_shards = 1;
+            config.ram_budget_bytes = 4 * 1024 * 1024;
+            assert!(config.memory_capacity_bytes() >= 2 * (resident_blocks + 60_000));
             let cache = ImmutableRangeCache::open(config.clone()).await.unwrap();
             let source = PinnedObjectRangeSource::from_meta_with_cache(
                 store.clone(),

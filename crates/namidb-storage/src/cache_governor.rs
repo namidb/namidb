@@ -87,7 +87,7 @@ pub const CACHE_REBALANCE_MS_ENV: &str = "NAMIDB_CACHE_REBALANCE_MS";
 /// `0` turns idle ageing off).
 pub const CACHE_IDLE_SECS_ENV: &str = "NAMIDB_CACHE_IDLE_SECS";
 /// Seconds between two sweeps of superseded node-view generations (default
-/// 30; `0` turns them off).
+/// 5, [`DEFAULT_DEAD_SWEEP_SECS`]; `0` turns them off).
 pub const NODE_CACHE_DEAD_SWEEP_SECS_ENV: &str = "NAMIDB_NODE_CACHE_DEAD_SWEEP_SECS";
 /// `0` / `off`: the memory guard clears every cache at once, as in 3.7,
 /// instead of shedding part of the elastic tiers first.
@@ -119,8 +119,10 @@ const IDLE_MISS_RATIO: u64 = 1_000;
 /// one tick and lent it again on the next, for good: review c1-f4.)
 const LEND_FILL_PERCENT: usize = 85;
 const _: () = assert!(LEND_FILL_PERCENT < FULL_PERCENT);
-/// How far back a lender's peak use counts (rule 3; review rS89-3, pass 2):
-/// six dead-generation sweeps at their default period.
+/// How far back a lender's peak use counts at least (rule 3): six
+/// dead-generation sweeps at their default period. A longer configured
+/// sweep period widens it to two periods ([`lend_window`]), so a tier whose
+/// superseded views are dropped once a period is never lent on the dip.
 const LEND_PEAK_WINDOW: Duration = Duration::from_secs(30);
 /// A tier's floor: a quarter of its planned share.
 const FLOOR_DIVISOR: usize = 4;
@@ -399,9 +401,17 @@ impl UsedWindow {
     }
 }
 
-/// Ticks in [`LEND_PEAK_WINDOW`] at one tick per `tick`.
-fn lend_window_ticks(tick: Duration) -> usize {
-    (LEND_PEAK_WINDOW.as_millis() / tick.as_millis().max(1)).max(1) as usize
+/// How far back a lender's peak use counts: [`LEND_PEAK_WINDOW`], or two
+/// dead-generation sweep periods when that is longer (with a 45 s period a
+/// 30 s window lent the tier out on every dip and took it back on the
+/// regrowth: 45 range drops in 2,000 ticks in the saw-tooth model).
+fn lend_window(dead_sweep: Option<Duration>) -> Duration {
+    LEND_PEAK_WINDOW.max(dead_sweep.map_or(Duration::ZERO, |period| period.saturating_mul(2)))
+}
+
+/// Ticks in [`lend_window`] at one tick per `tick`.
+fn lend_window_ticks(tick: Duration, dead_sweep: Option<Duration>) -> usize {
+    (lend_window(dead_sweep).as_millis() / tick.as_millis().max(1)).max(1) as usize
 }
 
 /// One rebalancing step: the new targets, or `None` when nothing moves.
@@ -759,16 +769,16 @@ struct Governor {
     last: [Option<(u64, u64)>; ELASTIC_TIER_COUNT],
     /// Counters at the start of the current idle period, per tier.
     period: [Option<(u64, u64)>; ELASTIC_TIER_COUNT],
-    /// Each tier's use over the last [`LEND_PEAK_WINDOW`].
+    /// Each tier's use over the last [`lend_window`].
     used: [UsedWindow; ELASTIC_TIER_COUNT],
-    /// Ticks in [`LEND_PEAK_WINDOW`].
+    /// Ticks in [`lend_window`].
     window_ticks: usize,
 }
 
 impl Governor {
-    fn new(tick: Duration) -> Self {
+    fn new(tick: Duration, dead_sweep: Option<Duration>) -> Self {
         Self {
-            window_ticks: lend_window_ticks(tick),
+            window_ticks: lend_window_ticks(tick, dead_sweep),
             ..Self::default()
         }
     }
@@ -950,7 +960,7 @@ pub fn start() {
         let spawned = std::thread::Builder::new()
             .name("namidb-cache-governor".into())
             .spawn(move || {
-                let mut governor = Governor::new(tick);
+                let mut governor = Governor::new(tick, dead_every);
                 let mut last_idle = Instant::now();
                 let mut last_dead = Instant::now();
                 loop {
@@ -978,7 +988,10 @@ pub fn run_ticks_for_tests(ticks: usize) {
     static GOVERNOR: OnceLock<std::sync::Mutex<Governor>> = OnceLock::new();
     let mut governor = GOVERNOR
         .get_or_init(|| {
-            std::sync::Mutex::new(Governor::new(Duration::from_millis(DEFAULT_REBALANCE_MS)))
+            std::sync::Mutex::new(Governor::new(
+                Duration::from_millis(DEFAULT_REBALANCE_MS),
+                Some(Duration::from_secs(DEFAULT_DEAD_SWEEP_SECS)),
+            ))
         })
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1404,8 +1417,23 @@ mod tests {
         warm: usize,
         ws: &dyn Fn(usize) -> usize,
     ) -> (usize, usize, usize) {
+        simulate_with_sweep(small, step, warm, ws, DEFAULT_DEAD_SWEEP_SECS)
+    }
+
+    /// [`simulate`] with the governor's window for a dead-generation sweep
+    /// every `sweep_secs` seconds (one tick a second).
+    fn simulate_with_sweep(
+        small: usize,
+        step: usize,
+        warm: usize,
+        ws: &dyn Fn(usize) -> usize,
+        sweep_secs: u64,
+    ) -> (usize, usize, usize) {
         let range_base = 1_000 * MIB;
-        let window = lend_window_ticks(Duration::from_millis(DEFAULT_REBALANCE_MS));
+        let window = lend_window_ticks(
+            Duration::from_millis(DEFAULT_REBALANCE_MS),
+            Some(Duration::from_secs(sweep_secs)),
+        );
         let mut used_window = UsedWindow::default();
         let mut targets = [range_base, small];
         let mut history = vec![targets];
@@ -1481,6 +1509,37 @@ mod tests {
                 bad.push(format!(
                     "growing share {small} MiB step {step} MiB: {relent} take-backs lent again"
                 ));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// The lender's peak window follows a configured dead-generation sweep
+    /// period: live views at half the share, superseded views growing to
+    /// 16 % of it and dropped once a period. With a fixed 30 s window a
+    /// 45 s period gave 45 range drops (up to 3.9 GiB evicted) and 60 s
+    /// gave 66; the window of two periods gives none.
+    #[test]
+    fn the_peak_window_follows_a_long_dead_sweep_period() {
+        assert_eq!(lend_window(None), LEND_PEAK_WINDOW);
+        assert_eq!(lend_window(Some(Duration::from_secs(5))), LEND_PEAK_WINDOW);
+        assert_eq!(
+            lend_window(Some(Duration::from_secs(45))),
+            Duration::from_secs(90)
+        );
+        let mut bad = Vec::new();
+        for period in [5usize, 15, 31, 45, 60, 120] {
+            for (small, step) in [(100usize, 8usize), (256, 164), (2048, 164)] {
+                let sb = small * MIB;
+                let saw = move |t: usize| sb / 2 + (sb * 16 / 100) * (t % period) / period;
+                let (drops, evicted, _) =
+                    simulate_with_sweep(sb, step * MIB, 2_000, &saw, period as u64);
+                if (drops, evicted) != (0, 0) {
+                    bad.push(format!(
+                        "period {period} s share {small} MiB step {step} MiB: {drops} range \
+                         drops, {evicted} MiB evicted"
+                    ));
+                }
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
