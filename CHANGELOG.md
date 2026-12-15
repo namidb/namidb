@@ -166,10 +166,22 @@ the entries under Added, Changed and Fixed have the detail.
   acknowledged such a write and then failed every flush and compaction of
   the namespace. The names are counted as nodes are written (one lookup
   per property, nothing read from the store); a name whose last value was
-  removed stays counted until the namespace is opened again. A namespace
-  that 3.7.0 already took past the limit opens and reads; new names are
-  refused there, and removing the extra properties (or the nodes holding
-  them) lets the next flush through.
+  removed stays counted until the namespace is opened again (the refusal
+  says so): after removing properties to make room for new names, reopen
+  the namespace (restart the engine). A namespace that 3.7.0 already took
+  past the limit opens and reads; new names are refused there, and
+  removing the extra properties (or the nodes holding them) lets the next
+  flush through.
+- A node write holding a property value the property pages cannot store
+  is refused with 400 `eval_error` naming the limit and its setting,
+  before anything is staged: a Map key longer than 1,024 bytes
+  (`NAMIDB_NODE_PROPERTY_MAX_NAME_BYTES`), a value of more than 1,000,000
+  elements (`NAMIDB_NODE_PROPERTY_MAX_VALUE_ELEMENTS`), or a value whose
+  encoded form exceeds 64 MiB (`NAMIDB_NODE_PROPERTY_MAX_VALUE_BYTES`).
+  3.7.0 acknowledged such a write (a map parameter or literal with a
+  1,025-byte key, `range(1, 1000001)`, a list of 900,000 80-character
+  strings), then failed every flush of the namespace. The check is the
+  measure the flush runs, stopped at the first limit crossed.
 - A list or map literal that would nest more than 32,768 levels (built
   level by level at run time, such as `reduce(acc = [], i IN range(1, n) |
   [acc])`) is refused with 400 `eval_error`. 3.7.0 aborted the whole
@@ -300,7 +312,17 @@ the entries under Added, Changed and Fixed have the detail.
   `k = 100` answered 2,156.8 / 2,263.5 q/s at 16 / 64 connections
   against 2,059.8 / 2,138.9 with LRU and 770.3 / 790.3 for 3.7.0.
   `NAMIDB_RANGE_CACHE_EVICTION=s3fifo` or `lru` sets one policy for every
-  size. At the 1 GiB size 3.8 reports about 1.9 times 3.7's
+  size. The trade at a small tier depends on the store: behind an object
+  store with 20 ms latency (Cohere 40k, a 1 GiB engine on 3 cores, two
+  interleaved runs) S3-FIFO answered `k = 100` 5-12 % faster than LRU at
+  1, 4 and 16 connections and issued 11-18 % fewer object-store reads per
+  statement (hit ratio 0.87 against 0.84 at one connection); both answered
+  far faster than 3.7.0. For a latency-bound store at low
+  concurrency, `s3fifo` is the better choice; 64 connections behind latency
+  were not measured. With an NVMe tier, `auto` chooses from the RAM tier
+  as it is when the cache opens, before the persistent index reservation
+  (`used`) gives room back, so a large device can leave a tier under
+  256 MiB at open and LRU for good; set the policy there. At the 1 GiB size 3.8 reports about 1.9 times 3.7's
   `namidb_object_store_reads_total{path="range"}` per statement only
   because it also counts the coalesced fine-page runs of a re-rank (about
   280 a statement here), which 3.7 left out (see the metrics item below);
@@ -809,8 +831,8 @@ the entries under Added, Changed and Fixed have the detail.
     vector load, on this build or on 3.7.0 (a 50,000 x 768 base taking 100
     rows a second, or a 600,000 x 128 base taking 300); the 768-dimension
     case now survives, see **A 1 GiB engine was killed by a small vector
-    write load** under **Fixed** (the 128-dimension case was not measured
-    again).
+    write load** under **Fixed**, and so does the 128-dimension case
+    (600 s at 300 rows a second, not killed, no refusals).
     With a large base at 128 dimensions a tail near the 131,072-row cap
     costs a static query more than 3.7.0's largest tail did (600,000-row
     base, `k = 10`: p50 / p99 4.55-4.77 / 5.50-5.87 ms at 125,000 tail rows,
@@ -1134,8 +1156,13 @@ the entries under Added, Changed and Fixed have the detail.
   and 1.5 GB during the load instead of 1.0 and 0.7 GB, and the store held
   9.0 and 5.7 GB at the end of the load instead of 10.7 and 6.8 GB; the
   rows written differed by 1.1 % and 0.1 %. A single step still runs to
-  its end first: the 7.6 minutes were one Nodes merge under that write
-  load. A sweep taken between passes runs for at most
+  its end first, so the sweep's wait is bounded by the longest step, not
+  by a time: the 7.6 minutes were one Nodes merge under that write load,
+  and a sweep waited 4.4 minutes behind one merge in a later run. The
+  search delta runs beside a long step go on while a sweep waits (a sweep
+  cannot get in before the long step ends anyway), so the indexes' delta
+  segments do not pile up toward their ceiling meanwhile; the sweep gets
+  the gate when the long step ends, behind at most one delta run. A sweep taken between passes runs for at most
   `NAMIDB_SWEEP_BUSY_BUDGET` (default `5s`) and the next tick resumes it:
   it deletes up to 16 objects at once (never past a pin re-check) and
   starts no retired-manifest load past the middle of the budget. Listing
@@ -1847,7 +1874,8 @@ the entries under Added, Changed and Fixed have the detail.
   crediting a node is one plain counter update each: an earlier 3.8 build
   made node-heavy reads slower than 3.7.0 with its stricter updates (on
   one LDBC SF1 store, paired with 3.7.0 on the same cores, IC6 6% and IC12
-  7% slower; now IC6 within 2% and IC12 within 3%, answers unchanged).
+  7% slower; now IC6 0-5% slower, about 2% on average over eight paired
+  rounds, and IC12 level with 3.7.0 within noise, answers unchanged).
 
 - **`size()` of a pattern comprehension or of `COLLECT { }` counts the
   matches instead of building the list.** `size([(l)-[:T]->(a) | a.num])`
@@ -1905,7 +1933,10 @@ the entries under Added, Changed and Fixed have the detail.
   `(prefilter)`); the copy keeps a row on which it raises and the original
   filter stays above, so answers and errors are unchanged. Only
   deterministic definitions, and no copy right above an `UNWIND` that binds
-  what it reads (there it would only evaluate the filter twice per row).
+  what it reads when the `WITH` computes nothing but what the filter reads
+  (there it would only evaluate the filter twice per row; when the `WITH`
+  computes other values too, the copy spares computing them on the rows it
+  drops, and is kept).
   `NAMIDB_PUSHDOWN_COMPUTED=0` restores 3.7.
 - **`DISTINCT` and the streamed grouping key rows by bytes.** One
   reused buffer per operator with the raw 128-bit node id, the 8 bytes of an
@@ -2031,9 +2062,10 @@ the entries under Added, Changed and Fixed have the detail.
     `$chars` as 3.7 did for the first characters it trims and switches to a
     set (a bitmap for ASCII) once that scan would cost more, so its work
     follows `|s| + |chars|` (3.7 scanned `$chars` for every character: 30
-    KB of each took 175 ms) while a short call costs what it did in 3.7
-    (over 1,000,000 rows with a 17- or 40-byte set: 1.10 times 3.7.0's
-    time, as for the same query without `btrim`, 1.07). It uses the same
+    KB of each took 175 ms) while a short call costs no more than in 3.7
+    (over 1,000,000 rows with a 17- or 40-byte set: 0.75-0.80 times 3.7.0's
+    time, see **CPU-bound statements at least as fast as 3.7.0** under
+    **Fixed**). It uses the same
     bounded inline
     slots as the 3.7 inline reads (at most half the workers at once), and
     `NAMIDB_HTTP_INLINE_READ_US=0` still runs every read on its own thread.
@@ -2152,8 +2184,10 @@ the entries under Added, Changed and Fixed have the detail.
   to 512), so a long statement that the statement cache does not keep
   added a whole plan copy per run: a 1,376-step `MATCH` sent with that
   cache off was killed on its fifth run on 1 GiB (on 3.7.0 a 1,024-step
-  one on its eighth). Plans over 1 MiB are no longer copied into it, and a
-  long parse or plan gives its memory back when it ends: 8 runs each of a
+  one on its eighth). Plans over 1 MiB are no longer copied into it (a plan
+  the statement cache keeps, which comes back at the same address, keeps
+  its analysis without a copy, so a repeated long statement is analysed
+  once), and a long parse or plan gives its memory back when it ends: 8 runs each of a
   1,376-step and a 1,800-step `MATCH` with that cache off now stay under
   370 MB and 525 MB resident on 1 GiB, and the largest pattern the budget
   admits there (1,832 steps) ran 6 times under 515 MB.
@@ -2328,8 +2362,10 @@ the entries under Added, Changed and Fixed have the detail.
   the run without failures had no such fallback. The search's answer is
   exact either way, so it is now kept and the gap is logged (`text v4
   search modeled more bytes than it reserved`); builds with debug
-  assertions still fail it. That scenario was not measured again after
-  this change.
+  assertions still fail it. In two runs of that scenario after this
+  change no request failed (23,749 and 24,745 answers), no search fell
+  back to the exact scan, and peak resident memory was 13.8 GB and 13.2
+  GB.
 - **A 1 GiB engine was killed by a small vector write load (3.7.0 stalled
   or was killed too).** Where the kernel's transparent huge page mode is
   `always`, the allocator's heap was backed by 2 MiB pages, and memory it
@@ -2345,8 +2381,8 @@ the entries under Added, Changed and Fixed have the detail.
   or `NAMIDB_MEMORY_SMALL_PLAN=0` keeps the kernel's setting); without a
   ceiling nothing changes. The same run with the change was not killed in
   15 minutes: 90,100 rows written (100 a second), 42,052 queries answered
-  (p50 / p99 16.4 / 42.3 ms), at most 858 MiB resident. 3.7.0 in the same
-  run was not killed but stalled: 2,141 queries answered (one waited 867
+  (p50 / p99 16.4 / 42.3 ms), at most 858 MiB resident. 3.7.0 stalled in
+  that run: 2,141 queries answered (one waited 867
   s), 50,900 rows written (42 a second), 323 queries refused. At the same
   ceiling and cache without a cgroup (6 CPUs, Cohere 200,000 x 768, `ef`
   64, one run each), vector search answered 7-9 % more queries a second at
@@ -2368,9 +2404,16 @@ affects 3.7.0 unless it says otherwise.
   near the end, resident memory reached the guard's backstop (105 % of the
   ceiling), and 68 query attempts and 3 write attempts got a retryable 503
   (most in the last three minutes; every one was retried and answered).
-  What holds that memory is not established. Runs longer than 15 minutes,
-  and the 600,000 x 128 base at 300 rows a second, were not measured with
-  the change. Give such a load 2 GiB for headroom.
+  Two later 15-minute runs of the same load got 2 and 0 retryable
+  refusals, but resident memory still rose through each run, to 825 MiB
+  near the end (the backstop is 860 MiB). What holds that memory is not
+  established, and runs longer than 15 minutes were not measured. A
+  600,000 x 128 base taking 300 rows a second, which killed 3.7.0 and the
+  3.8 build without the change, ran 600 s with it: not killed, 67,166
+  queries answered (p50 / p99 8.89 / 17.14 ms), 180,100 rows written (300
+  a second), no refusals, at most 764 MiB of anonymous memory, and every
+  row in the store before and after a restart. Give such loads 2 GiB for
+  headroom.
 - **Full-text reads while a bulk load is still committing, past 5,000
   unflushed documents,** take the exact scan of the label (see **Fixed**):
   each commit starts a new memtable, and its reads build their own shared
@@ -2390,6 +2433,22 @@ affects 3.7.0 unless it says otherwise.
   uniqueness check over the whole path, linear in memory, is not in 3.8.0.
   Split such a pattern into several `MATCH` clauses (they are not kept
   distinct from each other).
+- **A periodic orphan sweep under sustained ingest waits for the longest
+  compaction step.** It gets the gate between two steps of a compaction
+  pass, not within a time bound: behind one Nodes merge it waited 4.4 and
+  7.6 minutes in soaks with 8 writers, and when a loaded store was reopened
+  idle its first sweep waited 5.5 minutes behind one catch-up step (3.7.0
+  did not sweep at all during such a load). Superseded objects stay in the
+  store that long.
+- **Short statements that are expensive to plan are planned on the
+  request worker.** Parse and plan move off the worker for statements of 8
+  KiB or more; a shorter statement with many relationship steps plans on
+  it. Two 1,600-step `MATCH`es (8,014 bytes) planned at once on a 2-core
+  engine left `/v0/livez` unanswered for 1.44 s (the probe timeout is 2 s).
+- **Relationship-part `CREATE` grows faster than linear past 32,768
+  parts** (5.6-8.3 s at 65,536 parts on 2 cores, 3.6 times the time at
+  32,768): each part's name is inserted into the row's sorted bindings.
+  Still 7-50 times faster than 3.7.0 at every size measured.
 - **Filtered vector search, member scan.** A filtered search whose members
   are spread over the corpus can miss a true top-`k` member: 21 of 57,600
   searches over 1,800 index builds at 16 dimensions (the widening route was
@@ -2397,9 +2456,13 @@ affects 3.7.0 unless it says otherwise.
   scan's latency at 16-64 dimensions, so it is not in 3.8.0.
 - **LDBC Interactive 1 and 2 are slower than on 3.7.0.** On one LDBC SF1
   store, paired with 3.7.0 on the same cores (20 official parameters,
-  warm), IC1 took 4-7% and IC2 4-5% longer than on 3.7.0 across runs;
-  IC6 and IC12 are within 3%, and IC4, IC5, IC7, IC10 and IC11 are 30% to
-  3.4 times faster. Most of what is left on IC2 is the memory guard's
+  warm, eight paired rounds in both orders), IC1 took 3-10% longer than
+  on 3.7.0 and IC2 3-10% longer, typically 5-6% each; IC6 0-5% longer
+  (about 2% on average), IC12 level within noise, and IC4, IC5, IC7, IC10
+  and IC11 are 30% to 3.4 times faster. The short reads IS1, IS3 and IS5
+  (under a millisecond) were 5-14% slower in some rounds and level or
+  faster in a 10-pass round; that difference is 20-30 microseconds per
+  request and was not settled. Most of what is left on IC2 is the memory guard's
   count of the memory in use (a wrapper around every allocation and
   free): `NAMIDB_MEMORY_GUARD_BASIS=rss` turns the count off (and restores
   the 3.7 guard) and recovered most of the difference on IC2 in these
