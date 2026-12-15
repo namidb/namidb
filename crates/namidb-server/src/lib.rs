@@ -1577,6 +1577,9 @@ pub async fn run_with_memory_limits(
     query_memory_max_bytes: usize,
 ) -> anyhow::Result<()> {
     namidb_storage::validate_cache_configuration().map_err(anyhow::Error::msg)?;
+    // 3.8: planning memory counts against the per-query budget too (a
+    // pattern's relationship-uniqueness pairs grow with its square).
+    namidb_query::set_plan_memory_limit(query_memory_max_bytes);
     // 3.8 W1 (ingest-stall fix 7): a malformed NAMIDB_SEARCH_LSM_* value
     // stops the boot here, naming the variable, instead of failing every
     // compaction pass (3.7 stopped the Nodes/edge merges with it, and so
@@ -3158,6 +3161,12 @@ fn parse_error_response(error: String) -> Response {
 }
 
 fn plan_error_response(e: &namidb_query::LowerError) -> Response {
+    if e.kind == namidb_query::LowerErrorKind::PlanMemoryLimit {
+        // The plan alone is past the query memory budget: the documented
+        // 413 of a statement over its budget (deterministic).
+        return refusal::Refusal::new("query_memory_limit", format!("plan error: {e}"))
+            .into_response();
+    }
     let (code, neo4j_code, gql_status) = match e.kind {
         namidb_query::LowerErrorKind::UnsupportedFeature => (
             "unsupported",

@@ -128,6 +128,19 @@ the entries under Added, Changed and Fixed have the detail.
 - Statements hold each node once in their memory budget
   (`NAMIDB_NODE_CHARGE=holder` restores 3.7's per-holder charge), so fewer
   413 `query_memory_limit` and 503 `memory_pressure` refusals.
+- Planning counts against the per-query memory budget
+  (`NAMIDB_QUERY_MEMORY_MAX_BYTES`). A pattern keeps its relationships
+  pairwise distinct, so its plan grows with the square of its
+  relationships (n relationships whose types can coincide make
+  n(n-1)/2 pairs, about 320 bytes each). A statement whose pairs would
+  need more than the budget is refused with 413 `query_memory_limit`
+  (Bolt `ResourceLimitExceeded`) before it is planned. On a 1 GiB engine
+  (512 MiB per statement) that is one pattern of more than about 1,830
+  relationships; 3.7.0 answered at most 1,376 steps (above that it
+  overflowed its stack), so no answer it gave there is refused. The bound
+  is never below 320 MiB (one pattern of about 1,448 relationships), so a
+  small budget (no memory ceiling on a host of 1 GiB gives 256 MiB) still
+  plans every pattern 3.7.0 could. With the budget at `0` nothing changes.
 
 **Cypher and schema**
 
@@ -2048,6 +2061,24 @@ the entries under Added, Changed and Fixed have the detail.
 
 ### Fixed
 
+- **Long patterns could get a small engine OOM-killed (also in 3.7.0).**
+  Planning a pattern of 2,048 relationship steps took about 620 MB and was
+  not counted by the query memory budget, so a 1 GiB, 2-core engine was
+  killed on the second run; `EXISTS` with 2,048 one-step parts was killed
+  after about eight or nine runs. Such statements are now refused with 413
+  before they are planned (see **Breaking and behaviour changes**): 20
+  runs of each answered 413 in 0.03-0.19 s, and the engine stayed under
+  190 MB. The
+  per-plan analysis cache also kept a copy of every plan it analysed (up
+  to 512), so a long statement that the statement cache does not keep
+  added a whole plan copy per run: a 1,376-step `MATCH` sent with that
+  cache off was killed on its fifth run on 1 GiB (on 3.7.0 a 1,024-step
+  one on its eighth). Plans over 1 MiB are no longer copied into it, and a
+  long parse or plan gives its memory back when it ends: 8 runs each of a
+  1,376-step and a 1,800-step `MATCH` with that cache off now stay under
+  370 MB and 525 MB resident on 1 GiB, and the largest pattern the budget
+  admits there (1,832 steps) ran 6 times under 515 MB.
+
 - **One `CREATE` with tens of thousands of parts took minutes, and long
   statements could starve the health probe (also in 3.7.0).** Each
   anonymous node of a pattern searched for its internal name from the
@@ -2225,13 +2256,16 @@ affects 3.7.0 unless it says otherwise.
   connections (see **Breaking and behaviour changes**); this one is
   specific to 3.8.0. The opt-in `NAMIDB_VECTOR_RERANK_FIRST=half` was
   faster than 3.7.0 here in an earlier 3.8 build, at lower recall.
-- **Long patterns on a 1 GiB engine.** Planning a pattern keeps its
-  relationships pairwise distinct, in time and memory quadratic in its
-  steps. A `MATCH` of 2,048 steps (the most a statement may have) was
-  killed for memory on a 1 GiB, 2-core engine on its second run (3.7.0
-  overflowed its stack above 1,376 steps); `EXISTS` with 2,048 one-step
-  parts was killed after about eight runs on both versions. 1,344 steps
-  plan in about 340 MB.
+- **Long patterns are planned in quadratic time and memory.** A pattern
+  keeps its relationships pairwise distinct with one check per pair, so
+  planning grows with the square of its steps: 1,376 steps plan in about
+  0.8 s and 330 MB, 2,048 steps in about 4 s and 620 MB. 3.8.0 refuses a
+  statement whose pairs would need more than the per-query memory budget
+  (413 `query_memory_limit`, never below 320 MiB, see **Breaking and
+  behaviour changes**) instead of letting it exhaust the process; one
+  uniqueness check over the whole path, linear in memory, is not in 3.8.0.
+  Split such a pattern into several `MATCH` clauses (they are not kept
+  distinct from each other).
 - **Filtered vector search, member scan.** A filtered search whose members
   are spread over the corpus can miss a true top-`k` member: 21 of 57,600
   searches over 1,800 index builds at 16 dimensions (the widening route was

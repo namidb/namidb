@@ -50,6 +50,72 @@ pub enum LowerErrorKind {
     InvalidPattern,
     /// Top-level union mixed with non-union clauses in unsupported way.
     InvalidUnion,
+    /// The plan would need more memory than a query may use: its
+    /// relationship-uniqueness pairs (quadratic in the relationships of one
+    /// MATCH pattern) past [`set_plan_memory_limit`].
+    PlanMemoryLimit,
+}
+
+/// Estimated bytes of planning memory per relationship-uniqueness pair: the
+/// lowered plan and the optimizer's copies of it each hold one name per
+/// pair. Measured as resident memory on 1,376 and 2,048 relationship steps
+/// (290-315 bytes per pair) and a 2,048-part EXISTS (about 165).
+pub const PLAN_BYTES_PER_UNIQUE_PAIR: u64 = 320;
+
+/// The planning bound is never below this (unless it is off): 3.7.0 planned
+/// patterns of up to 1,376 steps (above that it overflowed its stack), about
+/// 946,000 pairs, whatever the query budget; a small budget (no memory
+/// ceiling on a host of 1 GiB gives 256 MiB) must not refuse them now.
+/// 320 MiB admits one pattern of up to 1,448 relationships.
+pub const PLAN_MEMORY_FLOOR_BYTES: u64 = 320 * 1024 * 1024;
+
+static PLAN_PAIR_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static PLAN_PAIRS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bound the planning memory of one statement to `bytes` (the per-query
+/// memory budget, raised to [`PLAN_MEMORY_FLOOR_BYTES`]; `0` = no bound,
+/// the default). A statement whose relationship-uniqueness pairs would need
+/// more is refused while it is lowered ([`LowerErrorKind::PlanMemoryLimit`]),
+/// before the plan and its optimizer copies are built.
+pub fn set_plan_memory_limit(bytes: usize) {
+    let bytes = match bytes as u64 {
+        0 => 0,
+        b => b.max(PLAN_MEMORY_FLOOR_BYTES),
+    };
+    PLAN_PAIR_LIMIT.store(
+        bytes / PLAN_BYTES_PER_UNIQUE_PAIR,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Count `pairs` more uniqueness pairs of the statement being lowered.
+fn charge_unique_pairs(pairs: usize, span: SourceSpan) -> Result<(), LowerError> {
+    let limit = PLAN_PAIR_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    let total = PLAN_PAIRS.with(|cell| {
+        let total = cell.get().saturating_add(pairs as u64);
+        cell.set(total);
+        total
+    });
+    if limit > 0 && total > limit {
+        return Err(LowerError::new(
+            LowerErrorKind::PlanMemoryLimit,
+            format!(
+                "the plan needs more than {} bytes, the query memory budget (at least {} \
+                 for planning): its patterns keep more than {limit} pairs of relationships \
+                 distinct (about {} bytes each); \
+                 split the pattern into several MATCH clauses or raise \
+                 NAMIDB_QUERY_MEMORY_MAX_BYTES",
+                limit * PLAN_BYTES_PER_UNIQUE_PAIR,
+                PLAN_MEMORY_FLOOR_BYTES,
+                PLAN_BYTES_PER_UNIQUE_PAIR
+            ),
+            span,
+        ));
+    }
+    Ok(())
 }
 
 impl LowerError {
@@ -72,6 +138,7 @@ impl std::error::Error for LowerError {}
 
 /// Lower a parsed Query into a `LogicalPlan` tree.
 pub fn lower(query: &Query) -> Result<LogicalPlan, LowerError> {
+    PLAN_PAIRS.with(|cell| cell.set(0));
     lower_query(query, true)
 }
 
@@ -2451,6 +2518,11 @@ fn lower_rel_node(
     let mut unique_rels = Vec::new();
     if let (Some(scope), ShortestMode::None) = (ctx.clause_rels.as_mut(), shortest) {
         let types = rel_type_names(rel);
+        let pairs = scope
+            .iter()
+            .filter(|(_, other)| rel_types_overlap(other, &types))
+            .count();
+        charge_unique_pairs(pairs, rel.span)?;
         unique_rels = scope
             .iter()
             .filter(|(_, other)| rel_types_overlap(other, &types))

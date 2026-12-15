@@ -2982,6 +2982,8 @@ fn map_lower_err(e: LowerError) -> BackendError {
     use namidb_query::LowerErrorKind;
     match e.kind {
         LowerErrorKind::UnsupportedFeature => BackendError::Unsupported(e.message),
+        // The plan alone is past the query memory budget (deterministic).
+        LowerErrorKind::PlanMemoryLimit => BackendError::ResourceLimit(e.message),
         _ => BackendError::Semantic(e.message),
     }
 }
