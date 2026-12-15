@@ -180,7 +180,10 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             args,
             distinct: _,
         } => {
-            let name_str = name.joined().to_ascii_lowercase();
+            // The lowercased name, without a heap allocation for the usual
+            // one-segment name (this ran on every row of every function call).
+            let mut lowered = LowercaseName::default();
+            let name_str = lowered.of(name);
             // 3.8: the tolerant pushed copy of a filter on a computed alias
             // (`optimize::pushdown`, `NAMIDB_PUSHDOWN_COMPUTED`). It drops a
             // row only when its predicate is `false` or `null`; a row whose
@@ -197,14 +200,14 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             // Borrowed arguments: a function copies only what it returns.
             if let [single] = args.as_slice() {
                 let arg = evaluate_ref(single, row, params)?;
-                return call_scalar_function(&name_str, &[arg.as_ref()], span);
+                return call_scalar_function(name_str, &[arg.as_ref()], span);
             }
             let evaluated: Vec<Cow<'_, RuntimeValue>> = args
                 .iter()
                 .map(|a| evaluate_ref(a, row, params))
                 .collect::<Result<_, _>>()?;
             let refs: Vec<&RuntimeValue> = evaluated.iter().map(Cow::as_ref).collect();
-            call_scalar_function(&name_str, &refs, span)
+            call_scalar_function(name_str, &refs, span)
         }
         ExpressionKind::Case {
             scrutinee,
@@ -1833,6 +1836,53 @@ fn check_value_nesting<'a>(
     Ok(())
 }
 
+/// A function name in ASCII lowercase, as [`call_scalar_function`] matches
+/// it. A one-segment name of at most [`LowercaseName::INLINE`] bytes is
+/// borrowed when already lowercase and lowercased into an inline buffer
+/// otherwise; only a longer or dotted name (`apoc.text.join`) is built on
+/// the heap, as before (`joined().to_ascii_lowercase()` cost three
+/// allocations per call, which made every row of a statement calling
+/// `toString` or `size` pay six allocations and frees).
+struct LowercaseName {
+    buf: [u8; LowercaseName::INLINE],
+    owned: String,
+}
+
+impl Default for LowercaseName {
+    #[inline]
+    fn default() -> Self {
+        LowercaseName {
+            buf: [0; LowercaseName::INLINE],
+            owned: String::new(),
+        }
+    }
+}
+
+impl LowercaseName {
+    const INLINE: usize = 48;
+
+    #[inline]
+    fn of<'a>(&'a mut self, name: &'a crate::parser::ast::QualifiedName) -> &'a str {
+        if let [single] = name.segments.as_slice() {
+            let text = single.name.as_str();
+            if !text.bytes().any(|b| b.is_ascii_uppercase()) {
+                return text;
+            }
+            if text.len() <= Self::INLINE {
+                let out = &mut self.buf[..text.len()];
+                out.copy_from_slice(text.as_bytes());
+                out.make_ascii_lowercase();
+                // ASCII lowercasing keeps valid UTF-8 valid.
+                if let Ok(lowered) = std::str::from_utf8(out) {
+                    return lowered;
+                }
+            }
+        }
+        self.owned = name.joined().to_ascii_lowercase();
+        &self.owned
+    }
+}
+
 /// `btrim(s, chars)`: `s` without the leading and trailing characters found
 /// in `chars`. Linear in `|s| + |chars|` whatever they hold (rQ911-1: a scan
 /// of `chars` per character of `s` made 30 KB of each take 175 ms when every
@@ -2768,6 +2818,38 @@ mod tests {
     use super::super::value::NodeValue;
     use super::*;
     use crate::parser::parse;
+
+    /// A function name is matched lowercased; the inline and borrowed
+    /// forms give the same text the heap-built one did.
+    #[test]
+    fn lowercase_name_matches_the_joined_lowercase() {
+        use crate::parser::ast::{Identifier, QualifiedName};
+        let span = crate::parser::SourceSpan::new(0, 0);
+        let long = "A".repeat(LowercaseName::INLINE + 1);
+        let names: Vec<QualifiedName> = [
+            "size",
+            "toString",
+            "TOUPPER",
+            "Größe",
+            "x".repeat(LowercaseName::INLINE).as_str(),
+            long.as_str(),
+        ]
+        .iter()
+        .map(|n| QualifiedName::single(Identifier::new(*n, span)))
+        .chain(std::iter::once(QualifiedName {
+            segments: vec![
+                Identifier::new("Apoc", span),
+                Identifier::new("text", span),
+                Identifier::new("Join", span),
+            ],
+            span,
+        }))
+        .collect();
+        for name in &names {
+            let mut lowered = LowercaseName::default();
+            assert_eq!(lowered.of(name), name.joined().to_ascii_lowercase());
+        }
+    }
 
     /// rQ911-1: `btrim` with a character set answers as before, with a
     /// short set (scanned) and a long one (hashed), and a 30 KB string
