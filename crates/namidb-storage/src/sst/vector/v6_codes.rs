@@ -97,15 +97,15 @@ fn code_cache_bytes() -> usize {
 
 /// Default process-wide budget for the decoded f32 rows kept next to the
 /// codes: a 3.7-sized unclustered tail (32Ki rows) at 1024 dimensions,
-/// about 43k rows at 768. 3.8 lets the tail grow to 128Ki rows before the
-/// base is rebuilt (`NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`), so a
-/// tail under sustained writes can outgrow this and the code budget; its
-/// searches then re-score from pages (measured at 768 dims, base 200k,
-/// 128Ki-row tail: 0.75 s p50 with these defaults, 54 ms with 512 MiB codes
-/// and 1 GiB rows). The defaults stay at their 3.7 size so no plan's memory
-/// grows by default; the CHANGELOG gives the settings. Shared-cache
-/// reclamation under memory pressure empties it with the codes; `0` keeps
-/// no rows (the 3.7 page re-score).
+/// about 43k rows at 768. A tail that outgrows this (or the code budget) is
+/// re-scored from pages on every query, which at 768 dimensions and a
+/// 128Ki-row tail measured 0.75 s p50 against 54 ms with every row resident.
+/// So the flat tail's default cap is derived from what these two budgets
+/// hold at the index's dimension ([`resident_tail_rows`], used by
+/// `search_lsm_compact`), not the other way round: the defaults stay at
+/// their 3.7 size and no plan's memory grows. Shared-cache reclamation
+/// under memory pressure empties it with the codes; `0` keeps no rows (the
+/// 3.7 page re-score).
 const DEFAULT_EXACT_ROW_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 fn exact_row_cache_bytes() -> usize {
@@ -126,6 +126,23 @@ fn exact_row_cache_bytes() -> usize {
 thread_local! {
     pub(crate) static EXACT_ROW_BUDGET_FOR_TESTS: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Flat-tail rows of `dim` dimensions whose codes and decoded rows both fit
+/// the process-wide budgets ([`code_cache_bytes`] and
+/// [`exact_row_cache_bytes`], each with its operator setting). A tail this
+/// size or smaller is searched from resident memory; past it, the rows that
+/// do not fit are re-scored from pages on every query.
+pub(crate) fn resident_tail_rows(dim: u32) -> u64 {
+    resident_tail_rows_within(dim, code_cache_bytes(), exact_row_cache_bytes())
+}
+
+/// [`resident_tail_rows`] for given code and decoded-row budgets.
+pub(crate) fn resident_tail_rows_within(dim: u32, code_budget: usize, row_budget: usize) -> u64 {
+    let dim = dim.max(1) as usize;
+    let codes = code_budget / coded_row_bytes(dim);
+    let rows = row_budget / exact_row_bytes(dim);
+    u64::try_from(codes.min(rows)).unwrap_or(u64::MAX)
 }
 
 /// Resident bytes of one row's decoded copy at `dim` dimensions.
@@ -606,6 +623,30 @@ mod tests {
         cache.entries.get_mut(&a).unwrap().1 = Instant::now() - CODE_IDLE;
         cache.evict_idle();
         assert_eq!((cache.bytes, cache.exact_bytes), (20, 0));
+    }
+
+    /// What the default budgets hold, which the default flat-tail cap is
+    /// derived from (rW45-2): the decoded rows bind at every dimension.
+    #[test]
+    fn resident_tail_rows_follow_the_dimension_and_both_budgets() {
+        let (codes, rows) = (DEFAULT_CODE_CACHE_BYTES, DEFAULT_EXACT_ROW_CACHE_BYTES);
+        // 128 MiB of decoded rows at 32 + 4 * dim bytes each.
+        assert_eq!(resident_tail_rows_within(1024, codes, rows), 32_513);
+        assert_eq!(resident_tail_rows_within(768, codes, rows), 43_240);
+        assert_eq!(resident_tail_rows_within(384, codes, rows), 85_598);
+        assert_eq!(resident_tail_rows_within(128, codes, rows), 246_723);
+        // The codes bind once the row budget is raised far enough.
+        let code_rows = (codes / coded_row_bytes(768)) as u64;
+        assert_eq!(resident_tail_rows_within(768, codes, 1 << 40), code_rows);
+        // Both scale with their budgets; a zero row budget holds no tail.
+        assert_eq!(
+            resident_tail_rows_within(768, 4 * codes, 4 * rows),
+            4 * 43_240
+        );
+        assert_eq!(resident_tail_rows_within(768, codes, 0), 0);
+        assert_eq!(resident_tail_rows_within(768, 0, rows), 0);
+        // A zero dimension is counted as one, never a division by zero.
+        assert!(resident_tail_rows_within(0, codes, rows) > 0);
     }
 
     #[test]
