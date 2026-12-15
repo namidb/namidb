@@ -330,7 +330,7 @@ const PROBE_FLOOR_ROWS_PER_PAGE: usize = 256;
 /// the 128-page floor for every `ef` up to 512).
 const DEFAULT_PROBE_ROWS_PER_EF: usize = 512;
 /// The `ef` an unparameterised search uses; below it `ef` narrows the
-/// probe floor in proportion.
+/// probe floor in proportion only with `NAMIDB_VECTOR_EF_NARROWS_PROBE=1`.
 const DEFAULT_EF: usize = 64;
 /// Filtered widening may reach this multiple of the initial row width.
 const PROBE_MAX_ROWS_FACTOR: usize = 8;
@@ -361,8 +361,9 @@ impl VectorV5SearchOptions {
     ///
     /// `nprobe = max(ef / 4, floor)` pages (floor 128 with RaBitQ codes,
     /// 64 without), widened to 8x for selective native filters, as in
-    /// 3.5.4; below `ef = 64` the floor shrinks in proportion (3.8:
-    /// `ef = 16` probes a quarter of it). `NAMIDB_VECTOR_PROBE_FLOOR_ROWS`
+    /// 3.5.4; below `ef = 64` the floor shrinks in proportion only with
+    /// `NAMIDB_VECTOR_EF_NARROWS_PROBE=1` (`ef = 16` then probes a quarter
+    /// of it; by default every `ef` keeps the floor, as in 3.7). `NAMIDB_VECTOR_PROBE_FLOOR_ROWS`
     /// replaces the page floor with a floor in rows. Plus a row budget: at least `floor * 256` rows and `ef * 512`
     /// (RaBitQ; 256 int8) rows, widening to 8x that, only with
     /// `NAMIDB_VECTOR_PROBE_ROWS=1` (default: 3.5.4's pages only);
@@ -397,14 +398,19 @@ impl VectorV5SearchOptions {
         } else {
             MIN_VECTOR_V5_NPROBE
         });
-        // 3.8: `ef` below the default 64 narrows the floor in proportion
-        // (`ef = 16` probes a quarter of it): the documented way to trade
-        // recall for latency, which the floor used to swallow. For
-        // `ef >= 64` this page computation is 3.7's width: the floor up to
-        // `ef = 512`, `ef / 4` pages above. The opt-in RaBitQ row floor
-        // below (S10, `k` under 32) replaces it with a row floor capped at
-        // that width, so no search probes wider than 3.7 did.
-        let narrow = ef.clamp(1, DEFAULT_EF);
+        // By default the page computation is 3.7's width for every `ef`:
+        // the floor up to `ef = 512`, `ef / 4` pages above, so an `ef`
+        // below 64 probes what `ef = 64` probes and answers as 3.7.0 did.
+        // Opt-in (`NAMIDB_VECTOR_EF_NARROWS_PROBE=1`): `ef` below 64 narrows
+        // the floor in proportion (`ef = 16` probes a quarter of it), which
+        // trades recall for latency. The opt-in RaBitQ row floor below
+        // (`k` under 32) replaces it with a row floor capped at that width,
+        // so no search probes wider than 3.7 did.
+        let narrow = if ef_narrows_probe() {
+            ef.clamp(1, DEFAULT_EF)
+        } else {
+            DEFAULT_EF
+        };
         let floor_setting = probe_floor_setting();
         let row_floor = match floor_setting {
             ProbeFloor::Rows(rows) => Some(rows),
@@ -582,6 +588,38 @@ fn min_nprobe_override() -> Option<usize> {
             .and_then(|raw| raw.trim().parse::<usize>().ok())
             .filter(|floor| *floor > 0)
     })
+}
+
+/// `NAMIDB_VECTOR_EF_NARROWS_PROBE`: `1` (or `true`, `on`) lets an `ef`
+/// below 64 narrow the probe floor in proportion (opt-in, faster and less
+/// accurate); unset (the default) keeps 3.7's floor for every `ef`.
+pub(crate) fn ef_narrows_probe() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EF_NARROWS_OVERRIDE.with(|cell| cell.get()) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_ef_narrows(
+            std::env::var("NAMIDB_VECTOR_EF_NARROWS_PROBE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_ef_narrows(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: `NAMIDB_VECTOR_EF_NARROWS_PROBE` on this thread.
+    pub(crate) static EF_NARROWS_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The probe floor setting (`NAMIDB_VECTOR_PROBE_FLOOR_ROWS`).

@@ -1,8 +1,9 @@
 //! 3.8 S1: the vector probe width and the first exact re-rank wave, end to
 //! end through `CALL search.vector`.
 //!
-//! - `ef` below the default 64 narrows the probe (fewer rows scored), as the
-//!   procedure documentation always said it may; `ef` 64 is the default.
+//! - `ef` below the default 64 probes what `ef` 64 probes (3.7's floor) and
+//!   returns the same rows; narrowing it is the opt-in
+//!   `NAMIDB_VECTOR_EF_NARROWS_PROBE=1`.
 //! - A large `k` keeps 3.7's width: `k = 100` without `ef` probes the rows
 //!   the default `k = 10` probes, not more.
 //! - Every returned row carries its exact score, and recall@100 against the
@@ -134,7 +135,7 @@ async fn measured(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn ef_narrows_below_64_and_k_keeps_the_3_7_width() {
+async fn ef_below_64_and_large_k_keep_the_3_7_width() {
     // Read by every index build of this process (this binary's only test).
     std::env::set_var("NAMIDB_VECTOR_PAGE_ROWS", PAGE_ROWS);
     let mut rng = Rng(38_001);
@@ -193,11 +194,15 @@ async fn ef_narrows_below_64_and_k_keeps_the_3_7_width() {
         let (narrow_hits, narrow_rows, _) = measured(&snapshot, &query, 10, Some(16)).await;
         let (large_hits, large_rows, _) = measured(&snapshot, &query, 100, None).await;
         assert_eq!(default_rows, ef64_rows, "ef 64 is the default width");
-        assert!(
-            narrow_rows * 2 < default_rows,
-            "ef 16 probes a quarter of the floor: {narrow_rows} vs {default_rows} rows"
+        // By default an `ef` below 64 keeps 3.7's floor: the rows and the
+        // answer of `ef` 64 (narrowing is the opt-in
+        // `NAMIDB_VECTOR_EF_NARROWS_PROBE=1`, covered by the storage unit
+        // test).
+        assert_eq!(
+            narrow_rows, default_rows,
+            "ef 16 probes 3.7's floor by default: {narrow_rows} vs {default_rows} rows"
         );
-        assert_eq!(narrow_hits.len(), 10);
+        assert_eq!(narrow_hits, default_hits, "ef 16 answers as ef 64");
         assert_eq!(
             large_rows, default_rows,
             "k = 100 keeps 3.7's width (the 128-leaf floor)"

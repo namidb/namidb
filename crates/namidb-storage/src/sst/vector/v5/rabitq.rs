@@ -5302,8 +5302,9 @@ mod tests {
         }
     }
 
-    /// 3.8 S1: `ef` below the default 64 narrows the probe floor in
-    /// proportion; at 64 and above the width is 3.7's (the floor up to
+    /// By default every `ef` below 64 probes 3.7's floor (what `ef = 64`
+    /// probes); with the opt-in `NAMIDB_VECTOR_EF_NARROWS_PROBE=1` an `ef`
+    /// below 64 narrows the probe floor in proportion; at 64 and above the width is 3.7's (the floor up to
     /// `ef = 512`, `ef / 4` pages beyond), so a large `k` never probes wider
     /// than it did. A row floor replaces the page floor when set.
     #[tokio::test]
@@ -5328,7 +5329,17 @@ mod tests {
             assert_eq!(at(ef).nprobe, ef.div_ceil(4).max(128).min(pages), "ef={ef}");
             assert_eq!(at(ef).min_probe_rows, 0, "ef={ef}");
         }
-        // Below 64 the floor scales with ef.
+        // By default an ef below 64 probes what ef 64 probes (3.7's floor),
+        // for every k.
+        for k in [1usize, 10, 31, 50, 100] {
+            for ef in [1usize, 8, 16, 32, 63] {
+                let at_k = |ef| VectorV5SearchOptions::engine_for_k(&reader, k, ef);
+                assert_eq!(at_k(ef), at_k(64), "default k={k} ef={ef}");
+            }
+        }
+        // Opt-in (`NAMIDB_VECTOR_EF_NARROWS_PROBE=1`): below 64 the floor
+        // scales with ef.
+        super::super::EF_NARROWS_OVERRIDE.with(|cell| cell.set(Some(true)));
         assert_eq!(at(32).nprobe, 64);
         assert_eq!(at(16).nprobe, 32);
         assert_eq!(at(8).nprobe, 16);
@@ -5365,6 +5376,9 @@ mod tests {
         super::super::PROBE_FLOOR_OVERRIDE
             .with(|cell| cell.set(Some(super::super::ProbeFloor::Pages)));
         assert_eq!(at(64).nprobe, 128);
+        super::super::EF_NARROWS_OVERRIDE.with(|cell| cell.set(Some(false)));
+        assert_eq!(at(16), at(64), "narrowing only with the opt-in");
+        super::super::EF_NARROWS_OVERRIDE.with(|cell| cell.set(None));
         super::super::PROBE_FLOOR_OVERRIDE.with(|cell| cell.set(None));
     }
 
