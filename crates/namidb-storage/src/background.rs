@@ -331,6 +331,8 @@ thread_local! {
     /// run statements of their own at any time, so a baseline measured "with
     /// no statement running" cannot rely on that count being zero.
     static FOREGROUND_FOR_TEST: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Test-only: how long [`yield_slice`] paused this thread for statements.
+    static PAUSED_FOR_TEST: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 // ── Adaptive duty (3.8 W4, ingest-stall fix 5) ──────────────────────────
@@ -680,7 +682,11 @@ fn yield_slice(mut state: SliceState) -> SliceState {
             } else {
                 DUTY_CONFIGURED.fetch_add(1, Ordering::Relaxed);
             }
+            #[cfg(test)]
+            let pause_started = Instant::now();
             std::thread::sleep(SLICE * (100 - duty) / duty);
+            #[cfg(test)]
+            PAUSED_FOR_TEST.with(|paused| paused.set(paused.get() + pause_started.elapsed()));
         }
     }
     wait_out_memory_pressure();
@@ -911,16 +917,33 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
+    /// Units [`paced_units`] does at least: 64 slice-boundary checks.
+    const PACED_MIN_UNITS: u64 = 64 * PACE_CHECK_EVERY as u64;
+
+    /// What [`paced_units`] measured on its maintenance thread.
+    struct Paced {
+        units: u64,
+        /// Time the thread worked: its own CPU time (where the platform
+        /// reports it), else its wall time less its pauses.
+        worked: Duration,
+        /// How long the governor paused the thread at its slice boundaries.
+        paused: Duration,
+    }
+
     /// Spin `for_how_long` on a maintenance thread, calling `pace` between
-    /// units of work; the number of units done. `foreground`: what its slice
-    /// boundaries take for "a statement is running" (`None`: the
-    /// process-wide count).
-    async fn paced_units(for_how_long: Duration, foreground: Option<bool>) -> u64 {
+    /// units of work, and on until it has done at least
+    /// [`PACED_MIN_UNITS`] (on a CPU-starved host the window alone can end
+    /// before the thread reaches a slice boundary: "worked 3.975906ms and
+    /// paused 0ns"). `foreground`: what its slice boundaries take for "a
+    /// statement is running" (`None`: the process-wide count).
+    async fn paced_units(for_how_long: Duration, foreground: Option<bool>) -> Paced {
         spawn_blocking(move || {
             FOREGROUND_FOR_TEST.with(|forced| forced.set(foreground));
+            PAUSED_FOR_TEST.with(|paused| paused.set(Duration::ZERO));
+            let cpu_started = thread_cpu_ns();
             let started = Instant::now();
             let mut units = 0u64;
-            while started.elapsed() < for_how_long {
+            while started.elapsed() < for_how_long || units < PACED_MIN_UNITS {
                 // ~10 µs of work per unit.
                 let unit = Instant::now();
                 while unit.elapsed() < Duration::from_micros(10) {
@@ -929,9 +952,20 @@ mod tests {
                 units += 1;
                 pace();
             }
+            let elapsed = started.elapsed();
+            let cpu = thread_cpu_ns().saturating_sub(cpu_started);
+            let paused = PAUSED_FOR_TEST.with(Cell::get);
             // The blocking pool reuses the thread.
             FOREGROUND_FOR_TEST.with(|forced| forced.set(None));
-            units
+            Paced {
+                units,
+                worked: if cpu > 0 {
+                    Duration::from_nanos(cpu)
+                } else {
+                    elapsed.saturating_sub(paused)
+                },
+                paused,
+            }
         })
         .await
         .unwrap()
@@ -948,6 +982,13 @@ mod tests {
     /// statement 3757"). A statement of another test is held here while the
     /// baseline runs, so that case is part of every run. The second phase
     /// still goes through the real count and this test's own `Foreground`.
+    ///
+    /// The share is the thread's work (its own CPU time) against the pauses
+    /// the governor made it take, not units done in a wall-clock window: on
+    /// a host that gives the test thread a tenth of a core, the units of
+    /// both phases are bounded by the CPU the host gives, not by the duty,
+    /// and the window could not tell them apart ("alone 4997 units, beside
+    /// a statement 5017").
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn maintenance_yields_while_a_statement_runs() {
         FIXED_DUTY_FOR_TEST.store(true, Ordering::Relaxed);
@@ -958,10 +999,25 @@ mod tests {
         let beside = paced_units(Duration::from_millis(400), None).await;
         drop(statement);
         FIXED_DUTY_FOR_TEST.store(false, Ordering::Relaxed);
-        // The default duty is 20%; leave room for a loaded test host.
+        // Alone, maintenance never pauses.
+        assert!(alone.units > 0);
+        assert_eq!(
+            alone.paused,
+            Duration::ZERO,
+            "maintenance paused with no statement running"
+        );
+        // Beside a statement it works at most half the time. The default
+        // duty is 20%: a slice of at most 4 ms of work plus one check
+        // interval, then a 16 ms pause, whatever CPU share the host gives.
+        assert!(beside.units > 0);
+        let worked = beside.worked.as_secs_f64();
+        let share = worked / (worked + beside.paused.as_secs_f64());
         assert!(
-            beside * 2 < alone,
-            "alone {alone} units, beside a statement {beside}"
+            share < 0.5,
+            "beside a statement maintenance worked {:?} and paused {:?} ({:.0}% of the time)",
+            beside.worked,
+            beside.paused,
+            share * 100.0
         );
     }
 

@@ -83,13 +83,17 @@ async fn a_read_whose_turn_comes_after_its_window_is_refused_at_once() {
 
     // Measure the drain rate: two holders take the one slot in turn for
     // 100 ms each, so every release happens with the other one waiting (a
-    // saturated completion), about ten a second, for 2.5 s.
-    let until = Instant::now() + Duration::from_millis(2500);
+    // saturated completion), about ten a second, until the meter has the
+    // samples it needs. Not a fixed window: on a host that gives the test
+    // little CPU, 2.5 s once held only 19 of the 20 (the bound below only
+    // keeps a broken meter from hanging the test).
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let holders: Vec<_> = (0..2)
         .map(|_| {
             let plan = std::sync::Arc::clone(&plan);
+            let stop = std::sync::Arc::clone(&stop);
             tokio::spawn(async move {
-                while Instant::now() < until {
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
                     let admitted = namidb_server::acquire_read_admission(&plan, None)
                         .await
                         .expect("a holder waits at most one hold");
@@ -99,6 +103,17 @@ async fn a_read_whose_turn_comes_after_its_window_is_refused_at_once() {
             })
         })
         .collect();
+    let measuring_since = Instant::now();
+    loop {
+        let text = send(app.clone(), "GET", "/v0/metrics", None).await.body;
+        let measured = metric(&text, "namidb_read_drain_samples ") >= 20.0
+            && text.contains("\nnamidb_read_drain_per_second ");
+        if measured || measuring_since.elapsed() > Duration::from_secs(60) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
     for holder in holders {
         holder.await.unwrap();
     }

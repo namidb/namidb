@@ -92,8 +92,9 @@ pub(crate) struct CompactionScheduler {
     flush_build: Arc<tokio::sync::Mutex<()>>,
     /// Periodic sweeps (or window refreshes) of this namespace waiting for
     /// the write side of `maintenance_gate` without queueing on it (review
-    /// rW1011-1): the worker does not start a new pass while one waits, so
-    /// the sweep comes between two passes; other passes (the first-build
+    /// rW1011-1): the worker does not start a new pass, nor the next step
+    /// of its pass ([`PassGate::PerStep`]), while one waits, so the sweep
+    /// comes between two steps; other passes (the first-build
     /// lane, an admin drain) are not held back by the waiting sweep.
     sweeps_waiting: std::sync::atomic::AtomicUsize,
     sweep_wait_changed: tokio::sync::Notify,
@@ -781,8 +782,9 @@ impl CompactionScheduler {
         }
     }
 
-    /// Called by the compaction worker before each pass: wait while a
-    /// periodic sweep waits for the gate, so it comes between two passes.
+    /// Called by the compaction worker before each step of a pass
+    /// ([`PassGate::PerStep`]): wait while a periodic sweep waits for the
+    /// gate, so it comes between two steps.
     async fn yield_to_waiting_sweep(&self) {
         use std::sync::atomic::Ordering;
         loop {
@@ -808,10 +810,13 @@ impl CompactionScheduler {
     /// (worker, first-build lane, admin drain) holds the read side of
     /// `maintenance_gate` from its basis to its install, or to the discard
     /// of an abandoned prepare's uploads, so while the write side is held no
-    /// pass is between an upload and its install. The worker starts no new
-    /// pass while the sweep waits, so the guard comes as soon as the running
-    /// pass ends and the next pass waits only for the sweep itself, which the
-    /// budget bounds. Waiting for idle first only spares a short
+    /// pass is between an upload and its install. Every step of a worker
+    /// pass takes its own basis, installs or discards its own uploads and
+    /// holds the gate for itself ([`PassGate::PerStep`]); the worker starts
+    /// no new step while the sweep waits, so the guard comes as soon as the
+    /// steps in flight end (not the whole pass, which chains minutes of
+    /// them under sustained ingest), and the next step waits only for the
+    /// sweep itself, which the budget bounds. Waiting for idle first only spares a short
     /// burst that pause. Under sustained ingest the scheduler never goes
     /// idle: 3.7 waited for it without a bound, so the sweep never ran and
     /// superseded objects piled up in the store (and the restore point
@@ -1887,16 +1892,12 @@ async fn run_worker(
             return;
         }
         // Close the wait_idle→sweep race: even if a janitor observed the
-        // scheduler idle immediately before this trigger, either this read
-        // guard wins and the sweep waits for install, or the fair write guard
-        // wins and this pass cannot upload an unreferenced body during it.
-        // A periodic sweep waiting for the gate goes first (rW1011-1).
-        scheduler.yield_to_waiting_sweep().await;
-        let _maintenance_guard = scheduler.compaction_guard().await;
-        if is_cancelled(cancel.as_ref()) {
-            metrics.observe_compaction_result(trigger, CompactionStatus::Cancelled, 0, 0, 0, 0);
-            return;
-        }
+        // scheduler idle immediately before this trigger, either a step's
+        // read guard wins and the sweep waits for that step's install, or
+        // the fair write guard wins and the step cannot upload an
+        // unreferenced body during it. Each step of the pass takes the gate
+        // for itself, and a periodic sweep waiting for the gate goes before
+        // the next step ([`PassGate::PerStep`]).
         scheduler.pass_started();
         match run_compaction_pass(
             &scheduler,
@@ -1907,6 +1908,7 @@ async fn run_worker(
             &namespace,
             &metrics,
             cancel.as_ref(),
+            PassGate::PerStep,
         )
         .await
         {
@@ -2054,6 +2056,7 @@ pub(crate) async fn drain_compaction(
             namespace,
             metrics,
             cancel,
+            PassGate::HeldByCaller,
         )
         .await;
         match attempt {
@@ -2122,6 +2125,36 @@ impl DrainSummary {
     }
 }
 
+/// How one compaction pass holds the maintenance gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassGate {
+    /// The caller holds the read side for the whole pass (an admin drain,
+    /// which lets a waiting sweep in between two of its passes).
+    HeldByCaller,
+    /// Every step of the pass (each search delta run, the base builds, the
+    /// Nodes and edge merges: each takes its own basis and installs or
+    /// discards its own uploads) takes the read side for itself, and a
+    /// periodic sweep waiting for the gate goes before the next step (the
+    /// compaction worker). Under sustained ingest one pass chains minutes of
+    /// steps, and the waiting sweep used to get the gate only once the whole
+    /// pass had ended: in a 21-minute soak with 8 writers it waited 357 s
+    /// once and then did not run for the last 10 minutes. Now it waits for
+    /// the steps in flight only.
+    PerStep,
+}
+
+/// The gate for one step of a pass ([`PassGate`]); `None` when the caller
+/// holds it for the whole pass.
+async fn step_guard(scheduler: &CompactionScheduler, gate: PassGate) -> Option<PassGuard<'_>> {
+    match gate {
+        PassGate::HeldByCaller => None,
+        PassGate::PerStep => {
+            scheduler.yield_to_waiting_sweep().await;
+            Some(scheduler.compaction_guard().await)
+        }
+    }
+}
+
 /// Run one compaction attempt without holding the writer mutex across its
 /// expensive phase. Every invocation captures a fresh basis; only the
 /// scheduler and the operator drain call this function.
@@ -2135,6 +2168,7 @@ async fn run_compaction_pass(
     namespace: &str,
     metrics: &Metrics,
     cancel: Option<&watch::Receiver<bool>>,
+    gate: PassGate,
 ) -> namidb_storage::Result<CompactionPass> {
     // Search segments first, in a pass of their own: every flush that touches
     // an indexed label adds one, and neither a Nodes merge (which reads and
@@ -2161,21 +2195,24 @@ async fn run_compaction_pass(
         );
     }
     let mut applied = None;
-    match run_scoped_pass(
-        scheduler,
-        PassScope::SearchDeltas,
-        trigger,
-        writer,
-        snapshot,
-        writer_health,
-        namespace,
-        metrics,
-        cancel,
-        in_flight,
-        write_pressure,
-    )
-    .await
-    {
+    let first_deltas = {
+        let _step = step_guard(scheduler, gate).await;
+        run_scoped_pass(
+            scheduler,
+            PassScope::SearchDeltas,
+            trigger,
+            writer,
+            snapshot,
+            writer_health,
+            namespace,
+            metrics,
+            cancel,
+            in_flight,
+            write_pressure,
+        )
+        .await
+    };
+    match first_deltas {
         Ok(CompactionPass::Cancelled) => return Ok(CompactionPass::Cancelled),
         Ok(pass @ CompactionPass::Applied { .. }) => applied = Some(pass),
         Ok(CompactionPass::Noop) => {}
@@ -2205,6 +2242,7 @@ async fn run_compaction_pass(
         let mut full = None;
         scheduler.room_pass_begin();
         for &step in steps {
+            let step_gate = step_guard(scheduler, gate).await;
             let result = run_scoped_pass(
                 scheduler,
                 step,
@@ -2219,6 +2257,7 @@ async fn run_compaction_pass(
                 write_pressure,
             )
             .await;
+            drop(step_gate);
             if step == PassScope::WithoutSearch {
                 scheduler.room_pass_end(matches!(result, Ok(CompactionPass::Applied { .. })));
                 let cancelled = matches!(result, Ok(CompactionPass::Cancelled));
@@ -2261,7 +2300,12 @@ async fn run_compaction_pass(
             if long_done.load(std::sync::atomic::Ordering::Acquire) || is_cancelled(cancel) {
                 return delta_applied;
             }
-            match run_scoped_pass(
+            let step_gate = step_guard(scheduler, gate).await;
+            // The long steps may have ended while this one let a sweep in.
+            if long_done.load(std::sync::atomic::Ordering::Acquire) || is_cancelled(cancel) {
+                return delta_applied;
+            }
+            let result = run_scoped_pass(
                 scheduler,
                 PassScope::SearchDeltas,
                 trigger,
@@ -2274,8 +2318,9 @@ async fn run_compaction_pass(
                 in_flight,
                 write_pressure,
             )
-            .await
-            {
+            .await;
+            drop(step_gate);
+            match result {
                 Ok(pass @ CompactionPass::Applied { .. }) => delta_applied = Some(pass),
                 Ok(CompactionPass::Cancelled) => return delta_applied,
                 Ok(CompactionPass::Noop) => {}
@@ -4963,6 +5008,94 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let passes = worker.await.unwrap();
         assert!(passes >= 3, "the worker kept running passes: {passes}");
+    }
+
+    /// A worker pass chains steps (search deltas, base builds, the Nodes
+    /// and edge merges, with delta runs beside the long steps), each taking
+    /// the gate for itself ([`PassGate::PerStep`]): a waiting periodic sweep
+    /// gets the gate once the steps in flight end, not once the whole pass
+    /// has ended (under sustained ingest one pass ran for more than ten
+    /// minutes, and the sweep with it), and no step runs while it holds the
+    /// gate. A caller that holds the gate for the whole pass (an admin
+    /// drain) takes none per step.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_sweep_gets_the_gate_between_two_steps_of_one_pass() {
+        use std::sync::atomic::AtomicUsize;
+        let scheduler = Arc::new(CompactionScheduler::new());
+        assert!(step_guard(&scheduler, PassGate::HeldByCaller)
+            .await
+            .is_none());
+        // The worker is running (a sweep that takes the gate now runs
+        // between passes, under the budget).
+        assert!(matches!(
+            scheduler.admit(CompactionTrigger::Periodic),
+            Admission::StartWorker
+        ));
+        let in_step = Arc::new(AtomicUsize::new(0));
+        let pass = {
+            let scheduler = Arc::clone(&scheduler);
+            let in_step = Arc::clone(&in_step);
+            tokio::spawn(async move {
+                let started = Instant::now();
+                // As `run_compaction_pass` does: three long steps of 500 ms
+                // one after the other, and short delta steps beside them.
+                let long_done = AtomicBool::new(false);
+                let long = async {
+                    for _ in 0..3 {
+                        let _step = step_guard(&scheduler, PassGate::PerStep).await;
+                        in_step.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        in_step.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    long_done.store(true, Ordering::SeqCst);
+                };
+                let deltas = async {
+                    while !long_done.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let _step = step_guard(&scheduler, PassGate::PerStep).await;
+                        if long_done.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        in_step.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        in_step.fetch_sub(1, Ordering::SeqCst);
+                    }
+                };
+                tokio::join!(long, deltas);
+                started.elapsed()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let asked = Instant::now();
+        let entry = tokio::time::timeout(
+            Duration::from_secs(10),
+            scheduler.periodic_sweep_guard(Duration::ZERO),
+        )
+        .await
+        .expect("the sweep never got the gate");
+        let waited = asked.elapsed();
+        assert!(entry.between_passes, "the worker was running");
+        assert_eq!(
+            in_step.load(Ordering::SeqCst),
+            0,
+            "a step ran while the sweep held the gate"
+        );
+        // The first long step ends at about 500 ms; the whole pass at about
+        // 1.5 s, plus the time the sweep holds the gate.
+        assert!(
+            waited < Duration::from_millis(1000),
+            "the sweep waited {waited:?} for the gate: it waited for the whole pass, \
+             not for the step in flight"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(in_step.load(Ordering::SeqCst), 0);
+        drop(entry);
+        let pass_took = tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .expect("the pass did not go on after the sweep")
+            .unwrap();
+        assert!(pass_took >= Duration::from_millis(1700), "{pass_took:?}");
+        scheduler.worker_dropped();
     }
 
     /// Pass 2 of rW1011-1 (the check of the first fix): a loop of
