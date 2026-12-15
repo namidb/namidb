@@ -783,3 +783,131 @@ async fn an_oversized_unflushed_document_is_merged_not_refused() {
         );
     }
 }
+
+/// 3.8: a phrase or a prefix query no longer takes the exact scan when
+/// unflushed documents carry its words, below the fresh-document bound (each
+/// read analyses them) and past it (the reads share one analysis of a bulk
+/// load). A prefix expands over the snapshot's live vocabulary, flushed and
+/// unflushed, as the exact scan expands it: the first 64 terms, with terms
+/// only unflushed documents carry, and without index terms whose every
+/// document was deleted or rewritten. The answers are the flat oracle's, ids
+/// and score bits; the reads that can be exact are served by the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phrase_and_prefix_reads_merge_unflushed_documents_exactly() {
+    let limit = namidb_storage::search_freshness::fresh_text_max_docs();
+    for (name, bulk) in [("fresh-pp-small", 12), ("fresh-pp-bulk", limit + 1)] {
+        let (mut writer, mut model) = indexed(name, Layout::Ft4Base).await;
+        // 80 flushed terms `zq100`..`zq179`: more than one prefix expands to.
+        let mut holders = BTreeMap::new();
+        for term in 100..180 {
+            let mut doc = model.new_doc(5000 + term);
+            doc.body = Some(format!("zq{term} graph engine {}", model.words.text(4)));
+            let id = NodeId::new();
+            holders.insert(term, id);
+            model.write(&mut writer, id, doc);
+        }
+        writer.commit_batch().await.unwrap();
+        writer.flush(schema()).await.unwrap();
+        writer.compact_l0(&schema()).await.unwrap();
+        let oracle = model.oracle(&format!("{name}-clean")).await;
+        for query in ["zq*", "zq1*", "\"zq150 graph\""] {
+            let (cypher, params) = bm25(query, Some(10), None);
+            assert_eq!(
+                hits(&run(&writer.snapshot(), &cypher, &params).await),
+                hits(&run(&oracle.snapshot(), &cypher, &params).await),
+                "{name} clean: {query:?}"
+            );
+        }
+        drop(oracle);
+
+        // Unflushed: terms before every flushed one (`zq05x`) and inside
+        // the expansion (`zq1000`..`zq1002`), the only holder of
+        // `zq100` deleted, the holder of `zq101` rewritten without it, a
+        // flushed document rewritten into a phrase, and a bulk of new ones.
+        for ordinal in 0..bulk {
+            let mut doc = model.new_doc(20_000 + ordinal);
+            doc.body = Some(match ordinal % 4 {
+                0 => format!("zq05{} storage engine {}", ordinal % 6, model.words.text(5)),
+                1 => format!("graph zq100{} search {}", ordinal % 3, model.words.text(6)),
+                2 => format!("search index graph engine {}", model.words.text(3)),
+                _ => model.words.text(8),
+            });
+            model.write(&mut writer, NodeId::new(), doc);
+        }
+        model.delete(&mut writer, holders[&100]);
+        let mut doc = model.docs[&holders[&101]].clone();
+        doc.body = Some("rewritten graph engine".into());
+        model.write(&mut writer, holders[&101], doc);
+        let mut doc = model.docs[&holders[&150]].clone();
+        doc.body = Some("zq150 graph zq150 storage engine".into());
+        model.write(&mut writer, holders[&150], doc);
+        let ids = model.ids();
+        model.delete(&mut writer, ids[7]);
+        writer.commit_batch().await.unwrap();
+        let oracle = model.oracle(&format!("{name}-merged")).await;
+        let served_queries = [
+            "zq*",
+            "zq1*",
+            "zq05*",
+            "zq10*",
+            "graph w4*",
+            "fre*",
+            "\"graph engine\"",
+            "\"zq150 graph\"",
+            "\"search index\" w1",
+            "\"storage engine\" zq*",
+        ];
+        for query in served_queries {
+            for k in [Some(1), Some(10), None] {
+                let (cypher, params) = bm25(query, k, None);
+                assert_eq!(
+                    hits(&run(&writer.snapshot(), &cypher, &params).await),
+                    hits(&run(&oracle.snapshot(), &cypher, &params).await),
+                    "{name} merged: {query:?} k={k:?}"
+                );
+            }
+            let parsed = namidb_storage::text::parse_query(query);
+            assert!(
+                writer
+                    .snapshot()
+                    .text_search(INDEX, LABEL, &parsed, Some(10))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{name}: {query:?} fell back to the exact scan"
+            );
+        }
+
+        // Deleting the holders of `zq102`..`zq120` leaves fewer than 64
+        // known live terms: the terms after the last one the index selected
+        // are unknown, so that read takes the exact scan, still exact.
+        let mut model_gone = Vec::new();
+        for term in 102..=120 {
+            model.delete(&mut writer, holders[&term]);
+            model_gone.push(term);
+        }
+        writer.commit_batch().await.unwrap();
+        let oracle = model.oracle(&format!("{name}-gone")).await;
+        for query in ["zq1*", "zq*", "\"zq150 graph\""] {
+            for k in [Some(1), Some(10), None] {
+                let (cypher, params) = bm25(query, k, None);
+                assert_eq!(
+                    hits(&run(&writer.snapshot(), &cypher, &params).await),
+                    hits(&run(&oracle.snapshot(), &cypher, &params).await),
+                    "{name} gone {model_gone:?}: {query:?} k={k:?}"
+                );
+            }
+        }
+
+        // Flushed, the index holds everything and answers the same.
+        writer.flush(schema()).await.unwrap();
+        for query in served_queries {
+            let (cypher, params) = bm25(query, Some(10), None);
+            assert_eq!(
+                hits(&run(&writer.snapshot(), &cypher, &params).await),
+                hits(&run(&oracle.snapshot(), &cypher, &params).await),
+                "{name} flushed: {query:?}"
+            );
+        }
+    }
+}

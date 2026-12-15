@@ -2092,10 +2092,7 @@ impl TextV4Reader {
             })
             .collect();
         if peak_live_bytes > workspace_bytes {
-            return Err(Error::invariant(format!(
-                "text v4 exact search used {peak_live_bytes} modeled bytes above its \
-                 {workspace_bytes}-byte reservation"
-            )));
+            workspace_model_exceeded("exact", peak_live_bytes, workspace_bytes)?;
         }
         Ok(TextV4SearchResult {
             hits,
@@ -2702,10 +2699,7 @@ impl TextV4Reader {
             })
             .collect();
         if peak_live_bytes > workspace_bytes {
-            return Err(Error::invariant(format!(
-                "text v4 block-max search used {peak_live_bytes} modeled bytes above its \
-                 {workspace_bytes}-byte reservation"
-            )));
+            workspace_model_exceeded("block-max", peak_live_bytes, workspace_bytes)?;
         }
         Ok(TextV4SearchResult {
             hits,
@@ -6677,6 +6671,30 @@ fn bulk_scorer_enabled() -> bool {
 static POSTINGS_SCORED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BULK_WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BULK_WINDOWS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A finished search whose modeled peak passed what it reserved. Its hits
+/// are exact; only the workspace model was short. Builds with debug
+/// assertions (the test suites) fail it, so a model gap is caught there.
+/// 3.8: a release build keeps the hits and logs the gap. Failing the search
+/// sent it to the exact scan of the whole label, which costs far more than
+/// the gap (a corpus-sized read per search: right after a bulk load of
+/// 825,000 long documents, 23 such searches in a minute at 64 connections
+/// ended in 503 `memory_pressure`, read-slot `overloaded` and timeouts).
+fn workspace_model_exceeded(search: &str, peak_bytes: usize, reserved_bytes: usize) -> Result<()> {
+    if cfg!(debug_assertions) {
+        return Err(Error::invariant(format!(
+            "text v4 {search} search used {peak_bytes} modeled bytes above its \
+             {reserved_bytes}-byte reservation"
+        )));
+    }
+    tracing::warn!(
+        search,
+        peak_bytes,
+        reserved_bytes,
+        "text v4 search modeled more bytes than it reserved; its exact hits are kept"
+    );
+    Ok(())
+}
 
 fn note_postings_scored(postings: u64) {
     POSTINGS_SCORED.fetch_add(postings, std::sync::atomic::Ordering::Relaxed);

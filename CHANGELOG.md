@@ -1366,9 +1366,11 @@ the entries under Added, Changed and Fixed have the detail.
   unflushed documents (see **Fixed**), two runs of that scenario (31,500
   extra documents, a restart, then the mix at 64 connections for 60 s)
   had 5 errors in 22,836 statements and 55 in 20,231 (memory pressure,
-  overloaded read slots and client timeouts, most in the last 10 s; the
-  cause of those is not established), against 627 answers and repeated
-  memory-pressure refusals on 3.7.0.
+  overloaded read slots and client timeouts, most in the last 10 s; those
+  runs also had 25 and 23 searches that outgrew their memory model and fell
+  back to the exact scan, see **Fixed**, and the run with no extra
+  documents had neither), against 627 answers and repeated memory-pressure
+  refusals on 3.7.0.
 - Range cache: with an NVMe tier, the RAM reserved for Foyer's
   persistent index now follows what the index holds (128 bytes per entry or
   the measured tables, plus a quarter, plus 64 MiB, never more than the
@@ -2277,18 +2279,44 @@ the entries under Added, Changed and Fixed have the detail.
   analysis of its unflushed documents, built once by the first read that
   needs it (at most two are built at a time; a read that finds no slot falls
   back as before), and the index serves them merged in, with the same hits
-  and scores as the exact scan. A query with a quoted phrase, or with a
-  prefix that one of the unflushed documents carries, a read with native
-  filter groups, and a read inside a transaction still take the exact scan
-  past the bound, and so does a read while a bulk load is still committing
-  (each committed memtable gets its own analysis); see **Known limits**. Measured with 800,000 indexed NQ passages plus 40,000
+  and scores as the exact scan. Quoted phrases and `prefix*` queries are
+  served the same way: the shared analysis keeps each document's words in
+  order, so a phrase is checked on the documents that carry its rarest
+  word, and a prefix expands over the flushed and unflushed words exactly
+  as the exact scan expands it. Below the bound too, a prefix that an
+  unflushed document carries no longer sends the read to the exact scan.
+  A read with native filter groups, a read inside a transaction, and a
+  read while a bulk load is still committing (each committed memtable gets
+  its own analysis) still take the exact scan past the bound; see **Known
+  limits**. Measured with 800,000 indexed NQ passages plus 40,000
   unflushed ones, 12 CPUs and 64 connections for 120 s, straight after the
   load: 0 errors and 128,937 answers (the first in the first second), where
   the same build before the change had 135 errors and 70,173 answers (12 in
   the first 40 s) and 3.7.0 62 errors and 7,434 answers; right after a
   restart (the documents replayed from the WAL) 0 errors and 129,461
   answers, against 111 errors and 76,761 answers, and 3.7.0's 62 errors and
-  7,300 answers.
+  7,300 answers. Phrases and prefixes on the same data (8 engine CPUs, 64
+  connections for 90 s straight after the load): quoted two-word phrases
+  0 errors and 28,307 answers, the first in the first second (before: 274
+  errors and 5,406 answers, the first after 21 s; 3.7.0: 84 errors and
+  4,153 answers), prefixes 0 errors and 89,907 answers (before: 276 and
+  9,392; 3.7.0: 48 and 6,736). Keeping the word order makes the shared
+  analysis larger: about 54 MB for those 40,000 passages (35 MB without
+  it), built in about 0.5 s. A 1 GiB engine (200,000 passages plus 20,000
+  unflushed) answered phrases and prefixes at 64 connections with 0 errors
+  at a peak resident memory of 577 MB and 616 MB.
+- **A full-text search that outgrew its memory model fell back to the
+  exact scan (also in 3.7.0).** When a search of a full-text index segment
+  finished having used more working memory than it had reserved, the read
+  was retried as the exact scan of the whole label, which reads every
+  document. In the two runs of the 825,000-document scenario below that had
+  failures, 25 and 23 searches fell back this way during the run, next
+  to the 503 `memory_pressure`, read-slot `overloaded` and client timeouts;
+  the run without failures had no such fallback. The search's answer is
+  exact either way, so it is now kept and the gap is logged (`text v4
+  search modeled more bytes than it reserved`); builds with debug
+  assertions still fail it. That scenario was not measured again after
+  this change.
 - **A 1 GiB engine was killed by a small vector write load (3.7.0 stalled
   or was killed too).** Where the kernel's transparent huge page mode is
   `always`, the allocator's heap was backed by 2 MiB pages, and memory it
@@ -2330,15 +2358,15 @@ affects 3.7.0 unless it says otherwise.
   What holds that memory is not established. Runs longer than 15 minutes,
   and the 600,000 x 128 base at 300 rows a second, were not measured with
   the change. Give such a load 2 GiB for headroom.
-- **Full-text phrase and prefix queries, and reads during a bulk load,
-  past 5,000 unflushed documents** take the exact scan of the label (see
-  **Fixed**). At 64 connections right after loading 800,000 NQ passages
-  plus 40,000 unflushed ones, quoted phrases had 139 errors (503
-  `overloaded`) in 120 s against 15,403 answers (3.7.0: 62 errors, 6,976
-  answers), prefixes 143 errors and 43,483 answers (3.7.0: 62 and 4,661),
-  and plain queries while a 600,000-document load was still committing
-  178 errors and 5,358 answers (3.7.0: 102 and 57). The early flush ends
-  it; `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound.
+- **Full-text reads while a bulk load is still committing, past 5,000
+  unflushed documents,** take the exact scan of the label (see **Fixed**):
+  each commit starts a new memtable, and its reads build their own shared
+  analysis of it, at most two at a time. With 800,000 NQ passages indexed,
+  plain queries at 64 connections while a 600,000-document load was still
+  committing had 178 errors (503 `overloaded`) and 5,358 answers (3.7.0:
+  102 and 57). Reads with native filter groups and reads inside a
+  transaction past the bound do the same. The early flush ends it;
+  `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound.
 - **Long patterns are planned in quadratic time and memory.** A pattern
   keeps its relationships pairwise distinct with one check per pair, so
   planning grows with the square of its steps: 1,376 steps plan in about
