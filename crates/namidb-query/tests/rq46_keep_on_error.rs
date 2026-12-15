@@ -65,3 +65,46 @@ async fn the_optimizers_copy_still_drops_rows_and_keeps_errors() {
     let (rows, _) = run("MATCH (p:P) WITH p, 10 / p.d AS t WHERE t > 1 RETURN p.i AS i").await;
     assert!(rows.is_err(), "{rows:?}");
 }
+
+/// A filter on an alias computed from an `UNWIND` element gets no copy: the
+/// copy would stop right above the `UNWIND`, filter no operator's input and
+/// evaluate the conjunct twice per row (about 20% slower than 3.7.0 on
+/// `UNWIND range(...) AS i WITH i * 2 + 1 AS x WHERE x % 3 = 0`). Over a
+/// scan the copy is still placed, and both answer as before.
+#[tokio::test]
+async fn no_copy_stops_right_above_an_unwind() {
+    let mut w = WriterSession::open(
+        Arc::new(InMemory::new()),
+        NamespacePaths::new("tenants", NamespaceId::new("rq46-unwind").unwrap()),
+    )
+    .await
+    .unwrap();
+    let plan =
+        lower(&parse("UNWIND range(0, 9) AS i CREATE (:P {i: i, d: i % 3})").unwrap()).unwrap();
+    execute_write(&plan, &mut w, &Params::new()).await.unwrap();
+    let explain = |q: &str| {
+        let plan = optimize(lower(&parse(q).unwrap()).unwrap(), &StatsCatalog::empty());
+        namidb_query::plan::explain::explain(&plan)
+    };
+    let count = |q: &'static str| {
+        let snap = w.snapshot();
+        async move {
+            let plan = optimize(lower(&parse(q).unwrap()).unwrap(), &StatsCatalog::empty());
+            let rows = execute(&plan, &snap, &Params::new()).await.unwrap();
+            format!("{:?}", rows[0].get("n"))
+        }
+    };
+    for q in [
+        "UNWIND range(1, 1000) AS i WITH i * 2 + 1 AS x WHERE x % 3 = 0 RETURN count(*) AS n",
+        "UNWIND range(1, 1000) AS i WITH i, i * 2 + 1 AS x WHERE x % 3 = 0 AND i > 0 \
+         RETURN count(*) AS n",
+    ] {
+        let text = explain(q);
+        assert!(!text.contains("prefilter"), "{q}\n{text}");
+        assert_eq!(count(q).await, "Some(Integer(334))", "{q}");
+    }
+    let scan = "MATCH (p:P) WITH p, p.i * 2 AS t WHERE t > 10 RETURN count(*) AS n";
+    let text = explain(scan);
+    assert!(text.contains("prefilter"), "{text}");
+    assert_eq!(count(scan).await, "Some(Integer(4))");
+}

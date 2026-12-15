@@ -1819,7 +1819,9 @@ the entries under Added, Changed and Fixed have the detail.
   definition substituted, pushed down like any filter (EXPLAIN:
   `(prefilter)`); the copy keeps a row on which it raises and the original
   filter stays above, so answers and errors are unchanged. Only
-  deterministic definitions. `NAMIDB_PUSHDOWN_COMPUTED=0` restores 3.7.
+  deterministic definitions, and no copy right above an `UNWIND` that binds
+  what it reads (there it would only evaluate the filter twice per row).
+  `NAMIDB_PUSHDOWN_COMPUTED=0` restores 3.7.
 - **`DISTINCT` and the streamed grouping key rows by bytes.** One
   reused buffer per operator with the raw 128-bit node id, the 8 bytes of an
   integer, one byte for a boolean, and the old string form only for other

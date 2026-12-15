@@ -803,9 +803,11 @@ fn tolerant_copies(
             continue;
         }
         let rewritten = crate::plan::lower::substitute_aliases(term, &substitutions, &keep_as_var);
-        if expression_aliases(&rewritten)
+        let rewritten_aliases = expression_aliases(&rewritten);
+        if rewritten_aliases
             .iter()
             .any(|alias| rebound.contains(alias))
+            || stops_on_unwind(input, &rewritten_aliases)
         {
             continue;
         }
@@ -834,6 +836,20 @@ fn tolerant_copies(
         copies.push(copy);
     }
     copies
+}
+
+/// Whether a copy reading `aliases` would stop right below the projection:
+/// its input (past any `Filter`) is an `UNWIND` that binds one of them. Such
+/// a copy filters no operator's input (the projection above is all it would
+/// spare) and evaluates the conjunct a second time on every row, which made
+/// `UNWIND range(...) AS i WITH i * 2 + 1 AS x WHERE x % 3 = 0 ...` about
+/// 20% slower than 3.7.0; no copy is placed there.
+fn stops_on_unwind(input: &LogicalPlan, aliases: &BTreeSet<String>) -> bool {
+    let mut plan = input;
+    while let LogicalPlan::Filter { input, .. } = plan {
+        plan = input;
+    }
+    matches!(plan, LogicalPlan::Unwind { alias, .. } if aliases.contains(alias))
 }
 
 /// Every conjunct of every `Filter` in `plan`.
