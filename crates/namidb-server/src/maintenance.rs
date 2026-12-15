@@ -2155,6 +2155,27 @@ async fn step_guard(scheduler: &CompactionScheduler, gate: PassGate) -> Option<P
     }
 }
 
+/// The gate for one concurrent search delta run beside the long steps of a
+/// pass ([`PassGate::PerStep`]). Unlike [`step_guard`], it yields to a
+/// waiting sweep only while no other step holds the gate: while a long step
+/// (a Nodes merge, a base build) holds it, the sweep cannot get in anyway,
+/// and parking the delta runs for the whole long step would let the
+/// indexes' delta segments pile up toward their ceiling (a flush that would
+/// pass it is refused). The sweep still gets the gate once the long step
+/// ends, behind at most one delta run.
+async fn delta_step_guard(
+    scheduler: &CompactionScheduler,
+    gate: PassGate,
+) -> Option<PassGuard<'_>> {
+    match gate {
+        PassGate::HeldByCaller => None,
+        PassGate::PerStep => {
+            scheduler.let_a_waiting_sweep_in().await;
+            Some(scheduler.compaction_guard().await)
+        }
+    }
+}
+
 /// Run one compaction attempt without holding the writer mutex across its
 /// expensive phase. Every invocation captures a fresh basis; only the
 /// scheduler and the operator drain call this function.
@@ -2300,7 +2321,7 @@ async fn run_compaction_pass(
             if long_done.load(std::sync::atomic::Ordering::Acquire) || is_cancelled(cancel) {
                 return delta_applied;
             }
-            let step_gate = step_guard(scheduler, gate).await;
+            let step_gate = delta_step_guard(scheduler, gate).await;
             // The long steps may have ended while this one let a sweep in.
             if long_done.load(std::sync::atomic::Ordering::Acquire) || is_cancelled(cancel) {
                 return delta_applied;
@@ -5052,7 +5073,7 @@ mod tests {
                 let deltas = async {
                     while !long_done.load(Ordering::SeqCst) {
                         tokio::time::sleep(Duration::from_millis(50)).await;
-                        let _step = step_guard(&scheduler, PassGate::PerStep).await;
+                        let _step = delta_step_guard(&scheduler, PassGate::PerStep).await;
                         if long_done.load(Ordering::SeqCst) {
                             break;
                         }
@@ -5095,6 +5116,106 @@ mod tests {
             .expect("the pass did not go on after the sweep")
             .unwrap();
         assert!(pass_took >= Duration::from_millis(1700), "{pass_took:?}");
+        scheduler.worker_dropped();
+    }
+
+    /// While a long step holds the gate and a sweep waits for it, the delta
+    /// runs beside the long step keep landing at their interval (they used
+    /// to park for the whole long step, 329 s beside a 258 s merge in a
+    /// soak, so delta segments could reach their ceiling), and the sweep
+    /// still gets the gate within the long step plus one delta run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delta_runs_go_on_beside_a_long_step_while_a_sweep_waits() {
+        use std::sync::atomic::AtomicUsize;
+        let scheduler = Arc::new(CompactionScheduler::new());
+        assert!(matches!(
+            scheduler.admit(CompactionTrigger::Periodic),
+            Admission::StartWorker
+        ));
+        let in_step = Arc::new(AtomicUsize::new(0));
+        let delta_runs = Arc::new(AtomicUsize::new(0));
+        let long_step_ended = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let pass = {
+            let scheduler = Arc::clone(&scheduler);
+            let in_step = Arc::clone(&in_step);
+            let delta_runs = Arc::clone(&delta_runs);
+            let long_step_ended = Arc::clone(&long_step_ended);
+            tokio::spawn(async move {
+                let long_done = AtomicBool::new(false);
+                let long = async {
+                    for _ in 0..2 {
+                        let step = step_guard(&scheduler, PassGate::PerStep).await;
+                        in_step.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        in_step.fetch_sub(1, Ordering::SeqCst);
+                        drop(step);
+                        long_step_ended
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(Instant::now);
+                    }
+                    long_done.store(true, Ordering::SeqCst);
+                };
+                let deltas = async {
+                    while !long_done.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let _step = delta_step_guard(&scheduler, PassGate::PerStep).await;
+                        if long_done.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        in_step.fetch_add(1, Ordering::SeqCst);
+                        delta_runs.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        in_step.fetch_sub(1, Ordering::SeqCst);
+                    }
+                };
+                tokio::join!(long, deltas);
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sweep = {
+            let scheduler = Arc::clone(&scheduler);
+            let in_step = Arc::clone(&in_step);
+            tokio::spawn(async move {
+                let entry = scheduler.periodic_sweep_guard(Duration::ZERO).await;
+                let got = Instant::now();
+                assert_eq!(
+                    in_step.load(Ordering::SeqCst),
+                    0,
+                    "a step ran while the sweep held the gate"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(in_step.load(Ordering::SeqCst), 0);
+                drop(entry);
+                got
+            })
+        };
+        // The sweep now waits behind the first long step (ends at ~1.5 s).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = delta_runs.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let during = delta_runs.load(Ordering::SeqCst) - before;
+        assert!(
+            during >= 4,
+            "delta runs stopped beside the long step while a sweep waited: {during} in 800 ms"
+        );
+        let got = tokio::time::timeout(Duration::from_secs(10), sweep)
+            .await
+            .expect("the sweep never got the gate")
+            .unwrap();
+        let ended = long_step_ended
+            .lock()
+            .unwrap()
+            .expect("first long step ended");
+        let after_long = got.saturating_duration_since(ended);
+        assert!(
+            after_long < Duration::from_millis(1000),
+            "the sweep got the gate {after_long:?} after the long step ended: more than one delta run"
+        );
+        tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .expect("the pass did not go on after the sweep")
+            .unwrap();
         scheduler.worker_dropped();
     }
 
