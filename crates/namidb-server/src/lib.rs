@@ -3533,6 +3533,11 @@ pub const OVERLOAD_RETRY_AFTER_SECS: u64 = 2;
 /// when the plan scans, the nested scan permit.
 #[doc(hidden)]
 pub struct ReadAdmission {
+    /// Counts this read in [`namidb_storage::load`] while it executes.
+    /// Declared first, so it is dropped first: the count falls before any
+    /// permit is released, and a read woken by the freed slot never sees
+    /// this one still counted.
+    _load: namidb_storage::load::AdmittedRead,
     /// 3.6 fw2: a storage-free read's permit on the trivial-read gate, held
     /// instead of the read slots ([`statement::try_trivial_admission`]),
     /// with what admission learned of its plan.
@@ -3545,8 +3550,6 @@ pub struct ReadAdmission {
     _scan: Option<tokio::sync::SemaphorePermit<'static>>,
     /// 3.8 W7: a long statement's permit of the long-read class.
     _long: Option<tokio::sync::SemaphorePermit<'static>>,
-    /// Counts this read in [`namidb_storage::load`] while it executes.
-    _load: namidb_storage::load::AdmittedRead,
     /// A short-read-lane candidate's learning ticket: records how long the
     /// read held its slot when the admission is dropped. Declared after the
     /// permits so it is dropped after them; it only measures.
