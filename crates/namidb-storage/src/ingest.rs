@@ -5970,6 +5970,26 @@ pub(crate) fn forget_retired_vector_segments(before: &Manifest, after: &Manifest
     );
 }
 
+/// [`crate::flush::check_property_depth`] for a relationship's stored
+/// properties: each relationship's own values at most
+/// [`crate::flush::MAX_PROPERTY_VALUE_DEPTH`] levels deep. The parallel-row
+/// property holds the other relationships' values four levels down
+/// (`edges` list, entry map, `properties` map), so it gets four more.
+fn check_edge_property_depth(
+    properties: &std::collections::BTreeMap<String, namidb_core::value::Value>,
+) -> Result<()> {
+    let limit = crate::flush::MAX_PROPERTY_VALUE_DEPTH;
+    for (name, value) in properties {
+        let limit = if name == crate::parallel_edges::PARALLEL_PROPERTY {
+            limit + 4
+        } else {
+            limit
+        };
+        crate::flush::check_value_depth(name, value, limit)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -11545,24 +11565,4 @@ mod tests {
         .unwrap();
         assert_serving(&store, &paths, &probe, 7, "after deleting sweep").await;
     }
-}
-
-/// [`crate::flush::check_property_depth`] for a relationship's stored
-/// properties: each relationship's own values at most
-/// [`crate::flush::MAX_PROPERTY_VALUE_DEPTH`] levels deep. The parallel-row
-/// property holds the other relationships' values four levels down
-/// (`edges` list, entry map, `properties` map), so it gets four more.
-fn check_edge_property_depth(
-    properties: &std::collections::BTreeMap<String, namidb_core::value::Value>,
-) -> Result<()> {
-    let limit = crate::flush::MAX_PROPERTY_VALUE_DEPTH;
-    for (name, value) in properties {
-        let limit = if name == crate::parallel_edges::PARALLEL_PROPERTY {
-            limit + 4
-        } else {
-            limit
-        };
-        crate::flush::check_value_depth(name, value, limit)?;
-    }
-    Ok(())
 }
