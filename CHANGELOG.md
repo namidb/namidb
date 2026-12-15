@@ -2195,10 +2195,12 @@ affects 3.7.0 unless it says otherwise.
   searches over 1,800 index builds at 16 dimensions (the widening route was
   exact every time). A bound that cannot fail cost 1.1-4.6 times the member
   scan's latency at 16-64 dimensions, so it is not in 3.8.0.
-- **A 3.7.0 record 33-61 levels deep.** A node property value 33-61 levels
-  deep that 3.7.0 acknowledged keeps every flush of its namespace failing
-  until the node is deleted (`DETACH DELETE` of it works); 3.8.0 refuses
-  new ones.
+- **A deep record 3.7.0 acknowledged before the upgrade.** A node property
+  value nested more than 32 levels that 3.7.0 acknowledged but could not
+  flush keeps every flush of its namespace failing under 3.8.0 too, until
+  the node is deleted. 3.8.0 reads such records (also from 62 levels, where
+  3.7.0 failed every read), so `MATCH (n) WHERE ... DETACH DELETE n`
+  removes it and the next flush succeeds; 3.8.0 refuses new ones.
 
 ## [3.7.0] - 2026-12-08
 
