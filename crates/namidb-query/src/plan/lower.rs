@@ -50,6 +50,72 @@ pub enum LowerErrorKind {
     InvalidPattern,
     /// Top-level union mixed with non-union clauses in unsupported way.
     InvalidUnion,
+    /// The plan would need more memory than a query may use: its
+    /// relationship-uniqueness pairs (quadratic in the relationships of one
+    /// MATCH pattern) past [`set_plan_memory_limit`].
+    PlanMemoryLimit,
+}
+
+/// Estimated bytes of planning memory per relationship-uniqueness pair: the
+/// lowered plan and the optimizer's copies of it each hold one name per
+/// pair. Measured as resident memory on 1,376 and 2,048 relationship steps
+/// (290-315 bytes per pair) and a 2,048-part EXISTS (about 165).
+pub const PLAN_BYTES_PER_UNIQUE_PAIR: u64 = 320;
+
+/// The planning bound is never below this (unless it is off): 3.7.0 planned
+/// patterns of up to 1,376 steps (above that it overflowed its stack), about
+/// 946,000 pairs, whatever the query budget; a small budget (no memory
+/// ceiling on a host of 1 GiB gives 256 MiB) must not refuse them now.
+/// 320 MiB admits one pattern of up to 1,448 relationships.
+pub const PLAN_MEMORY_FLOOR_BYTES: u64 = 320 * 1024 * 1024;
+
+static PLAN_PAIR_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static PLAN_PAIRS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bound the planning memory of one statement to `bytes` (the per-query
+/// memory budget, raised to [`PLAN_MEMORY_FLOOR_BYTES`]; `0` = no bound,
+/// the default). A statement whose relationship-uniqueness pairs would need
+/// more is refused while it is lowered ([`LowerErrorKind::PlanMemoryLimit`]),
+/// before the plan and its optimizer copies are built.
+pub fn set_plan_memory_limit(bytes: usize) {
+    let bytes = match bytes as u64 {
+        0 => 0,
+        b => b.max(PLAN_MEMORY_FLOOR_BYTES),
+    };
+    PLAN_PAIR_LIMIT.store(
+        bytes / PLAN_BYTES_PER_UNIQUE_PAIR,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Count `pairs` more uniqueness pairs of the statement being lowered.
+fn charge_unique_pairs(pairs: usize, span: SourceSpan) -> Result<(), LowerError> {
+    let limit = PLAN_PAIR_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    let total = PLAN_PAIRS.with(|cell| {
+        let total = cell.get().saturating_add(pairs as u64);
+        cell.set(total);
+        total
+    });
+    if limit > 0 && total > limit {
+        return Err(LowerError::new(
+            LowerErrorKind::PlanMemoryLimit,
+            format!(
+                "the plan needs more than {} bytes, the query memory budget (at least {} \
+                 for planning): its patterns keep more than {limit} pairs of relationships \
+                 distinct (about {} bytes each); \
+                 split the pattern into several MATCH clauses or raise \
+                 NAMIDB_QUERY_MEMORY_MAX_BYTES",
+                limit * PLAN_BYTES_PER_UNIQUE_PAIR,
+                PLAN_MEMORY_FLOOR_BYTES,
+                PLAN_BYTES_PER_UNIQUE_PAIR
+            ),
+            span,
+        ));
+    }
+    Ok(())
 }
 
 impl LowerError {
@@ -72,6 +138,7 @@ impl std::error::Error for LowerError {}
 
 /// Lower a parsed Query into a `LogicalPlan` tree.
 pub fn lower(query: &Query) -> Result<LogicalPlan, LowerError> {
+    PLAN_PAIRS.with(|cell| cell.set(0));
     lower_query(query, true)
 }
 
@@ -1020,6 +1087,11 @@ struct LowerCtx {
     /// their types (empty = any), for relationship uniqueness. `None`
     /// outside a MATCH pattern.
     clause_rels: Option<Vec<(String, Vec<String>)>>,
+    /// Every `__anon<N>` below this is in `bindings` (see
+    /// [`anonymous_alias`]); reset wherever a binding is removed, so the
+    /// search for the first unused name does not restart at 0 for each
+    /// anonymous node of a long pattern (quadratic in the parts).
+    anon_floor: usize,
 }
 
 impl LowerCtx {
@@ -1028,6 +1100,7 @@ impl LowerCtx {
             bindings: BTreeSet::new(),
             anon_counter: 0,
             clause_rels: None,
+            anon_floor: 0,
         }
     }
 
@@ -1138,6 +1211,7 @@ impl LowerCtx {
 
     fn reset_to(&mut self, names: impl IntoIterator<Item = String>) {
         self.bindings = names.into_iter().collect();
+        self.anon_floor = 0;
     }
 }
 
@@ -1315,6 +1389,7 @@ fn lower_match_body(
     }
     for name in hoisted_endpoints {
         ctx.bindings.remove(&name);
+        ctx.anon_floor = 0;
     }
     Ok(plan)
 }
@@ -1734,6 +1809,7 @@ fn lower_exists_subplan(
 ) -> Result<LogicalPlan, LowerError> {
     let mut sub = LowerCtx::new();
     sub.bindings = outer_ctx.bindings.clone();
+    sub.anon_floor = 0;
     lower_unique_element(elem, &mut sub)
 }
 
@@ -1837,6 +1913,7 @@ fn lower_exists_subquery_block(
 ) -> Result<LogicalPlan, LowerError> {
     let mut sub = LowerCtx::new();
     sub.bindings = outer_ctx.bindings.clone();
+    sub.anon_floor = 0;
     let named = crate::optimize::match_clause_aliases(&mc.patterns, mc.where_.as_ref());
     let input = mc
         .patterns
@@ -1856,6 +1933,7 @@ fn lower_pattern_comprehension_subplan(
 ) -> Result<LogicalPlan, LowerError> {
     let mut sub = LowerCtx::new();
     sub.bindings = outer_ctx.bindings.clone();
+    sub.anon_floor = 0;
     // The WHERE and the projection run on the subplan's rows: the outer
     // variables they read travel in its Argument.
     let mut reads = crate::optimize::expression_aliases(&pc.projection);
@@ -2440,6 +2518,11 @@ fn lower_rel_node(
     let mut unique_rels = Vec::new();
     if let (Some(scope), ShortestMode::None) = (ctx.clause_rels.as_mut(), shortest) {
         let types = rel_type_names(rel);
+        let pairs = scope
+            .iter()
+            .filter(|(_, other)| rel_types_overlap(other, &types))
+            .count();
+        charge_unique_pairs(pairs, rel.span)?;
         unique_rels = scope
             .iter()
             .filter(|(_, other)| rel_types_overlap(other, &types))
@@ -2661,13 +2744,16 @@ fn wrap_extra_label_filters(
         })
 }
 
-fn anonymous_alias(ctx: &LowerCtx) -> String {
+fn anonymous_alias(ctx: &mut LowerCtx) -> String {
     // Returns the first unused `__anon<N>` name without inserting it. The
     // caller is responsible for `ctx.introduce(&alias, span)?` immediately
-    // afterwards, which makes the name visible for subsequent calls.
-    for i in 0..usize::MAX {
+    // afterwards, which makes the name visible for subsequent calls. The
+    // search starts at `anon_floor` (every name below it is bound), so the
+    // names are the same as a search from 0 would give.
+    for i in ctx.anon_floor..usize::MAX {
         let candidate = format!("__anon{}", i);
         if !ctx.bindings.contains(&candidate) {
+            ctx.anon_floor = i;
             return candidate;
         }
     }
@@ -3566,6 +3652,7 @@ fn lower_foreach(
 
     if newly_introduced {
         ctx.bindings.remove(&fe.variable.name);
+        ctx.anon_floor = 0;
     }
 
     Ok(LogicalPlan::Foreach {

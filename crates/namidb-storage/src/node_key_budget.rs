@@ -1,0 +1,273 @@
+//! The distinct node property keys of a namespace, counted at the staging
+//! chokepoint so that a write the property pages cannot hold is refused
+//! before it is staged.
+//!
+//! One node SST spans every label, and its property page catalog holds at
+//! most `NAMIDB_NODE_PROPERTY_MAX_PROPERTIES` names (65,536) in at most
+//! `NAMIDB_NODE_PROPERTY_MAX_CATALOG_BYTES` (16 MiB), each name 1 to
+//! `NAMIDB_NODE_PROPERTY_MAX_NAME_BYTES` (1,024) bytes long. A compaction
+//! writes the union of its inputs' names, so a namespace whose node property
+//! names (flushed SSTs, memtable and staged rows together) stay within those
+//! ceilings can always be flushed and compacted. 3.7.0 checked them only
+//! when it built the pages: a write past them was acknowledged and then every
+//! flush and compaction of the namespace failed.
+//!
+//! The count is a set of names: exact while no property is removed. A name
+//! whose last value was removed stays counted until the namespace is opened
+//! again (a compaction may have dropped it by then), so the refusal errs on
+//! the side of the storage, never past it. The check costs one hash lookup
+//! per property of a written node; nothing is read from the store.
+
+use std::collections::{BTreeMap, HashSet};
+
+use namidb_core::value::Value;
+
+use crate::error::{Error, Result};
+use crate::sst::nodes::property_pages::NodePropertyPageConfig;
+
+/// Bytes one name takes in the property page catalog besides its own.
+pub(crate) const CATALOG_ENTRY_FIXED_BYTES: u64 = 92;
+
+/// The ceilings of [`NodePropertyPageConfig`] a write must stay within.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    max_properties: usize,
+    max_catalog_bytes: u64,
+    max_name_bytes: usize,
+}
+
+/// Distinct node property names of one namespace: durable ones (flushed,
+/// in the memtable, or committed in this session) and the ones staged rows
+/// add, each with the staged record that first wrote it.
+#[derive(Debug, Default)]
+pub(crate) struct NodeKeyBudget {
+    /// `None`: not checked (a concurrent-write fork; the writer checks when
+    /// it stages the fork's rows), or limits not loaded yet.
+    limits: Option<Limits>,
+    known: HashSet<String>,
+    known_bytes: u64,
+    /// (staged record index, name) for names no durable row holds.
+    staged: Vec<(usize, String)>,
+    staged_set: HashSet<String>,
+    staged_bytes: u64,
+}
+
+fn catalog_bytes(name: &str) -> u64 {
+    CATALOG_ENTRY_FIXED_BYTES + name.len() as u64
+}
+
+impl NodeKeyBudget {
+    /// A budget with the configured ceilings and no names yet.
+    pub(crate) fn from_env() -> Result<Self> {
+        let config = NodePropertyPageConfig::from_env()?;
+        Ok(Self {
+            limits: Some(Limits {
+                max_properties: config.max_properties as usize,
+                max_catalog_bytes: config.max_catalog_bytes as u64,
+                max_name_bytes: config.max_property_name_bytes,
+            }),
+            ..Self::default()
+        })
+    }
+
+    /// Names durable rows already hold (seeded at open).
+    pub(crate) fn extend_known<I, S>(&mut self, names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for name in names {
+            let name = name.as_ref();
+            if !self.known.contains(name) {
+                self.known_bytes += catalog_bytes(name);
+                self.known.insert(name.to_string());
+            }
+        }
+    }
+
+    /// Distinct names counted now (durable and staged).
+    pub(crate) fn len(&self) -> usize {
+        self.known.len() + self.staged_set.len()
+    }
+
+    /// Refuse `properties` when storing them would take the namespace's
+    /// node property names past what the property pages hold, or when a
+    /// name is empty or longer than they keep. Stages nothing.
+    pub(crate) fn check(&self, properties: &BTreeMap<String, Value>) -> Result<()> {
+        let Some(limits) = self.limits else {
+            return Ok(());
+        };
+        let mut new = 0usize;
+        let mut new_bytes = 0u64;
+        for name in properties.keys() {
+            if self.known.contains(name.as_str()) || self.staged_set.contains(name.as_str()) {
+                continue;
+            }
+            if name.is_empty() || name.len() > limits.max_name_bytes {
+                return Err(Error::PropertyKeyLimit {
+                    detail: format!(
+                        "a node property name of {} bytes cannot be stored (names of 1 to {} \
+                         bytes can)",
+                        name.len(),
+                        limits.max_name_bytes
+                    ),
+                    limit: limits.max_name_bytes as u64,
+                    setting: "NAMIDB_NODE_PROPERTY_MAX_NAME_BYTES",
+                });
+            }
+            new += 1;
+            new_bytes += catalog_bytes(name);
+        }
+        if new == 0 {
+            return Ok(());
+        }
+        let count = self.len() + new;
+        if count > limits.max_properties {
+            return Err(Error::PropertyKeyLimit {
+                detail: format!(
+                    "this write would give the namespace's nodes {count} distinct property \
+                     names; at most {} can be stored",
+                    limits.max_properties
+                ),
+                limit: limits.max_properties as u64,
+                setting: "NAMIDB_NODE_PROPERTY_MAX_PROPERTIES",
+            });
+        }
+        let bytes = self.known_bytes + self.staged_bytes + new_bytes;
+        if bytes > limits.max_catalog_bytes {
+            return Err(Error::PropertyKeyLimit {
+                detail: format!(
+                    "this write would make the namespace's node property names take {bytes} \
+                     bytes of catalog; at most {} can be stored",
+                    limits.max_catalog_bytes
+                ),
+                limit: limits.max_catalog_bytes,
+                setting: "NAMIDB_NODE_PROPERTY_MAX_CATALOG_BYTES",
+            });
+        }
+        Ok(())
+    }
+
+    /// Record the names staged record `record_index` adds (after
+    /// [`Self::check`] passed and the record was staged).
+    pub(crate) fn observe(&mut self, record_index: usize, properties: &BTreeMap<String, Value>) {
+        if self.limits.is_none() {
+            return;
+        }
+        for name in properties.keys() {
+            if self.known.contains(name.as_str()) || self.staged_set.contains(name.as_str()) {
+                continue;
+            }
+            self.staged_bytes += catalog_bytes(name);
+            self.staged_set.insert(name.clone());
+            self.staged.push((record_index, name.clone()));
+        }
+    }
+
+    /// Forget the names staged records at or after `records` added.
+    pub(crate) fn rollback_to(&mut self, records: usize) {
+        while let Some((index, _)) = self.staged.last() {
+            if *index < records {
+                break;
+            }
+            let (_, name) = self.staged.pop().expect("checked above");
+            self.staged_bytes -= catalog_bytes(&name);
+            self.staged_set.remove(&name);
+        }
+    }
+
+    /// The first `records` staged records are durable; later ones stay
+    /// staged, re-indexed (as [`crate::ingest`]'s pending types do).
+    pub(crate) fn commit_prefix(&mut self, records: usize) {
+        let mut keep = Vec::new();
+        for (index, name) in self.staged.drain(..) {
+            if index < records {
+                self.staged_set.remove(&name);
+                self.staged_bytes -= catalog_bytes(&name);
+                self.known_bytes += catalog_bytes(&name);
+                self.known.insert(name);
+            } else {
+                keep.push((index - records, name));
+            }
+        }
+        self.staged = keep;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn budget(max_properties: usize) -> NodeKeyBudget {
+        NodeKeyBudget {
+            limits: Some(Limits {
+                max_properties,
+                max_catalog_bytes: 16 * 1024 * 1024,
+                max_name_bytes: 1024,
+            }),
+            ..NodeKeyBudget::default()
+        }
+    }
+
+    fn props(names: &[&str]) -> BTreeMap<String, Value> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), Value::I64(1)))
+            .collect()
+    }
+
+    #[test]
+    fn exact_at_the_limit_and_rolled_back_names_free_their_place() {
+        let mut b = budget(3);
+        b.extend_known(["a"]);
+        let two = props(&["a", "b", "c"]);
+        b.check(&two).unwrap();
+        b.observe(0, &two);
+        assert_eq!(b.len(), 3);
+        // Known names never count twice.
+        b.check(&props(&["a", "b", "c"])).unwrap();
+        let err = b.check(&props(&["d"])).unwrap_err();
+        assert!(
+            matches!(err, Error::PropertyKeyLimit { limit: 3, .. }),
+            "{err}"
+        );
+        b.rollback_to(0);
+        assert_eq!(b.len(), 1);
+        b.check(&props(&["b", "d"])).unwrap();
+        b.observe(0, &props(&["b", "d"]));
+        b.observe(1, &props(&["e"]));
+        b.commit_prefix(1);
+        assert_eq!(b.len(), 4 - 1 + 1);
+        assert!(b.known.contains("d") && b.staged == vec![(0, "e".to_string())]);
+    }
+
+    #[test]
+    fn names_the_catalog_cannot_hold_are_refused() {
+        let b = budget(10);
+        assert!(b.check(&props(&[""])).is_err());
+        let long = "x".repeat(1025);
+        assert!(b.check(&props(&[long.as_str()])).is_err());
+        let mut small = NodeKeyBudget {
+            limits: Some(Limits {
+                max_properties: 100,
+                max_catalog_bytes: 2 * (CATALOG_ENTRY_FIXED_BYTES + 1),
+                max_name_bytes: 1024,
+            }),
+            ..NodeKeyBudget::default()
+        };
+        small.check(&props(&["a", "b"])).unwrap();
+        small.observe(0, &props(&["a", "b"]));
+        assert!(small.check(&props(&["c"])).is_err());
+    }
+
+    #[test]
+    fn an_unchecked_budget_takes_anything() {
+        let mut b = NodeKeyBudget::default();
+        let names: Vec<String> = (0..10).map(|i| format!("p{i}")).collect();
+        let many: BTreeMap<String, Value> =
+            names.iter().map(|n| (n.clone(), Value::Null)).collect();
+        b.check(&many).unwrap();
+        b.observe(0, &many);
+        assert_eq!(b.len(), 0);
+    }
+}

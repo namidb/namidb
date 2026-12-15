@@ -30,6 +30,34 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Plans kept at most; the cache is emptied when it would grow past this.
 const MAX_ENTRIES: usize = 512;
 
+/// 3.8: a plan larger than this (its `Debug` form as the measure) is
+/// analysed afresh on every execution instead of being copied into the
+/// cache. The cache keeps a copy of each plan it analysed, and a plan the
+/// statement cache does not keep (a long statement) arrives at a new address
+/// every time: 3.7.0 kept up to 512 copies, so a 1,376-step pattern sent four
+/// times (about 230 MB a copy) got a 1 GiB engine OOM-killed.
+const MAX_PLAN_BYTES: usize = 1024 * 1024;
+
+/// Counts formatted bytes and stops formatting past [`MAX_PLAN_BYTES`].
+struct BoundedLen(usize);
+
+impl std::fmt::Write for BoundedLen {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 += s.len();
+        if self.0 > MAX_PLAN_BYTES {
+            return Err(std::fmt::Error);
+        }
+        Ok(())
+    }
+}
+
+/// Whether a copy of `plan` is small enough to keep (cost bounded by
+/// [`MAX_PLAN_BYTES`] of formatting).
+fn small_enough(plan: &LogicalPlan) -> bool {
+    use std::fmt::Write;
+    write!(BoundedLen(0), "{plan:?}").is_ok()
+}
+
 struct Entry {
     operators: Vec<usize>,
     plan: LogicalPlan,
@@ -95,6 +123,9 @@ fn routing_with(plan: &LogicalPlan, enabled: bool) -> Arc<PlanRouting> {
         }
     }
     let routing = Arc::new(PlanRouting::analyze(plan));
+    if !small_enough(plan) {
+        return routing;
+    }
     let entry = Arc::new(Entry {
         operators: ops,
         plan: plan.clone(),
@@ -124,6 +155,25 @@ mod tests {
             crate::plan::lower(&crate::parser::parse(q).unwrap()).unwrap(),
             &crate::cost::StatsCatalog::empty(),
         )
+    }
+
+    #[test]
+    fn a_large_plan_is_not_copied_into_the_cache() {
+        let mut q = String::from("MATCH (a0:Deep)");
+        for i in 1..=600 {
+            q.push_str(&format!("-->(a{i})"));
+        }
+        q.push_str(" RETURN count(*) AS c");
+        let big = Box::new(plan(&q));
+        assert!(!small_enough(&big));
+        let first = routing_with(&big, true);
+        assert!(!Arc::ptr_eq(&first, &routing_with(&big, true)));
+        assert!(!cache()
+            .lock()
+            .unwrap()
+            .contains_key(&(&*big as *const LogicalPlan as usize)));
+        let small = Box::new(plan("MATCH (n:P {k: 1})-[:R]->(m) RETURN m.x"));
+        assert!(small_enough(&small));
     }
 
     #[test]

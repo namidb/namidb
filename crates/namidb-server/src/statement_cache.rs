@@ -43,6 +43,40 @@ const MAX_ENTRIES: usize = 1024;
 /// of MiB per namespace that no cache budget or memory-guard reclaim sees.
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Statements at least this long are parsed and planned with the runtime
+/// worker's other tasks handed to the rest of the pool first
+/// ([`off_worker`]): their parse and plan can take long, and on a small
+/// engine (two workers) two of them at once used to leave no worker for the
+/// health probes and every other connection.
+const OFF_WORKER_STATEMENT_BYTES: usize = 8 * 1024;
+
+/// Run `work` (the parse or plan of a statement of `text_len` bytes) on
+/// this thread; for a long statement on a multi-threaded runtime, first
+/// hand the worker's other tasks to the rest of the pool
+/// ([`tokio::task::block_in_place`]), so they keep being served meanwhile,
+/// and when it took long, give the memory its temporaries freed back
+/// afterwards ([`crate::memory::return_thread_memory`]).
+fn off_worker<T>(text_len: usize, work: impl FnOnce() -> T) -> T {
+    if text_len < OFF_WORKER_STATEMENT_BYTES {
+        return work();
+    }
+    let started = std::time::Instant::now();
+    let output = match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    };
+    if started.elapsed() >= RETURN_MEMORY_AFTER {
+        crate::memory::return_thread_memory();
+    }
+    output
+}
+
+/// A parse or plan that took this long had large temporaries: give them
+/// back to the operating system when it ends.
+const RETURN_MEMORY_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+
 static PARSE_HITS: AtomicU64 = AtomicU64::new(0);
 static PLAN_HITS: AtomicU64 = AtomicU64::new(0);
 
@@ -144,7 +178,7 @@ impl StatementCache {
     /// The parse of `text`, from the cache or freshly parsed (and kept).
     pub(crate) fn parse(&self, text: &str) -> Result<Arc<Query>, Vec<ParseError>> {
         if !enabled() || text.len() > MAX_STATEMENT_BYTES {
-            return namidb_query::parse(text).map(Arc::new);
+            return off_worker(text.len(), || namidb_query::parse(text)).map(Arc::new);
         }
         if let Some(hit) = self
             .parsed
@@ -156,7 +190,7 @@ impl StatementCache {
             PARSE_HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
-        let parsed = Arc::new(namidb_query::parse(text)?);
+        let parsed = Arc::new(off_worker(text.len(), || namidb_query::parse(text))?);
         self.parsed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -176,7 +210,7 @@ impl StatementCache {
         catalog: &Arc<StatsCatalog>,
     ) -> Result<Arc<LogicalPlan>, LowerError> {
         if !enabled() || text.len() > MAX_STATEMENT_BYTES {
-            return namidb_query::plan(parsed, catalog).map(Arc::new);
+            return off_worker(text.len(), || namidb_query::plan(parsed, catalog)).map(Arc::new);
         }
         {
             let plans = self
@@ -194,7 +228,9 @@ impl StatementCache {
                 }
             }
         }
-        let plan = Arc::new(namidb_query::plan(parsed, catalog)?);
+        let plan = Arc::new(off_worker(text.len(), || {
+            namidb_query::plan(parsed, catalog)
+        })?);
         let mut plans = self
             .plans
             .lock()

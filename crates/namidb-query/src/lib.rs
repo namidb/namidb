@@ -90,6 +90,7 @@ pub use plan::{
     explain_tree_verbose, explain_verbose, lower, output_columns, AggregateExpr, ExplainNode,
     LogicalPlan, LowerError, LowerErrorKind, RuntimeStats,
 };
+pub use plan::{set_plan_memory_limit, PLAN_BYTES_PER_UNIQUE_PAIR, PLAN_MEMORY_FLOOR_BYTES};
 
 /// The result column list for a finished statement, in `RETURN` order.
 ///

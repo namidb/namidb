@@ -5733,6 +5733,41 @@ impl<'mt> Snapshot<'mt> {
         Ok(set.into_iter().collect())
     }
 
+    /// 3.8: every property name the node SSTs in scope hold, as their
+    /// property page catalogs count them (a NULL-only name included): the
+    /// manifest key set where it covers the catalog, the catalog otherwise.
+    /// An SST without property pages contributes its key set or the names
+    /// its statistics record. Reads nothing for SSTs with a complete key set.
+    pub(crate) async fn flushed_node_property_names(&self) -> Result<BTreeSet<String>> {
+        let mut set: BTreeSet<String> = BTreeSet::new();
+        let mut catalogs: Vec<&SstDescriptor> = Vec::new();
+        for sst in &self.manifest.manifest.ssts {
+            if sst.kind != SstKind::Nodes {
+                continue;
+            }
+            let pages = crate::manifest::node_property_pages_sidecar(sst);
+            let keys = sst.property_keys.as_ref().filter(|keys| !keys.truncated);
+            match (keys, pages) {
+                (Some(keys), Some(pages)) if pages.property_count as usize <= keys.keys.len() => {
+                    set.extend(keys.keys.iter().cloned());
+                }
+                (_, Some(_)) => catalogs.push(sst),
+                (Some(keys), None) => set.extend(keys.keys.iter().cloned()),
+                (None, None) => set.extend(
+                    sst.per_label_property_stats
+                        .iter()
+                        .map(|stat| stat.property.clone()),
+                ),
+            }
+        }
+        for sst in catalogs {
+            if let Some(names) = self.node_property_catalog_names(sst).await? {
+                set.extend(names.iter().cloned());
+            }
+        }
+        Ok(set)
+    }
+
     /// Property names in the property page catalog of one node SST that
     /// records no key set, remembered process-wide (keyed by store and
     /// object path; the object is immutable). `None` when the SST has no

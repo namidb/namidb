@@ -130,6 +130,19 @@ the entries under Added, Changed and Fixed have the detail.
 - Statements hold each node once in their memory budget
   (`NAMIDB_NODE_CHARGE=holder` restores 3.7's per-holder charge), so fewer
   413 `query_memory_limit` and 503 `memory_pressure` refusals.
+- Planning counts against the per-query memory budget
+  (`NAMIDB_QUERY_MEMORY_MAX_BYTES`). A pattern keeps its relationships
+  pairwise distinct, so its plan grows with the square of its
+  relationships (n relationships whose types can coincide make
+  n(n-1)/2 pairs, about 320 bytes each). A statement whose pairs would
+  need more than the budget is refused with 413 `query_memory_limit`
+  (Bolt `ResourceLimitExceeded`) before it is planned. On a 1 GiB engine
+  (512 MiB per statement) that is one pattern of more than about 1,830
+  relationships; 3.7.0 answered at most 1,376 steps (above that it
+  overflowed its stack), so no answer it gave there is refused. The bound
+  is never below 320 MiB (one pattern of about 1,448 relationships), so a
+  small budget (no memory ceiling on a host of 1 GiB gives 256 MiB) still
+  plans every pattern 3.7.0 could. With the budget at `0` nothing changes.
 
 **Cypher and schema**
 
@@ -143,6 +156,20 @@ the entries under Added, Changed and Fixed have the detail.
   which 3.7.0 could store, is refused too. No switch: the property pages
   of 3.7.0 and 3.8.0 hold at most 32 levels. A record of 62 levels or more
   that 3.7.0 wrote is readable and deletable again.
+- A node write that would give a namespace more distinct node property
+  names than its property pages hold (65,536,
+  `NAMIDB_NODE_PROPERTY_MAX_PROPERTIES`, or 16 MiB of names,
+  `NAMIDB_NODE_PROPERTY_MAX_CATALOG_BYTES`), or a property name that is
+  empty or longer than 1,024 bytes, is refused with 400 `eval_error`
+  naming the limit, before anything is staged: `CREATE`, `SET`, `SET +=`,
+  `MERGE`, `UNWIND` batches and Parquet loads, over HTTP and Bolt. 3.7.0
+  acknowledged such a write and then failed every flush and compaction of
+  the namespace. The names are counted as nodes are written (one lookup
+  per property, nothing read from the store); a name whose last value was
+  removed stays counted until the namespace is opened again. A namespace
+  that 3.7.0 already took past the limit opens and reads; new names are
+  refused there, and removing the extra properties (or the nodes holding
+  them) lets the next flush through.
 - A list or map literal that would nest more than 32,768 levels (built
   level by level at run time, such as `reduce(acc = [], i IN range(1, n) |
   [acc])`) is refused with 400 `eval_error`. 3.7.0 aborted the whole
@@ -2098,6 +2125,47 @@ the entries under Added, Changed and Fixed have the detail.
 
 ### Fixed
 
+- **Long patterns could get a small engine OOM-killed (also in 3.7.0).**
+  Planning a pattern of 2,048 relationship steps took about 620 MB and was
+  not counted by the query memory budget, so a 1 GiB, 2-core engine was
+  killed on the second run; `EXISTS` with 2,048 one-step parts was killed
+  after about eight or nine runs. Such statements are now refused with 413
+  before they are planned (see **Breaking and behaviour changes**): 20
+  runs of each answered 413 in 0.03-0.19 s, and the engine stayed under
+  190 MB. The
+  per-plan analysis cache also kept a copy of every plan it analysed (up
+  to 512), so a long statement that the statement cache does not keep
+  added a whole plan copy per run: a 1,376-step `MATCH` sent with that
+  cache off was killed on its fifth run on 1 GiB (on 3.7.0 a 1,024-step
+  one on its eighth). Plans over 1 MiB are no longer copied into it, and a
+  long parse or plan gives its memory back when it ends: 8 runs each of a
+  1,376-step and a 1,800-step `MATCH` with that cache off now stay under
+  370 MB and 525 MB resident on 1 GiB, and the largest pattern the budget
+  admits there (1,832 steps) ran 6 times under 515 MB.
+
+- **One `CREATE` with tens of thousands of parts took minutes, and long
+  statements could starve the health probe (also in 3.7.0).** Each
+  anonymous node of a pattern searched for its internal name from the
+  first one again, so the time grew with the square of the parts: on a
+  2-core engine a `CREATE` of 8,192 / 16,384 / 32,768 nodes took 3.3 /
+  13.6 / 57 s and 65,536 nodes (a 1.4 MB statement) gave no answer within
+  150 s, past the write timeout, on 3.7.0 as on 3.8.0 before this fix; now
+  0.09 / 0.25 / 0.49 / 0.88 s. The same `CREATE` with one relationship per
+  part (2.5 MB at 65,536) now takes 0.27 / 0.58 / 1.17 / 5.6 s (3.7.0 and
+  3.8.0 before: 13.7 s at 8,192, 58 s at 16,384); from 32,768 to 65,536
+  relationship parts it still grows faster than linear, because each part's
+  name is inserted into the row's sorted bindings. Such a `CREATE` now
+  honours the statement's timeout and cancellation between its parts:
+  with a 2 s write timeout a 65,536-relationship `CREATE` stopped after
+  2.3 s with nothing written (before, 9 s; parse and plan are not under the
+  timeout). Statements of 8 KiB or
+  more are now parsed and planned with the worker's other tasks handed to
+  the rest of the pool, and a parse or plan that took long gives its
+  memory back when it ends: two 16,384-part `CREATE`s at once left
+  `/v0/livez` unanswered on a 2-core engine for 13.6 s on 3.7.0 and 17.7 s
+  on 3.8.0 before this fix, and four 2,048-step `MATCH`es at once for
+  9.7 s; now `/v0/livez` answers throughout (longest gap 0.3 s).
+
 - **Merged-away vector delta segments held the flat-tail caches for two
   minutes (also in 3.7.0).** The resident codes and decoded rows of a vector
   delta left the caches only after 120 s without a query, so under
@@ -2271,13 +2339,16 @@ affects 3.7.0 unless it says otherwise.
   and plain queries while a 600,000-document load was still committing
   178 errors and 5,358 answers (3.7.0: 102 and 57). The early flush ends
   it; `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound.
-- **Long patterns on a 1 GiB engine.** Planning a pattern keeps its
-  relationships pairwise distinct, in time and memory quadratic in its
-  steps. A `MATCH` of 2,048 steps (the most a statement may have) was
-  killed for memory on a 1 GiB, 2-core engine on its second run (3.7.0
-  overflowed its stack above 1,376 steps); `EXISTS` with 2,048 one-step
-  parts was killed after about eight runs on both versions. 1,344 steps
-  plan in about 340 MB.
+- **Long patterns are planned in quadratic time and memory.** A pattern
+  keeps its relationships pairwise distinct with one check per pair, so
+  planning grows with the square of its steps: 1,376 steps plan in about
+  0.8 s and 330 MB, 2,048 steps in about 4 s and 620 MB. 3.8.0 refuses a
+  statement whose pairs would need more than the per-query memory budget
+  (413 `query_memory_limit`, never below 320 MiB, see **Breaking and
+  behaviour changes**) instead of letting it exhaust the process; one
+  uniqueness check over the whole path, linear in memory, is not in 3.8.0.
+  Split such a pattern into several `MATCH` clauses (they are not kept
+  distinct from each other).
 - **Filtered vector search, member scan.** A filtered search whose members
   are spread over the corpus can miss a true top-`k` member: 21 of 57,600
   searches over 1,800 index builds at 16 dimensions (the widening route was

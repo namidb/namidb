@@ -687,6 +687,13 @@ pub(crate) fn exec_refusal(e: &ExecError, ctx: &ExecContext) -> Refusal {
         ExecError::Storage(E::ValueTooDeep { limit, .. }) => {
             Refusal::new("eval_error", message).detail("limit", *limit)
         }
+        // A node write past the property names the storage keeps: refused
+        // before anything was staged.
+        ExecError::Storage(E::PropertyKeyLimit { limit, setting, .. }) => {
+            Refusal::new("eval_error", message)
+                .detail("limit", *limit)
+                .detail("setting", *setting)
+        }
         other if other.is_unsupported() => Refusal::new("unsupported", message),
         ExecError::Eval(_) => Refusal::new("eval_error", message),
         ExecError::Storage(storage) if storage_is_transient(storage) => {

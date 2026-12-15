@@ -1292,6 +1292,7 @@ impl WriterSession {
             self.unique_index.commit_sealed();
         }
         self.pending_types.commit_prefix(records);
+        self.node_keys.commit_prefix(records);
 
         // Auto-snapshot tick. Best effort: a snapshot is a cache.
         self.commits_since_snapshot = self.commits_since_snapshot.saturating_add(1);
@@ -1342,6 +1343,7 @@ impl WriterSession {
         self.reset_request_parallel_bytes();
         self.unique_index.rollback_all();
         self.pending_types.rollback_to(0);
+        self.node_keys.rollback_to(0);
     }
 
     /// Start making the whole staged batch durable WITHOUT holding the
@@ -1480,6 +1482,7 @@ impl WriterSession {
         // Restores the layer staged after the seal; the sealed layer stays.
         self.unique_index.rollback_staged();
         self.pending_types.rollback_to(records);
+        self.node_keys.rollback_to(records);
         // 3.6 review: types only the dropped rows wrote parallel rows for
         // must not reach the next commit (the sealed prefix keeps its own).
         self.recount_parallel_staging(true);
