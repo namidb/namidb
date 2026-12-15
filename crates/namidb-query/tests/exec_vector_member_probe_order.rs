@@ -16,7 +16,11 @@
 //!   member probe, and no more rows than the 3.5.5 paths;
 //! - with `NAMIDB_VECTOR_MEMBER_PROBE_DEFERRED=1` the member probe takes
 //!   the member scan's place;
-//! - every mode returns the exact top-`k` of the members.
+//! - every mode returns `k` members, each with its exact score, best first;
+//! - the member scan returns the exact top-`k` of the members, and the
+//!   3.5.5 first round returns the `k` best members of its unfiltered
+//!   over-fetch (an approximate probe like any unfiltered search, so not
+//!   always the exact top-`k`: see the correlated case).
 //!
 //! This file holds one test so the process-wide counters are its own.
 
@@ -122,6 +126,36 @@ fn exact(
     scored
 }
 
+/// The contract of every filtered route: `k` rows (the filter admits more
+/// than `k`), distinct, all members, each with its exact score, best first.
+fn assert_members(
+    context: &str,
+    got: &[(NodeId, f64)],
+    model: &BTreeMap<NodeId, Doc>,
+    keep: fn(&Doc) -> bool,
+    query: &[f32],
+    k: usize,
+) {
+    assert_eq!(got.len(), k, "{context}: row count");
+    let distinct: std::collections::BTreeSet<NodeId> = got.iter().map(|(id, _)| *id).collect();
+    assert_eq!(distinct.len(), k, "{context}: duplicate rows");
+    for (rank, (id, score)) in got.iter().enumerate() {
+        let doc = model
+            .get(id)
+            .unwrap_or_else(|| panic!("{context}: rank {rank}: unknown node"));
+        assert!(keep(doc), "{context}: rank {rank}: not a member");
+        let exact = cosine(&doc.embedding, query);
+        assert!(
+            (exact - score).abs() <= 1e-5 * exact.abs().max(1.0),
+            "{context}: rank {rank}: score {score}, exact {exact}"
+        );
+    }
+    assert!(
+        got.windows(2).all(|pair| pair[0].1 >= pair[1].1),
+        "{context}: not best first"
+    );
+}
+
 fn assert_same(context: &str, got: &[(NodeId, f64)], want: &[(NodeId, f64)]) {
     assert_eq!(got.len(), want.len(), "{context}: row count");
     for (rank, ((got_id, got_score), (want_id, want_score))) in got.iter().zip(want).enumerate() {
@@ -174,16 +208,16 @@ enum Mode {
     Legacy,
 }
 
-/// `(rows, route counts)` of one statement in `mode`, checked against the
-/// exact answer.
+/// `(rows, route counts, answer)` of one statement in `mode`, checked
+/// against `want` when given.
 async fn measured(
     snapshot: &Snapshot<'_>,
     cypher: &str,
     params: &Params,
-    want: &[(NodeId, f64)],
+    want: Option<&[(NodeId, f64)]>,
     mode: Mode,
     context: &str,
-) -> (u64, routes::ThreadRouteCounts) {
+) -> (u64, routes::ThreadRouteCounts, Vec<(NodeId, f64)>) {
     routes::set_switches_for_tests(Some(if mode == Mode::Legacy {
         routes::ALL_OFF
     } else {
@@ -199,8 +233,10 @@ async fn measured(
     routes::set_member_probe_first_for_tests(None);
     routes::set_member_probe_deferred_for_tests(None);
     routes::set_switches_for_tests(None);
-    assert_same(&format!("{context} ({mode:?})"), &got, want);
-    (rows, took)
+    if let Some(want) = want {
+        assert_same(&format!("{context} ({mode:?})"), &got, want);
+    }
+    (rows, took, got)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -269,30 +305,100 @@ async fn filtered_search_takes_the_3_5_5_member_route_by_default() {
     };
 
     // Members around the query: the first round fills `k`.
+    //
+    // That round (3.5.5's, the default) asks the index for an unfiltered
+    // over-fetch of `8k` candidates and keeps the `k` best members. Like
+    // any unfiltered search it probes the leaves nearest the query, not all
+    // of them: this index has no RaBitQ codes, so `ef = 8k` probes
+    // `max(ef / 4, 64)` = 64-80 of the 750 leaves (5-6.4k rows), and about
+    // 12k rows lie around centre 3. A true top-`k` member in a leaf the
+    // probe did not reach is not returned, as an unfiltered search misses
+    // it too: k = 40 missed one member in 1 of 30 index builds on 3.8 and
+    // in 3 of 30 on 3.7.0 (the same route), and never with every leaf
+    // probed (`NAMIDB_VECTOR_MIN_NPROBE=100000`, 30 builds each). So the
+    // round is checked against what it promises: the `k` best members of
+    // the same unfiltered over-fetch, each with its exact score.
     let mut correlated = (0u64, 0u64, 0u64);
     for k in [10, 40] {
         let query = rng.around(3);
         let mut params = Params::new();
         params.insert("v".into(), RuntimeValue::Vector(query.clone()));
         let cypher = search("{near: {lte: 0}}", k);
-        let want = exact(&model, |doc| doc.near <= 0, &query, k);
+        let keep: fn(&Doc) -> bool = |doc| doc.near <= 0;
         let context = format!("correlated k={k}");
-        let (default_rows, took) =
-            measured(&snapshot, &cypher, &params, &want, Mode::Default, &context).await;
-        assert_eq!(took.route(Route::MemberProbe), 0, "{context}: {took:?}");
-        assert_eq!(took.rounds, 1, "{context}: {took:?}");
-        let (first_rows, took) = measured(
+        let overfetch = 8 * k;
+        let unfiltered = format!(
+            "CALL search.vector({{label: '{LABEL}', property: 'embedding', query: $v, \
+             k: {overfetch}, ef: {overfetch}}}) YIELD node, score RETURN node, score"
+        );
+        let first_round: Vec<(NodeId, f64)> = run(&snapshot, &unfiltered, &params)
+            .await
+            .into_iter()
+            .filter(|(id, _)| keep(&model[id]))
+            .take(k)
+            .collect();
+        assert_members(
+            &format!("{context} (unfiltered over-fetch)"),
+            &first_round,
+            &model,
+            keep,
+            &query,
+            k,
+        );
+        let (default_rows, took, got) = measured(
             &snapshot,
             &cypher,
             &params,
-            &want,
+            Some(&first_round),
+            Mode::Default,
+            &context,
+        )
+        .await;
+        assert_members(
+            &format!("{context} (Default)"),
+            &got,
+            &model,
+            keep,
+            &query,
+            k,
+        );
+        assert_eq!(took.route(Route::MemberProbe), 0, "{context}: {took:?}");
+        assert_eq!(took.rounds, 1, "{context}: {took:?}");
+        let (first_rows, took, got) = measured(
+            &snapshot,
+            &cypher,
+            &params,
+            None,
             Mode::ProbeFirst,
             &context,
         )
         .await;
+        assert_members(
+            &format!("{context} (ProbeFirst)"),
+            &got,
+            &model,
+            keep,
+            &query,
+            k,
+        );
         assert_eq!(took.route(Route::MemberProbe), 1, "{context}: {took:?}");
-        let (legacy_rows, _) =
-            measured(&snapshot, &cypher, &params, &want, Mode::Legacy, &context).await;
+        let (legacy_rows, _, got) = measured(
+            &snapshot,
+            &cypher,
+            &params,
+            Some(&first_round),
+            Mode::Legacy,
+            &context,
+        )
+        .await;
+        assert_members(
+            &format!("{context} (Legacy)"),
+            &got,
+            &model,
+            keep,
+            &query,
+            k,
+        );
         correlated.0 += default_rows;
         correlated.1 += first_rows;
         correlated.2 += legacy_rows;
@@ -321,8 +427,15 @@ async fn filtered_search_takes_the_3_5_5_member_route_by_default() {
         let want = exact(&model, |doc| doc.level <= 0, &query, k);
         let context = format!("spread k={k}");
         let deferred_before = routes::thread_member_probes_deferred();
-        let (default_rows, took) =
-            measured(&snapshot, &cypher, &params, &want, Mode::Default, &context).await;
+        let (default_rows, took, _) = measured(
+            &snapshot,
+            &cypher,
+            &params,
+            Some(&want),
+            Mode::Default,
+            &context,
+        )
+        .await;
         assert_eq!(took.route(Route::MemberProbe), 0, "{context}: {took:?}");
         assert_eq!(took.route(Route::MemberScan), 1, "{context}: {took:?}");
         assert_eq!(
@@ -330,16 +443,30 @@ async fn filtered_search_takes_the_3_5_5_member_route_by_default() {
             deferred_before,
             "{context}: the default never defers to the member probe"
         );
-        let (legacy_rows, took_legacy) =
-            measured(&snapshot, &cypher, &params, &want, Mode::Legacy, &context).await;
+        let (legacy_rows, took_legacy, _) = measured(
+            &snapshot,
+            &cypher,
+            &params,
+            Some(&want),
+            Mode::Legacy,
+            &context,
+        )
+        .await;
         assert_eq!(
             took_legacy.route(Route::MemberScan),
             1,
             "{context}: {took_legacy:?}"
         );
         let deferred_before = routes::thread_member_probes_deferred();
-        let (deferred_rows, took) =
-            measured(&snapshot, &cypher, &params, &want, Mode::Deferred, &context).await;
+        let (deferred_rows, took, _) = measured(
+            &snapshot,
+            &cypher,
+            &params,
+            Some(&want),
+            Mode::Deferred,
+            &context,
+        )
+        .await;
         assert_eq!(
             routes::thread_member_probes_deferred() - deferred_before,
             1,
