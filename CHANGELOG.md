@@ -1066,13 +1066,26 @@ the entries under Added, Changed and Fixed have the detail.
   `NAMIDB_SWEEP_IDLE_WAIT` (default `30s`) for idle. After that it takes the
   maintenance guard between two passes: it does not queue on the guard
   (a queued sweep would hold back the first base of a new index), it
-  waits for the running pass to install, and the compaction worker starts
-  no further pass while it waits; an admin drain or the first-build lane
-  lets it in after its current pass (the sweep then runs under the budget
-  below, also when the compaction worker is idle). Every pass holds that
-  guard from its
-  basis to its install, so no pass is between an upload and its install
-  while the sweep deletes. A sweep taken between passes runs for at most
+  waits for the compaction steps in flight to install, and the compaction
+  worker starts no further step while it waits; an admin drain or the
+  first-build lane lets it in after its current pass (the sweep then runs
+  under the budget below, also when the compaction worker is idle). A pass
+  of the compaction worker is a chain of steps (search delta runs, base
+  builds, the Nodes and edge merges), each with its own basis and install;
+  under sustained ingest one pass can run for many minutes, and a sweep
+  that waited for the whole pass did not run for the last 10 minutes of a
+  21-minute load. Every step, drain pass and first-build pass holds the
+  guard from its basis to its install, so none is between an upload and
+  its install while the sweep deletes. In a 21-minute load of 8 writers
+  with a replica, the engine on 3 CPUs (the build before this change and
+  this one at the same time on separate CPUs, twice, the CPUs swapped
+  between the runs), the longest stretch of the load without a sweep went
+  from 12.0 and 4.7 minutes to 7.6 and 3.7 minutes, the sweeps freed 1.7
+  and 1.5 GB during the load instead of 1.0 and 0.7 GB, and the store held
+  9.0 and 5.7 GB at the end of the load instead of 10.7 and 6.8 GB; the
+  rows written differed by 1.1 % and 0.1 %. A single step still runs to
+  its end first: the 7.6 minutes were one Nodes merge under that write
+  load. A sweep taken between passes runs for at most
   `NAMIDB_SWEEP_BUSY_BUDGET` (default `5s`) and the next tick resumes it:
   it deletes up to 16 objects at once (never past a pin re-check) and
   starts no retired-manifest load past the middle of the budget. Listing
