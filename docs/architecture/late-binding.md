@@ -87,7 +87,7 @@ bounded heap) with the analysis without late binding (kept with the plan
 for that case). A top-k that falls back pays for the abandoned try, and
 the row bound does not bound its memory well: an operator's rows are
 counted when it hands them up, after it built them, so a try can grow far
-past the bound, up to the memory budget. Measured on a test machine (test
+past the bound, up to the memory budget. Measured with a test build (test
 profile, `MATCH (a)-[:K]->(b)-[:K]->(c) ... ORDER BY b.mid DESC, c.name
 LIMIT 3`, one fallback each): about 30,000 two-hop rows, peak 22.8 MB
 against 3.9 MB with late binding off and 55 ms against 32-36 ms, under a
@@ -105,7 +105,7 @@ of the input, so it does not apply when the input ends (through Filters and
 plain projections) in a grouping or a `DISTINCT`, as in Interactive 5: no
 3.7 route streams such an input into a heap, they all materialise it, so
 the late route holds nothing more, and bounding it sent ic5 through the
-fallback, which did the work twice (ic5 p50 461 -> 701 ms on the test machine before
+fallback, which did the work twice (ic5 p50 461 -> 701 ms before
 this was seen). The 3.7 route starts from the budget as it
 stood before the try, since the budget's refusal is sticky (a stop for
 process memory pressure stands), so a statement the streamed route
@@ -139,9 +139,9 @@ before its serial loop answers a window.
   Late hydrations are also counted in `namidb_expand_hydrated_nodes_total`,
   where the Expand would have counted them.
 
-## Measured (3.8, test machine, LDBC SF1 subset with posts and comments)
+## Measured (3.8, LDBC SF1 subset with posts and comments)
 
-Release builds, server pinned to 30 cores of a shared 96-core arm64 host,
+Release builds, server pinned to 30 cores of a shared host,
 the first 10 official parameters, base = the build before late binding.
 
 | statement | warm, file store (median) | first run, store +20 ms per request (sum of 5 parameters x 2 rounds) | repeated runs, store +20 ms (median) |

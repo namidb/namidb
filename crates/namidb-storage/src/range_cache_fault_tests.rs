@@ -888,6 +888,57 @@ async fn small_reads_come_back_from_the_device_after_eviction_and_restart() {
     );
 }
 
+/// Two caches in one process never share a small read's span GET. The
+/// leader of a GET writes the span to its own cache's device, so a read of
+/// another cache that joined it got its bytes but left its own device
+/// without the span: after an eviction (or a restart) that read went back
+/// to the store. Storage keys do not name the cache, and the fault tests
+/// of one process use the same key namespace, paths and e-tags, so this is
+/// what made `small_reads_come_back_from_the_device_after_eviction_and_restart`
+/// fail about one run in ten next to the other fault tests (3.7.0 too).
+/// Here the store answers each GET after 300 ms, and the second cache reads
+/// the same spans 50 ms after the first started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_caches_never_share_a_small_read_span_fetch() {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    let fixture = Fixture::new().await;
+    let slow = Fixture {
+        store: Arc::new(ThrottledStore::new(
+            fixture.store.clone(),
+            ThrottleConfig {
+                wait_get_per_call: Duration::from_millis(300),
+                ..ThrottleConfig::default()
+            },
+        )),
+        bodies: fixture.bodies[..1].to_vec(),
+    };
+    let reads = small_read_ranges();
+    let (dir_a, dir_b) = (disk_tempdir(), disk_tempdir());
+    let first = ImmutableRangeCache::open(fault_config(dir_a.path()))
+        .await
+        .unwrap();
+    let second = ImmutableRangeCache::open(fault_config(dir_b.path()))
+        .await
+        .unwrap();
+    let (_, _) = futures::join!(small_reads(&slow, &first, &reads), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        small_reads(&slow, &second, &reads).await
+    });
+    // Each cache's device holds every span its reads used.
+    for (name, cache) in [("first", &first), ("second", &second)] {
+        device_wait(cache).await;
+        cache.clear_memory();
+        let (remote, _) = small_reads(&slow, cache, &reads).await;
+        assert_eq!(
+            remote,
+            0,
+            "{name} cache: small reads went back to the store after eviction: {:?} {:?}",
+            cache.stats(),
+            cache.device_stats()
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_small_read_spans_every_small_read_is_its_own_get() {
     let dir = disk_tempdir();

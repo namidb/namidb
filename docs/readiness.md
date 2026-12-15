@@ -95,7 +95,7 @@ Phases that decide readiness:
    (`NAMIDB_WARM_COUNT_RECONCILE_MAX_BYTES`, a sixteenth of
    `NAMIDB_MEMORY_MAX_BYTES` by default) and stops, installing nothing,
    past it or under memory pressure.
-5. `filter_sets` (3.8 S8): after the phases above, the filter membership
+5. `filter_sets` (3.8): after the phases above, the filter membership
    partition of every native filter property of every vector index (one
    column pass per property keeps the ids of every value, so the first
    filtered vector searches after a start find their member set instead of
@@ -120,7 +120,7 @@ A build registered with `before_ready = true` while the namespace is still
 warming holds readiness until it ends, within the same bound.
 
 The label count seeds (`count_seed`) and the filter-membership builds of
-filtered vector searches (`filter_sets`, 3.8 S8) are registered this way,
+filtered vector searches (`filter_sets`, 3.8) are registered this way,
 both with `before_ready = false`: they are listed while they run, and a
 statement whose deadline passes while it waits on one is refused as a
 retryable 503 `warming` instead of a 504. These shared builds do not hold
@@ -157,7 +157,7 @@ single-tenant mode), with no namespace label:
 | `NAMIDB_WARM_FILTER_SETS_MAX_WAIT` | `20s` | The longest the open-time filter-set partitions hold readiness; `0` never holds it. |
 | `NAMIDB_PREFETCH` | on | `0` turns the open-time warm-up off (state `off`). |
 
-## Measured (3.8 W8)
+## Measured (3.8)
 
 A 200,000-passage namespace (NQ text, Cohere 768-d embeddings, a full-text
 and a vector index; 169 nodes rewritten after the load so the node SSTs
@@ -167,7 +167,7 @@ with 25 ms or 60 ms added to every response, the engine on 4 cores with an
 probes from the process start; "new" is the median of seven statements of
 the same kind the engine had not run, once warm.
 
-| | before W8, routed at `/v0/health` 200 | W8, routed at `?ready=warm` 200 |
+| | before, routed at `/v0/health` 200 | 3.8, routed at `?ready=warm` 200 |
 |---|---|---|
 | 25 ms, primary: time to the gate | 0.31 s | 3.94 s |
 | first vector search (new on the warm engine) | 276 ms (112 ms) | 136 ms (112 ms) |
