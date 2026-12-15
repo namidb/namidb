@@ -70,7 +70,19 @@ pub use exec::{
 // 3.6 fw2: progress-reporting write entry points.
 pub use exec::{execute_write_checked_reporting, execute_write_staged_reporting, WriteProgress};
 pub use optimize::{convert_cross_to_hash, normalize_filters, optimize, predicate_pushdown};
-pub use parser::{parse, ParseError, ParseResult, Query};
+pub use parser::{parse, ParseError, ParseResult, Query, MAX_PATTERN_STEPS, MAX_STATEMENT_DEPTH};
+
+/// Stack size of the threads statements run on in the server (its runtime
+/// threads and the hybrid second-leg thread) and in the Python client.
+///
+/// Parsing, lowering, the optimiser passes, `EXPLAIN`, execution and
+/// dropping a plan recurse once per level of the plan, and a statement may
+/// build up to [`MAX_STATEMENT_DEPTH`] levels. 16 MiB held about 1,250
+/// `WITH … WHERE` levels in a release build, under the limit; 64 MiB holds
+/// every measured statement shape at the limit with room to spare (an
+/// overflow aborts the whole process). Only the pages a statement touches
+/// are ever resident.
+pub const STATEMENT_THREAD_STACK_BYTES: usize = 64 * 1024 * 1024;
 pub use plan::{
     collect_route_notes, explain, explain_plan_lines, explain_query, explain_query_raw,
     explain_query_raw_tree, explain_query_raw_tree_verbose, explain_query_raw_verbose,

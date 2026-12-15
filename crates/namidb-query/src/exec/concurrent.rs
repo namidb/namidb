@@ -165,14 +165,11 @@ pub fn concurrent_plan_labels(plan: &LogicalPlan) -> Vec<&str> {
             }
             _ => {}
         }
+        // `children()` already holds a FOREACH body and an Apply subplan:
+        // walking them once more made the walk exponential in the nesting
+        // (a statement of 32 nested FOREACH ran for minutes).
         for child in plan.children() {
             walk(child, out);
-        }
-        if let LogicalPlan::Foreach { body, .. } = plan {
-            walk(body, out);
-        }
-        if let LogicalPlan::Apply { subplan, .. } = plan {
-            walk(subplan, out);
         }
     }
     fn element_labels<'a>(elements: &'a [CreateElement], out: &mut Vec<&'a str>) {
@@ -461,4 +458,38 @@ pub async fn stage_write_prepared(
 /// concurrent path and compare it with the direct one.
 pub(crate) fn selftest_enabled() -> bool {
     std::env::var("NAMIDB_CONCURRENT_WRITES_SELFTEST").is_ok_and(|value| value == "1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::concurrent_plan_labels;
+
+    /// 3.8: the walk visits each nested FOREACH body once (it visited each
+    /// twice, 2^depth in all, and a write statement of 32 nested FOREACH
+    /// clauses never finished).
+    #[test]
+    fn plan_labels_walk_nested_foreach_once() {
+        let depth = 64;
+        let src = format!(
+            "CREATE (n:Outer) {}CREATE (:Inner){}",
+            (0..depth)
+                .map(|i| format!("FOREACH (x{i} IN [1] | "))
+                .collect::<String>(),
+            ")".repeat(depth)
+        );
+        let query = crate::parse(&src).expect("parses");
+        let plan = crate::plan::lower::lower(&query).expect("lowers");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let labels: Vec<String> = concurrent_plan_labels(&plan)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let _ = tx.send(labels);
+        });
+        let labels = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the walk finishes");
+        assert_eq!(labels, ["Inner", "Outer"]);
+    }
 }

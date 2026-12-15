@@ -251,6 +251,19 @@ enum Cmd {
 }
 
 fn main() -> anyhow::Result<()> {
+    // 3.8: a statement may build a plan up to the parser's depth limit, and
+    // every pass over it recurses once per level; the 8 MiB main thread
+    // overflowed (aborting the CLI) well below it. Run on the server's
+    // statement stack instead.
+    std::thread::Builder::new()
+        .name("namidb".into())
+        .stack_size(namidb_query::STATEMENT_THREAD_STACK_BYTES)
+        .spawn(cli_main)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn cli_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

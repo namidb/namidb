@@ -79,7 +79,8 @@ pub enum ErrorCode {
     UnexpectedEof,
     /// E011 — duplicate aliasing within the same projection scope.
     DuplicateAlias,
-    /// E012 — expression nesting exceeded the parser's recursion limit.
+    /// E012 — expression nesting, or the depth of the plan a statement
+    /// would build, exceeded the parser's limit.
     RecursionLimit,
 }
 

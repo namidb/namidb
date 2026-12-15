@@ -637,27 +637,39 @@ async fn a_filter_value_flipped_in_the_memtable_applies_immediately_on_every_leg
     );
 }
 
-/// Past the fresh-document bound the read takes the exact scan (still
-/// exact), counts it, and asks for an early flush.
+/// Past the fresh-document bound one read collects (a bulk load), the
+/// reads of the committed memtable share one analysis of its documents
+/// instead of each taking the exact scan (3.8): served by the index, still
+/// exact, counted as merged, and the early flush is still requested. Before 3.8 every
+/// such read scanned the whole corpus until the flush landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn past_the_bound_the_read_scans_and_requests_a_flush() {
+async fn past_the_bound_the_reads_share_one_analysis_and_request_a_flush() {
     let (mut writer, mut model) = indexed("fresh-overflow", Layout::Ft4Base).await;
     let limit = namidb_storage::search_freshness::fresh_text_max_docs();
-    let before = namidb_storage::route_telemetry::snapshot().text_fresh_overflow;
+    let before = namidb_storage::route_telemetry::snapshot().text_fresh_merged;
     let _ = namidb_storage::search_freshness::take_flush_request("fresh-overflow");
     for ordinal in 0..=limit {
         let doc = model.new_doc(10_000 + ordinal);
         model.write(&mut writer, NodeId::new(), doc);
     }
+    // A rewrite and a delete of indexed documents ride along.
+    let ids = model.ids();
+    let mut doc = model.docs[&ids[3]].clone();
+    doc.body = Some("graph graph rewritten storage".into());
+    model.write(&mut writer, ids[3], doc);
+    model.delete(&mut writer, ids[5]);
     writer.commit_batch().await.unwrap();
     let parsed = namidb_storage::text::parse_query("graph");
-    assert!(writer
-        .snapshot()
-        .text_search(INDEX, LABEL, &parsed, Some(10))
-        .await
-        .unwrap()
-        .is_none());
-    assert!(namidb_storage::route_telemetry::snapshot().text_fresh_overflow > before);
+    assert!(
+        writer
+            .snapshot()
+            .text_search(INDEX, LABEL, &parsed, Some(10))
+            .await
+            .unwrap()
+            .is_some(),
+        "past the bound the index serves, from the shared analysis"
+    );
+    assert!(namidb_storage::route_telemetry::snapshot().text_fresh_merged > before);
     assert!(namidb_storage::search_freshness::take_flush_request(
         "fresh-overflow"
     ));
@@ -667,6 +679,59 @@ async fn past_the_bound_the_read_scans_and_requests_a_flush() {
         hits(&run(&writer.snapshot(), &cypher, &params).await),
         hits(&run(&oracle.snapshot(), &cypher, &params).await)
     );
+    // Every query, k and filter answers exactly like the flat oracle (a
+    // phrase, a prefix the fresh documents carry and a native filter take
+    // the exact scan, plain terms the shared analysis).
+    for query in QUERIES {
+        for k in [Some(1), Some(10), None] {
+            for filter in [None, Some("{vigente: true}")] {
+                let (cypher, params) = bm25(query, k, filter);
+                assert_eq!(
+                    hits(&run(&writer.snapshot(), &cypher, &params).await),
+                    hits(&run(&oracle.snapshot(), &cypher, &params).await),
+                    "shared: {query:?} k={k:?} filter={filter:?}"
+                );
+            }
+        }
+        let parsed = namidb_storage::text::parse_query(query);
+        if !query.contains('*') && !query.contains('"') {
+            assert!(
+                writer
+                    .snapshot()
+                    .text_search(INDEX, LABEL, &parsed, Some(10))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{query:?} fell back to the exact scan"
+            );
+        }
+    }
+
+    // One more commit: a new memtable, a new analysis, still exact.
+    let mut doc = model.new_doc(90_000);
+    doc.body = Some("fresh graph engine after the shared analysis".into());
+    model.write(&mut writer, NodeId::new(), doc);
+    writer.commit_batch().await.unwrap();
+    let oracle = model.oracle("fresh-overflow-oracle-2").await;
+    for query in ["graph engine", "fresh", "search index"] {
+        let (cypher, params) = bm25(query, Some(10), None);
+        assert_eq!(
+            hits(&run(&writer.snapshot(), &cypher, &params).await),
+            hits(&run(&oracle.snapshot(), &cypher, &params).await),
+            "after another commit: {query:?}"
+        );
+    }
+
+    // Flushed, the index holds them all and answers the same.
+    writer.flush(schema()).await.unwrap();
+    for query in ["graph engine", "fresh", "search index"] {
+        let (cypher, params) = bm25(query, Some(10), None);
+        assert_eq!(
+            hits(&run(&writer.snapshot(), &cypher, &params).await),
+            hits(&run(&oracle.snapshot(), &cypher, &params).await),
+            "flushed: {query:?}"
+        );
+    }
 }
 
 /// 3.6.1: an unflushed document larger than `NAMIDB_BM25_MAX_DOCUMENT_BYTES`

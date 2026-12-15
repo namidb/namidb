@@ -21,6 +21,7 @@ pub mod lexer;
 
 pub use ast::*;
 pub use error::{ErrorCode, ParseError, ParseResult, SourceSpan};
+pub use grammar::{MAX_PATTERN_STEPS, MAX_STATEMENT_DEPTH};
 pub use lexer::{lex, Spanned, Token};
 
 /// Parse a Cypher source string into a [`Query`] AST.

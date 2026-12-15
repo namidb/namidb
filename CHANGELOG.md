@@ -160,6 +160,17 @@ the entries under Added, Changed and Fixed have the detail.
   fails the statement (`late binding: node ... was proven but cannot be
   read`) instead of returning a stub (`NAMIDB_LATE_BIND=0` restores the
   3.7 route).
+- A statement deeper than 4,096 plan levels, or whose patterns have more
+  than 2,048 relationship steps, gets 400 `parse_error` (Bolt
+  `Neo.ClientError.Statement.SyntaxError`, code E012, "statement is too
+  deep") before it is planned. Levels are clauses, `WHERE`, `ORDER BY`,
+  `SKIP`, `LIMIT`, aggregating projections, `UNION` parts, subquery
+  expressions, pattern parts, relationship steps after a pattern's first,
+  labels after a node's first and property-map entries after the first of
+  a matched node or relationship; the patterns a `CREATE` or `MERGE`
+  writes do not count. 3.7.0 answered no statement above about 2,700
+  levels or 2,048 steps: past about 1,350 chained clauses it aborted the
+  whole process (see **Fixed**). No switch.
 
 **Search**
 
@@ -1220,7 +1231,7 @@ the entries under Added, Changed and Fixed have the detail.
   reservation were therefore not needed there. A run started right after the
   bulk load is not counted: 31,500 unflushed documents sent every full-text
   read to the exact scan until the early flush finished, and its statements
-  failed with memory pressure meanwhile.
+  failed with memory pressure meanwhile (fixed in 3.8.0, see **Fixed**).
 - Range cache (S6): with an NVMe tier, the RAM reserved for Foyer's
   persistent index now follows what the index holds (128 bytes per entry or
   the measured tables, plus a quarter, plus 64 MiB, never more than the
@@ -2010,6 +2021,44 @@ the entries under Added, Changed and Fixed have the detail.
   binding off; over about 100,000 rows, 34.5 MB and 157 ms against 13.1 MB
   and 129 ms (test build). Nothing falls back on the LDBC SF1 Interactive
   complex reads. See `docs/architecture/late-binding.md`.
+- **One deep statement aborted the server process (also in 3.7.0).** About
+  1,350 or more chained clauses (`WITH`, `UNWIND`, `MATCH`, `CALL`, `UNION`
+  parts), nested `CALL { ... }` or `FOREACH` blocks, relationship steps or
+  label alternatives, a matched node's or relationship's property map of
+  about 1,400 entries, or about 6,500 chained property or
+  index accesses (`m.a.a...`, `l[0][0]...`), overflowed the statement's
+  stack in the planner, `EXPLAIN`, execution or the plan's drop, and the
+  overflow aborted the process with every other request in it. The parser now
+  refuses such statements before planning (see **Breaking and behaviour
+  changes**; four chained accesses count as one level of the existing
+  2,048-level expression bound), and statements run on 64 MiB stacks
+  instead of 16 MiB. Every shape 3.7.0 answered still answers. Planning a
+  long `MATCH` pattern is also quadratic in its steps (4,000 steps took
+  18 s and 2.4 GB), hence the 2,048-step cap. A write statement of nested
+  `FOREACH` blocks (or nested writing `CALL` subqueries) also took time
+  doubling with each level before it ran (24 levels 0.7 s, 32 levels more
+  than a minute); it is now linear.
+- **Full-text reads right after a bulk load failed until the early flush
+  (also in 3.7.0).** With more than `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS`
+  (5,000) unflushed documents of an indexed label, every `search.bm25` (and
+  the BM25 leg of `search.hybrid`) decoded the whole memtable and then ran
+  the exact scan of the whole label until the early flush folded the
+  documents in; at 64 connections those scans failed with 503 `overloaded`
+  or memory pressure. The reads of a committed memtable now share one
+  analysis of its unflushed documents, built once by the first read that
+  needs it (at most two are built at a time; a read that finds no slot falls
+  back as before), and the index serves them merged in, with the same hits
+  and scores as the exact scan. A query with a quoted phrase, or with a
+  prefix that one of the unflushed documents carries, a read with native
+  filter groups, and a read inside a transaction still take the exact scan
+  past the bound. Measured with 800,000 indexed NQ passages plus 40,000
+  unflushed ones, 12 CPUs and 64 connections for 120 s, straight after the
+  load: 0 errors and 128,937 answers (the first in the first second), where
+  the same build before the change had 135 errors and 70,173 answers (12 in
+  the first 40 s) and 3.7.0 62 errors and 7,434 answers; right after a
+  restart (the documents replayed from the WAL) 0 errors and 129,461
+  answers, against 111 errors and 76,761 answers, and 3.7.0's 62 errors and
+  7,300 answers.
 
 ## [3.7.0] - 2026-12-08
 
