@@ -21,8 +21,9 @@ in use = live heap bytes + shared resident pages (RssShmem) + boot baseline
 - **Live heap bytes**: a counting wrapper around the global allocator adds
   each allocation and subtracts each free. A thread keeps a small running
   delta and adds it to one of 64 process counters only when it passes
-  16 KiB, so the cost is one thread-local add and one compare per
-  allocation (see "Cost").
+  16 KiB, so the cost is one thread-local add, one compare and one store per
+  allocation and per free, inlined where the allocation is made (see
+  "Cost").
 - **RssShmem**: shared memory the process maps (counted as it is, as before).
 - **Boot baseline**: what was resident outside the heap once the engine had
   started (its code, thread stacks, the allocator's own tables), measured
@@ -136,11 +137,27 @@ compares the same memory in use minus the caches.
 
 ## Cost
 
-The wrapper's methods are out of line: inlined into every allocation site
-(the allocator shim is inlined under LTO) they grew the server's code from
-45.8 to 62.6 MiB and cost 1-2% of throughput whether counting was on or
-off. Out of line, vector search (k=10, 200,000 Cohere 768-d vectors, 64
-connections, engine on 16 cores, 3 rounds of 30 s each, rotating order):
+The count's fast path (a thread-local add, a compare and a store) is
+inlined at every allocation and free; a thread's first count (which picks
+its counter and arranges the flush at thread exit) and every flush are out
+of line. Inlining all of it grew the server's code from 45.8 to 62.6 MiB;
+the inlined fast path adds about 3.3 MB (36.1 to 39.5 MB of code).
+
+An earlier 3.8 build kept the whole wrapper out of line: one more call, a
+stack frame and a check of the on/off switch per allocation and per free.
+CPU-bound statements that allocate per row (string building, list
+building, a projection per row) then ran 9-22% slower than 3.7.0 with the
+same compiler. With the fast path inlined, and with fewer allocations per
+row in the evaluator (function names, string `+`, binding names), they ran
+6-25% faster than 3.7.0 in the same measurement; the numbers are in the
+CHANGELOG under **Changed**. Counting runs whatever `NAMIDB_MEMORY_GUARD_BASIS` says: with
+`rss` nothing reads the count, and checking the switch at every allocation
+would cost more than the add.
+
+Vector search throughput was measured with the out-of-line wrapper (k=10,
+200,000 Cohere 768-d vectors, 64 connections, engine on 16 cores, 3 rounds
+of 30 s each, rotating order) and has not been measured again with the
+inlined fast path:
 
 | build | statements/s (mean of 3) |
 |---|---|

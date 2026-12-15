@@ -2033,6 +2033,25 @@ the entries under Added, Changed and Fixed have the detail.
   median and up to 1.27x its time on the heaviest parameters; the reason is
   written down in `docs/architecture/relationship-reads.md`, with ic7 and
   ic11.
+- **CPU-bound statements at least as fast as 3.7.0.** The memory guard's
+  count of live heap bytes now costs a thread-local add, a compare and a
+  store inlined at each allocation and free (it was an extra call per
+  allocation, which made statements that allocate per row 9-22% slower than
+  3.7.0 in earlier 3.8 builds). The evaluator also allocates less per row:
+  a function call no longer builds its lowercased name on the heap, string
+  `+` allocates its result once, `UNWIND` and projections bind by the
+  interned name instead of a copy of it per row, a global aggregate
+  (`RETURN count(*)`, `sum(...)`) no longer looks up its group per row,
+  and a filter on a computed alias gets no tolerant copy right above an
+  `UNWIND` (see **Changed**, `WHERE` on an alias a `WITH` computes).
+  Measured on 1,000,000-row `UNWIND range(...)` statements (both versions
+  built with the same compiler, 4 pinned cores, median of 7, two
+  interleaved rounds), time as a share of 3.7.0's: string building
+  (`'ab' + toString(i) + 'ba'`, then `size`) 0.75, `btrim` with and
+  without a character set 0.75-0.80, arithmetic with a `WHERE` on a
+  computed alias 0.91, `CASE` 0.94, list building and `size` 0.87,
+  grouping 0.62, `ORDER BY ... LIMIT` 0.88, a property read over 300,000
+  nodes 0.93-0.98.
 
 ### Fixed
 
