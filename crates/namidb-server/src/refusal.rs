@@ -682,6 +682,11 @@ pub(crate) fn exec_refusal(e: &ExecError, ctx: &ExecContext) -> Refusal {
         ExecError::Storage(E::RelationshipLimit { .. }) => {
             Refusal::new("relationship_limit", message)
         }
+        // A property value nested past what the storage keeps: the
+        // statement's own argument, refused before anything was staged.
+        ExecError::Storage(E::ValueTooDeep { limit, .. }) => {
+            Refusal::new("eval_error", message).detail("limit", *limit)
+        }
         other if other.is_unsupported() => Refusal::new("unsupported", message),
         ExecError::Eval(_) => Refusal::new("eval_error", message),
         ExecError::Storage(storage) if storage_is_transient(storage) => {

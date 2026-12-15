@@ -130,6 +130,136 @@ pub struct NodeWriteRecord {
 // older payloads, which are always JSON, still decode.
 const NODE_PAYLOAD_BINARY: u8 = 0;
 
+/// The deepest nesting of lists and maps a stored property value may have:
+/// a value at the property's root is at depth 0, each list or map level adds
+/// one. The node property pages of an SST keep at most this many levels
+/// ([`crate::sst::nodes::property_pages::DEFAULT_NODE_PROPERTY_MAX_VALUE_DEPTH`],
+/// which 3.7.0 reads too), so a write past it is refused before it is staged
+/// ([`check_property_depth`]).
+pub const MAX_PROPERTY_VALUE_DEPTH: usize =
+    crate::sst::nodes::property_pages::DEFAULT_NODE_PROPERTY_MAX_VALUE_DEPTH as usize;
+
+/// Refuse a property map holding a value nested deeper than `limit` levels
+/// ([`Error::ValueTooDeep`]): as the property pages count it, the property's
+/// value is at depth 0 and every element or entry of a list or map one level
+/// below its container, and no value may sit below depth `limit`. Iterative
+/// and stops at the first value past the limit, so a value built millions
+/// of levels deep costs no stack.
+pub fn check_property_depth(properties: &BTreeMap<String, Value>, limit: usize) -> Result<()> {
+    for (name, value) in properties {
+        check_value_depth(name, value, limit)?;
+    }
+    Ok(())
+}
+
+/// [`check_property_depth`] for one property `name` holding `value`.
+pub fn check_value_depth(name: &str, value: &Value, limit: usize) -> Result<()> {
+    if !matches!(value, Value::List(_) | Value::Map(_)) {
+        return Ok(());
+    }
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
+    while let Some((value, depth)) = stack.pop() {
+        let empty = match value {
+            Value::List(items) => items.is_empty(),
+            Value::Map(entries) => entries.is_empty(),
+            _ => true,
+        };
+        if empty {
+            continue;
+        }
+        if depth + 1 > limit {
+            return Err(Error::ValueTooDeep {
+                property: name.to_string(),
+                limit,
+            });
+        }
+        let nested = |child: &&Value| matches!(child, Value::List(_) | Value::Map(_));
+        match value {
+            Value::List(items) => {
+                stack.extend(items.iter().filter(nested).map(|child| (child, depth + 1)))
+            }
+            Value::Map(entries) => stack.extend(
+                entries
+                    .values()
+                    .filter(nested)
+                    .map(|child| (child, depth + 1)),
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Deepest JSON nesting (arrays and objects) of `bytes`, outside strings.
+fn json_nesting(bytes: &[u8]) -> usize {
+    let (mut depth, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// JSON nesting a record may have and still be decoded (on a thread with a
+/// 256 MiB stack): far past anything [`check_property_depth`] lets through.
+const DEEP_JSON_MAX_NESTING: usize = 65_536;
+
+/// Decode a JSON record; a record nested past serde_json's default
+/// recursion limit of 128 (a property value about 62 levels deep, which
+/// 3.7.0 and earlier 3.8 builds acknowledged) is decoded again without that
+/// limit on a thread with a large stack, so the namespace stays readable
+/// and the node or relationship can be deleted.
+fn decode_json_record<T>(bytes: &[u8]) -> Result<T>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    match serde_json::from_slice(bytes) {
+        Ok(value) => Ok(value),
+        Err(error) if error.to_string().starts_with("recursion limit exceeded") => {
+            let nesting = json_nesting(bytes);
+            if nesting > DEEP_JSON_MAX_NESTING {
+                return Err(Error::Json(error));
+            }
+            let owned = bytes.to_vec();
+            std::thread::Builder::new()
+                .name("namidb-deep-record".into())
+                .stack_size(256 * 1024 * 1024)
+                .spawn(move || {
+                    let mut de = serde_json::Deserializer::from_slice(&owned);
+                    de.disable_recursion_limit();
+                    let value = T::deserialize(&mut de)?;
+                    de.end()?;
+                    // Dropping a deeply nested value recurses too: the caller
+                    // drops it on its own stack only if it keeps it, and the
+                    // depth here is bounded by DEEP_JSON_MAX_NESTING.
+                    Ok::<T, serde_json::Error>(value)
+                })
+                .map_err(Error::Io)?
+                .join()
+                .map_err(|_| Error::invariant("deep record decode thread panicked"))?
+                .map_err(Error::Json)
+        }
+        Err(error) => Err(Error::Json(error)),
+    }
+}
+
 impl NodeWriteRecord {
     pub fn encode(&self) -> Result<Bytes> {
         if self.properties.values().any(is_binary_property_value) {
@@ -151,8 +281,7 @@ impl NodeWriteRecord {
         if let Some((&NODE_PAYLOAD_BINARY, body)) = bytes.split_first() {
             return decode_binary_node_record(body);
         }
-        let v = serde_json::from_slice(bytes)?;
-        Ok(v)
+        decode_json_record(bytes)
     }
 }
 
@@ -373,8 +502,7 @@ impl EdgeWriteRecord {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let v = serde_json::from_slice(bytes)?;
-        Ok(v)
+        decode_json_record(bytes)
     }
 }
 
@@ -5507,5 +5635,96 @@ mod tests {
     /// Helper: extract the trailing filename from a relative SST path.
     fn file_basename(path: &str) -> &str {
         path.rsplit('/').next().unwrap_or(path)
+    }
+}
+
+#[cfg(test)]
+mod deep_record_tests {
+    use super::*;
+
+    fn nested(depth: usize) -> Value {
+        let mut value = Value::List(Vec::new());
+        for _ in 0..depth {
+            value = Value::List(vec![value]);
+        }
+        value
+    }
+
+    /// A record holding a value past serde_json's default recursion limit
+    /// (written by 3.7.0, which did not refuse it) decodes again, so the
+    /// namespace stays readable and the node deletable.
+    #[test]
+    fn records_nested_past_the_json_recursion_limit_decode() {
+        for depth in [61usize, 62, 64, 200] {
+            let node = NodeWriteRecord {
+                properties: BTreeMap::from([("p".to_string(), nested(depth))]),
+                schema_version: 1,
+                labels: vec![3],
+            };
+            let bytes = node.encode().unwrap();
+            assert_eq!(
+                NodeWriteRecord::decode(&bytes).unwrap(),
+                node,
+                "depth {depth}"
+            );
+            let edge = EdgeWriteRecord {
+                properties: node.properties.clone(),
+                schema_version: 1,
+            };
+            let bytes = edge.encode().unwrap();
+            assert_eq!(
+                EdgeWriteRecord::decode(&bytes).unwrap().properties,
+                edge.properties
+            );
+            // Drop the deep values on a large stack, as decode built them.
+            std::thread::Builder::new()
+                .stack_size(256 * 1024 * 1024)
+                .spawn(move || drop((node, edge)))
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+        // Not JSON at all still fails as before.
+        assert!(NodeWriteRecord::decode(b"{\"properties\": [").is_err());
+    }
+
+    #[test]
+    fn the_depth_check_matches_the_property_pages() {
+        let limit = MAX_PROPERTY_VALUE_DEPTH;
+        assert_eq!(limit, 32);
+        let ok = |value: Value| check_value_depth("p", &value, limit).is_ok();
+        assert!(ok(nested(32)));
+        assert!(!ok(nested(33)));
+        assert!(ok(Value::I64(1)));
+        // A scalar one level below the limit counts as a level.
+        let mut leaf = Value::List(vec![Value::I64(1)]);
+        for _ in 0..31 {
+            leaf = Value::List(vec![leaf]);
+        }
+        assert!(ok(leaf.clone()));
+        assert!(!ok(Value::List(vec![leaf])));
+        let mut map = Value::Map(BTreeMap::new());
+        for _ in 0..33 {
+            map = Value::Map(BTreeMap::from([("a".to_string(), map)]));
+        }
+        assert!(!ok(map));
+        // Against the property pages' own measure, at and past the limit.
+        for depth in [31usize, 32, 33, 40] {
+            let value = nested(depth);
+            let pages = crate::sst::nodes::property_pages::encode_canonical_value(&value).is_ok();
+            assert_eq!(ok(value), pages, "depth {depth}");
+        }
+        // A value 100,000 levels deep is refused without recursion.
+        let mut deep = Value::List(Vec::new());
+        for _ in 0..100_000 {
+            deep = Value::List(vec![deep]);
+        }
+        assert!(check_value_depth("p", &deep, limit).is_err());
+        std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(move || drop(deep))
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

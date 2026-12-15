@@ -2903,6 +2903,12 @@ impl WriterSession {
     where
         I: IntoIterator<Item = String>,
     {
+        // Refused before anything is staged: a value the property pages
+        // cannot hold would be acknowledged and then block every flush.
+        crate::flush::check_property_depth(
+            &record.properties,
+            crate::flush::MAX_PROPERTY_VALUE_DEPTH,
+        )?;
         self.ensure_claimed_for_staging()?;
         let lsn = self.alloc_lsn();
         let mut label_ids: Vec<u32> = labels
@@ -2977,6 +2983,7 @@ impl WriterSession {
         dst: NodeId,
         record: &EdgeWriteRecord,
     ) -> Result<u64> {
+        check_edge_property_depth(&record.properties)?;
         let payload = record.encode()?;
         self.stage_edge_payload(edge_type, src, dst, payload)
     }
@@ -3070,6 +3077,7 @@ impl WriterSession {
                 // 3.6 review: the whole row is rewritten and the batch keeps
                 // every version, so bound both the row and the batch's
                 // rewritten bytes before staging anything.
+                check_edge_property_depth(&record.properties)?;
                 let payload = record.encode()?;
                 let row_cap = crate::parallel_edges::max_row_bytes();
                 if creates && payload.len() > row_cap {
@@ -11537,4 +11545,24 @@ mod tests {
         .unwrap();
         assert_serving(&store, &paths, &probe, 7, "after deleting sweep").await;
     }
+}
+
+/// [`crate::flush::check_property_depth`] for a relationship's stored
+/// properties: each relationship's own values at most
+/// [`crate::flush::MAX_PROPERTY_VALUE_DEPTH`] levels deep. The parallel-row
+/// property holds the other relationships' values four levels down
+/// (`edges` list, entry map, `properties` map), so it gets four more.
+fn check_edge_property_depth(
+    properties: &std::collections::BTreeMap<String, namidb_core::value::Value>,
+) -> Result<()> {
+    let limit = crate::flush::MAX_PROPERTY_VALUE_DEPTH;
+    for (name, value) in properties {
+        let limit = if name == crate::parallel_edges::PARALLEL_PROPERTY {
+            limit + 4
+        } else {
+            limit
+        };
+        crate::flush::check_value_depth(name, value, limit)?;
+    }
+    Ok(())
 }

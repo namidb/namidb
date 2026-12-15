@@ -166,6 +166,18 @@ pub enum Error {
     )]
     RelationshipLimit { cap: usize, rel_type: String },
 
+    /// A write would store a property value that nests lists or maps deeper
+    /// than the storage keeps ([`crate::flush::MAX_PROPERTY_VALUE_DEPTH`]
+    /// levels). Refused before the write is staged, so every acknowledged
+    /// write can be flushed and read back (3.7.0 acknowledged such a write,
+    /// then could not flush it, and from about 62 levels could not read the
+    /// namespace). Deterministic: the statement is rolled back.
+    #[error(
+        "property `{property}` nests lists or maps more than {limit} levels deep, which cannot \
+         be stored"
+    )]
+    ValueTooDeep { property: String, limit: usize },
+
     /// The expected manifest version does not exist yet.
     #[error("manifest version {0} not found")]
     ManifestNotFound(u64),
