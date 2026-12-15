@@ -34,7 +34,11 @@ use crate::sst::search_delta::{
 
 #[path = "v6_codes.rs"]
 mod codes;
-pub(crate) use codes::clear_resident_codes;
+pub(crate) use codes::{clear_resident_codes, forget_resident_codes, resident_tail_rows};
+#[cfg(test)]
+pub(crate) use codes::{
+    has_resident_codes, install_resident_codes_for_tests, resident_tail_rows_within,
+};
 pub use codes::{resident_code_cache_bytes, resident_exact_row_cache_bytes};
 #[path = "v6_external.rs"]
 mod external;

@@ -343,7 +343,7 @@ fn policy(force_base: bool) -> SearchCompactionPolicy {
         vector_base_delta_rows: u64::MAX,
         vector_base_max_input_bytes: u64::MAX,
         vector_base_growth_percent: 0,
-        vector_base_max_delta_rows: u64::MAX,
+        vector_base_max_delta_rows: Some(u64::MAX),
         write_pressure: false,
     }
 }

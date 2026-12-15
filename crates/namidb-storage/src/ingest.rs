@@ -2719,6 +2719,8 @@ impl WriterSession {
     /// when this held its last reference, its destructor would otherwise run
     /// under the writer lock.
     fn install_current(&mut self, next: LoadedManifest) {
+        #[cfg(feature = "vector-index")]
+        forget_retired_vector_segments(&self.current.manifest, &next.manifest);
         let replaced = std::mem::replace(&mut self.current, next);
         crate::deferred_drop::defer(replaced);
     }
@@ -5934,6 +5936,31 @@ fn upsert_property_flags(
 
 /// 3.7 o-uniq: a population scan charges its kept keys in steps this large.
 const POPULATION_CHARGE_STEP: usize = 1 << 20;
+
+/// Forget the resident vector codes of the Search-LSM vector segments that
+/// `before` lists and `after` no longer does (merged away by a compaction),
+/// so the tail caches hold the live tail (see
+/// [`crate::sst::vector::v6::forget_resident_codes`]).
+#[cfg(feature = "vector-index")]
+pub(crate) fn forget_retired_vector_segments(before: &Manifest, after: &Manifest) {
+    use crate::search_lsm::SearchLsmKind;
+    let live = |manifest: &Manifest| {
+        manifest
+            .search_lsm
+            .iter()
+            .filter(|state| state.kind == SearchLsmKind::Vector)
+            .flat_map(|state| state.segments.iter().map(|segment| segment.sst_id))
+            .collect::<HashSet<Uuid>>()
+    };
+    let before = live(before);
+    if before.is_empty() {
+        return;
+    }
+    let after = live(after);
+    crate::sst::vector::v6::forget_resident_codes(
+        before.into_iter().filter(|id| !after.contains(id)),
+    );
+}
 
 #[cfg(test)]
 mod tests {

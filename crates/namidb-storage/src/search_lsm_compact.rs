@@ -81,22 +81,26 @@ const DEFAULT_SEARCH_LSM_TIER_SEGMENTS: usize = 4;
 /// full, so this bounds the per-query cost of the unclustered tail.
 const DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS: u64 = 32 * 1024;
 /// Geometric trigger (3.8 W4): a rebuild is due once the flat tail reaches
-/// this percent of the base, so while the base holds at most
-/// [`DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`] * 100 / this percent
-/// rows (524,288 with the defaults) each rebuild grows the base by a
-/// constant factor. Above that the flat-tail cap decides: a rebuild comes
-/// every cap rows (131,072 by default), so over a load of N vectors the
-/// total rebuild work is still O(N^2 / cap), 4x less than the 3.7 rule
-/// (O(N^2 / 32k)) but not linear (review rW45-2). Removing the cap needs a
-/// clustered tier for the tail so queries do not scan it exactly, a storage
-/// format change 3.8 does not make. 3.7 rebuilt every 32k rows, whatever
-/// the base size: 0.58 ms per stored row on every rebuild in the three-node load test.
+/// this percent of the base, within the flat-tail cap (see
+/// [`vector_flat_tail_cap`]). While the base holds at most cap * 100 / this
+/// percent rows each rebuild grows the base by a constant factor; above that
+/// a rebuild comes every cap rows, so over a load of N vectors the total
+/// rebuild work is O(N^2 / cap) (review rW45-2). By default the cap is what
+/// the resident tail caches hold at the index's dimension: 32,768 rows (the
+/// 3.7 rule, O(N^2 / 32k)) at 768 and 1024 dimensions, up to 131,072 at
+/// small ones. Removing the cap needs a clustered tier for the tail so
+/// queries do not scan it exactly, a storage format change 3.8 does not
+/// make. 3.7 rebuilt every 32k rows, whatever the base size: 0.58 ms per
+/// stored row on every rebuild in the three-node load test.
 const DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT: u64 = 25;
-/// The flat tail never grows past this many rows (every query scans the
-/// deltas exactly): 4x the 3.7 row bound. It bounds the rebuild interval
-/// too, so above 524,288 base rows rebuild work grows quadratically again
-/// (see [`DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT`]).
+/// The most rows the default flat-tail cap allows (every query scans the
+/// deltas exactly): 4x the 3.7 row bound, reached only where the resident
+/// tail caches hold that many rows (see [`default_vector_flat_tail_cap`]).
+/// `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS` sets the cap directly.
 const DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS: u64 = 128 * 1024;
+/// Share, in percent, of the rows the resident tail caches hold that the
+/// default flat-tail cap may use (see [`default_vector_flat_tail_cap`]).
+const VECTOR_FLAT_TAIL_CACHE_PERCENT: u64 = 75;
 /// A generation whose newest delta is at least this old has stopped taking
 /// writes: its remaining flat tail is folded into the base even below
 /// [`DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS`].
@@ -178,8 +182,11 @@ pub(super) struct SearchCompactionPolicy {
     pub(super) vector_base_growth_percent: u64,
     /// 3.8 W4: the flat tail's absolute cap: a rebuild is due at this many
     /// delta rows (or `vector_base_delta_rows` when larger) whatever else
-    /// holds, write pressure included.
-    pub(super) vector_base_max_delta_rows: u64,
+    /// holds, write pressure included. `None` (no
+    /// `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`): derived per index
+    /// from what the resident tail caches hold at its dimension (see
+    /// [`default_vector_flat_tail_cap`]).
+    pub(super) vector_base_max_delta_rows: Option<u64>,
     /// 3.8 W4 (ingest-stall fix 2): writes are being held back by L0 debt.
     /// Opportunistic vector rebuilds (row bound, idle rule, layout or RaBitQ
     /// upgrades) wait, so the Nodes and edge merges that make room for the
@@ -219,10 +226,14 @@ impl SearchCompactionPolicy {
             SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT_ENV,
             DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT,
         )?;
-        let vector_base_max_delta_rows = parse_positive_u64_env(
-            SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV,
-            DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS,
-        )?;
+        let vector_base_max_delta_rows =
+            match std::env::var_os(SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV) {
+                Some(_) => Some(parse_positive_u64_env(
+                    SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV,
+                    DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS,
+                )?),
+                None => None,
+            };
         Ok(Self {
             delta_trigger_segments,
             hard_segment_cap,
@@ -266,7 +277,7 @@ impl SearchCompactionPolicy {
                     vector_base_delta_rows: DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS,
                     vector_base_max_input_bytes: default_vector_base_max_input_bytes(),
                     vector_base_growth_percent: DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT,
-                    vector_base_max_delta_rows: DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS,
+                    vector_base_max_delta_rows: None,
                     write_pressure: false,
                 }
             }
@@ -487,6 +498,7 @@ fn vector_base_rebuild_due(
     policy: SearchCompactionPolicy,
     now: chrono::DateTime<Utc>,
     input_bytes: u64,
+    dim: Option<u32>,
 ) -> Result<bool> {
     if state.kind != SearchLsmKind::Vector || input_bytes > policy.vector_base_max_input_bytes {
         return Ok(false);
@@ -507,7 +519,8 @@ fn vector_base_rebuild_due(
     }
     // 3.8 W4: the flat tail's absolute cap holds whatever else does (every
     // query scans the deltas exactly).
-    if newest_delta.is_some() && delta_rows >= vector_flat_tail_cap(policy) {
+    let tail_cap = vector_flat_tail_cap(policy, dim);
+    if newest_delta.is_some() && delta_rows >= tail_cap {
         return Ok(true);
     }
     // 3.8 W4 (ingest-stall fix 2): while writes wait for L0 room, every
@@ -526,7 +539,7 @@ fn vector_base_rebuild_due(
     let Some(newest_delta) = newest_delta else {
         return Ok(false);
     };
-    if delta_rows >= vector_base_due_rows(policy, base_rows) {
+    if delta_rows >= vector_base_due_rows(policy, base_rows, tail_cap) {
         return Ok(true);
     }
     let idle = now.signed_duration_since(newest_delta).num_seconds() >= VECTOR_BASE_IDLE_SECS;
@@ -537,25 +550,61 @@ fn vector_base_rebuild_due(
 
 /// Flat delta rows at which a busy generation's base rebuild is due: the
 /// fixed row bound, or (3.8 W4, ingest-stall fix 3) the growth percent of the
-/// base when that is larger, never above the flat-tail cap.
-fn vector_base_due_rows(policy: SearchCompactionPolicy, base_rows: u64) -> u64 {
+/// base when that is larger, never above the flat-tail cap `tail_cap`
+/// ([`vector_flat_tail_cap`]).
+fn vector_base_due_rows(policy: SearchCompactionPolicy, base_rows: u64, tail_cap: u64) -> u64 {
     let geometric = u64::try_from(
         u128::from(base_rows).saturating_mul(u128::from(policy.vector_base_growth_percent)) / 100,
     )
     .unwrap_or(u64::MAX);
-    policy
-        .vector_base_delta_rows
-        .max(geometric)
-        .min(vector_flat_tail_cap(policy))
+    policy.vector_base_delta_rows.max(geometric).min(tail_cap)
 }
 
-/// The flat tail's absolute cap: the configured cap, but never below the
+/// The flat tail's absolute cap for an index of `dim` dimensions: the
+/// configured cap, else [`default_vector_flat_tail_cap`]; never below the
 /// fixed row bound (an operator who raised that bound keeps it).
-fn vector_flat_tail_cap(policy: SearchCompactionPolicy) -> u64 {
+fn vector_flat_tail_cap(policy: SearchCompactionPolicy, dim: Option<u32>) -> u64 {
     policy
         .vector_base_max_delta_rows
+        .unwrap_or_else(|| default_vector_flat_tail_cap(dim.and_then(resident_tail_rows)))
         .max(policy.vector_base_delta_rows)
         .max(1)
+}
+
+/// Flat-tail rows of `dim` dimensions the resident tail caches hold.
+#[cfg(feature = "vector-index")]
+fn resident_tail_rows(dim: u32) -> Option<u64> {
+    Some(crate::sst::vector::v6::resident_tail_rows(dim))
+}
+
+/// Without the vector index there are no resident tail caches.
+#[cfg(not(feature = "vector-index"))]
+fn resident_tail_rows(_dim: u32) -> Option<u64> {
+    None
+}
+
+/// The default flat-tail cap, given the rows the resident tail caches hold
+/// at the index's dimension (`None`: dimension unknown).
+///
+/// Every query scans the flat tail exactly, from resident codes and rows
+/// while they fit their budgets and from pages past them (rW45-2: a 768-dim
+/// 128Ki-row tail answered in 0.75 s p50 with the default budgets, 54 ms with
+/// every row resident). So the tail may grow past the 3.7 bound only while
+/// it stays resident with room to spare: [`VECTOR_FLAT_TAIL_CACHE_PERCENT`]
+/// of what the budgets hold, never below the 3.7 bound
+/// ([`DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS`]) and never above
+/// [`DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`].
+fn default_vector_flat_tail_cap(resident_rows: Option<u64>) -> u64 {
+    let room = resident_rows.map_or(0, |rows| {
+        u64::try_from(
+            u128::from(rows).saturating_mul(u128::from(VECTOR_FLAT_TAIL_CACHE_PERCENT)) / 100,
+        )
+        .unwrap_or(u64::MAX)
+    });
+    room.clamp(
+        DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS,
+        DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS,
+    )
 }
 
 fn parse_positive_u64_env(name: &str, default: u64) -> Result<u64> {
@@ -978,6 +1027,7 @@ pub(super) fn select_search_compactions(
                 policy,
                 now,
                 vector_rebuild_input_bytes,
+                vector_index_dim(manifest, state),
             )?
             || cap_requires_base;
         let (mode, selected_segment_start) = if rebuild_base {
@@ -1946,6 +1996,19 @@ fn vector_segments_mergeable(state: &SearchLsmState, filters: &[String]) -> bool
 }
 
 /// The generation's native-filter properties, when its catalog entry exists.
+/// The dimension of the vector index `state` belongs to, when the catalog
+/// names exactly one.
+fn vector_index_dim(manifest: &Manifest, state: &SearchLsmState) -> Option<u32> {
+    let mut matches = manifest
+        .vector_indexes
+        .iter()
+        .filter(|descriptor| descriptor.name == state.index_name);
+    match (matches.next(), matches.next()) {
+        (Some(descriptor), None) => Some(descriptor.dim),
+        _ => None,
+    }
+}
+
 fn vector_generation_filters(manifest: &Manifest, state: &SearchLsmState) -> Option<Vec<String>> {
     let matches = manifest
         .vector_indexes
@@ -6856,7 +6919,25 @@ mod tests {
     /// Active vector generation of plain deltas: `(size_bytes, rows)` each,
     /// oldest first, every delta created `age_secs` ago.
     fn sized_delta_fixture(deltas: &[(u64, u64)], age_secs: i64) -> Manifest {
+        sized_delta_fixture_at(deltas, age_secs, 2)
+    }
+
+    /// [`sized_delta_fixture`] for an index of `dim` dimensions.
+    fn sized_delta_fixture_at(deltas: &[(u64, u64)], age_secs: i64, dim: u32) -> Manifest {
         let mut manifest = fixture();
+        manifest.schema = SchemaBuilder::new()
+            .label(LabelDef {
+                name: "Doc".into(),
+                properties: vec![PropertyDef::new(
+                    "embedding",
+                    DataType::FloatVector { dim },
+                    false,
+                )
+                .unwrap()],
+            })
+            .unwrap()
+            .build();
+        manifest.vector_indexes[0].dim = dim;
         manifest
             .ssts
             .retain(|descriptor| descriptor.kind != SstKind::VectorGraph);
@@ -6887,6 +6968,13 @@ mod tests {
                 event + 1,
                 *rows,
             );
+            if let KindSpecificStats::VectorGraph {
+                dim: descriptor_dim,
+                ..
+            } = &mut segment_descriptor.kind_specific
+            {
+                *descriptor_dim = dim;
+            }
             // Sizes are given in MiB, above the small-delta floor.
             segment_descriptor.size_bytes = *size_bytes * 1024 * 1024;
             segment_descriptor.created_at = created_at;
@@ -7068,26 +7156,219 @@ mod tests {
         let policy = SearchCompactionPolicy {
             vector_base_delta_rows: 32 * 1024,
             vector_base_growth_percent: 25,
-            vector_base_max_delta_rows: 128 * 1024,
+            vector_base_max_delta_rows: Some(128 * 1024),
             ..delta_policy(4, 24)
         };
-        assert_eq!(vector_base_due_rows(policy, 0), 32 * 1024);
-        assert_eq!(vector_base_due_rows(policy, 100_000), 32 * 1024);
-        assert_eq!(vector_base_due_rows(policy, 400_000), 100_000);
-        assert_eq!(vector_base_due_rows(policy, 10_000_000), 128 * 1024);
+        let due = |policy, base_rows| {
+            vector_base_due_rows(policy, base_rows, vector_flat_tail_cap(policy, Some(768)))
+        };
+        assert_eq!(due(policy, 0), 32 * 1024);
+        assert_eq!(due(policy, 100_000), 32 * 1024);
+        assert_eq!(due(policy, 400_000), 100_000);
+        assert_eq!(due(policy, 10_000_000), 128 * 1024);
         // 0 % is the 3.7 fixed bound.
         let fixed = SearchCompactionPolicy {
             vector_base_growth_percent: 0,
             ..policy
         };
-        assert_eq!(vector_base_due_rows(fixed, 10_000_000), 32 * 1024);
+        assert_eq!(due(fixed, 10_000_000), 32 * 1024);
         // An operator's larger fixed bound is kept above the cap.
         let raised = SearchCompactionPolicy {
             vector_base_delta_rows: 1 << 20,
             ..policy
         };
-        assert_eq!(vector_base_due_rows(raised, 0), 1 << 20);
-        assert_eq!(vector_flat_tail_cap(raised), 1 << 20);
+        assert_eq!(due(raised, 0), 1 << 20);
+        assert_eq!(vector_flat_tail_cap(raised, Some(768)), 1 << 20);
+    }
+
+    /// rW45-2: by default the flat tail grows past the 3.7 bound only while
+    /// the resident tail caches hold it with room to spare, at every
+    /// dimension and cache size; it never goes below the 3.7 bound or above
+    /// the 3.8 cap.
+    #[cfg(feature = "vector-index")]
+    #[test]
+    fn the_default_flat_tail_cap_stays_within_the_resident_tail_caches() {
+        use crate::sst::vector::v6::resident_tail_rows_within;
+        // The default budgets: 64 MiB of codes, 128 MiB of decoded rows.
+        let (codes, rows) = (64 << 20, 128 << 20);
+        let cap = |dim, codes, rows| {
+            default_vector_flat_tail_cap(Some(resident_tail_rows_within(dim, codes, rows)))
+        };
+        // 768 and 1024 dimensions keep the 3.7 bound (43,240 and 32,513
+        // resident rows); 384 grows to 3/4 of its 85,598; 128 reaches the cap.
+        assert_eq!(cap(1024, codes, rows), 32 * 1024);
+        assert_eq!(cap(768, codes, rows), 32 * 1024);
+        assert_eq!(cap(384, codes, rows), 64_198);
+        assert_eq!(cap(128, codes, rows), 128 * 1024);
+        // Larger budgets (NAMIDB_VECTOR_CODE_CACHE_BYTES,
+        // NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES) let a 768-dim tail grow.
+        assert_eq!(cap(768, 2 * codes, 2 * rows), 64_860);
+        assert_eq!(cap(768, 8 * codes, 8 * rows), 128 * 1024);
+        // No resident rows, or no known dimension: the 3.7 bound.
+        assert_eq!(cap(768, codes, 0), 32 * 1024);
+        assert_eq!(default_vector_flat_tail_cap(None), 32 * 1024);
+        for dim in [2, 8, 64, 128, 256, 384, 512, 768, 1024, 1536, 3072, 4096] {
+            for scale in [0, 1, 2, 4, 16] {
+                let resident = resident_tail_rows_within(dim, scale * codes, scale * rows);
+                let derived = default_vector_flat_tail_cap(Some(resident));
+                assert!(
+                    (32 * 1024..=128 * 1024).contains(&derived),
+                    "dim {dim} x{scale}: {derived}"
+                );
+                // Above the 3.7 bound only with room to spare in the caches.
+                assert!(
+                    derived == 32 * 1024
+                        || derived * 100 <= resident * VECTOR_FLAT_TAIL_CACHE_PERCENT,
+                    "dim {dim} x{scale}: cap {derived} of {resident} resident rows"
+                );
+            }
+        }
+    }
+
+    /// rW45-2: with the default caches a 768-dim index keeps the 3.7 flat
+    /// tail (43,240 rows fit the 128 MiB of decoded rows), so a busy tail of
+    /// 40k rows makes its rebuild due even while writes are held back; the
+    /// 3.8.0 W4 cap of 128Ki let it grow to 128Ki rows, past the caches,
+    /// where every query re-scored the tail from pages (0.75 s p50). A 128-dim
+    /// index still gets the larger tail W4 wanted, which its caches hold.
+    #[cfg(feature = "vector-index")]
+    #[test]
+    fn a_busy_flat_tail_never_outgrows_the_default_tail_caches() {
+        let defaults = SearchCompactionPolicy {
+            vector_base_delta_rows: DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS,
+            vector_base_growth_percent: DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT,
+            vector_base_max_delta_rows: None,
+            vector_base_max_input_bytes: u64::MAX,
+            ..delta_policy(4, 24)
+        }
+        .under_write_pressure(true);
+        let due = |dim, rows: u64| {
+            let tail = sized_delta_fixture_at(&[(100, rows / 2), (100, rows - rows / 2)], 0, dim);
+            select_search_compactions(&tail, defaults)
+                .unwrap()
+                .iter()
+                .any(|selection| selection.mode == SearchCompactionMode::BasePrefix)
+        };
+        assert!(!due(768, 30_000));
+        assert!(due(768, 40_000), "a 768-dim tail past the 3.7 bound");
+        assert!(due(1024, 33_000), "a 1024-dim tail past the 3.7 bound");
+        assert!(!due(128, 120_000), "a 128-dim tail the caches hold");
+        assert!(due(128, 132_000));
+    }
+
+    /// Without the vector index the flat tail keeps the 3.7 bound unless an
+    /// operator sets the cap.
+    #[cfg(not(feature = "vector-index"))]
+    #[test]
+    fn without_the_vector_index_the_flat_tail_keeps_the_3_7_bound() {
+        let derived = SearchCompactionPolicy {
+            vector_base_delta_rows: 32 * 1024,
+            vector_base_max_delta_rows: None,
+            ..delta_policy(4, 24)
+        };
+        for dim in [None, Some(8), Some(128), Some(768)] {
+            assert_eq!(vector_flat_tail_cap(derived, dim), 32 * 1024);
+            let set = SearchCompactionPolicy {
+                vector_base_max_delta_rows: Some(50_000),
+                ..derived
+            };
+            assert_eq!(vector_flat_tail_cap(set, dim), 50_000);
+        }
+    }
+
+    /// rW45-2: a manifest that no longer lists a vector segment (merged away
+    /// by a compaction) releases its resident codes and rows at once, so the
+    /// tail caches are not held by dead entries until they idle out.
+    #[cfg(feature = "vector-index")]
+    #[test]
+    fn merged_away_vector_segments_leave_the_tail_caches_at_install() {
+        use crate::sst::vector::v6::{has_resident_codes, install_resident_codes_for_tests};
+        let before = sized_delta_fixture(&[(1, 100), (1, 100), (1, 100)], 0);
+        let ids: Vec<Uuid> = before.search_lsm[0]
+            .segments
+            .iter()
+            .map(|segment| segment.sst_id)
+            .collect();
+        // The fixture's segment ids are not used by any reader test, so the
+        // process-wide cache holds them only for this test.
+        let mut after = before.clone();
+        after.search_lsm[0].segments.truncate(1);
+        for id in &ids {
+            install_resident_codes_for_tests(*id, 10, 20);
+        }
+        crate::ingest::forget_retired_vector_segments(&before, &after);
+        assert!(has_resident_codes(ids[0]), "a live segment keeps its codes");
+        assert!(!has_resident_codes(ids[1]));
+        assert!(!has_resident_codes(ids[2]));
+        // A query still reading the old manifest does not install them again.
+        install_resident_codes_for_tests(ids[1], 10, 20);
+        assert!(!has_resident_codes(ids[1]));
+        // A manifest change that retires nothing forgets nothing.
+        crate::ingest::forget_retired_vector_segments(&after, &after);
+        assert!(has_resident_codes(ids[0]));
+        crate::ingest::forget_retired_vector_segments(
+            &after,
+            &Manifest::empty(Epoch::ZERO, Uuid::nil()),
+        );
+        assert!(
+            !has_resident_codes(ids[0]),
+            "a dropped index forgets them all"
+        );
+    }
+
+    /// rW45-2: the derived cap follows the index's dimension; an explicit
+    /// `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS` wins over it at every
+    /// dimension (still never below the fixed row bound).
+    #[cfg(feature = "vector-index")]
+    #[test]
+    fn an_explicit_flat_tail_cap_wins_over_the_derived_one() {
+        let derived = SearchCompactionPolicy {
+            vector_base_delta_rows: 32 * 1024,
+            vector_base_growth_percent: 25,
+            vector_base_max_delta_rows: None,
+            ..delta_policy(4, 24)
+        };
+        let resident = |dim| default_vector_flat_tail_cap(resident_tail_rows(dim));
+        for dim in [8, 128, 768, 1024] {
+            assert_eq!(vector_flat_tail_cap(derived, Some(dim)), resident(dim));
+        }
+        assert_eq!(vector_flat_tail_cap(derived, None), 32 * 1024);
+        for explicit in [50_000, 128 * 1024, 1 << 20] {
+            let set = SearchCompactionPolicy {
+                vector_base_max_delta_rows: Some(explicit),
+                ..derived
+            };
+            for dim in [None, Some(8), Some(128), Some(768), Some(1024)] {
+                assert_eq!(vector_flat_tail_cap(set, dim), explicit);
+            }
+        }
+        let below = SearchCompactionPolicy {
+            vector_base_max_delta_rows: Some(1_000),
+            ..derived
+        };
+        assert_eq!(vector_flat_tail_cap(below, Some(8)), 32 * 1024);
+
+        // Through planning, under write pressure (only the cap fires there):
+        // the fixture's 2-dim index derives the 128Ki cap, so a 120k-row
+        // tail waits; an explicit 100k cap makes the rebuild due.
+        let pressed = SearchCompactionPolicy {
+            vector_base_max_input_bytes: u64::MAX,
+            ..derived
+        }
+        .under_write_pressure(true);
+        let tail = sized_delta_fixture(&[(100, 60_000), (100, 60_000)], 0);
+        assert_eq!(vector_index_dim(&tail, &tail.search_lsm[0]), Some(2));
+        let base_selected = |policy| {
+            select_search_compactions(&tail, policy)
+                .unwrap()
+                .iter()
+                .any(|selection| selection.mode == SearchCompactionMode::BasePrefix)
+        };
+        assert!(!base_selected(pressed));
+        assert!(base_selected(SearchCompactionPolicy {
+            vector_base_max_delta_rows: Some(100_000),
+            ..pressed
+        }));
     }
 
     /// 3.8 W4 (ingest-stall fix 2): under write pressure the row bound and
@@ -7096,7 +7377,7 @@ mod tests {
     fn write_pressure_defers_opportunistic_vector_rebuilds_but_not_the_cap() {
         let policy = SearchCompactionPolicy {
             vector_base_delta_rows: 500,
-            vector_base_max_delta_rows: 1_000,
+            vector_base_max_delta_rows: Some(1_000),
             vector_base_max_input_bytes: u64::MAX,
             ..delta_policy(4, 24)
         };
@@ -7279,7 +7560,7 @@ mod tests {
             vector_base_delta_rows: u64::MAX,
             vector_base_max_input_bytes: u64::MAX,
             vector_base_growth_percent: 0,
-            vector_base_max_delta_rows: u64::MAX,
+            vector_base_max_delta_rows: Some(u64::MAX),
             write_pressure: false,
         }
     }
@@ -7575,7 +7856,7 @@ mod tests {
             vector_base_delta_rows: u64::MAX,
             vector_base_max_input_bytes: u64::MAX,
             vector_base_growth_percent: 0,
-            vector_base_max_delta_rows: u64::MAX,
+            vector_base_max_delta_rows: Some(u64::MAX),
             write_pressure: false,
         };
         let selection = select_search_compactions(&manifest, policy)

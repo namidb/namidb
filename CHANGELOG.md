@@ -186,15 +186,17 @@ the entries under Added, Changed and Fixed have the detail.
   `k = 1`. `ef` below 64 narrows the probe in proportion (no switch; pass
   `ef >= 64`). `NAMIDB_VECTOR_FASTSCAN=0` restores the 3.7 probe scan; it
   returned the same answers as FastScan (1,000 queries at each `k`).
-- Vector, under sustained writes: the flat tail may grow to
-  `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS` (131,072; 3.7 rebuilt at
-  32,768) and a rebuild is due at 25 % of the base
-  (`NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT=0` restores 3.7's rule).
-  A tail larger than the resident tail caches (about 43,000 rows at 768
-  dimensions with the defaults) answers in about 0.6-0.75 s instead of
-  about 27 ms: raise `NAMIDB_VECTOR_CODE_CACHE_BYTES` and
-  `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES` or lower the cap (see the W4
-  entry).
+- Vector, under sustained writes: a rebuild of a vector base is due at
+  25 % of the base (`NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT=0`
+  restores 3.7's 32,768-row rule), within a flat-tail cap derived from what
+  the resident tail caches hold at the index's dimension: 32,768 rows (3.7's
+  bound) at 768 and 1,024 dimensions with the default caches, 64,198 at 384
+  and 131,072 at 128 and below. `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`
+  sets the cap directly; a tail larger than the caches is re-scored from
+  pages on every query (at 768 dimensions about 0.3 s per query at 65,536
+  rows and 0.75 s at 131,072, against 23 ms at 32,768), so raise
+  `NAMIDB_VECTOR_CODE_CACHE_BYTES` and `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`
+  with it (raising them also raises the derived cap). See the W4 entry.
 - A search no longer waits for its read-ahead
   (`NAMIDB_SEARCH_READAHEAD_WAIT=1` restores the wait); a query whose full
   read-ahead exceeds the pool now runs trimmed instead of failing.
@@ -660,38 +662,55 @@ the entries under Added, Changed and Fixed have the detail.
     `NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST=0` keeps the 3.7 order.
   - A vector base rebuild is due at the larger of 32,768 delta rows and
     `NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT` (default 25, `0` = the 3.7
-    rule) of the base, so a base is no longer rebuilt every 32k rows.
-    The flat tail is bounded by `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`
-    (default 131,072), which plans a rebuild even under write pressure.
-    That cap also bounds the rebuild interval: above 524,288 base rows (where
-    25% of the base passes the cap) a rebuild comes every 131,072 rows, so
-    total rebuild work over a long load still grows with the square of its
-    size, 4x less than in 3.7. Computed from the rule (the rows each rebuild
-    processes, not a measurement), a load of 1 M vectors rebuilds 4.5 M rows
-    in 13 rebuilds (3.7: 15.2 M in 30), 3 M rebuild 36.5 M (3.7: 137 M) and
-    10 M rebuild 382 M in 82 rebuilds (3.7: 1,529 M in 305; a rule without
-    the cap would rebuild 45 M in 23). Every query scans the flat tail
-    exactly, which is now up to 131,072 rows under sustained writes (32,768
-    in 3.7). Measured with 768-dimension vectors over a 500,000-row base
-    (engine on 4 CPUs, store on the same machine, 6 GiB memory limit and
-    1.5 GiB cache, 300 sequential queries for the 10 nearest each, tail held
-    by turning rebuilds off): vector query p50 / p99 was 17 / 31 ms with no
-    tail, 27 / 37 ms with a 32,768-row tail, 751 / 882 ms at 131,072 rows,
-    2.2 / 2.9 s at 262,144 and 3.9 / 4.1 s at 524,288. The jump between
-    32,768 and 131,072 rows is the resident caches of the flat tail, sized
-    for 3.7's 32,768 rows (the row cache holds about 43,000 rows at 768
-    dimensions; `NAMIDB_VECTOR_CODE_CACHE_BYTES`, default
-    64 MiB, and `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`, default 128 MiB):
-    over a 200,000-row base a 131,072-row tail took 594 / 783 ms with the
-    defaults and 63 / 102 ms with 512 MiB and 1 GiB (it kept 111 MB of
-    codes and 407 MB of rows resident). An index that keeps taking writes
-    with a tail of that size should raise those two settings or lower
-    `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`. A cap proportional to the
-    base would make rebuild work linear without a format change, but the
-    tail, and every query's cost, would grow with the base (base/16 at
-    10 M vectors is a 625,000-row tail), so 3.8 keeps the fixed cap. Making
-    total rebuild work linear with a bounded query cost needs a clustered
-    tier for the tail, a storage format change 3.8 does not make.
+    rule) of the base, within the flat-tail cap below; with the default
+    caches that cap is 32,768 rows at 768 and 1,024 dimensions, so there a
+    base is still rebuilt every 32,768 rows, as in 3.7.
+    The flat tail is bounded by `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`,
+    which plans a rebuild even under write pressure. Every query scans the
+    flat tail exactly, from the resident codes and decoded rows
+    (`NAMIDB_VECTOR_CODE_CACHE_BYTES`, 64 MiB, and
+    `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`, 128 MiB, both unchanged since
+    3.7) while they hold it, and from pages past them. So when the setting is
+    unset the cap is derived per index from those two budgets at its
+    dimension: 75 % of the rows they hold, never below 3.7's 32,768 and never
+    above 131,072. With the default budgets that is 32,768 rows at 768 and
+    1,024 dimensions (3.7's rule), 64,198 at 384 and 131,072 at 128 and
+    below; raising the budgets raises it. A fixed cap of 131,072 (3.8.0
+    before this was fixed) let a busy 768-dimension tail outgrow the caches.
+    Measured over a 200,000 x 768 base, engine on 8 cores, file store,
+    k = 10: with rebuilds held off, p50 was 2.3 ms with no tail, 23 ms at
+    32,768 tail rows, 31 ms at 43,000, 301 ms at 65,536 and 749 ms at
+    131,072 (3.7.0: 6.2, 28 and 36 ms at 0, 32,768 and 43,000). During
+    15 minutes of 100 vector writes a second, one connection querying all
+    the while (the 3.7.0 run on other cores at the same time), p50 / p99
+    per query were 15.4 / 37.0 ms, against 20.2 / 151.8 ms on 3.7.0 and
+    11.4 / 227.5 ms with the fixed cap. At 500 writes a second for 10
+    minutes: 25.9 / 164 ms, against 29.2 / 1,265 ms on 3.7.0 and 30.9 /
+    555 ms with the fixed cap; weighted by how long each query took (what
+    a query arriving at a random moment meets) the p50 was 41 ms, against
+    633 ms on 3.7.0. At 1,024 dimensions and 100 writes a second: 5.1 /
+    43.7 ms against 10.6 / 332 ms on 3.7.0. At 128 dimensions, where the
+    cap is 131,072: 3.9 / 6.1 ms at 500 writes a second against 6.9 /
+    11.8 ms on 3.7.0, and 2.9 / 4.5 ms at 100 against 4.7 / 8.6 ms. Under a
+    1 GiB memory limit (128 dimensions, 300 writes a second, 100,000-row
+    base): 4.0 / 8.5 ms with at most 787 MB resident, against 8.1 / 14.0 ms
+    and 920 MB on 3.7.0.
+    Above cap x 4 base rows a rebuild comes every cap rows, so total rebuild
+    work over a long load grows with the square of its size: computed from
+    the rule (rows each rebuild processes), a load of 1 M 768-dimension
+    vectors rebuilds 15.2 M rows in 30 rebuilds, as in 3.7 (at 128
+    dimensions, cap 131,072: 4.4 M in 13). Measured, one base build of
+    1,000,000 x 768 vectors took 41 s with the engine on 8 cores (3.7.0:
+    231 s), so past a million such vectors a load that keeps writing spends
+    about 41 s rebuilding for every 32,768 rows. The load measured below
+    rebuilt its base twice with either cap, so the cap did not change its
+    time: rerun later on 4 dedicated engine cores, it took 301 s with the
+    derived cap, 304 s with the fixed 131,072 and 875 s on 3.7.0 (24, 20
+    and 96 refused statements).
+    A cap proportional to the base would make rebuild work linear without a
+    format change, but the tail, and every query's cost, would grow with the
+    base; making total rebuild work linear with a bounded query cost needs a
+    clustered tier for the tail, a storage format change 3.8 does not make.
   - New, off by default: with `NAMIDB_COMPACTION_TIERED_DRAIN=1`, a bucket
     over `NAMIDB_COMPACTION_MAX_L0_INPUTS` that still holds an earlier
     tiered output (an L0 of at least half the cap times the median L0, in
@@ -1907,6 +1926,19 @@ the entries under Added, Changed and Fixed have the detail.
 
 ### Fixed
 
+- **Merged-away vector delta segments held the flat-tail caches for two
+  minutes (also in 3.7.0).** The resident codes and decoded rows of a vector
+  delta left the caches only after 120 s without a query, so under
+  sustained writes the segments each tail merge replaced kept the room its
+  output needed, and every query re-scored that output from pages: at a
+  200,000 x 768 base with 100 writes a second, k = 10 latency sat at about
+  110 ms for minutes at a time with a tail of about 20,000 rows, on 3.7.0
+  as on 3.8.0. A session that installs a manifest without a vector segment
+  now drops its codes and rows at once, and a query still reading the older
+  manifest does not install them again for those two minutes (it gets the
+  same hits by the exact scan). Same 15-minute run with the fix, 3.7.0
+  alongside on other cores: no 30-second stretch had a median above 28 ms,
+  and 3.1 s went to queries over 100 ms (3.7.0: 152 ms and 474 s).
 - **The endpoint walk of `DISTINCT` over an undirected variable-length hop
   missed the seed reached back through a second relationship (Q6).** With
   two relationships between `a` and `b`, `MATCH (a)-[:R*1..2]-(f) RETURN
