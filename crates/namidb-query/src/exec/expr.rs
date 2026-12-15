@@ -633,7 +633,12 @@ fn arith(
             Ok(RuntimeValue::Float(f_float(*x, *y as f64)))
         }
         (RuntimeValue::String(x), RuntimeValue::String(y)) if string_concat => {
-            Ok(RuntimeValue::String(format!("{}{}", x, y)))
+            // One allocation of the exact size (`format!` grew the buffer
+            // once more for the second operand).
+            let mut out = String::with_capacity(x.len().saturating_add(y.len()));
+            out.push_str(x);
+            out.push_str(y);
+            Ok(RuntimeValue::String(out))
         }
         // List `+` follows Cypher: list + list concatenates, list + element
         // appends, element + list prepends. These arms sit before the mixed
