@@ -96,7 +96,7 @@ pub const CACHE_RECLAIM_SHED_ENV: &str = "NAMIDB_CACHE_RECLAIM_SHED";
 pub const DEFAULT_REBALANCE_MS: u64 = 1_000;
 pub const DEFAULT_IDLE_SECS: u64 = 900;
 /// 5 s: with a 30 s sweep, a workload that commits nodes every few seconds
-/// kept the node-view tier full of superseded views (the build box run in
+/// kept the node-view tier full of superseded views (the test machine run in
 /// the 3.8 changelog); one sweep holds each shard's lock for a scan of its
 /// entries, well under a millisecond per shard.
 pub const DEFAULT_DEAD_SWEEP_SECS: u64 = 5;

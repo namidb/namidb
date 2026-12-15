@@ -3,7 +3,7 @@
 //! writer. It flushed the whole memtable under the writer mutex, including
 //! the search deltas of every index that already exists, so every write
 //! waited behind it and was refused at the writer-lock timeout (21-36 s with
-//! 200k-400k passages on the build box).
+//! 200k-400k passages on a test machine).
 //!
 //! Here every SST upload is held while the DDL's flush runs, over rows that
 //! an existing full-text index covers. Writes must keep committing within

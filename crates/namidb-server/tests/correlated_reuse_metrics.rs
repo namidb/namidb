@@ -58,8 +58,8 @@ async fn route_counters_show_each_answer_computed_once() {
 
     cypher(
         &app,
-        "CREATE (l:Ley {nombre: 'COIP'}) WITH l UNWIND range(1, 300) AS i \
-         CREATE (l)-[:TIENE]->(:Articulo {num: i})",
+        "CREATE (l:Book {title: 'B1'}) WITH l UNWIND range(1, 300) AS i \
+         CREATE (l)-[:HAS]->(:Section {num: i})",
     )
     .await;
 
@@ -83,8 +83,8 @@ async fn route_counters_show_each_answer_computed_once() {
     let before = metrics(&app).await;
     let out = cypher(
         &app,
-        "MATCH (l:Ley {nombre: 'COIP'}) OPTIONAL MATCH (l)-[:TIENE]->(a:Articulo) \
-         OPTIONAL MATCH (l)-[:TIENE]->(b:Articulo) WHERE b.num <= 2 RETURN count(*) AS c",
+        "MATCH (l:Book {title: 'B1'}) OPTIONAL MATCH (l)-[:HAS]->(a:Section) \
+         OPTIONAL MATCH (l)-[:HAS]->(b:Section) WHERE b.num <= 2 RETURN count(*) AS c",
     )
     .await;
     let after = metrics(&app).await;
@@ -105,8 +105,8 @@ async fn route_counters_show_each_answer_computed_once() {
     let before = metrics(&app).await;
     let out = cypher(
         &app,
-        "MATCH (l:Ley {nombre: 'COIP'}) UNWIND range(1, 300) AS i WITH l \
-         CALL (l) { MATCH (l)-[:TIENE]->(b:Articulo) WHERE b.num <= 2 RETURN count(b) AS n } \
+        "MATCH (l:Book {title: 'B1'}) UNWIND range(1, 300) AS i WITH l \
+         CALL (l) { MATCH (l)-[:HAS]->(b:Section) WHERE b.num <= 2 RETURN count(b) AS n } \
          RETURN sum(n) AS s",
     )
     .await;

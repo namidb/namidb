@@ -221,7 +221,7 @@ pub(crate) struct TrivialKey {
 /// for the others, without loops or amplifying functions (they keep a plan
 /// out of the trivial class), a run with parameters of the same class and
 /// the same types does work of the same order as the run that earned
-/// (measured on the 3.8 build box, 12 calls over 60 KB: at most 8 times,
+/// (measured on a 3.8 test machine, 12 calls over 60 KB: at most 8 times,
 /// `toUpper` of `'ß'` against ASCII; `toLower` 4.5, `IN` 4.0 times; the
 /// others probed under 2). Parameters of another type can be far cheaper
 /// than the class suggests (`toUpper` of an integer is NULL at once), so a
