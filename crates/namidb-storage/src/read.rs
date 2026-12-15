@@ -15027,8 +15027,9 @@ impl<'mt> Snapshot<'mt> {
     /// meaning "take the flat scan" — when that cannot be exact or cheap: no
     /// active index generation (or an undecodable one), a query analyzed
     /// differently from the index, more unflushed documents than
-    /// [`crate::search_freshness::fresh_text_max_docs`], or an unflushed
-    /// document that changes a `prefix*` expansion.
+    /// [`crate::search_freshness::fresh_text_max_docs`] outside a shared
+    /// analysis of a committed memtable, or shadowed documents that leave a
+    /// `prefix*` expansion short of the terms the index selected for it.
     ///
     /// `Ok(Some(hits))` is `(NodeId, score)` best-first with a node-id
     /// tie-break. `k = None` returns every match. `query` is the parsed

@@ -2118,11 +2118,14 @@ fn apply_term_df(role: SearchSegmentRole, current: u64, contribution: i64) -> Op
     }
 }
 
+/// The query with each prefix expanded over the index's vocabulary, plus
+/// how each prefix was expanded (what a merge with unflushed documents needs
+/// to expand it over them too).
 #[cfg(feature = "text-index")]
-async fn globally_expanded_text_query(
+async fn index_expanded_text_query(
     generation: &OpenedTextGeneration,
     query: &crate::text::TextQuery,
-) -> Result<Option<crate::text::TextQuery>> {
+) -> Result<Option<(crate::text::TextQuery, Vec<IndexPrefixExpansion>)>> {
     // 3.8: a query over either limit fails before any posting is read; 3.7
     // answered the workspace cap with `None`, which sent it to the exact
     // flat scan of the whole label, a far costlier route.
@@ -2153,6 +2156,7 @@ async fn globally_expanded_text_query(
     // here by the workspace only, as on the exact scan (review rS34-1).
     let mut expanded = query.clone();
     expanded.prefixes.clear();
+    let mut prefix_expansions = Vec::with_capacity(query.prefixes.len());
     let mut terms = query
         .base_terms()
         .into_iter()
@@ -2192,6 +2196,8 @@ async fn globally_expanded_text_query(
             // later terms are absent; exact flat expansion must finish it.
             return Ok(None);
         }
+        let complete =
+            every_segment_exhausted && prefix_terms.len() <= crate::text::PREFIX_EXPANSION_LIMIT;
         let selected = prefix_terms
             .into_iter()
             .take(crate::text::PREFIX_EXPANSION_LIMIT)
@@ -2208,6 +2214,11 @@ async fn globally_expanded_text_query(
         .try_collect::<Vec<_>>()
         .await?;
 
+        prefix_expansions.push(IndexPrefixExpansion {
+            prefix: prefix.clone(),
+            selected: selected.clone(),
+            complete,
+        });
         for (term, df) in selected.into_iter().zip(expanded_df) {
             let Some(df) = df else {
                 return Ok(None);
@@ -2224,7 +2235,7 @@ async fn globally_expanded_text_query(
         }
     }
     expanded.terms = terms.into_iter().collect();
-    Ok(Some(expanded))
+    Ok(Some((expanded, prefix_expansions)))
 }
 
 #[cfg(feature = "text-index")]
@@ -2411,20 +2422,33 @@ pub(crate) struct SharedFreshTextEntry {
 /// memtable, so a bulk load that leaves more of them than one read merges
 /// (`NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS`) no longer sends every search to the
 /// exact `O(corpus)` scan until the early flush lands. A read then costs the
-/// postings of its terms among them, not their text. Queries with a phrase,
-/// or with a prefix that one of them carries, still take the exact scan.
+/// postings of its terms among them, not their text. Each document's tokens
+/// are kept as term numbers in order, so a phrase is checked on the
+/// documents that carry its rarest word, and the terms are kept sorted, so a
+/// prefix expands over them as the exact scan expands it over the corpus.
 #[cfg(feature = "text-index")]
 #[derive(Debug)]
 pub(crate) struct SharedFreshText {
     /// Each document's id and length in tokens, by ordinal.
     docs: Vec<(NodeId, u64)>,
     total_len: u64,
-    /// Per term, the ordinals of the documents that carry it, ascending,
-    /// with its frequency in each.
-    postings: std::collections::HashMap<String, Vec<(u32, u32)>>,
+    /// Per term, sorted: its number and the ordinals of the documents that
+    /// carry it, ascending, with its frequency in each.
+    postings: BTreeMap<String, SharedFreshTerm>,
+    /// Every document's tokens as term numbers, in token order, document
+    /// after document; `token_starts[ordinal]..token_starts[ordinal + 1]`.
+    tokens: Vec<u32>,
+    token_starts: Vec<usize>,
     /// The shadowed ids the index holds live, resolved once per manifest
     /// version (the text generation they were probed against).
     shadowed_docs: std::sync::Mutex<Option<(u64, ShadowedTextDocs)>>,
+}
+
+#[cfg(feature = "text-index")]
+#[derive(Debug)]
+struct SharedFreshTerm {
+    number: u32,
+    docs: Vec<(u32, u32)>,
 }
 
 #[cfg(feature = "text-index")]
@@ -2437,9 +2461,11 @@ impl SharedFreshText {
     ) -> Result<Self> {
         let mut docs = Vec::new();
         let mut total_len = 0u64;
-        let mut postings: std::collections::HashMap<String, Vec<(u32, u32)>> =
-            std::collections::HashMap::new();
-        let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut numbers: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut lists: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut tokens = Vec::new();
+        let mut token_starts = vec![0usize];
         for (id, fields) in documents {
             crate::cancel::check()?;
             let ordinal = u32::try_from(docs.len()).map_err(|_| {
@@ -2447,30 +2473,47 @@ impl SharedFreshText {
             })?;
             let mut len = 0u64;
             for field in &fields {
-                let emitted = match crate::text::try_visit_tokens_with(analyzer, field, |token| {
-                    match counts.get_mut(token) {
-                        Some(count) => *count = count.saturating_add(1),
+                let emitted = crate::text::try_visit_tokens_with(analyzer, field, |token| {
+                    let number = match numbers.get(token) {
+                        Some(number) => *number,
                         None => {
-                            counts.insert(token.to_owned(), 1);
+                            let number = u32::try_from(lists.len()).map_err(|_| {
+                                Error::Invariant(
+                                    "more unflushed full-text terms than a merge addresses".into(),
+                                )
+                            })?;
+                            numbers.insert(token.to_owned(), number);
+                            lists.push(Vec::new());
+                            number
                         }
-                    }
-                    Ok::<(), std::convert::Infallible>(())
-                }) {
-                    Ok(emitted) => emitted,
-                    Err(never) => match never {},
-                };
+                    };
+                    tokens.push(number);
+                    let count = counts.entry(number).or_insert(0);
+                    *count = count.saturating_add(1);
+                    Ok::<(), Error>(())
+                })?;
                 len = len.saturating_add(emitted as u64);
             }
-            for (term, tf) in counts.drain() {
-                postings.entry(term).or_default().push((ordinal, tf));
+            for (number, tf) in counts.drain() {
+                lists[number as usize].push((ordinal, tf));
             }
+            token_starts.push(tokens.len());
             total_len = total_len.saturating_add(len);
             docs.push((id, len));
         }
+        let postings = numbers
+            .into_iter()
+            .map(|(term, number)| {
+                let docs = std::mem::take(&mut lists[number as usize]);
+                (term, SharedFreshTerm { number, docs })
+            })
+            .collect();
         Ok(Self {
             docs,
             total_len,
             postings,
+            tokens,
+            token_starts,
             shadowed_docs: std::sync::Mutex::new(None),
         })
     }
@@ -2484,9 +2527,66 @@ impl SharedFreshText {
         let postings = self
             .postings
             .iter()
-            .map(|(term, list)| term.capacity() + 48 + list.capacity() * 8)
+            .map(|(term, list)| term.capacity() + 64 + list.docs.capacity() * 8)
             .sum::<usize>();
-        postings + self.docs.capacity() * std::mem::size_of::<(NodeId, u64)>()
+        postings
+            + self.docs.capacity() * std::mem::size_of::<(NodeId, u64)>()
+            + self.tokens.capacity() * 4
+            + self.token_starts.capacity() * std::mem::size_of::<usize>()
+    }
+
+    /// The terms of these documents that start with `prefix`, sorted (the
+    /// vocabulary the exact scan expands a prefix over).
+    fn prefix_terms<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.postings
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(move |(term, _)| term.starts_with(prefix))
+            .map(|(term, _)| term.as_str())
+    }
+
+    /// The ordinals, ascending, of the documents that contain every phrase
+    /// at adjacent token positions ([`crate::text::contains_phrase`] on
+    /// their tokens); `None` when no phrase restricts them. Only the
+    /// documents carrying each phrase's rarest word are looked at.
+    fn phrase_ordinals(&self, phrases: &[Vec<String>]) -> Option<Vec<u32>> {
+        let mut allowed: Option<Vec<u32>> = None;
+        for phrase in phrases.iter().filter(|phrase| !phrase.is_empty()) {
+            let mut numbers = Vec::with_capacity(phrase.len());
+            let mut rarest: Option<&SharedFreshTerm> = None;
+            for token in phrase {
+                let Some(term) = self.postings.get(token) else {
+                    return Some(Vec::new());
+                };
+                numbers.push(term.number);
+                if rarest.is_none_or(|rarest| term.docs.len() < rarest.docs.len()) {
+                    rarest = Some(term);
+                }
+            }
+            let Some(rarest) = rarest else {
+                continue;
+            };
+            let matching = rarest
+                .docs
+                .iter()
+                .map(|(ordinal, _)| *ordinal)
+                .filter(|ordinal| {
+                    allowed
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.binary_search(ordinal).is_ok())
+                })
+                .filter(|ordinal| {
+                    let ordinal = *ordinal as usize;
+                    self.tokens[self.token_starts[ordinal]..self.token_starts[ordinal + 1]]
+                        .windows(numbers.len())
+                        .any(|window| window == numbers.as_slice())
+                })
+                .collect::<Vec<_>>();
+            allowed = Some(matching);
+        }
+        allowed
     }
 
     fn cached_shadowed(&self, manifest_version: u64) -> Option<ShadowedTextDocs> {
@@ -2649,11 +2749,14 @@ struct FreshTextAnalysis {
     len: u64,
     /// Term frequency of each scored term, aligned with the scored terms.
     tf: Vec<u32>,
+    /// 3.8: the frequency of every token that carries one of the query's
+    /// prefixes (candidates of its expansion).
+    prefixed: BTreeMap<String, u32>,
     phrases_match: bool,
 }
 
-/// Tokenize `fields`; `None` when a token carries one of the query's
-/// prefixes (the prefix expansion itself may differ from the index's then).
+/// Tokenize `fields`, counting the `scored` terms and every token that
+/// carries one of `prefixes`.
 #[cfg(feature = "text-index")]
 fn analyse_fresh_text(
     analyzer: crate::text::TextAnalyzer,
@@ -2661,10 +2764,10 @@ fn analyse_fresh_text(
     scored: &[&str],
     phrases: &[Vec<String>],
     prefixes: &[String],
-) -> Option<FreshTextAnalysis> {
+) -> FreshTextAnalysis {
     let mut tf = vec![0u32; scored.len()];
     let mut tokens = Vec::new();
-    let mut touches_prefix = false;
+    let mut prefixed: BTreeMap<String, u32> = BTreeMap::new();
     let mut len = 0u64;
     for field in fields {
         let emitted = match crate::text::try_visit_tokens_with(analyzer, field, |token| {
@@ -2675,7 +2778,12 @@ fn analyse_fresh_text(
                 .iter()
                 .any(|prefix| token.starts_with(prefix.as_str()))
             {
-                touches_prefix = true;
+                match prefixed.get_mut(token) {
+                    Some(count) => *count = count.saturating_add(1),
+                    None => {
+                        prefixed.insert(token.to_owned(), 1);
+                    }
+                }
             }
             if !phrases.is_empty() {
                 tokens.push(token.to_owned());
@@ -2687,17 +2795,27 @@ fn analyse_fresh_text(
         };
         len = len.saturating_add(emitted as u64);
     }
-    if touches_prefix {
-        return None;
-    }
     let phrases_match = phrases
         .iter()
         .all(|phrase| crate::text::contains_phrase(&tokens, phrase));
-    Some(FreshTextAnalysis {
+    FreshTextAnalysis {
         len,
         tf,
+        prefixed,
         phrases_match,
-    })
+    }
+}
+
+/// How the index expanded one of the query's prefixes: the lexicographically
+/// first terms of its vocabulary that carry it (at most
+/// [`crate::text::PREFIX_EXPANSION_LIMIT`], each with a live document), and
+/// whether those are all of them.
+#[cfg(feature = "text-index")]
+#[derive(Debug, Clone)]
+pub(crate) struct IndexPrefixExpansion {
+    prefix: String,
+    selected: Vec<String>,
+    complete: bool,
 }
 
 /// The index's corpus statistics with the shadowed versions removed and the
@@ -2705,6 +2823,10 @@ fn analyse_fresh_text(
 /// when the merge cannot reproduce the flat scan exactly.
 #[cfg(feature = "text-index")]
 struct FreshTextMerge {
+    /// The query as the exact scan expands it over the snapshot's corpus,
+    /// the unflushed documents included (3.8; before, a prefix that an
+    /// unflushed document carries took the exact scan).
+    expanded: crate::text::TextQuery,
     global: crate::sst::text::v4::TextV4GlobalStats,
     scored: Vec<String>,
     current: Vec<Option<FreshTextAnalysis>>,
@@ -2712,68 +2834,175 @@ struct FreshTextMerge {
 
 #[cfg(feature = "text-index")]
 impl FreshTextMerge {
+    /// `expanded` and `global` are the query as the index alone expands it
+    /// and that index's statistics of its terms; `prefixes` says how each of
+    /// the query's prefixes was expanded there.
     fn new(
         query: &crate::text::TextQuery,
         expanded: &crate::text::TextQuery,
         global: &crate::sst::text::v4::TextV4GlobalStats,
+        prefixes: &[IndexPrefixExpansion],
         shadowed: &ShadowedTextDocs,
         fresh: &TextFreshness,
     ) -> Option<Self> {
+        let index_scored = expanded
+            .base_terms()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let index_refs = index_scored.iter().map(String::as_str).collect::<Vec<_>>();
+        let analyse = |fields: &[String]| {
+            analyse_fresh_text(
+                query.analyzer,
+                fields,
+                &index_refs,
+                &expanded.phrases,
+                &query.prefixes,
+            )
+        };
+        let shadowed_docs = shadowed
+            .persisted
+            .iter()
+            .map(|fields| analyse(fields))
+            .collect::<Vec<_>>();
+        let current_docs = fresh
+            .current
+            .iter()
+            .map(|document| analyse(&document.fields))
+            .collect::<Vec<_>>();
+        // Each prefix expands over the snapshot's live vocabulary: the
+        // index's terms that keep a document once the shadowed versions are
+        // gone, plus the unflushed documents' terms.
+        let expanded = if query.prefixes.is_empty() {
+            expanded.clone()
+        } else {
+            let mut terms = query
+                .base_terms()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
+            for prefix in &query.prefixes {
+                let index = prefixes.iter().find(|index| index.prefix == *prefix)?;
+                let fresh_has = |term: &str| {
+                    current_docs
+                        .iter()
+                        .any(|analysis| analysis.prefixed.contains_key(term))
+                        || fresh
+                            .shared
+                            .as_ref()
+                            .is_some_and(|shared| shared.postings.contains_key(term))
+                };
+                let mut candidates = BTreeSet::new();
+                for term in &index.selected {
+                    let position = index_scored.binary_search(term).ok()?;
+                    let df = global.document_frequency.get(term).copied()?;
+                    let gone = shadowed_docs
+                        .iter()
+                        .filter(|analysis| analysis.tf[position] > 0)
+                        .count() as u64;
+                    if df.checked_sub(gone)? > 0 || fresh_has(term) {
+                        candidates.insert(term.clone());
+                    }
+                }
+                // Every index term up to the last one selected is known;
+                // past it, only a complete expansion knows there are none.
+                let cut = (!index.complete)
+                    .then(|| index.selected.last().cloned())
+                    .flatten();
+                let within = |term: &str| cut.as_deref().is_none_or(|cut| term <= cut);
+                let mut fresh_terms = BTreeSet::new();
+                for analysis in &current_docs {
+                    fresh_terms.extend(
+                        analysis
+                            .prefixed
+                            .range::<str, _>((
+                                std::ops::Bound::Included(prefix.as_str()),
+                                std::ops::Bound::Unbounded,
+                            ))
+                            .take_while(|(term, _)| term.starts_with(prefix.as_str()))
+                            .map(|(term, _)| term.as_str())
+                            .filter(|term| within(term))
+                            .take(crate::text::PREFIX_EXPANSION_LIMIT),
+                    );
+                }
+                if let Some(shared) = &fresh.shared {
+                    fresh_terms.extend(
+                        shared
+                            .prefix_terms(prefix)
+                            .filter(|term| within(term))
+                            .take(crate::text::PREFIX_EXPANSION_LIMIT),
+                    );
+                }
+                candidates.extend(
+                    fresh_terms
+                        .into_iter()
+                        .take(crate::text::PREFIX_EXPANSION_LIMIT)
+                        .map(str::to_owned),
+                );
+                if !index.complete && candidates.len() < crate::text::PREFIX_EXPANSION_LIMIT {
+                    // Removing shadowed versions emptied some selected term:
+                    // the index terms after the last one selected are unknown.
+                    return None;
+                }
+                terms.extend(
+                    candidates
+                        .into_iter()
+                        .take(crate::text::PREFIX_EXPANSION_LIMIT),
+                );
+            }
+            crate::text::TextQuery {
+                analyzer: expanded.analyzer,
+                terms: terms.into_iter().collect(),
+                phrases: expanded.phrases.clone(),
+                prefixes: Vec::new(),
+            }
+        };
         let scored = expanded
             .base_terms()
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let scored_refs = scored.iter().map(String::as_str).collect::<Vec<_>>();
-        let analyse = |fields: &[String]| {
-            analyse_fresh_text(
-                query.analyzer,
-                fields,
-                &scored_refs,
-                &expanded.phrases,
-                &query.prefixes,
-            )
+        // A scored term's frequency in an analysed document: counted when
+        // the index scored it too, else (a prefix term only unflushed
+        // documents carry) among the document's prefixed tokens.
+        let tf_of = |analysis: &FreshTextAnalysis, term: &str| -> u32 {
+            match index_scored.binary_search_by(|probe| probe.as_str().cmp(term)) {
+                Ok(position) => analysis.tf[position],
+                Err(_) => analysis.prefixed.get(term).copied().unwrap_or(0),
+            }
         };
         let mut document_count = global.document_count;
         let mut total_document_len = global.total_document_len;
         let mut document_frequency = scored
             .iter()
-            .map(|term| global.document_frequency.get(term).copied())
+            .map(|term| match global.document_frequency.get(term) {
+                Some(df) => Some(*df),
+                // Only a prefix term past the index's vocabulary (it holds
+                // every term up to its last selected one) is missing.
+                None if index_scored.binary_search(term).is_err() => Some(0),
+                None => None,
+            })
             .collect::<Option<Vec<u64>>>()?;
-        for fields in &shadowed.persisted {
-            let analysis = analyse(fields)?;
+        for analysis in &shadowed_docs {
             document_count = document_count.checked_sub(1)?;
             total_document_len = total_document_len.checked_sub(analysis.len)?;
-            for (df, tf) in document_frequency.iter_mut().zip(&analysis.tf) {
-                if *tf > 0 {
+            for (df, term) in document_frequency.iter_mut().zip(&scored) {
+                if tf_of(analysis, term) > 0 {
                     *df = df.checked_sub(1)?;
                 }
             }
         }
         if let Some(shared) = &fresh.shared {
-            // The shared analysis keeps term counts, not token order: a
-            // phrase needs the exact scan, and so does a prefix one of the
-            // documents carries (the per-read merge gives up on it too).
-            if !expanded.phrases.is_empty()
-                || shared.postings.keys().any(|term| {
-                    query
-                        .prefixes
-                        .iter()
-                        .any(|prefix| term.starts_with(prefix.as_str()))
-                })
-            {
-                return None;
-            }
             document_count = document_count.checked_add(u64::try_from(shared.docs.len()).ok()?)?;
             total_document_len = total_document_len.checked_add(shared.total_len)?;
             for (df, term) in document_frequency.iter_mut().zip(&scored) {
                 if let Some(list) = shared.postings.get(term) {
-                    *df = df.checked_add(u64::try_from(list.len()).ok()?)?;
+                    *df = df.checked_add(u64::try_from(list.docs.len()).ok()?)?;
                 }
             }
         }
-        let mut current = Vec::with_capacity(fresh.current.len());
-        for document in &fresh.current {
+        let mut current = Vec::with_capacity(current_docs.len());
+        for analysis in current_docs {
             // 3.6.1: a document above `NAMIDB_BM25_MAX_DOCUMENT_BYTES` is
             // analysed too. The flush indexes it whole (the ceiling bounds
             // only the exact scan's per-document workspace), so the merge
@@ -2781,15 +3010,23 @@ impl FreshTextMerge {
             // every search of the label fail until the next flush. The
             // document is already in memory and is tokenized once, keeping
             // only the scored terms' counts (and tokens only for phrases).
-            let analysis = analyse(&document.fields)?;
             document_count = document_count.checked_add(1)?;
             total_document_len = total_document_len.checked_add(analysis.len)?;
-            for (df, tf) in document_frequency.iter_mut().zip(&analysis.tf) {
+            let tf = scored
+                .iter()
+                .map(|term| tf_of(&analysis, term))
+                .collect::<Vec<_>>();
+            for (df, tf) in document_frequency.iter_mut().zip(&tf) {
                 if *tf > 0 {
                     *df = df.checked_add(1)?;
                 }
             }
-            current.push(Some(analysis));
+            current.push(Some(FreshTextAnalysis {
+                len: analysis.len,
+                tf,
+                prefixed: BTreeMap::new(),
+                phrases_match: analysis.phrases_match,
+            }));
         }
         Some(Self {
             global: crate::sst::text::v4::TextV4GlobalStats {
@@ -2797,6 +3034,7 @@ impl FreshTextMerge {
                 total_document_len,
                 document_frequency: scored.iter().cloned().zip(document_frequency).collect(),
             },
+            expanded,
             scored,
             current,
         })
@@ -2831,6 +3069,8 @@ impl FreshTextMerge {
             if !groups.is_empty() {
                 return hits;
             }
+            // A phrase gates candidacy (3.8: checked on the shared tokens).
+            let allowed = shared.phrase_ordinals(&self.expanded.phrases);
             // Per document, the terms add up in the scored order, as below.
             let mut scores = vec![0.0f64; shared.docs.len()];
             let mut touched = Vec::new();
@@ -2838,7 +3078,13 @@ impl FreshTextMerge {
                 let Some(list) = shared.postings.get(term) else {
                     continue;
                 };
-                for &(ordinal, tf) in list {
+                for &(ordinal, tf) in &list.docs {
+                    if allowed
+                        .as_ref()
+                        .is_some_and(|allowed| allowed.binary_search(&ordinal).is_err())
+                    {
+                        continue;
+                    }
                     let ordinal = ordinal as usize;
                     let len = shared.docs[ordinal].1 as usize;
                     if scores[ordinal] == 0.0 {
@@ -2916,7 +3162,7 @@ pub(super) async fn text_query_stats(
     let Some(shadowed) = shadowed_text_docs(snapshot, &generation, index_name, fresh).await? else {
         return Ok(ActiveSearch::Unavailable);
     };
-    let Some(expanded) = globally_expanded_text_query(&generation, query).await? else {
+    let Some((expanded, prefixes)) = index_expanded_text_query(&generation, query).await? else {
         return Ok(ActiveSearch::Unavailable);
     };
     let Some(global) = global_text_stats(&generation, &expanded).await? else {
@@ -2925,8 +3171,8 @@ pub(super) async fn text_query_stats(
     if shadowed.live.is_empty() && !fresh.has_current() {
         return Ok(ActiveSearch::Ready((expanded, global)));
     }
-    match FreshTextMerge::new(query, &expanded, &global, &shadowed, fresh) {
-        Some(merge) => Ok(ActiveSearch::Ready((expanded, merge.global))),
+    match FreshTextMerge::new(query, &expanded, &global, &prefixes, &shadowed, fresh) {
+        Some(merge) => Ok(ActiveSearch::Ready((merge.expanded, merge.global))),
         None => Ok(ActiveSearch::Unavailable),
     }
 }
@@ -2936,9 +3182,12 @@ pub(super) async fn text_query_stats(
 /// merged in: the index's versions of the ids they shadow are dropped, the
 /// corpus statistics are corrected for both, and each fresh document is
 /// scored from its own values (its native filter values included). Past
-/// [`crate::search_freshness::fresh_text_max_docs`] such documents, or when a
-/// fresh document changes a prefix expansion, the read is `Unavailable` and
-/// the caller takes the exact scan.
+/// [`crate::search_freshness::fresh_text_max_docs`] such documents (unless
+/// a shared analysis of the memtable holds them), or when the shadowed
+/// documents leave a prefix with fewer live terms than the index selected
+/// for it, the read is `Unavailable` and the caller takes the exact scan.
+/// Phrases and prefixes are answered from the fresh documents as well (3.8):
+/// a prefix expands over the live vocabulary, flushed and unflushed.
 #[cfg(feature = "text-index")]
 pub(super) async fn text_search(
     snapshot: &Snapshot<'_>,
@@ -3111,9 +3360,9 @@ async fn text_search_in_share(
     });
     let (shadowed, mut early_stats) = if overlap {
         let stats = async {
-            let expanded = globally_expanded_text_query(&generation, query).await;
+            let expanded = index_expanded_text_query(&generation, query).await;
             let global = match &expanded {
-                Ok(Some(expanded)) if !expanded.is_empty() => {
+                Ok(Some((expanded, _))) if !expanded.is_empty() => {
                     Some(global_text_stats(&generation, expanded).await)
                 }
                 _ => None,
@@ -3158,23 +3407,20 @@ async fn text_search_in_share(
     let stage = SearchStage::start("expand");
     let (expanded, early_global) = match early_stats.take() {
         Some((expanded, global)) => (expanded, global),
-        None => (globally_expanded_text_query(&generation, query).await, None),
+        None => (index_expanded_text_query(&generation, query).await, None),
     };
     drop(stage);
-    let expanded = match expanded {
-        Ok(Some(query)) => query,
+    let (expanded, prefixes) = match expanded {
+        Ok(Some(expanded)) => expanded,
         Ok(None) => return Ok(ActiveSearch::Unavailable),
         Err(error) if optional_accelerator_fallback(&error) => {
             return Ok(ActiveSearch::Unavailable);
         }
         Err(error) => return Err(error),
     };
-    if expanded.is_empty() {
+    if expanded.is_empty() && !merging {
         // Only prefixes the index does not expand: no indexed document
-        // matches, but an unflushed one may.
-        if merging {
-            return Ok(ActiveSearch::Unavailable);
-        }
+        // matches (3.8: an unflushed one may, and the merge expands them).
         return Ok(ActiveSearch::Ready(Vec::new()));
     }
     let mut stage = SearchStage::start("df_stats");
@@ -3215,16 +3461,22 @@ async fn text_search_in_share(
         )
         .await;
     }
-    let Some(merge) = FreshTextMerge::new(query, &expanded, &global, &shadowed, fresh) else {
+    let Some(merge) = FreshTextMerge::new(query, &expanded, &global, &prefixes, &shadowed, fresh)
+    else {
         tracing::debug!(
             index = index_name,
-            "fresh documents change a prefix expansion or exceed the document bound; exact scan"
+            "shadowed documents empty part of a prefix expansion; exact scan"
         );
         return Ok(ActiveSearch::Unavailable);
     };
+    // The query as the exact scan expands it, unflushed documents included.
+    let expanded = &merge.expanded;
+    if expanded.is_empty() {
+        return Ok(ActiveSearch::Ready(Vec::new()));
+    }
     // The merged statistics count the snapshot's live corpus exactly, the
     // unflushed documents included.
-    unbounded_union_within_cap(&expanded, &merge.global, k, &canonical_groups)?;
+    unbounded_union_within_cap(expanded, &merge.global, k, &canonical_groups)?;
     // Every shadowed document the index holds may rank inside the top-k it
     // returns; fetch past them so dropping them leaves k exact hits.
     let fetch = k.map(|k| k.saturating_add(shadowed.live.len()));
@@ -3235,7 +3487,7 @@ async fn text_search_in_share(
         match search_text_generation_with(
             &generation,
             index_name,
-            &expanded,
+            expanded,
             &merge.global,
             fetch,
             &canonical_groups,
@@ -6032,7 +6284,7 @@ mod text_open_tests {
             // Statistics first (shared by both modes), then only scoring is
             // measured: a top-10 over every segment.
             let query = crate::text::parse_query("alpha common0");
-            let expanded = globally_expanded_text_query(&generation, &query)
+            let (expanded, _) = index_expanded_text_query(&generation, &query)
                 .await
                 .unwrap()
                 .unwrap();
