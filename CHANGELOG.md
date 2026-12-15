@@ -238,23 +238,44 @@ the entries under Added, Changed and Fixed have the detail.
   384-dimension indexes can together outgrow the caches (still faster than
   3.7.0 in every pair measured). See **Sustained ingest keeps the L0 merge
   going** under **Changed**.
-- Vector, on a small engine: with a 256 MiB cache (how a 1 GiB engine is
-  sized: `NAMIDB_MEMORY_MAX_BYTES` 858,993,459, `NAMIDB_CACHE_MAX_BYTES`
-  256 MiB), `k = 100` vector searches at 16 and 64 connections answered
-  up to 7-16 % fewer queries per second than 3.7.0 (64 connections, Cohere
-  200k x 768 over the index 3.7.0 built, server on 12 cores: 340.8-350.7
-  q/s against 374.4-409.7; 16 connections: from equal to 11 % fewer).
-  Not fixed in 3.8.0: with this cache 3.8 issues about 1.9 times the
-  object-store range reads per statement (336-344 against 178-181) and
-  leaves about a third of the cores idle at 64 connections, though it
-  spends less CPU per statement (21-24.5 ms against 25-30 ms); the cause
-  is not established. `k = 10` is faster than 3.7.0 at the same size
-  (2,128-2,155 against 1,532-1,546 q/s at 64 connections), and so is
-  `k = 100` at one connection (95-99 against 64 q/s). The opt-in
-  `NAMIDB_VECTOR_RERANK_FIRST=half` re-ranks fewer rows and was faster
-  than 3.7.0 at this point in an earlier 3.8 build, at the accuracy cost
-  given below. Memory use is the same (peaks 0.93-1.07 GB, no errors). No
-  switch restores 3.7.0's rate for this shape (see **Known limits**).
+- Vector, on a small engine: the RAM tier of the range cache picks its
+  eviction policy by its size when it opens
+  (`NAMIDB_RANGE_CACHE_EVICTION=auto`, the default): S3-FIFO from 256 MiB,
+  LRU (3.7's policy) below. With S3-FIFO at every size, a 1 GiB engine
+  (`NAMIDB_MEMORY_MAX_BYTES` 858,993,459, `NAMIDB_CACHE_MAX_BYTES`
+  256 MiB, a RAM tier of about 39-54 MiB) answered `k = 100` vector
+  searches at 16 and 64 connections with up to 7-16 % fewer queries per
+  second than 3.7.0 and left a third of its cores idle. In a tier that
+  small most lookups miss, each miss inserts a page that evicts another
+  under its shard's write lock, and S3-FIFO's eviction can walk past many
+  pages read since its last pass before it drops one. Under this load the
+  server threads waited mostly on those shard locks: about 2,300 context
+  switches a statement with S3-FIFO, about 1,450 with LRU. With LRU at
+  that size (Cohere 200k x 768 over the index 3.7.0 built, server on 12
+  cores, 20 s per point, two interleaved runs a side), `k = 100` at 64
+  connections answered 465.4-474.5 q/s against 392.0-400.0 for 3.7.0
+  (349.5-349.8 with S3-FIFO), at 16 connections 512.8-516.7 against
+  402.9-403.8 (390.0-395.6), at one connection 98.7-105.8 against 66.8-69.8
+  (105.7-111.1), and `k = 10` at 64 connections 2,314.6-2,346.0 against
+  1,568.0-1,575.8 (1,942.5-1,962.1). The answers are the same (ids and
+  order of 1,000 queries at `k` = 1, 10, 32 and 100, with `ef: 64` and
+  without `ef`), and memory peaks stay at 0.86-1.0 GB, no errors. LRU
+  was also the faster below 256 MiB on larger engines (one run each,
+  `k = 100` at 16 / 64 connections): a 2 GiB engine (512 MiB cache
+  maximum, a 78 MiB tier) 713.3 / 716.1 q/s against 596.8 / 562.2 with
+  S3-FIFO and 499.8 / 497.1 for 3.7.0, a 4 GiB engine (1 GiB, 155 MiB)
+  1,057.9 / 1,008.5 against 978.7 / 926.2 and 597.1 / 599.9 (`k = 10` at
+  64 connections there: 4,881.6 against 5,008.5 with S3-FIFO and 1,844.1
+  for 3.7.0). A tier of 256 MiB or more keeps S3-FIFO, which is faster
+  there: with a 2 GiB cache maximum (an 8 GiB engine, a 311 MiB tier)
+  `k = 100` answered 2,156.8 / 2,263.5 q/s at 16 / 64 connections
+  against 2,059.8 / 2,138.9 with LRU and 770.3 / 790.3 for 3.7.0.
+  `NAMIDB_RANGE_CACHE_EVICTION=s3fifo` or `lru` sets one policy for every
+  size. At the 1 GiB size 3.8 reports about 1.9 times 3.7's
+  `namidb_object_store_reads_total{path="range"}` per statement only
+  because it also counts the coalesced fine-page runs of a re-rank (about
+  280 a statement here), which 3.7 left out (see the metrics item below);
+  counted the same way, 3.8 issues fewer.
 - A search no longer waits for its read-ahead
   (`NAMIDB_SEARCH_READAHEAD_WAIT=1` restores the wait); a query whose full
   read-ahead exceeds the pool now runs trimmed instead of failing.
@@ -278,8 +299,9 @@ the entries under Added, Changed and Fixed have the detail.
   node views share one node-view share inside the maximum (3.7 gave each
   follower a share of its own outside it; no switch). The range-page
   request is the larger of 1.5 GiB and a quarter of the maximum, evicted
-  with S3-FIFO over 64 shards (`NAMIDB_RANGE_CACHE_EVICTION=lru`,
-  `NAMIDB_RANGE_CACHE_SHARDS=8`).
+  over 64 shards with S3-FIFO when the tier is at least 256 MiB and with
+  LRU below (`NAMIDB_RANGE_CACHE_EVICTION=lru`,
+  `NAMIDB_RANGE_CACHE_SHARDS=8` restore 3.7 at every size).
 - Metrics whose meaning changed: `namidb_range_cache_lookups_total{outcome="disk_hit"}`
   includes small reads served from a device span;
   `namidb_range_cache_remote_fetches_total` counts one per object-store
@@ -1354,7 +1376,9 @@ the entries under Added, Changed and Fixed have the detail.
   10,092 disk hits for 206 object-store range reads; 3.8 reports 177 remote
   fetches for 177 reads and 24,923 disk hits.
 - Range cache: the RAM tier evicts with S3-FIFO over up to 64 shards
-  (3.7: LRU over 8). A hit takes the shard's read lock instead of its write
+  when it is at least 256 MiB, with LRU below (3.7: LRU over 8 at every
+  size; see **Breaking and behaviour changes** for why a small tier keeps
+  LRU). A hit takes the shard's read lock instead of its write
   lock, and a small probation queue keeps pages read once from pushing out
   pages read again. Graph point reads with the working set resident (2 GiB
   cache maximum, 16 cores, 64 connections): 65,000-66,000 statements/s at
@@ -1370,9 +1394,23 @@ the entries under Added, Changed and Fixed have the detail.
   below, which shrink the range tier from 41.9 to 38.8 MiB at that maximum,
   not the eviction policy: at that size LRU over 8 shards was 0-4.7 %
   behind S3-FIFO over 64 per phase (one LRU run against the first S3-FIFO
-  run; 2.3-4.3 % against the second).
-  `NAMIDB_RANGE_CACHE_EVICTION=lru` and `NAMIDB_RANGE_CACHE_SHARDS=8`
-  restore 3.7.
+  run; 2.3-4.3 % against the second). A tier that small now evicts with
+  LRU by default (S3-FIFO made a 1 GiB engine's `k = 100` vector searches
+  up to 16 % slower than 3.7.0; see **Breaking and behaviour changes**),
+  so on this graph read the default now runs with LRU, which gave 480.5
+  / 474.3 statements/s in the second and third warm phases over 8 shards
+  and 485.3 / 474.9 over 64, against 498.6 / 483.0 with S3-FIFO and
+  507.0-510.8 / 495.5-500.3 for 3.7 (one LRU run each).
+  `NAMIDB_RANGE_CACHE_EVICTION=s3fifo` gives the S3-FIFO figures. On the
+  same graph set over a local store at that maximum (a 1 GiB engine; three
+  passes of 12,000 statements at 16 connections; two runs of each build)
+  LRU kept S3-FIFO's hit ratio and store reads: in the repeated pass
+  0.716-0.719 of the lookups hit and 4.04 range reads went to the store
+  per statement, against 0.721-0.722 and 4.02-4.04 with S3-FIFO and
+  0.654-0.655 and 5.19 for 3.7.0. That run was bound by its client (about
+  6,500-6,950 statements/s for every build), so it compares reads, not
+  time. `NAMIDB_RANGE_CACHE_EVICTION=lru` and
+  `NAMIDB_RANGE_CACHE_SHARDS=8` restore 3.7.
 - Cache budget: when the tier requests do not fit
   `NAMIDB_CACHE_MAX_BYTES`, the proportional split now keeps each tier at a
   working floor (or its own smaller request): SST bodies and edge readers
@@ -2183,11 +2221,6 @@ affects 3.7.0 unless it says otherwise.
   and plain queries while a 600,000-document load was still committing
   178 errors and 5,358 answers (3.7.0: 102 and 57). The early flush ends
   it; `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound.
-- **`k = 100` vector searches on a 256 MiB cache** (a 1 GiB engine)
-  answered up to 7-16 % fewer queries per second than 3.7.0 at 16 and 64
-  connections (see **Breaking and behaviour changes**); this one is
-  specific to 3.8.0. The opt-in `NAMIDB_VECTOR_RERANK_FIRST=half` was
-  faster than 3.7.0 here in an earlier 3.8 build, at lower recall.
 - **Long patterns on a 1 GiB engine.** Planning a pattern keeps its
   relationships pairwise distinct, in time and memory quadratic in its
   steps. A `MATCH` of 2,048 steps (the most a statement may have) was
