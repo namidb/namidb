@@ -313,6 +313,26 @@ pub fn foreground_active() -> bool {
     FOREGROUND.load(Ordering::Relaxed) > PARKED.load(Ordering::Relaxed)
 }
 
+/// What a maintenance thread's slice boundary ([`yield_slice`]) takes for
+/// "a statement is running": [`foreground_active`], except on a test thread
+/// that set [`FOREGROUND_FOR_TEST`].
+fn pacing_sees_foreground() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FOREGROUND_FOR_TEST.with(Cell::get) {
+        return forced;
+    }
+    foreground_active()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: what [`pacing_sees_foreground`] answers on this thread
+    /// instead of the process-wide count. Other tests of the same process
+    /// run statements of their own at any time, so a baseline measured "with
+    /// no statement running" cannot rely on that count being zero.
+    static FOREGROUND_FOR_TEST: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 // ── Adaptive duty (3.8 W4, ingest-stall fix 5) ──────────────────────────
 //
 // The duty cycle bounds what maintenance takes from statements, but a
@@ -651,7 +671,7 @@ fn yield_slice(mut state: SliceState) -> SliceState {
         build_slots().release();
     }
     state.cpu_ns = note_maintenance_cpu(state.cpu_ns);
-    if foreground_active() {
+    if pacing_sees_foreground() {
         let configured = foreground_duty_percent();
         let duty = effective_duty_percent();
         if duty < 100 {
@@ -892,9 +912,12 @@ mod tests {
     }
 
     /// Spin `for_how_long` on a maintenance thread, calling `pace` between
-    /// units of work; the number of units done.
-    async fn paced_units(for_how_long: Duration) -> u64 {
+    /// units of work; the number of units done. `foreground`: what its slice
+    /// boundaries take for "a statement is running" (`None`: the
+    /// process-wide count).
+    async fn paced_units(for_how_long: Duration, foreground: Option<bool>) -> u64 {
         spawn_blocking(move || {
+            FOREGROUND_FOR_TEST.with(|forced| forced.set(foreground));
             let started = Instant::now();
             let mut units = 0u64;
             while started.elapsed() < for_how_long {
@@ -906,6 +929,8 @@ mod tests {
                 units += 1;
                 pace();
             }
+            // The blocking pool reuses the thread.
+            FOREGROUND_FOR_TEST.with(|forced| forced.set(None));
             units
         })
         .await
@@ -915,12 +940,22 @@ mod tests {
     /// While a statement runs, maintenance works a fraction of the time (at
     /// the configured duty: the statement here is idle, so the 3.8 adaptive
     /// raise would otherwise give maintenance the idle CPU).
+    ///
+    /// The baseline ("alone") is measured with the thread's view of the
+    /// statement count forced to none: the count is process-wide, and a
+    /// statement another test of this process runs made the baseline yield
+    /// too (a plain `cargo test` run failed with "alone 3921 units, beside a
+    /// statement 3757"). A statement of another test is held here while the
+    /// baseline runs, so that case is part of every run. The second phase
+    /// still goes through the real count and this test's own `Foreground`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn maintenance_yields_while_a_statement_runs() {
         FIXED_DUTY_FOR_TEST.store(true, Ordering::Relaxed);
-        let alone = paced_units(Duration::from_millis(400)).await;
+        let another_tests_statement = Foreground::new();
+        let alone = paced_units(Duration::from_millis(400), Some(false)).await;
+        drop(another_tests_statement);
         let statement = Foreground::new();
-        let beside = paced_units(Duration::from_millis(400)).await;
+        let beside = paced_units(Duration::from_millis(400), None).await;
         drop(statement);
         FIXED_DUTY_FOR_TEST.store(false, Ordering::Relaxed);
         // The default duty is 20%; leave room for a loaded test host.
