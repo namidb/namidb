@@ -1204,7 +1204,7 @@ the entries under Added, Changed and Fixed have the detail.
   reservation were therefore not needed there. A run started right after the
   bulk load is not counted: 31,500 unflushed documents sent every full-text
   read to the exact scan until the early flush finished, and its statements
-  failed with memory pressure meanwhile.
+  failed with memory pressure meanwhile (fixed in 3.8.0, see **Fixed**).
 - Range cache (S6): with an NVMe tier, the RAM reserved for Foyer's
   persistent index now follows what the index holds (128 bytes per entry or
   the measured tables, plus a quarter, plus 64 MiB, never more than the
@@ -1951,6 +1951,27 @@ the entries under Added, Changed and Fixed have the detail.
   `FOREACH` blocks (or nested writing `CALL` subqueries) also took time
   doubling with each level before it ran (24 levels 0.7 s, 32 levels more
   than a minute); it is now linear.
+- **Full-text reads right after a bulk load failed until the early flush
+  (also in 3.7.0).** With more than `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS`
+  (5,000) unflushed documents of an indexed label, every `search.bm25` (and
+  the BM25 leg of `search.hybrid`) decoded the whole memtable and then ran
+  the exact scan of the whole label until the early flush folded the
+  documents in; at 64 connections those scans failed with 503 `overloaded`
+  or memory pressure. The reads of a committed memtable now share one
+  analysis of its unflushed documents, built once by the first read that
+  needs it (at most two are built at a time; a read that finds no slot falls
+  back as before), and the index serves them merged in, with the same hits
+  and scores as the exact scan. A query with a quoted phrase, or with a
+  prefix that one of the unflushed documents carries, a read with native
+  filter groups, and a read inside a transaction still take the exact scan
+  past the bound. Measured with 800,000 indexed NQ passages plus 40,000
+  unflushed ones, 12 CPUs and 64 connections for 120 s, straight after the
+  load: 0 errors and 128,937 answers (the first in the first second), where
+  the same build before the change had 135 errors and 70,173 answers (12 in
+  the first 40 s) and 3.7.0 62 errors and 7,434 answers; right after a
+  restart (the documents replayed from the WAL) 0 errors and 129,461
+  answers, against 111 errors and 76,761 answers, and 3.7.0's 62 errors and
+  7,300 answers.
 
 ## [3.7.0] - 2026-12-08
 

@@ -470,6 +470,13 @@ impl MemtableSnapshot {
         Self::default()
     }
 
+    /// Whether `other` is this very snapshot (or a clone of it): the same
+    /// rows, by identity, not by comparison.
+    #[cfg(feature = "text-index")]
+    pub(crate) fn same_rows(&self, other: &Self) -> bool {
+        self.inner.ptr_eq(&other.inner)
+    }
+
     pub fn len(&self) -> usize {
         self.inner.len()
     }

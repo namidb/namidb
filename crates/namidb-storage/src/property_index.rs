@@ -420,6 +420,12 @@ pub(crate) struct MemtableClaimantCell {
     /// Per full-text index (by name), the memtable rows whose indexed text
     /// differs from the version the index covers (see [`TextChangedIndex`]).
     text_changed: RwLock<PersistentHashMap<String, Arc<TextChangedIndex>>>,
+    /// 3.8: per full-text index (by name) and manifest version, the
+    /// unflushed documents its reads merge, collected once for every read of
+    /// this committed memtable (see `Snapshot::shared_text_freshness`). Not
+    /// carried: each committed memtable collects its own.
+    #[cfg(feature = "text-index")]
+    shared_fresh_text: std::sync::Mutex<HashMap<(String, u64), SharedFreshTextSlot>>,
     /// Held while a claimant map of this cell is built, so statements pinned
     /// to the same committed memtable build it once and share it instead of
     /// each decoding every buffered row into a map of its own (16 batched
@@ -444,6 +450,13 @@ pub(crate) struct TextChangedIndex {
     pub(crate) properties: BTreeSet<String>,
     pub(crate) changed: OrdSet<NodeId>,
 }
+
+/// A full-text index's unflushed documents in one committed memtable,
+/// collected by the first read that needs them (see
+/// [`MemtableClaimantCell::shared_fresh_text_slot`]).
+#[cfg(feature = "text-index")]
+pub(crate) type SharedFreshTextSlot =
+    Arc<tokio::sync::OnceCell<Arc<crate::read::search_lsm_read::SharedFreshTextEntry>>>;
 
 /// Labels and `(label, property)` presence pairs a count seed is asked for.
 pub(crate) type CountSeedRequest = (BTreeSet<String>, BTreeSet<(String, String)>);
@@ -600,8 +613,38 @@ impl MemtableClaimantCell {
             indices: RwLock::new(carried),
             vector_tails: RwLock::new(carried_tails),
             text_changed: RwLock::new(carried_text),
+            #[cfg(feature = "text-index")]
+            shared_fresh_text: std::sync::Mutex::new(HashMap::new()),
             claimant_build: std::sync::Mutex::new(()),
         })
+    }
+
+    /// The slot that holds the unflushed documents full-text index `name`
+    /// merges at `manifest_version`, shared by every read of this memtable
+    /// at that version. Only the newest version of an index is kept; a read
+    /// pinned to an older one gets a slot of its own.
+    #[cfg(feature = "text-index")]
+    pub(crate) fn shared_fresh_text_slot(
+        &self,
+        name: &str,
+        manifest_version: u64,
+    ) -> SharedFreshTextSlot {
+        let mut slots = self
+            .shared_fresh_text
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slots
+            .keys()
+            .any(|(index, version)| index == name && *version > manifest_version)
+        {
+            return SharedFreshTextSlot::default();
+        }
+        slots.retain(|(index, version), _| index != name || *version == manifest_version);
+        Arc::clone(
+            slots
+                .entry((name.to_string(), manifest_version))
+                .or_default(),
+        )
     }
 
     /// The changed rows of full-text index `name` when they were computed

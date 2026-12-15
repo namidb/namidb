@@ -4,10 +4,14 @@
 //! the index answer (scored from their memtable values, with the corpus
 //! statistics corrected for them), so a write no longer turns the next
 //! `search.bm25` into an `O(corpus)` scan. That merge costs `O(fresh
-//! documents)` per query; past [`fresh_text_max_docs`] the read takes the
-//! exact flat scan instead, counts it, logs it once per snapshot, and asks
-//! the namespace's flush loop for an early flush, which folds the documents
-//! into the index and restores the native route.
+//! documents)` per query; past [`fresh_text_max_docs`] the reads of a
+//! committed memtable share one analysis of its documents instead (3.8;
+//! before, each read took the exact flat scan), built by the first read,
+//! and ask the namespace's flush loop for an early flush, which folds the
+//! documents into the index and restores the native route. A read that
+//! cannot use the shared analysis (a transaction overlay, native filter
+//! groups, two analyses already being built) still takes the exact flat
+//! scan past the bound, counts it and logs it once per snapshot.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -15,7 +19,8 @@ use std::sync::{Mutex, OnceLock};
 /// Default fresh-document bound of one full-text read.
 pub const DEFAULT_FRESH_TEXT_MAX_DOCS: usize = 5_000;
 
-/// Fresh documents a full-text read merges before it takes the flat scan
+/// Fresh documents a full-text read collects on its own; past it the reads
+/// of a committed memtable share one analysis, or take the flat scan
 /// (`NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS`, default 5 000; 0 never merges).
 pub fn fresh_text_max_docs() -> usize {
     static VALUE: OnceLock<usize> = OnceLock::new();
