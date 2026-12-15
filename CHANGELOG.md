@@ -1877,7 +1877,7 @@ the entries under Added, Changed and Fixed have the detail.
   made node-heavy reads slower than 3.7.0 with its stricter updates (on
   one LDBC SF1 store, paired with 3.7.0 on the same cores, IC6 6% and IC12
   7% slower; with the final 3.8.0 build IC6 took 0.2-3.3% longer and IC12
-  -1.5% to +0.9% in two paired rounds, answers unchanged).
+  -1.5% to +0.9% in three paired rounds, answers unchanged).
 
 - **`size()` of a pattern comprehension or of `COLLECT { }` counts the
   matches instead of building the list.** `size([(l)-[:T]->(a) | a.num])`
@@ -2461,9 +2461,9 @@ affects 3.7.0 unless it says otherwise.
 - **LDBC Interactive 1 and 2, and short reads 3-5, are slower than on
   3.7.0.** On one LDBC SF1 store, the final 3.8.0 build paired with two
   3.7.0 servers on the same cores (20 official parameters, warm, 6 passes
-  per round, two rounds in different orders), IC1 took 1.7-2.7% and IC2
-  2.5-2.8% longer than 3.7.0 (the second 3.7.0 server, as a control,
-  moved -2.6% to -0.1% and -0.8% to -0.3%), IC6 0.2-3.3% longer and IC12
+  per round, three rounds in different orders), IC1 took 1.7-4.8% and
+  IC2 2.5-3.3% longer than 3.7.0 (the second 3.7.0 server, as a control,
+  moved -2.6% to +0.2% and -0.8% to -0.3%), IC6 0.2-3.3% longer and IC12
   -1.5% to +0.9%; an earlier 3.8 build was 3-10% slower on IC1 and IC2
   over eight rounds. IC4, IC5, IC7, IC10 and IC11 are 30% to 3.4 times
   faster. Of the short reads (under a millisecond), IS3, IS4 and IS5 took
