@@ -66,26 +66,44 @@ thread_local! {
 /// Add `delta` bytes to this thread's running count, flushing it into the
 /// thread's shard when it reaches [`FLUSH_BYTES`] either way. A thread's
 /// first call takes its shard and arranges its flush at exit.
+///
+/// The common case (the thread has its shard and stays under
+/// [`FLUSH_BYTES`]) is a load, an add, a compare and a store; the rest is in
+/// [`note_slow`], out of line, so the allocator's wrapper does not save the
+/// registers that path needs on every allocation and free.
 #[inline]
 fn note(delta: isize) {
     let flushed = STATE.try_with(|state| {
-        let (mut pending, mut shard) = state.get();
-        if shard == UNASSIGNED {
-            shard = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
-            exit_flush::arm();
+        let (pending, shard) = state.get();
+        let pending = pending.wrapping_add(delta);
+        if shard != UNASSIGNED && (-FLUSH_BYTES..FLUSH_BYTES).contains(&pending) {
+            state.set((pending, shard));
+        } else {
+            note_slow(state, pending, shard);
         }
-        pending = pending.wrapping_add(delta);
-        if !(-FLUSH_BYTES..FLUSH_BYTES).contains(&pending) {
-            COUNTERS[shard].0.fetch_add(pending, Ordering::Relaxed);
-            pending = 0;
-        }
-        state.set((pending, shard));
     });
     if flushed.is_err() {
         // Thread-local storage unavailable (never expected for a
         // destructor-less `const` local): count it directly.
         COUNTERS[0].0.fetch_add(delta, Ordering::Relaxed);
     }
+}
+
+/// [`note`] for a thread's first counted allocation (it takes its shard
+/// and arranges its flush at exit) and for a delta that reached
+/// [`FLUSH_BYTES`] either way (flushed into the thread's shard).
+#[cold]
+#[inline(never)]
+fn note_slow(state: &Cell<(isize, usize)>, mut pending: isize, mut shard: usize) {
+    if shard == UNASSIGNED {
+        shard = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
+        exit_flush::arm();
+    }
+    if !(-FLUSH_BYTES..FLUSH_BYTES).contains(&pending) {
+        COUNTERS[shard].0.fetch_add(pending, Ordering::Relaxed);
+        pending = 0;
+    }
+    state.set((pending, shard));
 }
 
 /// Every thread flushes its delta when it exits (see the module docs).
