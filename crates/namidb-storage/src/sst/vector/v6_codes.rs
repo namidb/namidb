@@ -160,6 +160,11 @@ struct CodeCache {
     bytes: usize,
     /// Of the entries' [`SegmentCodes::exact_bytes`].
     exact_bytes: usize,
+    /// Segments [`forget_resident_codes`] dropped, and when. A query still
+    /// reading one from an older snapshot would otherwise install it again
+    /// and hold the room of the live tail for another [`CODE_IDLE`]; for
+    /// that long it is answered by the exact scan instead.
+    retired: HashMap<Uuid, Instant>,
 }
 
 impl CodeCache {
@@ -216,7 +221,7 @@ impl CodeCache {
             self.bytes -= old.bytes;
             self.exact_bytes -= old.exact_bytes;
         }
-        if !self.admits(codes.bytes, budget) {
+        if self.is_retired(&id) || !self.admits(codes.bytes, budget) {
             return;
         }
         if codes.exact.is_some() && !self.admits_exact(codes.exact_bytes, exact_budget) {
@@ -226,6 +231,27 @@ impl CodeCache {
         self.bytes += codes.bytes;
         self.exact_bytes += codes.exact_bytes;
         self.entries.insert(id, (Arc::new(codes), Instant::now()));
+    }
+
+    /// Whether `id` was forgotten less than [`CODE_IDLE`] ago.
+    fn is_retired(&self, id: &Uuid) -> bool {
+        self.retired
+            .get(id)
+            .is_some_and(|at| at.elapsed() < CODE_IDLE)
+    }
+
+    /// Drop the entries of `segments` and keep them out for [`CODE_IDLE`].
+    fn forget(&mut self, segments: impl IntoIterator<Item = Uuid>) {
+        let now = Instant::now();
+        self.retired
+            .retain(|_, at| now.duration_since(*at) < CODE_IDLE);
+        for id in segments {
+            if let Some((forgotten, _)) = self.entries.remove(&id) {
+                self.bytes -= forgotten.bytes;
+                self.exact_bytes -= forgotten.exact_bytes;
+            }
+            self.retired.insert(id, now);
+        }
     }
 }
 
@@ -257,15 +283,11 @@ pub fn resident_exact_row_cache_bytes() -> (usize, usize) {
 /// output is re-scored from pages on every query (measured under sustained
 /// writes: plateaus of about 110 ms at a 20k-row 768-dim tail, on 3.7.0
 /// too). A query still reading such a segment from an older snapshot gets
-/// the same hits by the exact scan.
+/// the same hits by the exact scan, and does not install it again for
+/// [`CODE_IDLE`].
 pub(crate) fn forget_resident_codes(segments: impl IntoIterator<Item = Uuid>) {
     if let Ok(mut cache) = cache().lock() {
-        for id in segments {
-            if let Some((forgotten, _)) = cache.entries.remove(&id) {
-                cache.bytes -= forgotten.bytes;
-                cache.exact_bytes -= forgotten.exact_bytes;
-            }
-        }
+        cache.forget(segments);
     }
 }
 
@@ -299,10 +321,11 @@ impl VectorV6Reader {
         let estimate = usize::try_from(self.footer.binding.segment.live_payload_count)
             .unwrap_or(usize::MAX)
             .saturating_mul(coded_row_bytes(self.footer.dim as usize));
+        let id = self.footer.binding.segment.sst_id;
         budget > 0
             && cache()
                 .lock()
-                .is_ok_and(|mut cache| cache.admits(estimate, budget))
+                .is_ok_and(|mut cache| !cache.is_retired(&id) && cache.admits(estimate, budget))
     }
 
     /// [`Self::search_exact`] served from resident codes: the same hits with
@@ -689,6 +712,31 @@ mod tests {
         assert_eq!(resident_tail_rows_within(768, 0, rows), 0);
         // A zero dimension is counted as one, never a division by zero.
         assert!(resident_tail_rows_within(0, codes, rows) > 0);
+    }
+
+    /// rW45-2: a segment merged away stays out of the caches while older
+    /// snapshots may still read it, then may come back.
+    #[test]
+    fn forgotten_codes_are_not_installed_again_by_an_older_snapshot() {
+        let mut cache = CodeCache::default();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        cache.insert(a, codes_with_rows(60, 60), 100, 100);
+        cache.forget([a]);
+        assert!(cache.get(&a).is_none());
+        assert_eq!((cache.bytes, cache.exact_bytes), (0, 0));
+        // A query on the snapshot that still lists A does not bring it back.
+        cache.insert(a, codes_with_rows(60, 60), 100, 100);
+        assert!(cache.get(&a).is_none());
+        assert_eq!((cache.bytes, cache.exact_bytes), (0, 0));
+        // The live tail gets the room.
+        cache.insert(b, codes_with_rows(60, 60), 100, 100);
+        assert!(cache.get(&b).unwrap().exact.is_some());
+        // The mark lapses after the idle window and is pruned on the next
+        // forget.
+        cache.retired.insert(a, Instant::now() - CODE_IDLE);
+        assert!(!cache.is_retired(&a));
+        cache.forget([]);
+        assert!(cache.retired.is_empty());
     }
 
     #[test]

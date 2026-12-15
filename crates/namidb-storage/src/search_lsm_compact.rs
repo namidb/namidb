@@ -7300,6 +7300,9 @@ mod tests {
         assert!(has_resident_codes(ids[0]), "a live segment keeps its codes");
         assert!(!has_resident_codes(ids[1]));
         assert!(!has_resident_codes(ids[2]));
+        // A query still reading the old manifest does not install them again.
+        install_resident_codes_for_tests(ids[1], 10, 20);
+        assert!(!has_resident_codes(ids[1]));
         // A manifest change that retires nothing forgets nothing.
         crate::ingest::forget_retired_vector_segments(&after, &after);
         assert!(has_resident_codes(ids[0]));
