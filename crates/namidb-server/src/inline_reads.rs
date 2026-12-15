@@ -1065,4 +1065,66 @@ mod tests {
         )
         .await;
     }
+
+    /// An allow-listed function with costly content of the same size class
+    /// as the content it earned its inline runs with must not stall the
+    /// runtime: `btrim` with a 30 KB character set, the earned state forced
+    /// (the cheap content may not finish under the 1 ms budget in a debug
+    /// build), then 4 x the costly content at once, 3 times over: no 1
+    /// ms-ticker gap of 50 ms or more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_allow_listed_btrim_that_earned_inline_runs_does_not_stall_the_runtime() {
+        let _serial = serial_async().await;
+        set_inline_reads_for_tests(None);
+        if budget().is_none() {
+            eprintln!("inline reads off");
+            return;
+        }
+        let name = "btrim-forced-earn";
+        let mut c_costly = "b".repeat(29_999);
+        c_costly.push('a');
+        let mut c_cheap = String::from("a");
+        c_cheap.push_str(&"b".repeat(29_999));
+        let query = "RETURN size(btrim($s, $c)) AS n0, size(btrim($s, $c)) AS n1, size(btrim($s, $c)) AS n2";
+        let cheap = serde_json::json!({ "s": "x".repeat(30_000), "c": c_cheap });
+        let costly = serde_json::json!({ "s": "a".repeat(30_000), "c": c_costly });
+        let (store, paths) = namidb_storage::parse_uri(&format!("memory://{name}")).unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        let app = crate::build_router(crate::AppState::new(writer, None, name.into()));
+        let statement = crate::short_reads::statement_key(query);
+        let key = trivial_key(
+            statement,
+            &crate::params_from_json(cheap.as_object().unwrap()).unwrap(),
+        );
+        assert_eq!(
+            key,
+            trivial_key(
+                statement,
+                &crate::params_from_json(costly.as_object().unwrap()).unwrap()
+            )
+        );
+        let mut worst = Duration::ZERO;
+        let before = trivial_inline_reads();
+        for _ in 0..3 {
+            for _ in 0..3 {
+                let (st, _) = post_with(&app, query, cheap.clone()).await;
+                assert_eq!(st, axum::http::StatusCode::OK);
+            }
+            for _ in 0..STREAK {
+                if trivial_earned(key.key) {
+                    break;
+                }
+                timing(key.key, true).finish_after(Duration::ZERO);
+            }
+            assert!(trivial_earned(key.key));
+            let (gap, statuses) = ticker_gap(&app, query, &costly, 4).await;
+            assert!(statuses.iter().all(|s| *s == axum::http::StatusCode::OK));
+            worst = worst.max(gap);
+        }
+        let inline = trivial_inline_reads() - before;
+        eprintln!("btrim forced earn: inline runs {inline}, worst 1 ms-ticker gap {worst:?}");
+        assert!(worst < Duration::from_millis(50), "{worst:?}");
+    }
 }

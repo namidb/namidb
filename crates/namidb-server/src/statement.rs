@@ -586,10 +586,13 @@ const AMPLIFYING_FUNCTIONS: &[&str] = &["range", "replace"];
 /// character of the same string depending on the delimiter: 60 KB, about
 /// 40 times the work), `bm25` (as many terms as the text has words),
 /// `normalize` (some characters expand up to 18 times); `range` and
-/// `replace` keep a plan out of the trivial class altogether. `btrim` with
-/// a character set is on it: it looks characters up in a set built once,
-/// so its work follows `|s| + |chars|` (it scanned the set for every
-/// character of the string: 30 KB of each, 175 ms). Like these, `=~`
+/// `replace` keep a plan out of the trivial class altogether, and
+/// `valueType`, whose type union checks each element against every distinct
+/// type seen so far (elements x distinct types: a 64 KiB list of pairwise
+/// different types cost 2.2 times a list of one type). `btrim` with a
+/// character set is on it: past a short scan it looks characters up in a
+/// set built once, so its work follows `|s| + |chars|` (it scanned the set
+/// for every character of the string: 30 KB of each, 175 ms). Like these, `=~`
 /// (whose pattern is compiled on every evaluation: `'a'` in microseconds,
 /// `'\w{100}'`, as short, in hundreds of milliseconds) never runs inline.
 const SIZE_COST_FUNCTIONS: &[&str] = &[
@@ -608,7 +611,6 @@ const SIZE_COST_FUNCTIONS: &[&str] = &[
     "last",
     "tail",
     "coalesce",
-    "valuetype",
     "isempty",
     "tostringlist",
     "tointegerlist",

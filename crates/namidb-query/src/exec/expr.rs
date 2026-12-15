@@ -236,6 +236,7 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             for it in items {
                 out.push(evaluate(it, row, params)?);
             }
+            check_value_nesting(out.iter(), span)?;
             Ok(RuntimeValue::List(out))
         }
         ExpressionKind::Map(m) => {
@@ -243,6 +244,7 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             for (k, v) in &m.entries {
                 out.insert(k.name.clone(), evaluate(v, row, params)?);
             }
+            check_value_nesting(out.values(), span)?;
             Ok(RuntimeValue::Map(out))
         }
         ExpressionKind::ListComprehension(lc) => eval_list_comprehension(lc, row, params),
@@ -1789,17 +1791,95 @@ fn call_scalar_function(
     }
 }
 
+/// The deepest nesting of lists and maps a list or map literal may build
+/// (the literal itself is level 1). Values are built and consumed by
+/// recursive code (serialisation over HTTP and Bolt, hashing for `DISTINCT`
+/// and grouping, comparison, drop), so a value built level by level at run
+/// time (`reduce(acc = [], i IN range(1, n) | [acc])`) aborted the process
+/// past a few tens of thousands of levels (3.7.0 from 16,384 levels over
+/// Bolt and 32,768 over HTTP). 32,768 keeps every value 3.7.0 answered.
+pub const MAX_VALUE_NESTING: usize = 32_768;
+
+/// Refuse a list or map literal whose elements `items` would make it nest
+/// more than [`MAX_VALUE_NESTING`] levels: a typed statement error (HTTP
+/// 400) instead of a stack overflow later. Iterative, and it only walks
+/// nested lists and maps, so a flat list costs one look per element.
+fn check_value_nesting<'a>(
+    items: impl Iterator<Item = &'a RuntimeValue>,
+    span: SourceSpan,
+) -> Result<(), EvalError> {
+    let nested =
+        |value: &&RuntimeValue| matches!(value, RuntimeValue::List(_) | RuntimeValue::Map(_));
+    let mut stack: Vec<(&RuntimeValue, usize)> = items.filter(nested).map(|v| (v, 2)).collect();
+    while let Some((value, level)) = stack.pop() {
+        if level > MAX_VALUE_NESTING {
+            return Err(EvalError::new(
+                format!(
+                    "a list or map nests more than {MAX_VALUE_NESTING} levels of lists and maps"
+                ),
+                span,
+            ));
+        }
+        match value {
+            RuntimeValue::List(items) => {
+                stack.extend(items.iter().filter(nested).map(|v| (v, level + 1)))
+            }
+            RuntimeValue::Map(entries) => {
+                stack.extend(entries.values().filter(nested).map(|v| (v, level + 1)))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// `btrim(s, chars)`: `s` without the leading and trailing characters found
-/// in `chars`. The set is built once, so the work follows `|s| + |chars|`
-/// whatever they hold (rQ911-1: a scan of `chars` per character of `s` made
-/// 30 KB of each take 175 ms when every character of `s` was in `chars`
-/// near its end).
+/// in `chars`. Linear in `|s| + |chars|` whatever they hold (rQ911-1: a scan
+/// of `chars` per character of `s` made 30 KB of each take 175 ms when every
+/// character of `s` was in `chars` near its end), without paying for a set
+/// on every call: like 3.7, the characters looked at are first found by a
+/// scan of `chars`, and only once those scans have read about 4 KiB of
+/// `chars` is a set built (a stack bitmap for an ASCII set).
 fn btrim_chars<'a>(s: &'a str, chars: &str) -> &'a str {
     if chars.len() <= 16 {
         return s.trim_matches(|c| chars.contains(c));
     }
-    let set: std::collections::HashSet<char> = chars.chars().collect();
-    s.trim_matches(|c| set.contains(&c))
+    /// Bytes of `chars` scanned before the set is built.
+    const SCAN_BUDGET_BYTES: usize = 4096;
+    enum CharSet {
+        Ascii(u128),
+        Any(std::collections::HashSet<char>),
+    }
+    impl CharSet {
+        fn new(chars: &str) -> Self {
+            if chars.is_ascii() {
+                CharSet::Ascii(chars.bytes().fold(0u128, |bits, b| bits | (1u128 << b)))
+            } else {
+                CharSet::Any(chars.chars().collect())
+            }
+        }
+        fn contains(&self, c: char) -> bool {
+            match self {
+                CharSet::Ascii(bits) => (c as u32) < 128 && bits & (1u128 << (c as u32)) != 0,
+                CharSet::Any(set) => set.contains(&c),
+            }
+        }
+    }
+    let mut scans_left = (SCAN_BUDGET_BYTES / chars.len()).max(2);
+    let mut set: Option<CharSet> = None;
+    s.trim_matches(|c: char| {
+        if let Some(set) = &set {
+            return set.contains(c);
+        }
+        if scans_left > 0 {
+            scans_left -= 1;
+            return chars.contains(c);
+        }
+        let built = CharSet::new(chars);
+        let found = built.contains(c);
+        set = Some(built);
+        found
+    })
 }
 
 /// Microseconds since the Unix epoch, read from the wall clock. Shared by the
@@ -2701,6 +2781,23 @@ mod tests {
         let long_set: String = ('a'..='z').chain('A'..='Z').collect();
         assert_eq!(btrim_chars("abc123xyz", &long_set), "123");
         assert_eq!(btrim_chars("ßaß", "ßxyzxyzxyzxyzxyzxyz"), "a");
+        // Long trims pass from the scan to the set (ASCII bitmap, or a hash
+        // set for other characters) and answer the same as a plain scan.
+        for set in [
+            long_set.clone(),
+            format!("{long_set}ßé€"),
+            format!("é{long_set}"),
+        ] {
+            for edge in ["ab", "Zz", "", "aé€ß"] {
+                let s = format!("{}1-2{}", edge.repeat(3_000), edge.repeat(2_000));
+                let want = s.trim_matches(|c| set.contains(c));
+                assert_eq!(btrim_chars(&s, &set), want, "set {set:?} edge {edge:?}");
+            }
+        }
+        assert_eq!(
+            btrim_chars("\u{7f}a\u{7f}", &format!("{long_set}\u{7f}")),
+            "a"
+        );
         let s = "a".repeat(30_000);
         let chars = format!("{}a", "b".repeat(29_999));
         let started = std::time::Instant::now();
@@ -2712,6 +2809,48 @@ mod tests {
             "10 runs took {:?}",
             started.elapsed()
         );
+    }
+
+    /// A list or map literal refuses to nest past [`MAX_VALUE_NESTING`]
+    /// levels with a statement error, and builds a value exactly that deep.
+    #[test]
+    fn list_and_map_literals_refuse_to_nest_past_the_limit() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(|| {
+                let nested = |levels: usize| {
+                    let mut value = RuntimeValue::List(Vec::new());
+                    for _ in 1..levels {
+                        value = RuntimeValue::List(vec![value]);
+                    }
+                    value
+                };
+                let eval = |query: &str, v: RuntimeValue| {
+                    let parsed = parse(&format!("RETURN {query} AS x")).unwrap();
+                    let crate::parser::Clause::Return(ret) = &parsed.head.clauses[0] else {
+                        panic!("RETURN");
+                    };
+                    let mut params = Params::new();
+                    params.insert("v".into(), v);
+                    evaluate(&ret.items[0].expression, &Row::new(), &params)
+                };
+                let max = MAX_VALUE_NESTING;
+                assert!(eval("[$v]", nested(max - 1)).is_ok());
+                assert!(eval("{a: $v}", nested(max - 1)).is_ok());
+                assert!(eval("[1, $v, 'x']", nested(max - 1)).is_ok());
+                for query in ["[$v]", "{a: $v}", "[1, $v, 'x']", "[[$v]]"] {
+                    let error = eval(query, nested(max)).unwrap_err();
+                    assert!(
+                        error.message.contains("nests more than"),
+                        "{query}: {error:?}"
+                    );
+                }
+                // Flat lists and scalars are not walked into.
+                assert!(eval("[$v, 2, 3]", RuntimeValue::Integer(1)).is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     fn row_with(bindings: &[(&str, RuntimeValue)]) -> Row {

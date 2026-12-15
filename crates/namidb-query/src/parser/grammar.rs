@@ -111,6 +111,11 @@ struct Parser<'src> {
     /// Plan-depth units the statement has spent so far, bounded by
     /// [`MAX_STATEMENT_DEPTH`] (see [`Self::spend_depth`]).
     statement_depth: usize,
+    /// The deepest body of a `COUNT { … }` / `COLLECT { … }` seen so far,
+    /// beyond the two units its expression keeps on the statement's chain
+    /// ([`Self::parse_subquery_expression`]): a branch of the plan, so it
+    /// counts once on top of the chain, not once per sibling.
+    branch_reserve: usize,
     /// Parsing the patterns of a `CREATE` or `MERGE` clause: one write
     /// operator writes them all, however many parts and steps they have, so
     /// they spend no depth (expressions inside them still do). 3.7.0 wrote
@@ -139,6 +144,7 @@ impl<'src> Parser<'src> {
             node_paren_memo: NodeParenMemo::new(),
             chain_counter: 0,
             statement_depth: 0,
+            branch_reserve: 0,
             in_write_patterns: false,
             pattern_steps: 0,
         }
@@ -154,7 +160,7 @@ impl<'src> Parser<'src> {
     /// parsed.
     fn spend_depth(&mut self, units: usize) -> Result<(), ParseError> {
         self.statement_depth = self.statement_depth.saturating_add(units);
-        if self.statement_depth > MAX_STATEMENT_DEPTH {
+        if self.statement_depth.saturating_add(self.branch_reserve) > MAX_STATEMENT_DEPTH {
             return Err(ParseError::new(
                 ErrorCode::RecursionLimit,
                 format!(
@@ -3733,6 +3739,7 @@ impl<'src> Parser<'src> {
         kind: SubqueryKind,
     ) -> Result<Expression, ParseError> {
         self.spend_depth(1)?;
+        let chain = self.statement_depth;
         self.expect(&Token::LBrace)?;
         let qstart = self.peek_span().start;
         let (head, tail) = if self.check(&Token::LParen) {
@@ -3780,6 +3787,18 @@ impl<'src> Parser<'src> {
             (head, tail)
         };
         let rbrace = self.expect_in(&Token::RBrace, "subquery expression")?;
+        // The body is a branch of the plan beside the statement's chain:
+        // sibling subqueries (`size(COLLECT { … }) + size(COLLECT { … })`)
+        // each add a level to the chain, not their whole body. The body
+        // keeps one unit on the chain and the rest counts once, as the
+        // deepest body (3.7.0 answered 1,350 sibling `COLLECT` bodies of
+        // four units each; summing them refused it from 1,024). One
+        // subquery is charged as before; never more than the sum.
+        let body = self.statement_depth.saturating_sub(chain);
+        if body > 1 {
+            self.statement_depth = chain + 1;
+            self.branch_reserve = self.branch_reserve.max(body - 1);
+        }
         let span = SourceSpan::new(word.span.start, rbrace.span.end);
         Ok(Expression {
             kind: ExpressionKind::Subquery(Box::new(SubqueryExpression {
@@ -5652,6 +5671,16 @@ mod tests {
                 ),
             ),
             (
+                "collect_siblings",
+                format!(
+                    "MATCH (a:Deep) RETURN {} AS x",
+                    (0..n)
+                        .map(|i| format!("size(COLLECT {{ MATCH (a)-->(b_{i}) RETURN b_{i} }})"))
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                ),
+            ),
+            (
                 "match_clauses",
                 format!(
                     "{}RETURN 1",
@@ -5778,6 +5807,7 @@ mod tests {
                 ("call_chain", 1_344),
                 ("pattern_predicate", 2_048),
                 ("exists_parts", 2_048),
+                ("collect_siblings", 1_350),
             ];
             for (shape, n) in answered {
                 let src = deep_statements(n)
