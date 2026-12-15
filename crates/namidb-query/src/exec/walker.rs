@@ -1311,6 +1311,9 @@ fn execute_operator<'a>(
                             } else {
                                 namidb_storage::cancel::CHECK_STRIDE
                             };
+                            // The binding's name once, not a copy of the
+                            // alias per element.
+                            let alias_name = super::row::Name::from(alias.as_str());
                             for item in items {
                                 if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
                                     crate::exec::limits::check_deadline()?;
@@ -1328,7 +1331,7 @@ fn execute_operator<'a>(
                                     meter.observe(&out)?;
                                 }
                                 let mut new_row = row.clone();
-                                new_row.set(alias.clone(), item);
+                                new_row.set(&alias_name, item);
                                 out.push(new_row);
                             }
                             meter.release(buffer);
@@ -19140,8 +19143,10 @@ fn project_row_owned(
         row
     };
     for (item, value) in items.iter().zip(values.drain(..)) {
+        // By reference: the name is interned, so a per-row copy of the
+        // alias was an allocation and a free for nothing.
         new_row.set(
-            item.alias.clone(),
+            item.alias.as_str(),
             value.expect("every projection item produced a value"),
         );
     }
@@ -20479,8 +20484,16 @@ impl<'a> StreamFold<'a> {
                 keyed.key.value(&v);
                 self.scratch_vals.push(v);
             }
-            let slot = match keyed.index.get(keyed.key.key()) {
-                Some(&slot) => slot,
+            // Without grouping keys every row belongs to the one group, made
+            // by the first row: no key lookup per row (3.7 found it with
+            // one comparison of an empty fingerprint).
+            let known = if self.group_by.is_empty() && !keyed.slots.is_empty() {
+                Some(0)
+            } else {
+                keyed.index.get(keyed.key.key()).copied()
+            };
+            let slot = match known {
+                Some(slot) => slot,
                 None => {
                     let key_vals: Vec<RuntimeValue> = std::mem::take(&mut self.scratch_vals);
                     if self.meter.active() {
@@ -20682,6 +20695,8 @@ async fn try_fused_unwind_aggregate(
     namidb_storage::row_route::record_row(namidb_storage::row_route::RowRoute::FusedAggregate);
     let mut fold = StreamFold::new(group_by, aggregations, params);
     let mut produced = 0usize;
+    // The binding's name once, not a copy of the alias per element.
+    let alias_name = super::row::Name::from(alias.as_str());
     for mut row in rows {
         crate::exec::limits::check_deadline()?;
         match evaluate(list, &row, params)? {
@@ -20691,7 +20706,7 @@ async fn try_fused_unwind_aggregate(
                         crate::exec::limits::check_deadline()?;
                         crate::exec::limits::check_row_cap(produced)?;
                     }
-                    row.set(alias.clone(), item);
+                    row.set(&alias_name, item);
                     fold.fold(&row)?;
                     produced += 1;
                 }
@@ -22622,6 +22637,9 @@ fn execute_factor_operator<'a>(
                                 .capacity()
                                 .saturating_mul(std::mem::size_of::<RuntimeValue>());
                             meter.add(buffer)?;
+                            // The binding's name once, not a copy of the
+                            // alias per element.
+                            let alias_name = super::row::Name::from(alias.as_str());
                             for item in items {
                                 if out.len() % namidb_storage::cancel::CHECK_STRIDE == 0 {
                                     crate::exec::limits::check_deadline()?;
@@ -22634,7 +22652,7 @@ fn execute_factor_operator<'a>(
                                     meter.observe(&out)?;
                                 }
                                 let mut new_row = row.clone();
-                                new_row.set(alias.clone(), item);
+                                new_row.set(&alias_name, item);
                                 out.push(new_row);
                             }
                             meter.release(buffer);

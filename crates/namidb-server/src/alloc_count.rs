@@ -9,11 +9,13 @@
 //! [`CountingAlloc`] counts the bytes handed out and not yet returned, which
 //! is what [`crate::memory`] now guards (`NAMIDB_MEMORY_GUARD_BASIS`).
 //!
-//! Cost on the hot path: one out-of-line call, one thread-local add and one
-//! compare per allocation and per free. A thread's running delta goes to one of
-//! [`SHARDS`] cache-line padded process counters only when it passes
-//! [`FLUSH_BYTES`] either way, so threads almost never touch a shared line.
-//! [`live_heap_bytes`] sums the shards.
+//! Cost on the hot path: one thread-local add, one compare and one store per
+//! allocation and per free, inlined at the call site (no call of its own);
+//! everything else (a thread's first count, a flush) is out of line. A
+//! thread's running delta goes to one of [`SHARDS`] cache-line padded
+//! process counters only when it passes [`FLUSH_BYTES`] either way, so
+//! threads almost never touch a shared line. [`live_heap_bytes`] sums the
+//! shards.
 //!
 //! What a thread has not flushed yet (less than [`FLUSH_BYTES`] per thread)
 //! is missing from the sum while the thread runs. Every thread flushes when
@@ -51,59 +53,82 @@ static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 /// Set by the binary that installs [`CountingAlloc`] as its global
 /// allocator ([`mark_installed`]); until then [`live_heap_bytes`] is `None`.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-/// Cleared by [`disable`]: the wrapper then only forwards.
+/// Cleared by [`disable`]: [`live_heap_bytes`] then answers `None`.
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Shard index meaning "not assigned yet".
 const UNASSIGNED: usize = usize::MAX;
 
+/// A thread's pending delta before its first count: far outside
+/// `±FLUSH_BYTES` whatever is added to it, so the first count of every
+/// thread takes the out-of-line path, which assigns the shard and arms the
+/// exit flush. The inline path then never looks at the shard.
+const UNARMED: isize = isize::MIN / 2;
+
 thread_local! {
-    /// This thread's unflushed delta and its shard. `const` and without a
-    /// destructor: plain thread-local storage, valid for the whole thread.
-    static STATE: Cell<(isize, usize)> = const { Cell::new((0, UNASSIGNED)) };
+    /// This thread's unflushed delta ([`UNARMED`] until its first count).
+    /// `const` and without a destructor: plain thread-local storage, valid
+    /// for the whole thread.
+    static PENDING: Cell<isize> = const { Cell::new(UNARMED) };
+    /// This thread's shard ([`UNASSIGNED`] until its first count).
+    static SHARD: Cell<usize> = const { Cell::new(UNASSIGNED) };
 }
 
-/// Add `delta` bytes to this thread's running count, flushing it into the
-/// thread's shard when it reaches [`FLUSH_BYTES`] either way. A thread's
-/// first call takes its shard and arranges its flush at exit.
-///
-/// The common case (the thread has its shard and stays under
-/// [`FLUSH_BYTES`]) is a load, an add, a compare and a store; the rest is in
-/// [`note_slow`], out of line, so the allocator's wrapper does not save the
-/// registers that path needs on every allocation and free.
-#[inline]
+/// Add `delta` bytes to this thread's running count. Inlined into every
+/// allocation and free: one thread-local add, a compare and a store; a
+/// count that reaches [`FLUSH_BYTES`] either way, and a thread's first
+/// count, go to [`note_slow`].
+#[inline(always)]
 fn note(delta: isize) {
-    let flushed = STATE.try_with(|state| {
-        let (pending, shard) = state.get();
-        let pending = pending.wrapping_add(delta);
-        if shard != UNASSIGNED && (-FLUSH_BYTES..FLUSH_BYTES).contains(&pending) {
-            state.set((pending, shard));
+    let counted = PENDING.try_with(|pending| {
+        let next = pending.get().wrapping_add(delta);
+        // `-FLUSH_BYTES <= next < FLUSH_BYTES`, as one unsigned compare.
+        if (next.wrapping_add(FLUSH_BYTES) as usize) < (2 * FLUSH_BYTES) as usize {
+            pending.set(next);
         } else {
-            note_slow(state, pending, shard);
+            note_slow(next);
         }
     });
-    if flushed.is_err() {
-        // Thread-local storage unavailable (never expected for a
-        // destructor-less `const` local): count it directly.
-        COUNTERS[0].0.fetch_add(delta, Ordering::Relaxed);
+    if counted.is_err() {
+        note_direct(delta);
     }
 }
 
-/// [`note`] for a thread's first counted allocation (it takes its shard
-/// and arranges its flush at exit) and for a delta that reached
-/// [`FLUSH_BYTES`] either way (flushed into the thread's shard).
+/// The out-of-line part of [`note`]: `next` (the pending delta plus the
+/// new one) left `±FLUSH_BYTES`. On a thread's first count `next` still
+/// carries [`UNARMED`]: take it off, assign the shard and arm the exit
+/// flush. Then flush `next` into the shard when it is still out of range.
 #[cold]
 #[inline(never)]
-fn note_slow(state: &Cell<(isize, usize)>, mut pending: isize, mut shard: usize) {
-    if shard == UNASSIGNED {
-        shard = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
-        exit_flush::arm();
+fn note_slow(mut next: isize) {
+    let shard = SHARD.try_with(|cell| {
+        let mut shard = cell.get();
+        if shard == UNASSIGNED {
+            next = next.wrapping_sub(UNARMED);
+            shard = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
+            cell.set(shard);
+            exit_flush::arm();
+        }
+        shard
+    });
+    let Ok(shard) = shard else {
+        // Not expected (see `note_direct`): count the delta directly.
+        note_direct(next.wrapping_sub(PENDING.try_with(Cell::get).unwrap_or(0)));
+        return;
+    };
+    if !(-FLUSH_BYTES..FLUSH_BYTES).contains(&next) {
+        COUNTERS[shard].0.fetch_add(next, Ordering::Relaxed);
+        next = 0;
     }
-    if !(-FLUSH_BYTES..FLUSH_BYTES).contains(&pending) {
-        COUNTERS[shard].0.fetch_add(pending, Ordering::Relaxed);
-        pending = 0;
-    }
-    state.set((pending, shard));
+    let _ = PENDING.try_with(|pending| pending.set(next));
+}
+
+/// Thread-local storage unavailable (never expected for destructor-less
+/// `const` locals): count `delta` directly.
+#[cold]
+#[inline(never)]
+fn note_direct(delta: isize) {
+    COUNTERS[0].0.fetch_add(delta, Ordering::Relaxed);
 }
 
 /// Every thread flushes its delta when it exits (see the module docs).
@@ -189,13 +214,19 @@ mod exit_flush {
 /// thread does so when it exits, and the runtime as each of its threads
 /// stops; anyone may call it.
 pub fn flush_thread() {
-    let _ = STATE.try_with(|state| {
-        let (pending, shard) = state.get();
-        if pending != 0 {
-            let shard = if shard == UNASSIGNED { 0 } else { shard };
-            COUNTERS[shard].0.fetch_add(pending, Ordering::Relaxed);
+    let Ok(shard) = SHARD.try_with(Cell::get) else {
+        return;
+    };
+    if shard == UNASSIGNED {
+        // Nothing counted on this thread yet: its pending delta is still
+        // the `UNARMED` marker, which stays so the first count arms it.
+        return;
+    }
+    let _ = PENDING.try_with(|pending| {
+        let delta = pending.replace(0);
+        if delta != 0 {
+            COUNTERS[shard].0.fetch_add(delta, Ordering::Relaxed);
         }
-        state.set((0, shard));
     });
 }
 
@@ -224,15 +255,15 @@ pub fn mark_installed() {
     INSTALLED.store(true, Ordering::Release);
 }
 
-/// Stop counting for good (`NAMIDB_MEMORY_GUARD_BASIS=rss`): the wrapper
-/// then only forwards and [`live_heap_bytes`] answers `None`. Counting
-/// cannot be turned back on, because frees of memory allocated meanwhile
-/// would be subtracted without the matching additions.
+/// Stop answering for good (`NAMIDB_MEMORY_GUARD_BASIS=rss`):
+/// [`live_heap_bytes`] then answers `None`. The wrapper keeps counting (an
+/// inlined add, cheaper than a check of this switch at every allocation),
+/// but nothing reads the count; it cannot be turned back on.
 pub fn disable() {
     ENABLED.store(false, Ordering::Relaxed);
 }
 
-/// Whether counting is on.
+/// Whether the count is in use (not [`disable`]d).
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
@@ -251,50 +282,54 @@ impl<A> CountingAlloc<A> {
     }
 }
 
-// Out of line on purpose: with LTO the allocator shim is inlined into every
-// allocation site, and an inlined count (thread-local access, compare,
-// atomic) grew the server's `.text` from 45.8 to 62.6 MiB (measured), which
-// cost about 1-2% of vector search throughput with counting on or off.
-// One call level is cheaper than that.
+// Inlined: with LTO the allocator shim is inlined into every allocation
+// site, and so is the count's fast path (a thread-local add, a compare and
+// a store; about 8 instructions). Everything else is out of line
+// ([`note_slow`]): an earlier version inlined all of it (shard assignment,
+// exit-flush arming, the flush) and grew the server's `.text` from 45.8 to
+// 62.6 MiB. The version after that kept the whole wrapper out of line,
+// which cost a call, a stack frame and a switch check per allocation and
+// per free: CPU-bound statements that allocate per row ran 7-15% slower
+// than 3.7.0.
 //
 // SAFETY: every method forwards to `A` with the caller's arguments
 // unchanged and returns `A`'s answer unchanged; the counting touches only
 // thread-local and atomic state and never allocates.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
-    #[inline(never)]
+    #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: forwarded as received (see the impl comment).
         let ptr = unsafe { self.inner.alloc(layout) };
-        if !ptr.is_null() && ENABLED.load(Ordering::Relaxed) {
+        if !ptr.is_null() {
             note(layout.size() as isize);
         }
         ptr
     }
 
-    #[inline(never)]
+    #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: forwarded as received.
         let ptr = unsafe { self.inner.alloc_zeroed(layout) };
-        if !ptr.is_null() && ENABLED.load(Ordering::Relaxed) {
+        if !ptr.is_null() {
             note(layout.size() as isize);
         }
         ptr
     }
 
-    #[inline(never)]
+    #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // Counted first, so the free itself stays the last call (a tail
+        // call where the caller allows one).
+        note(-(layout.size() as isize));
         // SAFETY: forwarded as received.
         unsafe { self.inner.dealloc(ptr, layout) };
-        if ENABLED.load(Ordering::Relaxed) {
-            note(-(layout.size() as isize));
-        }
     }
 
-    #[inline(never)]
+    #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: forwarded as received.
         let new = unsafe { self.inner.realloc(ptr, layout, new_size) };
-        if !new.is_null() && ENABLED.load(Ordering::Relaxed) {
+        if !new.is_null() {
             note((new_size as isize).wrapping_sub(layout.size() as isize));
         }
         new
