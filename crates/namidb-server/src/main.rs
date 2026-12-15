@@ -680,6 +680,38 @@ fn tune_allocator(memory_max_bytes: usize) {
     }
 }
 
+/// Turn transparent huge pages off for this process on a small plan
+/// ([`namidb_server::memory::transparent_huge_pages_off`]); an operator's
+/// `MIMALLOC_ALLOW_THP` decides instead (mimalloc reads it itself, and `0`
+/// does the same as this). The kernel applies the flag to every mapping of
+/// the process from here on, including the allocator's arenas reserved
+/// before `main`. Returns whether it is now off.
+fn limit_transparent_huge_pages(memory_max_bytes: usize) -> bool {
+    let allow_thp_set = std::env::var_os("MIMALLOC_ALLOW_THP").is_some();
+    if !namidb_server::memory::transparent_huge_pages_off(memory_max_bytes, allow_thp_set) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_SET_THP_DISABLE only sets a flag on this process's
+        // memory map; it takes no pointers.
+        let rc = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+        if rc == 0 {
+            tracing::info!(
+                memory_max_bytes,
+                "transparent huge pages off for this process (a ceiling under 8 GiB; \
+                 MIMALLOC_ALLOW_THP=1 keeps them)"
+            );
+            return true;
+        }
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "could not turn transparent huge pages off for this process"
+        );
+    }
+    false
+}
+
 /// Raise the soft open-file limit to the hard limit, as the hard limit
 /// allows without privileges. Container runtimes commonly start processes
 /// with a soft limit of 1024, which the on-disk range cache alone (one open
@@ -855,6 +887,7 @@ fn main() -> anyhow::Result<()> {
     let memory_max_bytes = namidb_server::memory::resolve_memory_max_bytes(&cli.memory_max_bytes)
         .map_err(anyhow::Error::msg)?;
     tune_allocator(memory_max_bytes);
+    limit_transparent_huge_pages(memory_max_bytes);
     // 3.7: an unset NAMIDB_CACHE_MAX_BYTES is derived from the ceiling.
     namidb_storage::set_memory_ceiling_bytes(memory_max_bytes);
     let query_memory_max_bytes = namidb_server::memory::resolve_query_memory_max_bytes(
@@ -975,6 +1008,25 @@ mod tests {
         // SAFETY: as above.
         let normal = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
         assert_eq!(normal, DEFAULT_PURGE_DELAY_MS);
+    }
+
+    /// A small plan turns transparent huge pages off for the process; no
+    /// ceiling leaves the kernel's setting alone.
+    #[test]
+    fn a_small_plan_turns_transparent_huge_pages_off() {
+        if std::env::var_os("MIMALLOC_ALLOW_THP").is_some()
+            || !namidb_server::memory::small_plan(1 << 30)
+        {
+            return;
+        }
+        assert!(!limit_transparent_huge_pages(0), "no ceiling: unchanged");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(limit_transparent_huge_pages(858_993_459));
+            // SAFETY: PR_GET_THP_DISABLE takes no pointers.
+            let off = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+            assert_eq!(off, 1, "the process flag is set");
+        }
     }
 
     /// The three boolean flags accept `1/0/yes/no/on/off` on the CLI and —

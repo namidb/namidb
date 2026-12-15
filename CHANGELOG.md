@@ -120,8 +120,10 @@ the entries under Added, Changed and Fixed have the detail.
   budget stays 50 % of the ceiling, as in 3.7.
 - Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0` turns this off): the
   allocator purges after 1 s (was 10 s), caches are reclaimed at 85 % (was
-  90 %), idle runtime threads leave after 10 s (was 60 s) and a statement's
-  guaranteed share of the query pool is smaller. On every plan a
+  90 %), idle runtime threads leave after 10 s (was 60 s), a statement's
+  guaranteed share of the query pool is smaller, and transparent huge pages
+  are off for the process (`MIMALLOC_ALLOW_THP=1` keeps them; see
+  **Fixed**). On every plan a
   concurrent write's fork reserves at most 1/16 of the ceiling, and the
   watchdog returns retained memory (`NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`,
   `NAMIDB_MEMORY_PURGE_IDLE_MS=0`).
@@ -753,14 +755,13 @@ the entries under Added, Changed and Fixed have the detail.
     1 GiB memory limit (128 dimensions, 300 writes a second, 100,000-row
     base, so a rebuild was due every 32,768 rows and the tail never grew
     past 3.7's bound): 4.0 / 8.5 ms with at most 787 MB resident, against
-    8.1 / 14.0 ms and 920 MB on 3.7.0. The same 1 GiB engine (256 MiB
-    cache) does not survive a larger vector load, on 3.8.0 or on 3.7.0:
-    with a 50,000 x 768 base taking 100 rows a second, or a 600,000 x 128
-    base taking 300, resident memory passed the memory ceiling within a
-    minute of the base load, the guard refused queries and deferred
-    compaction, and the cgroup killed the process (3.8.0 in 6 of 6 runs at
-    768 dimensions, 3.7.0 in 2 of 4; at 128 dimensions both). See
-    **Known limits**.
+    8.1 / 14.0 ms and 920 MB on 3.7.0. With transparent huge pages left
+    on, the same 1 GiB engine (256 MiB cache) did not survive a larger
+    vector load, on this build or on 3.7.0 (a 50,000 x 768 base taking 100
+    rows a second, or a 600,000 x 128 base taking 300); the 768-dimension
+    case now survives, see **A 1 GiB engine was killed by a small vector
+    write load** under **Fixed** (the 128-dimension case was not measured
+    again).
     With a large base at 128 dimensions a tail near the 131,072-row cap
     costs a static query more than 3.7.0's largest tail did (600,000-row
     base, `k = 10`: p50 / p99 4.55-4.77 / 5.50-5.87 ms at 125,000 tail rows,
@@ -2157,23 +2158,47 @@ the entries under Added, Changed and Fixed have the detail.
   restart (the documents replayed from the WAL) 0 errors and 129,461
   answers, against 111 errors and 76,761 answers, and 3.7.0's 62 errors and
   7,300 answers.
+- **A 1 GiB engine was killed by a small vector write load (3.7.0 stalled
+  or was killed too).** Where the kernel's transparent huge page mode is
+  `always`, the allocator's heap was backed by 2 MiB pages, and memory it
+  gave back stayed resident: resident memory stayed far above the memory
+  in use and no purge brought it down. In a container limited to 1 GiB
+  (`NAMIDB_MEMORY_MAX_BYTES` 858,993,459, `NAMIDB_CACHE_MAX_BYTES` 256
+  MiB, engine on 7 CPUs), a 50,000 x 768 vector base taking 100 rows a
+  second held 826-1,002 MiB resident with 9-121 MiB in use (up to 928 MiB
+  of it in huge pages): the guard refused every statement after the first
+  30 seconds, 3,800 rows were written in ten minutes, and the cgroup
+  killed the process. Under an 8 GiB ceiling the server now turns
+  transparent huge pages off for its own process (`MIMALLOC_ALLOW_THP=1`
+  or `NAMIDB_MEMORY_SMALL_PLAN=0` keeps the kernel's setting); without a
+  ceiling nothing changes. The same run with the change was not killed in
+  15 minutes: 90,100 rows written (100 a second), 42,052 queries answered
+  (p50 / p99 16.4 / 42.3 ms), at most 858 MiB resident. 3.7.0 in the same
+  run was not killed but stalled: 2,141 queries answered (one waited 867
+  s), 50,900 rows written (42 a second), 323 queries refused. At the same
+  ceiling and cache without a cgroup (6 CPUs, Cohere 200,000 x 768, `ef`
+  64, one run each), vector search answered 7-9 % more queries a second at
+  `k = 10` and 36-50 % more at `k = 100` with huge pages off, and loading
+  the 200,000 rows took 42-50 s against 39-47 s with them on (3.7.0: 29-41
+  s, its index ready 50-75 s after the load against 20-40 s; one run of
+  each 3.8 build took 126-144 s). It is not fully closed: see **Known
+  limits**.
 
 ### Known limits
 
 Found in the release verification and not fixed in 3.8.0; each one also
 affects 3.7.0 unless it says otherwise.
 
-- **A 1 GiB engine under a vector load.** With a 1 GiB memory limit and
-  the plan's settings (`NAMIDB_MEMORY_MAX_BYTES` 858,993,459,
-  `NAMIDB_CACHE_MAX_BYTES` 256 MiB), a 50,000 x 768 vector base taking
-  100 rows a second passes the memory ceiling within a minute: the guard
-  refuses queries and defers compaction, about one row a second is
-  written, and resident memory keeps growing until the cgroup kills the
-  process (3.8.0: 6 of 6 runs; 3.7.0: 2 of 4, the other two stalled). A
-  600,000 x 128 base taking 300 rows a second ends the same way on both
-  (3.8.0 served 3,504 queries and 17,700 rows before, 3.7.0 287 and
-  2,800). The vector tail caches held at most 4 MB in these runs; what
-  holds the rest is not established. Give such a load at least 2 GiB.
+- **A 1 GiB engine under a sustained vector load can still refuse work.**
+  With transparent huge pages off (see **Fixed**), the allocator still
+  keeps memory it no longer uses: in the 15-minute run at 768 dimensions
+  and 100 rows a second it kept up to 670 MiB beyond the memory in use
+  near the end, resident memory reached the guard's backstop (105 % of the
+  ceiling), and 68 query attempts and 3 write attempts got a retryable 503
+  (most in the last three minutes; every one was retried and answered).
+  What holds that memory is not established. Runs longer than 15 minutes,
+  and the 600,000 x 128 base at 300 rows a second, were not measured with
+  the change. Give such a load 2 GiB for headroom.
 - **Full-text phrase and prefix queries, and reads during a bulk load,
   past 5,000 unflushed documents** take the exact scan of the label (see
   **Fixed**). At 64 connections right after loading 800,000 NQ passages

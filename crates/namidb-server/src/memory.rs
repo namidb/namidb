@@ -189,6 +189,20 @@ pub fn runtime_thread_keep_alive(max_bytes: usize) -> Duration {
     }
 }
 
+/// Whether a ceiling of `max_bytes` turns transparent huge pages off for
+/// the process (a small plan, unless the operator set mimalloc's own
+/// `MIMALLOC_ALLOW_THP`, given here as `allow_thp_set`).
+///
+/// With the kernel's THP mode `always`, the allocator's heap is backed by
+/// 2 MiB pages: memory it frees and purges (64 KiB at a time) stays
+/// resident while any other part of the same 2 MiB page is used, and the
+/// kernel's background collapse fills purged ranges in again. On a 1 GiB
+/// engine taking vector writes that left 450-530 MB resident beyond the
+/// memory in use, enough for the cgroup to kill the process.
+pub fn transparent_huge_pages_off(max_bytes: usize, allow_thp_set: bool) -> bool {
+    !allow_thp_set && small_plan(max_bytes)
+}
+
 /// The allocator purge delay a ceiling of `max_bytes` asks for instead of
 /// the server's default (`None`: the default).
 pub fn allocator_purge_delay_ms(max_bytes: usize) -> Option<i64> {
@@ -3643,6 +3657,13 @@ mod tests {
             assert_eq!(runtime_thread_keep_alive(64 * gib), Duration::from_secs(60));
             assert_eq!(allocator_purge_delay_ms(6 * gib), Some(1_000));
             assert_eq!(allocator_purge_delay_ms(64 * gib), None);
+            // Huge pages off on a small plan only, and never over an
+            // operator's MIMALLOC_ALLOW_THP.
+            assert!(transparent_huge_pages_off(gib / 5 * 4, false));
+            assert!(transparent_huge_pages_off(6 * gib, false));
+            assert!(!transparent_huge_pages_off(6 * gib, true));
+            assert!(!transparent_huge_pages_off(64 * gib, false));
+            assert!(!transparent_huge_pages_off(0, false), "no ceiling");
             // The dp-agent's plans keep their 3.7.0 budgets (Free, Pro,
             // Scale ceilings: 80% of the container).
             for (ceiling, budget) in [
