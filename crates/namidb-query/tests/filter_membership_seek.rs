@@ -1418,6 +1418,24 @@ mod member_scan {
         set_vector_member_scan_enabled(true);
     }
 
+    /// Document `index`'s NodeId, the same on every run (time-ordered, as
+    /// v7 ids are), so every run builds the same index.
+    ///
+    /// The member scan re-ranks exactly the rows whose RaBitQ estimate,
+    /// widened by twice its statistical error bound, reaches the `k`-th best
+    /// lower bound, so a larger estimate error drops a true top-`k` member.
+    /// With these 16-dimensional vectors that happened in 21 of 57,600
+    /// member-scan searches over 1,800 runs with random ids (the 10 checked
+    /// were all found with the bound doubled once more). Random ids built a
+    /// different index on every run, so this test failed now and then (1 of
+    /// 120 runs under load). A bound that cannot fail re-ranked 2 to 10
+    /// times as many rows, so the scan keeps the statistical one.
+    fn doc_id(index: usize) -> NodeId {
+        NodeId::from_uuid(uuid::Uuid::from_u128(
+            0x0190_0000_0000_7000_8000_0000_0000_0000 | index as u128,
+        ))
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn far_members_are_ranked_from_the_codes_like_the_widening_route() {
         let _serial = SERIAL.lock().await;
@@ -1456,7 +1474,7 @@ mod member_scan {
             } else {
                 5 + (index % 7) as i64
             };
-            let id = NodeId::new();
+            let id = doc_id(index);
             writer
                 .upsert_node(
                     LABEL,
