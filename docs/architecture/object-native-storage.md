@@ -121,7 +121,7 @@ read whether or not its bound holds. 3.8 measured smaller first waves
 0.1-0.5% lower. On the real Cohere 200k × 768 set `half` (the best `4k`
 estimates plus the bound-reaching candidates, for `k >= 32`) re-ranks 423
 rows instead of 676 at `k = 100` for recall@100 0.966 instead of 0.967.
-3.8 S10 made `half` the default; the release verification measured it
+An earlier 3.8 build made `half` the default; the release verification measured it
 less accurate than 3.7.0 (through the server over one Cohere 200k index,
 recall@100 0.9667 at `k = 100` against 3.7.0's 0.9682; over the first
 20,000 rows the exact top 32 for 91 % of queries against 99.7 %; on a
@@ -141,11 +141,12 @@ the same order as the portable loop and fuse no multiply-add, so every CPU
 returns the same bits.
 
 A base with the section probed at least 128 leaf pages in 3.7 (`ef / 4`
-above that; 3.8: below `ef = 64` the floor shrinks in proportion, so `ef: 16`
-probes 32 pages, and `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` replaces the page floor
+above that; below `ef = 64` the same floor, unless the opt-in
+`NAMIDB_VECTOR_EF_NARROWS_PROBE=1` shrinks it in proportion, so `ef: 16`
+probes 32 pages; `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` replaces the page floor
 with a floor in rows), twice the int8 floor, because a probed page costs a 140-byte code row
 per row instead of a 1,044-byte int8 row. 3.8.0 keeps that floor for every
-`k` by default. 3.8 S10 measured an opt-in alternative
+`k` and every `ef` by default. 3.8 measured an opt-in alternative
 (`NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast`) for a search for fewer than 32
 neighbours: a floor in rows, 28,000 rows of the
 nearest leaves at `ef = 64`, scaled with `ef` and never wider than the
@@ -156,7 +157,7 @@ for recall@10 0.984 at `k = 10`; 28k rows give 0.971 at `k = 10` and recall@20
 width, because 28k rows cut recall@k to 0.953 at `k = 50` (0.973 at the 3.7
 width with the `half` first wave; recall@100 0.965 at `k = 100`). The Neo4j
 HNSW index measured 0.955 recall@10 and 0.942 recall@100 on the same set in
-the 3.7 three-node load test. Single thread, warm p50 (`rabitq-eval`, test machine), 3.7's
+a three-node load test of 3.7.0. Single thread, warm p50 (`rabitq-eval`, test machine), 3.7's
 probe and wave against `fast` with `half`: 1.08 to 0.87-0.88 ms at `k = 10`,
 2.20 to 1.61-1.63 ms at `k = 50`, 3.44 to 2.35-2.39 ms at `k = 100`. It is
 not the default because it answers less accurately than 3.7.0 (recall@10 at
@@ -320,9 +321,8 @@ gates.
 ### Elastic cache budget (3.8)
 
 The plan in `cache_budget` gives each tier a fixed share of
-`NAMIDB_CACHE_MAX_BYTES`. A workload rarely needs every tier at once: in the
-3-node load test's text cell on 64 GiB nodes, 17 GiB of the 24 GiB cache
-maximum sat idle, most of it in the empty node-view and CSR shares, while the
+`NAMIDB_CACHE_MAX_BYTES`. A workload rarely needs every tier at once: in a
+full-text load test, 17 GiB of the 24 GiB cache maximum sat idle, most of it in the empty node-view and CSR shares, while the
 range tier was full. Since 3.8 a governor
 thread (`cache_governor`) lets four tiers lend and borrow inside the same sum:
 the RAM tier of the range cache (resized through the same lock and capacity
@@ -340,7 +340,9 @@ order: bytes no tier holds (given up by idle decay); when it is below its
 planned share, the bytes of tiers above theirs, evicting if need be; the free
 room of the other tiers, never below a tier's floor of a quarter of its share
 or below its demand. A lender keeps the capacity its entries would fill to
-85 % at their peak of the last 30 s, below the 90 % that makes a tier full,
+85 % at their peak of the last 30 s (or of two dead-generation sweep
+periods, when `NAMIDB_NODE_CACHE_DEAD_SWEEP_SECS` is above 15), below the
+90 % that makes a tier full,
 so lending alone never makes a lender hungry again (it takes a share back
 only when its entries grow); the window spans several dead-generation
 sweeps, so a tier whose use saw-tooths (superseded node views dropped every

@@ -190,9 +190,9 @@ actually waited for.
 
 The engine ran on 16 cores. Its store was an S3-compatible store with
 30 ms added to every response, so each store request took about 50 to
-60 ms. Group commit used a 5 ms window, as in the three-node load test.
-Each run is a 30 s closed loop with the `lg` load generator, on the 3.8
-build before this commit mode and with it in each mode. The CHANGELOG
+60 ms. Group commit used a 5 ms window. Each run is a 30 s closed loop
+with the `lg` load generator, with the 3.8 build before this commit mode
+and with it, in each mode. The CHANGELOG
 entry for 3.8.0 has the figures.
 
 ## Tests

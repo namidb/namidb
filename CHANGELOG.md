@@ -17,8 +17,8 @@ crates.io release will establish and document that API explicitly.
 
 ## [3.8.0] - 2026-12-14
 
-3.8.0 is a minor release. It closes the findings of the 3.7 three-node load
-test and a set of search defects. Writes say where
+3.8.0 is a minor release. It closes the findings of a three-node load test
+of 3.7.0 and a set of search defects. Writes say where
 their time goes, and sustained ingest no longer stalls: a new full-text or
 vector index starts building at once and its first base is built faster,
 the L0 merge keeps going under write pressure, vector base builds run on
@@ -131,6 +131,26 @@ the entries under Added, Changed and Fixed have the detail.
 
 **Cypher and schema**
 
+- A write that would store a node or relationship property value nested
+  more than 32 levels of lists or maps deep is refused with 400
+  `eval_error` before anything is staged, whether the value is a literal,
+  a parameter or computed (`reduce`, a comprehension, `collect`, `SET`,
+  `MERGE`). 3.7.0 acknowledged such a node write and then failed every
+  flush (33 levels and more) and, from about 62 levels, every read of the
+  namespace, also after a restart. A relationship value 33-61 levels deep,
+  which 3.7.0 could store, is refused too. No switch: the property pages
+  of 3.7.0 and 3.8.0 hold at most 32 levels. A record of 62 levels or more
+  that 3.7.0 wrote is readable and deletable again.
+- A list or map literal that would nest more than 32,768 levels (built
+  level by level at run time, such as `reduce(acc = [], i IN range(1, n) |
+  [acc])`) is refused with 400 `eval_error`. 3.7.0 aborted the whole
+  process on such values from 16,384 levels over Bolt and 32,768 over
+  HTTP, so no answer 3.7.0 gave is refused.
+- Sibling `COUNT { … }` and `COLLECT { … }` subqueries of one expression
+  count their bodies once against the statement depth limit (each body is
+  a branch of the plan), so 1,350 sibling `COLLECT` bodies, which 3.7.0
+  answered, parse again (an earlier 3.8 build refused them from 1,024).
+
 - `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` first flushes the
   memtable (up to `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES`, 128 MiB, without
   holding the writer), so it takes seconds instead of milliseconds and the
@@ -183,8 +203,8 @@ the entries under Added, Changed and Fixed have the detail.
   MaxScore takes up to `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` (256; 3.7: 64)
   terms. Hits and scores are unchanged.
 - Vector, with RaBitQ codes: by default the probe width and the first exact
-  re-rank wave are 3.7's for every `k`. The faster, less accurate 3.8 S10
-  setting is opt-in: `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast
+  re-rank wave are 3.7's for every `k`. The faster, less accurate setting
+  of earlier 3.8 builds is opt-in: `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast
   NAMIDB_VECTOR_RERANK_FIRST=half` (on the Cohere 200k x 768 set through the
   server, over one index, recall@10 at `k = 10` 0.970 against 0.983 for
   the default and 3.7.0, for 9-23 % more queries per second). Over
@@ -194,8 +214,11 @@ the entries under Added, Changed and Fixed have the detail.
   other row counts while rows arrive: over seven loads of that set by each
   version, mean recall@k of 3.8.0 was within 0.0016 of 3.7.0's at every
   `k`, while single loads of either version varied by up to 0.009 at
-  `k = 1`. `ef` below 64 narrows the probe in proportion (no switch; pass
-  `ef >= 64`). `NAMIDB_VECTOR_FASTSCAN=0` restores the 3.7 probe scan; it
+  `k = 1`. An `ef` below 64 probes 3.7's floor, as `ef` 64 does (3.7
+  behaviour); narrowing the probe in proportion to `ef` is the opt-in
+  `NAMIDB_VECTOR_EF_NARROWS_PROBE=1` (with it, over the index 3.7.0 built,
+  recall@10 at `k = 10` was 0.885 at `ef` 16 and 0.950 at `ef` 32,
+  against 0.984). `NAMIDB_VECTOR_FASTSCAN=0` restores the 3.7 probe scan; it
   returned the same answers as FastScan (1,000 queries at each `k`).
 - Vector, under sustained writes: a rebuild of a vector base is due at
   25 % of the base (`NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT=0`
@@ -207,7 +230,28 @@ the entries under Added, Changed and Fixed have the detail.
   pages on every query (at 768 dimensions about 0.3 s per query at 65,536
   rows and 0.75 s at 131,072, against 23 ms at 32,768), so raise
   `NAMIDB_VECTOR_CODE_CACHE_BYTES` and `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`
-  with it (raising them also raises the derived cap). See the W4 entry.
+  with it (raising them also raises the derived cap). The derived cap is
+  set per index while the two caches are shared by every vector index of
+  the engine, so it assumes one busy vector index per engine: two busy
+  384-dimension indexes can together outgrow the caches (still faster than
+  3.7.0 in every pair measured). See **Sustained ingest keeps the L0 merge
+  going** under **Changed**.
+- Vector, on a small engine: with a 256 MiB cache (how a 1 GiB engine is
+  sized: `NAMIDB_MEMORY_MAX_BYTES` 858,993,459, `NAMIDB_CACHE_MAX_BYTES`
+  256 MiB), `k = 100` vector searches at 16 and 64 connections answered
+  up to 7-16 % fewer queries per second than 3.7.0 (64 connections, Cohere
+  200k x 768 over the index 3.7.0 built, server on 12 cores: 340.8-350.7
+  q/s against 374.4-409.7; 16 connections: from equal to 11 % fewer).
+  Not fixed in 3.8.0: with this cache 3.8 issues about 1.9 times the
+  object-store range reads per statement (336-344 against 178-181) and
+  leaves about a third of the cores idle at 64 connections, though it
+  spends less CPU per statement (21-24.5 ms against 25-30 ms); the cause
+  is not established. `k = 10` is faster than 3.7.0 at the same size
+  (2,128-2,155 against 1,532-1,546 q/s at 64 connections), and so is
+  `k = 100` at one connection (95-99 against 64 q/s). The opt-in
+  `NAMIDB_VECTOR_RERANK_FIRST=half` re-ranks fewer rows and was faster
+  than 3.7.0 at this point in an earlier 3.8 build, at the accuracy cost
+  given below. Memory use is the same (peaks 0.93-1.07 GB, no errors).
 - A search no longer waits for its read-ahead
   (`NAMIDB_SEARCH_READAHEAD_WAIT=1` restores the wait); a query whose full
   read-ahead exceeds the pool now runs trimmed instead of failing.
@@ -704,8 +748,23 @@ the entries under Added, Changed and Fixed have the detail.
     cap is 131,072: 3.9 / 6.1 ms at 500 writes a second against 6.9 /
     11.8 ms on 3.7.0, and 2.9 / 4.5 ms at 100 against 4.7 / 8.6 ms. Under a
     1 GiB memory limit (128 dimensions, 300 writes a second, 100,000-row
-    base): 4.0 / 8.5 ms with at most 787 MB resident, against 8.1 / 14.0 ms
-    and 920 MB on 3.7.0.
+    base, so a rebuild was due every 32,768 rows and the tail never grew
+    past 3.7's bound): 4.0 / 8.5 ms with at most 787 MB resident, against
+    8.1 / 14.0 ms and 920 MB on 3.7.0. The same 1 GiB engine (256 MiB
+    cache) does not survive a larger vector load, on 3.8.0 or on 3.7.0:
+    with a 50,000 x 768 base taking 100 rows a second, or a 600,000 x 128
+    base taking 300, resident memory passed the memory ceiling within a
+    minute of the base load, the guard refused queries and deferred
+    compaction, and the cgroup killed the process (3.8.0 in 6 of 6 runs at
+    768 dimensions, 3.7.0 in 2 of 4; at 128 dimensions both). See
+    **Known limits**.
+    With a large base at 128 dimensions a tail near the 131,072-row cap
+    costs a static query more than 3.7.0's largest tail did (600,000-row
+    base, `k = 10`: p50 / p99 4.55-4.77 / 5.50-5.87 ms at 125,000 tail rows,
+    against 4.08-4.09 / 5.01-5.02 ms on 3.7.0 at its largest tail of 30,000
+    rows); averaged over a rebuild cycle, and in every sustained-write run,
+    3.8.0 is faster. Set `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS=65536`
+    for a lower worst case.
     Above cap x 4 base rows a rebuild comes every cap rows, so total rebuild
     work over a long load grows with the square of its size: computed from
     the rule (rows each rebuild processes), a load of 1 M 768-dimension
@@ -1062,30 +1121,37 @@ the entries under Added, Changed and Fixed have the detail.
   second (p99 74.9 s to 18.6 s). New metric:
   `namidb_snapshot_bloom_memo_total{outcome="hit"|"kept"}`.
 
-- Vector search (S1): `NAMIDB_VECTOR_RERANK_FIRST=half|bound` (opt-in)
+- Vector search: `NAMIDB_VECTOR_RERANK_FIRST=half|bound` (opt-in)
   re-ranks a smaller first exact wave for `k <= 128` (`half`: `4k` rows for
   `k >= 32`; `bound`: `max(2k, k + 16)`; both plus every candidate whose
   code bound reaches the `k`-th best estimate) instead of 3.7's `8k`. They
   re-rank fewer rows (`bound` at `k = 100` on a 200k x 768 set: 425 instead
   of 799) but give up the rows of the wider wave whose probabilistic code
   bound failed (0.1-0.5% recall@k measured), so the default stays 3.7's.
-  (S10 made `half` the default after measuring it on real embeddings; the
-  release verification measured it less accurate than 3.7.0 and it is
-  opt-in again; see below.)
-- Vector search (S1): `ef` below the default 64 now narrows the probe in
-  proportion (`ef: 16` probes a quarter of the 128-leaf floor), as the
-  procedure documentation always allowed; before, the floor hid every `ef`
-  up to 512. With the 128-leaf floor, `ef` 64 and above probe exactly what
-  3.7 probed. (S10 then added an opt-in floor in rows for an index with
+  (An earlier 3.8 build made `half` the default after measuring it on real
+  embeddings; the release verification measured it less accurate than
+  3.7.0 and it is opt-in again; see below.)
+- Vector search: `NAMIDB_VECTOR_EF_NARROWS_PROBE=1` (opt-in) lets an `ef`
+  below the default 64 narrow the probe in proportion (`ef: 16` probes a
+  quarter of the 128-leaf floor), as the procedure documentation always
+  allowed. By default the floor applies to every `ef` up to 512, as in
+  3.7, so `ef` 16 or 32 probes and answers what `ef` 64 does; `ef` 64 and
+  above probe exactly what 3.7 probed. Measured over the index 3.7.0 built
+  (Cohere 200k x 768, 1,000 queries), recall@k at `k` = 1 / 10 / 31 / 50 /
+  100: 3.7.0 at `ef` 16, 32 and 64 alike 0.9900 / 0.9842 / 0.9775 / 0.9739
+  / 0.9655; with the narrowing, `ef` 16 0.9300 / 0.8852 / 0.9321 / 0.9603
+  / 0.9655 and `ef` 32 0.9760 / 0.9504 / 0.9345 / 0.9603 / 0.9655 (at
+  `ef` 16 half of the `k = 10` answers differ from 3.7.0's). An earlier
+  3.8 build narrowed by default. (An opt-in floor in rows for an index with
   RaBitQ codes and a search of fewer than 32 neighbours,
-  `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast`, which probes fewer rows at `ef`
-  64; see below. By default, and for a search of 32 or more neighbours, an
+  `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast`, probes fewer rows at `ef` 64; see
+  below. By default, and for a search of 32 or more neighbours, an
   int8-only index and `NAMIDB_VECTOR_MIN_NPROBE`, the width is 3.7's.)
-- Vector search (S1): `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` sets the probe floor
+- Vector search: `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` sets the probe floor
   in rows instead of leaf pages (unset keeps the 128-page floor), the setting
-  to calibrate a narrower default on a real corpus. (S10 calibrated it; the
-  result is the opt-in `fast`, see below.)
-- Vector search (S2): the RaBitQ probe rotates the query once per search
+  to calibrate a narrower floor on a real corpus. (Its calibration is the
+  opt-in `fast`, see below.)
+- Vector search: the RaBitQ probe rotates the query once per search
   (`P(q - c) = Pq - Pc`) and scans each probed page from 4-bit lookup tables
   quantized to bytes, 32 rows per shuffle (NEON on aarch64; AVX2 on x86-64
   when the CPU has it, chosen at run time; a portable loop otherwise). A row
@@ -1094,18 +1160,18 @@ the entries under Added, Changed and Fixed have the detail.
   from the exact table, so the candidates, their bounds and the answers are
   those of the exact table (no bound widening). `NAMIDB_VECTOR_FASTSCAN=0`
   restores the 3.7 scan.
-- Vector search (S2): probed pages are kept decoded (codes transposed,
+- Vector search: probed pages are kept decoded (codes transposed,
   factors, rotated centre; checksummed once) in a new cache tier
   `vector_scan_pages`, `NAMIDB_VECTOR_SCAN_CACHE_BYTES` (default a sixteenth
   of `NAMIDB_CACHE_MAX_BYTES`, in addition to it; about 120 bytes per 768-d
   row), evicted by a clock across readers and emptied by the memory guard. A
   page the tier cannot hold is scanned the 3.7 way.
-- Vector search (S2): a re-ranked row is scored in one pass (exact score and
+- Vector search: a re-ranked row is scored in one pass (exact score and
   estimator quality from the same sums, the same bits as before) and its
   check against its code sums in four lanes without a division per
   coordinate; those loops and the page preparation use NEON or AVX2 and
   return the portable loop's bits.
-- Measured (S2) on two 200k x 768 sets (single thread, aarch64, warm cache,
+- Measured on two 200k x 768 sets (single thread, aarch64, warm cache,
   300 queries, same bases and truth, interleaved runs): warm p50 at `k = 10`
   9.8 ms to 3.5 ms and 10.5 ms to 4.7 ms, at `k = 100` 20.2 ms to 9.8 ms
   and 25.6 ms to 15.3 ms; recall@k and re-ranked rows unchanged (0.9353,
@@ -1243,7 +1309,13 @@ the entries under Added, Changed and Fixed have the detail.
   reservation were therefore not needed there. A run started right after the
   bulk load is not counted: 31,500 unflushed documents sent every full-text
   read to the exact scan until the early flush finished, and its statements
-  failed with memory pressure meanwhile.
+  failed with memory pressure meanwhile. With the shared analysis of
+  unflushed documents (see **Fixed**), two runs of that scenario (31,500
+  extra documents, a restart, then the mix at 64 connections for 60 s)
+  had 5 errors in 22,836 statements and 55 in 20,231 (memory pressure,
+  overloaded read slots and client timeouts, most in the last 10 s; the
+  cause of those is not established), against 627 answers and repeated
+  memory-pressure refusals on 3.7.0.
 - Range cache: with an NVMe tier, the RAM reserved for Foyer's
   persistent index now follows what the index holds (128 bytes per entry or
   the measured tables, plus a quarter, plus 64 MiB, never more than the
@@ -1368,8 +1440,9 @@ the entries under Added, Changed and Fixed have the detail.
   label. In 3.7 a filter's exact member set was built from that column the
   first time a value was seen on a process, inside the statement and its
   deadline. Concurrent statements read the same column side by side, and a
-  statement that timed out threw its half-built set away; on the three-node load test's
-  labels this read outlasted the 30 s statement timeout. Three changes:
+  statement that timed out threw its half-built set away; on the labels of
+  a three-node load test of 3.7.0 this read outlasted the 30 s statement
+  timeout. Three changes:
   - A filter the vector index decides natively (every conjunct a String/Bool
     equality or `IN` on a property the index keeps postings for,
     `groups_native == Some(true)`) is answered without the set, which only
@@ -1526,7 +1599,7 @@ the entries under Added, Changed and Fixed have the detail.
   `namidb_cache_governor_shed_bytes_total` and
   `namidb_memory_reclaim_passes_total{outcome="shed"}`.
 
-- Vector search (S10): an opt-in probe of a vector index with RaBitQ codes,
+- Vector search: an opt-in probe of a vector index with RaBitQ codes,
   `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast`, for a search of fewer than 32
   neighbours: a floor in rows, calibrated on the real Cohere 200k x 768 set
   (1,000 queries, exact top-100) against recall@10 at `k = 10`: at least
@@ -1537,11 +1610,11 @@ the entries under Added, Changed and Fixed have the detail.
   width: 0.977, 0.973, 0.971). A filtered search asks the index for an
   over-fetch of its `k` (8x on its first round), so most filtered searches
   keep 3.7's width. The row floor was not calibrated on a larger,
-  production-shaped set. S10 made it the default, together with the `half`
+  production-shaped set. An earlier 3.8 build made it the default, together with the `half`
   first exact re-rank wave (`4k` plus every candidate whose bound reaches
   the `k`-th estimate, for `k >= 32`; 3.7's `8k` below). The release
   verification measured that default less accurate than 3.7.0, so 3.8.0
-  ships 3.7's probe floor and first wave as the default and the S10
+  ships 3.7's probe floor and first wave as the default and the faster
   setting stays available as `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast
   NAMIDB_VECTOR_RERANK_FIRST=half` (see the measurement below). Single
   thread (`rabitq-eval`, warm p50 on one core of a test machine), 3.7's
@@ -1549,8 +1622,8 @@ the entries under Added, Changed and Fixed have the detail.
   0.984 / 1.08 ms against 0.971 / 0.87-0.88 ms, `k = 20` 0.981 / 1.36 ms
   against 0.964 / 1.13-1.17 ms, `k = 50` 0.975 / 2.20 ms against 0.973 /
   1.61-1.63 ms, `k = 100` (recall@100) 0.967 / 3.44 ms against 0.965 /
-  2.35-2.39 ms. The narrower probe of `ef` below 64 has no setting that
-  restores 3.7. An int8-only base and `NAMIDB_VECTOR_MIN_NPROBE` keep the
+  2.35-2.39 ms. An `ef` below 64 narrows this probe only with
+  `NAMIDB_VECTOR_EF_NARROWS_PROBE=1`. An int8-only base and `NAMIDB_VECTOR_MIN_NPROBE` keep the
   page floor.
 - Vector search defaults (release verification): through the server on
   the Cohere 200k x 768 set (1,000 queries, exact top-100, `ef` 64),
@@ -1562,7 +1635,7 @@ the entries under Added, Changed and Fixed have the detail.
   | Over the index 3.7.0 built: | | | | | | | | |
   | 3.7.0 image | 0.9890 | 0.9866 | 0.9828 | 0.9810 | 0.9790 | 0.9788 | 0.9752 | 0.9682 |
   | 3.8.0 default (3.7 probe and wave) | 0.9890 | 0.9866 | 0.9828 | 0.9810 | 0.9790 | 0.9788 | 0.9752 | 0.9682 |
-  | 3.8 before the fix (S10 default), now `fast` + `half` | 0.9800 | 0.9744 | 0.9697 | 0.9640 | 0.9597 | 0.9771 | 0.9736 | 0.9667 |
+  | an earlier 3.8 build's default, now `fast` + `half` | 0.9800 | 0.9744 | 0.9697 | 0.9640 | 0.9597 | 0.9771 | 0.9736 | 0.9667 |
   | `fast` with the 3.7 wave | 0.9800 | 0.9744 | 0.9697 | 0.9640 | 0.9597 | 0.9788 | 0.9752 | 0.9682 |
   | `half` with the 3.7 probe | 0.9890 | 0.9866 | 0.9828 | 0.9810 | 0.9790 | 0.9771 | 0.9736 | 0.9667 |
   | a floor of 38,000 rows, 3.7 wave | 0.9880 | 0.9852 | 0.9812 | 0.9786 | 0.9763 | 0.9761 | 0.9725 | 0.9648 |
@@ -1577,20 +1650,20 @@ the entries under Added, Changed and Fixed have the detail.
   their own indexes is the index each builds, not the search (a single
   load of either version varied by up to 0.009 at `k = 1` and 0.0035 at
   `k = 100`). The Neo4j HNSW index measured recall@10 0.9552 at `k = 10`
-  and recall@100 0.9415 at `k = 100` on this set in the 3.7 three-node
-  load test. Every row floor tried lost more than 0.002 at some `k`
+  and recall@100 0.9415 at `k = 100` on this set in a three-node load
+  test of 3.7.0. Every row floor tried lost more than 0.002 at some `k`
   under 32, so no row floor is the default. `NAMIDB_VECTOR_FASTSCAN=0`
   returned exactly FastScan's rows at every `k` (1,000 of 1,000 queries,
-  with the S10 probe and with the page floor). On small stores (the first
+  with the `fast` probe and with the page floor). On small stores (the first
   20,000 and 40,000 Cohere rows, and 40,000 and 300,000 of the
   8-dimension rows of the data-safety test, 300 queries each) the default
   answers as 3.7.0 does: every answer exact while the rows are still in
   the flat tail, and over a built base the same rows as 3.7.0 over the
-  same index. The S10 `half` wave did not: over the first 20,000 Cohere
+  same index. The `half` wave did not: over the first 20,000 Cohere
   rows, which the page floor probes whole, it returned the exact top 32
   for 91 % of queries against 99.7 %, and on the 40,000-row 8-dimension
   store it missed neighbours at `k >= 32` that 3.7.0 returns. Queries per
-  second at 1 / 16 / 64 connections and CPU per statement (a build box,
+  second at 1 / 16 / 64 connections and CPU per statement (a test machine,
   engine pinned to 12 cores, load generator on 4 others, local store,
   20 s per point after a 10 s warm-up, two runs each unless noted; the
   3.8 rows over the index 3.7.0 built):
@@ -1598,7 +1671,7 @@ the entries under Added, Changed and Fixed have the detail.
   | Build and setting | `k = 10` q/s | CPU ms | `k = 100` q/s | CPU ms |
   | --- | ---: | ---: | ---: | ---: |
   | 3.7.0 image (four runs, own index) | 187-198 / 2,097-2,196 / 2,146-2,246 | 5.05-5.41 | 91-94 / 1,024-1,064 / 1,030-1,086 | 10.6-11.4 |
-  | 3.8 before the fix (S10 default; three runs over its own index, one over 3.7.0's) | 699-734 / 7,309-7,787 / 7,710-8,152 | 1.34-1.43 | 267-275 / 2,534-2,740 / 2,801-2,913 | 3.63-3.89 |
+  | an earlier 3.8 build's default (three runs over its own index, one over 3.7.0's) | 699-734 / 7,309-7,787 / 7,710-8,152 | 1.34-1.43 | 267-275 / 2,534-2,740 / 2,801-2,913 | 3.63-3.89 |
   | 3.8.0, `fast` + `half` | 713-746 / 7,562-7,856 / 7,884-8,496 | 1.30-1.40 | 264-280 / 2,680-2,791 / 2,891-2,990 | 3.56-3.85 |
   | 3.8.0 default | 639-643 / 6,431-6,900 / 6,935-7,230 | 1.53-1.61 | 215-224 / 2,121-2,165 / 2,261-2,316 | 4.45-4.92 |
 
@@ -1607,7 +1680,7 @@ the entries under Added, Changed and Fixed have the detail.
   opt-in answers 9-23 % more than the default at `k = 10` and 18-32 % more
   at `k = 100`.
 
-- Vector search (S10): the leaf centroids every probe ranks are scored from a
+- Vector search: the leaf centroids every probe ranks are scored from a
   table built at open with each leaf's code norm stored, so a cosine ranking
   computes one dot product per leaf instead of a dot product and a norm (same
   scores and order as before): 134 to 106 us per query on Cohere 200k.
@@ -1622,9 +1695,9 @@ the entries under Added, Changed and Fixed have the detail.
   `namidb_range_object_gate_wait_seconds{gate}`. The waits follow the
   statement into the range-cache fetch it started and into the hybrid's
   second-thread leg.
-- Measured (S10), end to end through the server: 200k Cohere 768-d vectors
-  and 200k NQ passages, engine on 16 arm64 cores with the 3.7 three-node
-  load test's settings, object store behind 20 ms, load generator on 8 other
+- Measured end to end through the server: 200k Cohere 768-d vectors
+  and 200k NQ passages, engine on 16 arm64 cores with the settings of a
+  three-node load test of 3.7.0, object store behind 20 ms, load generator on 8 other
   cores, 30 s per point after a 60 s warm-up, the same data loaded by each
   build. Queries per second at 1 / 16 / 64 connections (two runs each, one
   for the last row; `search.vector` `k = 10` `ef` 64, `search.text`
@@ -1633,18 +1706,18 @@ the entries under Added, Changed and Fixed have the detail.
   | Build | Vector q/s | Vector CPU ms / statement | Text q/s | Text CPU ms / statement |
   | --- | ---: | ---: | ---: | ---: |
   | 3.7.0 image | 189-200 / 2,832-2,924 / 2,936-3,041 | 5.0-5.3 | 349-367 / 3,850-3,948 / 4,858-4,886 | 2.7-3.2 |
-  | 3.8 before S10 | 593-643 / 7,946-7,966 / 9,241-9,347 | 1.5-1.7 | 485-487 / 5,379-5,393 / 6,631-6,800 | 2.1-2.2 |
-  | 3.8 with S10 (row floor and `half`, now the opt-in `fast` + `half`) | 737-773 / 9,568-9,574 / 10,872-10,946 | 1.28-1.35 | 490-494 / 5,297-5,495 / 6,801-6,810 | 2.0-2.2 |
-  | 3.8 with S10, 3.7 probe and wave (the 3.8.0 default) | 659 / 8,256 / 9,371 | 1.50-1.58 | 442 / 5,159 / 6,635 | 2.2-2.3 |
+  | an earlier 3.8 build, before the leaf table and row floor | 593-643 / 7,946-7,966 / 9,241-9,347 | 1.5-1.7 | 485-487 / 5,379-5,393 / 6,631-6,800 | 2.1-2.2 |
+  | an earlier 3.8 build with the row floor and `half` (now the opt-in `fast` + `half`) | 737-773 / 9,568-9,574 / 10,872-10,946 | 1.28-1.35 | 490-494 / 5,297-5,495 / 6,801-6,810 | 2.0-2.2 |
+  | the same with the 3.7 probe and wave (the 3.8.0 default) | 659 / 8,256 / 9,371 | 1.50-1.58 | 442 / 5,159 / 6,635 | 2.2-2.3 |
 
   NQ nDCG@10 0.5718 and recall@100 0.8847 through the server for the 3.7.0
-  image and for S10 with either probe (1,000 queries, `k = 100`). The statement-cost accounting showed no measurable cost (3.8 before
-  S10 against S10 with the 3.7 probe and wave, which differ only by it and
-  the leaf table). The search workspace was never contended at 64
+  image and for 3.8 with either probe (1,000 queries, `k = 100`). The
+  statement-cost accounting showed no measurable cost (two 3.8 builds that
+  differ only by it and the leaf table). The search workspace was never contended at 64
   connections (`namidb_search_workspace_reservations_total{outcome="contended"}`
   0 in every run).
 
-- **Correlated subqueries and `OPTIONAL MATCH` do repeated work once .**
+- **Correlated subqueries and `OPTIONAL MATCH` do repeated work once.**
   - The hash join that answers a whole-pattern `OPTIONAL MATCH` evaluates
     the leading `WHERE` predicates that read only the pattern's own
     variables (and parameters) once per matched row on its build side,
@@ -1667,7 +1740,7 @@ the entries under Added, Changed and Fixed have the detail.
   - The hash join and the id-only chain walk of `OPTIONAL MATCH` also run
     under a `LIMIT` (they stop at the limit, like the row-by-row path).
 
-- **Node values are charged once to the per-query memory budget .**
+- **Node values are charged once to the per-query memory budget.**
   A node value shared by many rows (an expansion's input node, the same
   node in every row after an `UNWIND`, a `collect()` list or a cross
   product) was charged in full to every row that held it, so statements
@@ -2067,7 +2140,8 @@ the entries under Added, Changed and Fixed have the detail.
   and scores as the exact scan. A query with a quoted phrase, or with a
   prefix that one of the unflushed documents carries, a read with native
   filter groups, and a read inside a transaction still take the exact scan
-  past the bound. Measured with 800,000 indexed NQ passages plus 40,000
+  past the bound, and so does a read while a bulk load is still committing
+  (each committed memtable gets its own analysis); see **Known limits**. Measured with 800,000 indexed NQ passages plus 40,000
   unflushed ones, 12 CPUs and 64 connections for 120 s, straight after the
   load: 0 errors and 128,937 answers (the first in the first second), where
   the same build before the change had 135 errors and 70,173 answers (12 in
@@ -2075,6 +2149,48 @@ the entries under Added, Changed and Fixed have the detail.
   restart (the documents replayed from the WAL) 0 errors and 129,461
   answers, against 111 errors and 76,761 answers, and 3.7.0's 62 errors and
   7,300 answers.
+
+### Known limits
+
+Found in the release verification and not fixed in 3.8.0; each one also
+affects 3.7.0 unless it says otherwise.
+
+- **A 1 GiB engine under a vector load.** With a 1 GiB memory limit and
+  the plan's settings (`NAMIDB_MEMORY_MAX_BYTES` 858,993,459,
+  `NAMIDB_CACHE_MAX_BYTES` 256 MiB), a 50,000 x 768 vector base taking
+  100 rows a second passes the memory ceiling within a minute: the guard
+  refuses queries and defers compaction, about one row a second is
+  written, and resident memory keeps growing until the cgroup kills the
+  process (3.8.0: 6 of 6 runs; 3.7.0: 2 of 4, the other two stalled). A
+  600,000 x 128 base taking 300 rows a second ends the same way on both
+  (3.8.0 served 3,504 queries and 17,700 rows before, 3.7.0 287 and
+  2,800). The vector tail caches held at most 4 MB in these runs; what
+  holds the rest is not established. Give such a load at least 2 GiB.
+- **Full-text phrase and prefix queries, and reads during a bulk load,
+  past 5,000 unflushed documents** take the exact scan of the label (see
+  **Fixed**). At 64 connections right after loading 800,000 NQ passages
+  plus 40,000 unflushed ones, quoted phrases had 139 errors (503
+  `overloaded`) in 120 s against 15,403 answers (3.7.0: 62 errors, 6,976
+  answers), prefixes 143 errors and 43,483 answers (3.7.0: 62 and 4,661),
+  and plain queries while a 600,000-document load was still committing
+  178 errors and 5,358 answers (3.7.0: 102 and 57). The early flush ends
+  it; `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound.
+- **Long patterns on a 1 GiB engine.** Planning a pattern keeps its
+  relationships pairwise distinct, in time and memory quadratic in its
+  steps. A `MATCH` of 2,048 steps (the most a statement may have) was
+  killed for memory on a 1 GiB, 2-core engine on its second run (3.7.0
+  overflowed its stack above 1,376 steps); `EXISTS` with 2,048 one-step
+  parts was killed after about eight runs on both versions. 1,344 steps
+  plan in about 340 MB.
+- **Filtered vector search, member scan.** A filtered search whose members
+  are spread over the corpus can miss a true top-`k` member: 21 of 57,600
+  searches over 1,800 index builds at 16 dimensions (the widening route was
+  exact every time). A bound that cannot fail cost 1.1-4.6 times the member
+  scan's latency at 16-64 dimensions, so it is not in 3.8.0.
+- **A 3.7.0 record 33-61 levels deep.** A node property value 33-61 levels
+  deep that 3.7.0 acknowledged keeps every flush of its namespace failing
+  until the node is deleted (`DETACH DELETE` of it works); 3.8.0 refuses
+  new ones.
 
 ## [3.7.0] - 2026-12-08
 

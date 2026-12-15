@@ -2794,10 +2794,9 @@ mod tests {
                 assert_eq!(btrim_chars(&s, &set), want, "set {set:?} edge {edge:?}");
             }
         }
-        assert_eq!(
-            btrim_chars("\u{7f}a\u{7f}", &format!("{long_set}\u{7f}")),
-            "a"
-        );
+        // The highest ASCII character, past the scan into the bitmap.
+        let s = format!("{}1{}", "\u{7f}".repeat(200), "\u{7f}".repeat(200));
+        assert_eq!(btrim_chars(&s, &format!("{long_set}\u{7f}")), "1");
         let s = "a".repeat(30_000);
         let chars = format!("{}a", "b".repeat(29_999));
         let started = std::time::Instant::now();
