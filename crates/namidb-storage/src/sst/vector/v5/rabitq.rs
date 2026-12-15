@@ -5557,7 +5557,15 @@ mod tests {
         assert_eq!(o.max_nprobe, (128 * 8).min(pages));
         assert_eq!(o.max_probe_rows, 0);
         assert_eq!(at(16).min_probe_rows, 7_000);
+        // The page cap of an `ef` below 64 is 3.7's width by default and
+        // narrows with `ef` only under `NAMIDB_VECTOR_EF_NARROWS_PROBE`.
+        super::super::EF_NARROWS_OVERRIDE.with(|cell| cell.set(Some(false)));
+        assert_eq!(at(16).max_initial_nprobe, 128.min(pages));
+        assert_eq!(at(16).min_probe_rows, 7_000);
+        super::super::EF_NARROWS_OVERRIDE.with(|cell| cell.set(Some(true)));
         assert_eq!(at(16).max_initial_nprobe, 32);
+        assert_eq!(at(16).min_probe_rows, 7_000);
+        super::super::EF_NARROWS_OVERRIDE.with(|cell| cell.set(None));
         assert_eq!(at(100).min_probe_rows, 43_750);
         assert_eq!(at(100).max_initial_nprobe, 128.min(pages));
         assert_eq!(at(4_000).nprobe, 1_000.min(pages));
