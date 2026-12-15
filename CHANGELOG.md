@@ -171,14 +171,21 @@ the entries under Added, Changed and Fixed have the detail.
   the search workspace (3.7 ran the exact flat scan of the whole label).
   MaxScore takes up to `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` (256; 3.7: 64)
   terms. Hits and scores are unchanged.
-- Vector, with RaBitQ codes: a search of fewer than 32 neighbours probes a
-  floor of 28,000 rows at `ef` 64 (recall@10 at `k = 10` on the Cohere
-  200k x 768 set 0.971 against 3.7.0's 0.985, with less CPU);
-  `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages` restores the page floor. The first
-  exact re-rank wave defaults to `half` (`NAMIDB_VECTOR_RERANK_FIRST=legacy`
-  restores 3.7's). `ef` below 64 narrows the probe in proportion (no
-  switch; pass `ef >= 64`). `NAMIDB_VECTOR_FASTSCAN=0` restores the 3.7
-  probe scan; estimates match it up to float rounding.
+- Vector, with RaBitQ codes: by default the probe width and the first exact
+  re-rank wave are 3.7's for every `k`. The faster, less accurate 3.8 S10
+  setting is opt-in: `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast
+  NAMIDB_VECTOR_RERANK_FIRST=half` (on the Cohere 200k x 768 set through the
+  server, over one index, recall@10 at `k = 10` 0.970 against 0.983 for
+  the default and 3.7.0, for 9-23 % more queries per second). Over
+  an index 3.7.0 built, the default returns 3.7.0's answers (the same rows
+  in the same order, 1,000 queries at each `k` from 1 to 100). Over its own
+  index 3.8.0 can answer differently, because 3.8 rebuilds the base at
+  other row counts while rows arrive: over seven loads of that set by each
+  version, mean recall@k of 3.8.0 was within 0.0016 of 3.7.0's at every
+  `k`, while single loads of either version varied by up to 0.009 at
+  `k = 1`. `ef` below 64 narrows the probe in proportion (no switch; pass
+  `ef >= 64`). `NAMIDB_VECTOR_FASTSCAN=0` restores the 3.7 probe scan; it
+  returned the same answers as FastScan (1,000 queries at each `k`).
 - Vector, under sustained writes: the flat tail may grow to
   `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS` (131,072; 3.7 rebuilt at
   32,768) and a rebuild is due at 25 % of the base
@@ -1020,21 +1027,22 @@ the entries under Added, Changed and Fixed have the detail.
   re-rank fewer rows (`bound` at `k = 100` on a 200k x 768 set: 425 instead
   of 799) but give up the rows of the wider wave whose probabilistic code
   bound failed (0.1-0.5% recall@k measured), so the default stays 3.7's.
-  (S10 made `half` the default after measuring it on real embeddings; see
-  below.)
+  (S10 made `half` the default after measuring it on real embeddings; the
+  release verification measured it less accurate than 3.7.0 and it is
+  opt-in again; see below.)
 - Vector search (S1): `ef` below the default 64 now narrows the probe in
   proportion (`ef: 16` probes a quarter of the 128-leaf floor), as the
   procedure documentation always allowed; before, the floor hid every `ef`
   up to 512. With the 128-leaf floor, `ef` 64 and above probe exactly what
-  3.7 probed. (S10 then made a floor in rows the default of an index with
-  RaBitQ codes for a search of fewer than 32 neighbours, which probes fewer
-  rows at `ef` 64; see below. A search of 32 or more neighbours, an
-  int8-only index, `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages` and
-  `NAMIDB_VECTOR_MIN_NPROBE` keep 3.7's width.)
+  3.7 probed. (S10 then added an opt-in floor in rows for an index with
+  RaBitQ codes and a search of fewer than 32 neighbours,
+  `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast`, which probes fewer rows at `ef`
+  64; see below. By default, and for a search of 32 or more neighbours, an
+  int8-only index and `NAMIDB_VECTOR_MIN_NPROBE`, the width is 3.7's.)
 - Vector search (S1): `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` sets the probe floor
   in rows instead of leaf pages (unset keeps the 128-page floor), the setting
-  to calibrate a narrower default on a real corpus. (S10 calibrated it and
-  changed the default; see below.)
+  to calibrate a narrower default on a real corpus. (S10 calibrated it; the
+  result is the opt-in `fast`, see below.)
 - Vector search (S2): the RaBitQ probe rotates the query once per search
   (`P(q - c) = Pq - Pc`) and scans each probed page from 4-bit lookup tables
   quantized to bytes, 32 rows per shuffle (NEON on aarch64; AVX2 on x86-64
@@ -1471,40 +1479,87 @@ the entries under Added, Changed and Fixed have the detail.
   `namidb_cache_governor_shed_bytes_total` and
   `namidb_memory_reclaim_passes_total{outcome="shed"}`.
 
-- Vector search (S10): the default probe of a vector index with RaBitQ
-  codes, for a search of fewer than 32 neighbours, is a floor in rows,
-  calibrated on the real Cohere 200k x 768 set (1,000 queries, exact
-  top-100) against recall@10 at `k = 10`: at least 28,000 rows of the
-  nearest leaves at `ef = 64`, scaled with `ef` both ways, never wider than
-  3.7's 128-leaf floor. A search of 32 or more neighbours keeps 3.7's
-  128-leaf width: at 28,000 rows recall@k fell to 0.960 at `k = 32`, 0.953
-  at `k = 50` and 0.949 at `k = 64`, under the 0.955 the floor was
-  calibrated against (with 3.7's width: 0.977, 0.973, 0.971). A filtered
-  search asks the index for an over-fetch of its `k` (8x on its first
-  round), so most filtered searches keep 3.7's width. The row floor was not
-  calibrated on a larger, production-shaped set. The first
-  exact re-rank wave defaults to `half` (`4k` plus every candidate whose
-  bound reaches the `k`-th estimate, for `k >= 32`; 3.7's `8k` below).
-  Through the server, against the 3.7.0 image on the same data: recall@10
-  at `k = 10` 0.9715 (3.7.0: 0.9851), and at `k = 100` recall@10 0.9857
-  and recall@100 0.9676 (3.7.0: 0.9855 / 0.9685); the Neo4j HNSW index
-  measured 0.9552 / 0.9415 on this set in the 3.7 three-node load test. Single thread
-  (`rabitq-eval`, warm p50 on one core of a test machine, re-measured on the
-  final default), 3.7's probe and wave against the default, recall@k and
-  time: `k = 10` 0.984 / 1.08 ms against 0.971 / 0.87-0.88 ms, `k = 20`
-  0.981 / 1.36 ms against 0.964 / 1.13-1.17 ms, `k = 50` 0.975 / 2.20 ms
-  against 0.973 / 1.61-1.63 ms, `k = 100` (recall@100) 0.967 / 3.44 ms
-  against 0.965 / 2.35-2.39 ms. End to end (`k = 10`) the
-  default used 11-15 % less CPU per vector statement than the same build
-  with `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=pages NAMIDB_VECTOR_RERANK_FIRST=legacy`
-  (3.7's probe floor and first re-rank wave). Those two alone are not a
-  byte-for-byte 3.7 vector path: to compare or bisect answers against 3.7
-  also set `NAMIDB_VECTOR_FASTSCAN=0`, since the rotated-once FastScan
-  estimates match 3.7's per-page table only up to float rounding (a rare
-  query re-ranks a slightly different candidate set; returned scores stay
-  exact). The narrower probe of `ef` below 64 has no setting that restores
-  3.7. An int8-only base and `NAMIDB_VECTOR_MIN_NPROBE` keep the page
-  floor.
+- Vector search (S10): an opt-in probe of a vector index with RaBitQ codes,
+  `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast`, for a search of fewer than 32
+  neighbours: a floor in rows, calibrated on the real Cohere 200k x 768 set
+  (1,000 queries, exact top-100) against recall@10 at `k = 10`: at least
+  28,000 rows of the nearest leaves at `ef = 64`, scaled with `ef` both
+  ways, never wider than 3.7's 128-leaf floor. A search of 32 or more
+  neighbours keeps 3.7's 128-leaf width: at 28,000 rows recall@k fell to
+  0.960 at `k = 32`, 0.953 at `k = 50` and 0.949 at `k = 64` (with 3.7's
+  width: 0.977, 0.973, 0.971). A filtered search asks the index for an
+  over-fetch of its `k` (8x on its first round), so most filtered searches
+  keep 3.7's width. The row floor was not calibrated on a larger,
+  production-shaped set. S10 made it the default, together with the `half`
+  first exact re-rank wave (`4k` plus every candidate whose bound reaches
+  the `k`-th estimate, for `k >= 32`; 3.7's `8k` below). The release
+  verification measured that default less accurate than 3.7.0, so 3.8.0
+  ships 3.7's probe floor and first wave as the default and the S10
+  setting stays available as `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast
+  NAMIDB_VECTOR_RERANK_FIRST=half` (see the measurement below). Single
+  thread (`rabitq-eval`, warm p50 on one core of a test machine), 3.7's
+  probe and wave against `fast` with `half`, recall@k and time: `k = 10`
+  0.984 / 1.08 ms against 0.971 / 0.87-0.88 ms, `k = 20` 0.981 / 1.36 ms
+  against 0.964 / 1.13-1.17 ms, `k = 50` 0.975 / 2.20 ms against 0.973 /
+  1.61-1.63 ms, `k = 100` (recall@100) 0.967 / 3.44 ms against 0.965 /
+  2.35-2.39 ms. The narrower probe of `ef` below 64 has no setting that
+  restores 3.7. An int8-only base and `NAMIDB_VECTOR_MIN_NPROBE` keep the
+  page floor.
+- Vector search defaults (release verification): through the server on
+  the Cohere 200k x 768 set (1,000 queries, exact top-100, `ef` 64),
+  recall@k at each `k` (the answers over one index are deterministic: two
+  runs of a setting gave the same rows):
+
+  | Search | 1 | 5 | 10 | 20 | 31 | 32 | 50 | 100 |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | Over the index 3.7.0 built: | | | | | | | | |
+  | 3.7.0 image | 0.9890 | 0.9866 | 0.9828 | 0.9810 | 0.9790 | 0.9788 | 0.9752 | 0.9682 |
+  | 3.8.0 default (3.7 probe and wave) | 0.9890 | 0.9866 | 0.9828 | 0.9810 | 0.9790 | 0.9788 | 0.9752 | 0.9682 |
+  | 3.8 before the fix (S10 default), now `fast` + `half` | 0.9800 | 0.9744 | 0.9697 | 0.9640 | 0.9597 | 0.9771 | 0.9736 | 0.9667 |
+  | `fast` with the 3.7 wave | 0.9800 | 0.9744 | 0.9697 | 0.9640 | 0.9597 | 0.9788 | 0.9752 | 0.9682 |
+  | `half` with the 3.7 probe | 0.9890 | 0.9866 | 0.9828 | 0.9810 | 0.9790 | 0.9771 | 0.9736 | 0.9667 |
+  | a floor of 38,000 rows, 3.7 wave | 0.9880 | 0.9852 | 0.9812 | 0.9786 | 0.9763 | 0.9761 | 0.9725 | 0.9648 |
+  | a floor of 36,000 rows, 3.7 wave | 0.9870 | 0.9832 | 0.9793 | 0.9762 | 0.9737 | 0.9736 | 0.9694 | 0.9609 |
+  | Each over its own index (mean of seven loads): | | | | | | | | |
+  | 3.7.0 image | 0.9883 | 0.9856 | 0.9834 | 0.9800 | 0.9780 | 0.9779 | 0.9746 | 0.9671 |
+  | 3.8.0 default | 0.9899 | 0.9865 | 0.9841 | 0.9805 | 0.9781 | 0.9779 | 0.9742 | 0.9664 |
+
+  Over 3.7.0's index the 3.8.0 default returned exactly 3.7.0's rows in
+  3.7.0's order for every query at every `k`, and 3.7.0 over 3.8.0's index
+  exactly 3.8.0's, so what still differs between the two versions over
+  their own indexes is the index each builds, not the search (a single
+  load of either version varied by up to 0.009 at `k = 1` and 0.0035 at
+  `k = 100`). The Neo4j HNSW index measured recall@10 0.9552 at `k = 10`
+  and recall@100 0.9415 at `k = 100` on this set in the 3.7 three-node
+  load test. Every row floor tried lost more than 0.002 at some `k`
+  under 32, so no row floor is the default. `NAMIDB_VECTOR_FASTSCAN=0`
+  returned exactly FastScan's rows at every `k` (1,000 of 1,000 queries,
+  with the S10 probe and with the page floor). On small stores (the first
+  20,000 and 40,000 Cohere rows, and 40,000 and 300,000 of the
+  8-dimension rows of the data-safety test, 300 queries each) the default
+  answers as 3.7.0 does: every answer exact while the rows are still in
+  the flat tail, and over a built base the same rows as 3.7.0 over the
+  same index. The S10 `half` wave did not: over the first 20,000 Cohere
+  rows, which the page floor probes whole, it returned the exact top 32
+  for 91 % of queries against 99.7 %, and on the 40,000-row 8-dimension
+  store it missed neighbours at `k >= 32` that 3.7.0 returns. Queries per
+  second at 1 / 16 / 64 connections and CPU per statement (a build box,
+  engine pinned to 12 cores, load generator on 4 others, local store,
+  20 s per point after a 10 s warm-up, two runs each unless noted; the
+  3.8 rows over the index 3.7.0 built):
+
+  | Build and setting | `k = 10` q/s | CPU ms | `k = 100` q/s | CPU ms |
+  | --- | ---: | ---: | ---: | ---: |
+  | 3.7.0 image (four runs, own index) | 187-198 / 2,097-2,196 / 2,146-2,246 | 5.05-5.41 | 91-94 / 1,024-1,064 / 1,030-1,086 | 10.6-11.4 |
+  | 3.8 before the fix (S10 default; three runs over its own index, one over 3.7.0's) | 699-734 / 7,309-7,787 / 7,710-8,152 | 1.34-1.43 | 267-275 / 2,534-2,740 / 2,801-2,913 | 3.63-3.89 |
+  | 3.8.0, `fast` + `half` | 713-746 / 7,562-7,856 / 7,884-8,496 | 1.30-1.40 | 264-280 / 2,680-2,791 / 2,891-2,990 | 3.56-3.85 |
+  | 3.8.0 default | 639-643 / 6,431-6,900 / 6,935-7,230 | 1.53-1.61 | 215-224 / 2,121-2,165 / 2,261-2,316 | 4.45-4.92 |
+
+  The 3.8.0 default answers 2.9-3.4x the queries of 3.7.0 at `k = 10` and
+  2.0-2.5x at `k = 100`, with the same answers over the same index; the
+  opt-in answers 9-23 % more than the default at `k = 10` and 18-32 % more
+  at `k = 100`.
+
 - Vector search (S10): the leaf centroids every probe ranks are scored from a
   table built at open with each leaf's code norm stored, so a cosine ranking
   computes one dot product per leaf instead of a dot product and a norm (same
@@ -1532,8 +1587,8 @@ the entries under Added, Changed and Fixed have the detail.
   | --- | ---: | ---: | ---: | ---: |
   | 3.7.0 image | 189-200 / 2,832-2,924 / 2,936-3,041 | 5.0-5.3 | 349-367 / 3,850-3,948 / 4,858-4,886 | 2.7-3.2 |
   | 3.8 before S10 | 593-643 / 7,946-7,966 / 9,241-9,347 | 1.5-1.7 | 485-487 / 5,379-5,393 / 6,631-6,800 | 2.1-2.2 |
-  | 3.8 with S10 | 737-773 / 9,568-9,574 / 10,872-10,946 | 1.28-1.35 | 490-494 / 5,297-5,495 / 6,801-6,810 | 2.0-2.2 |
-  | 3.8 with S10, 3.7 probe and wave | 659 / 8,256 / 9,371 | 1.50-1.58 | 442 / 5,159 / 6,635 | 2.2-2.3 |
+  | 3.8 with S10 (row floor and `half`, now the opt-in `fast` + `half`) | 737-773 / 9,568-9,574 / 10,872-10,946 | 1.28-1.35 | 490-494 / 5,297-5,495 / 6,801-6,810 | 2.0-2.2 |
+  | 3.8 with S10, 3.7 probe and wave (the 3.8.0 default) | 659 / 8,256 / 9,371 | 1.50-1.58 | 442 / 5,159 / 6,635 | 2.2-2.3 |
 
   NQ nDCG@10 0.5718 and recall@100 0.8847 through the server for the 3.7.0
   image and for S10 with either probe (1,000 queries, `k = 100`). The statement-cost accounting showed no measurable cost (3.8 before

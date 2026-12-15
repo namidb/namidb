@@ -111,24 +111,26 @@ pub(crate) fn rerank_waves_enabled() -> bool {
 /// How the first exact re-rank wave of a `k <= 128` search is sized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RerankFirstWave {
-    /// The best `k * rerank_factor` estimates (3.7).
+    /// The best `k * rerank_factor` estimates (3.7; the default).
     Legacy,
     /// For `k >= 32`, the best `4k` estimates plus every candidate whose
-    /// upper bound reaches the `k`-th best estimate; below, 3.7's (the 3.8
-    /// default).
+    /// upper bound reaches the `k`-th best estimate; below, 3.7's (opt-in).
     Half,
     /// The best `max(2k, k + 16)` estimates plus every candidate whose upper
     /// bound reaches the `k`-th best estimate.
     Bound,
 }
 
-/// `NAMIDB_VECTOR_RERANK_FIRST` = `half` (default) | `legacy` | `bound`:
+/// `NAMIDB_VECTOR_RERANK_FIRST` = `legacy` (default) | `half` | `bound`:
 /// how the first exact re-rank wave of a `k <= 128` search is sized. The
 /// smaller waves re-rank fewer rows but give up the rows of 3.7's wider
-/// first wave whose probabilistic code bound failed. On the real Cohere
-/// 200k x 768 set (3.8 S10) `half` re-ranks 423 instead of 676 rows at
-/// k = 100 for recall@100 0.966 instead of 0.967 (Neo4j: 0.942) and changes
-/// nothing below k = 32, so it is the default; `legacy` restores 3.7.
+/// first wave whose probabilistic code bound failed, so they are opt-in
+/// (3.8 fix round f6): through the server, over one index of the real
+/// Cohere 200k x 768 set, `half` gave recall@100 0.9667 at k = 100 against
+/// 0.9682 for 3.7.0 and `legacy`; over the first 20,000 rows, which the
+/// page floor probes whole, it returned the exact top 32 for 91 % of the
+/// queries against 99.7 %; and on a 40,000-row 8-dimension store that
+/// 3.7.0 answers exactly from k = 32 up it missed neighbours.
 pub(crate) fn rerank_first_wave() -> RerankFirstWave {
     #[cfg(test)]
     if let Some(mode) = RERANK_FIRST_OVERRIDE.with(|cell| cell.get()) {
@@ -141,12 +143,12 @@ pub(crate) fn rerank_first_wave() -> RerankFirstWave {
 }
 
 /// Parses `NAMIDB_VECTOR_RERANK_FIRST`: trimmed, without regard to case.
-/// Unset or empty is the default (`half`); `3.7` and `off` are accepted as
-/// `legacy`; anything else warns and keeps the default, so a misspelt
-/// rollback is visible in the log instead of silently ignored.
+/// Unset or empty is the default (`legacy`); `3.7` and `off` are accepted
+/// as `legacy`; anything else warns and keeps the default, so a misspelt
+/// opt-in is visible in the log instead of silently ignored.
 fn parse_rerank_first(raw: Option<&str>) -> RerankFirstWave {
     let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
-        return RerankFirstWave::Half;
+        return RerankFirstWave::Legacy;
     };
     if ["legacy", "3.7", "off"]
         .iter()
@@ -160,9 +162,9 @@ fn parse_rerank_first(raw: Option<&str>) -> RerankFirstWave {
     } else {
         tracing::warn!(
             value = raw,
-            "NAMIDB_VECTOR_RERANK_FIRST is not `half`, `legacy` or `bound`; using the default `half`"
+            "NAMIDB_VECTOR_RERANK_FIRST is not `legacy`, `half` or `bound`; using the default `legacy`"
         );
-        RerankFirstWave::Half
+        RerankFirstWave::Legacy
     }
 }
 
@@ -290,8 +292,8 @@ pub struct VectorV5SearchOptions {
     /// (0: none).
     pub step_rows: usize,
     /// Pages the initial probe takes at most when `min_probe_rows` would
-    /// take more (0: no cap). The 3.8 default row floor uses it to never
-    /// probe wider than 3.7's page floor did.
+    /// take more (0: no cap). The opt-in row floor (`fast`) uses it to
+    /// never probe wider than 3.7's page floor did.
     pub max_initial_nprobe: usize,
 }
 
@@ -332,22 +334,25 @@ const DEFAULT_PROBE_ROWS_PER_EF: usize = 512;
 const DEFAULT_EF: usize = 64;
 /// Filtered widening may reach this multiple of the initial row width.
 const PROBE_MAX_ROWS_FACTOR: usize = 8;
-/// 3.8 (S10) default probe floor of a base with RaBitQ codes, in rows at
-/// `ef = 64`, scaled with `ef` and never wider than 3.7's 128-page floor,
-/// for `k` below [`ROW_FLOOR_MAX_K`]. Calibrated on the real Cohere 200k x
-/// 768 set (1,000 queries, exact top-100) against recall@10 at k = 10:
-/// 3.7's floor probed 39.9k rows for recall@10 0.984; 28k rows give 0.971
-/// at k = 10 and recall@20 0.964 at k = 20 (the Neo4j HNSW index measured
-/// recall@10 0.955 on that set in the 3.7 three-node load test). Not calibrated on a
-/// larger production-shaped set.
+/// The opt-in row floor (`NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast`, 3.8 S10) of
+/// a base with RaBitQ codes, in rows at `ef = 64`, scaled with `ef` and
+/// never wider than 3.7's 128-page floor, for `k` below
+/// [`ROW_FLOOR_MAX_K`]. Calibrated on the real Cohere 200k x 768 set (1,000
+/// queries, exact top-100) against recall@10 at `k = 10`: 3.7's floor probed
+/// 39.9k rows for recall@10 0.984; 28k rows give 0.971 at k = 10 and
+/// recall@20 0.964 at k = 20 (the Neo4j HNSW index measured recall@10 0.955
+/// on that set in the 3.7 three-node load test). Not the default (3.8 fix
+/// round f6): it answers less accurately than 3.7.0 below k = 32, and a
+/// store narrower than 3.7's floor but wider than 28k rows, which 3.7.0
+/// probes whole, is no longer probed whole. Not calibrated on a larger
+/// production-shaped set.
 const DEFAULT_RABITQ_PROBE_FLOOR_ROWS: usize = 28_000;
-/// 3.8 (review rS10-2): a search for at least this many neighbours keeps
-/// 3.7's page width by default (the row floor above applies below it). At
-/// 28k rows recall@k fell to 0.960 at k = 32, 0.953 at k = 50 and 0.949 at
-/// k = 64 on the Cohere set, under the 0.955 the floor was calibrated
-/// against; with 3.7's width (and the `half` first re-rank wave, which
-/// starts at the same `k`) it is 0.977, 0.973, 0.971, 0.968 at k = 80 and
-/// recall@100 0.965 at k = 100, on any leaf size.
+/// 3.8 (review rS10-2): with the opt-in row floor, a search for at least
+/// this many neighbours keeps 3.7's page width (the row floor above applies
+/// below it). At 28k rows recall@k fell to 0.960 at k = 32, 0.953 at k = 50
+/// and 0.949 at k = 64 on the Cohere set, under the 0.955 the floor was
+/// calibrated against; with 3.7's width it is 0.977, 0.973, 0.971, 0.968
+/// at k = 80 and recall@100 0.965 at k = 100, on any leaf size.
 pub(crate) const ROW_FLOOR_MAX_K: usize = 32;
 
 impl VectorV5SearchOptions {
@@ -369,9 +374,11 @@ impl VectorV5SearchOptions {
         Self::engine_for_k(reader, 1, ef)
     }
 
-    /// [`Self::engine`] for a search of `k` neighbours: from
-    /// [`ROW_FLOOR_MAX_K`] up, the default RaBitQ probe keeps 3.7's page
-    /// width instead of the S10 row floor (review rS10-2).
+    /// [`Self::engine`] for a search of `k` neighbours. By default every
+    /// `k` probes 3.7's page width; with the opt-in S10 row floor
+    /// (`NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast`) a search of fewer than
+    /// [`ROW_FLOOR_MAX_K`] neighbours probes the row floor instead, and from
+    /// [`ROW_FLOOR_MAX_K`] up it keeps the page width (review rS10-2).
     pub fn engine_for_k(reader: &VectorV5Reader, k: usize, ef: usize) -> Self {
         let page_count = reader.page_count().max(1);
         // `ef` remains the public accuracy knob. A natural cluster of
@@ -394,14 +401,14 @@ impl VectorV5SearchOptions {
         // (`ef = 16` probes a quarter of it): the documented way to trade
         // recall for latency, which the floor used to swallow. For
         // `ef >= 64` this page computation is 3.7's width: the floor up to
-        // `ef = 512`, `ef / 4` pages above. The RaBitQ default below (S10,
-        // `k` under 32) replaces it with a row floor capped at that width,
-        // so no search probes wider than 3.7 did.
+        // `ef = 512`, `ef / 4` pages above. The opt-in RaBitQ row floor
+        // below (S10, `k` under 32) replaces it with a row floor capped at
+        // that width, so no search probes wider than 3.7 did.
         let narrow = ef.clamp(1, DEFAULT_EF);
         let floor_setting = probe_floor_setting();
         let row_floor = match floor_setting {
             ProbeFloor::Rows(rows) => Some(rows),
-            ProbeFloor::Default | ProbeFloor::Pages => None,
+            ProbeFloor::Fast | ProbeFloor::Pages => None,
         };
         let floor_pages = if row_floor.is_some() {
             1
@@ -418,13 +425,13 @@ impl VectorV5SearchOptions {
             step_rows: 0,
             max_initial_nprobe: 0,
         };
-        if floor_setting == ProbeFloor::Default
+        if floor_setting == ProbeFloor::Fast
             && reader.has_rabitq()
             && min_nprobe_override().is_none()
             && !probe_rows_enabled()
             && k < ROW_FLOOR_MAX_K
         {
-            // 3.8 default (S10): a row floor of 28k rows at `ef = 64`,
+            // 3.8 opt-in (S10, `fast`): a row floor of 28k rows at `ef = 64`,
             // scaled with `ef` both ways, capped at 3.7's page width (the
             // page floor, or `ef / 4` pages above `ef = 512`). Filtered
             // widening keeps 3.7's page budget.
@@ -580,24 +587,26 @@ fn min_nprobe_override() -> Option<usize> {
 /// The probe floor setting (`NAMIDB_VECTOR_PROBE_FLOOR_ROWS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbeFloor {
-    /// Unset: 3.8's default, a row floor of
-    /// [`DEFAULT_RABITQ_PROBE_FLOOR_ROWS`] at `ef = 64` scaled with `ef` and
-    /// capped at 3.7's page width, for bases with RaBitQ codes (int8 bases
-    /// and `NAMIDB_VECTOR_MIN_NPROBE` keep the page floor).
-    Default,
-    /// `pages` (or `0`): 3.7's page floor (128 pages with RaBitQ codes).
+    /// Unset (the default), `pages`, `legacy` or `0`: 3.7's page floor
+    /// (128 pages with RaBitQ codes, 64 without) for every `k`.
     Pages,
+    /// `fast` (opt-in, 3.8 S10): a row floor of
+    /// [`DEFAULT_RABITQ_PROBE_FLOOR_ROWS`] at `ef = 64` scaled with `ef` and
+    /// capped at 3.7's page width, for a search of fewer than
+    /// [`ROW_FLOOR_MAX_K`] neighbours on a base with RaBitQ codes (int8
+    /// bases and `NAMIDB_VECTOR_MIN_NPROBE` keep the page floor).
+    Fast,
     /// A number: a floor in rows in place of the page floor, narrowed by
     /// `ef` below 64 and not capped (the 3.8 S1 calibration setting).
     Rows(usize),
 }
 
-/// `NAMIDB_VECTOR_PROBE_FLOOR_ROWS`: unset is the 3.8 default (see
-/// [`ProbeFloor::Default`]); `pages` or `0` restores 3.7's page floor; a
-/// number is a floor in rows in place of the page floor: every
-/// clustered-base probe at `ef >= 64` covers at least this many rows of the
-/// leaves nearest the query, whatever the leaf size. Recall at a given
-/// width depends on the data.
+/// `NAMIDB_VECTOR_PROBE_FLOOR_ROWS`: unset (or `pages`, `legacy`, `0`) is
+/// 3.7's page floor (see [`ProbeFloor::Pages`]); `fast` is the opt-in S10
+/// row floor (see [`ProbeFloor::Fast`]); a number is a floor in rows in
+/// place of the page floor: every clustered-base probe at `ef >= 64` covers
+/// at least this many rows of the leaves nearest the query, whatever the
+/// leaf size. Recall at a given width depends on the data.
 pub(crate) fn probe_floor_setting() -> ProbeFloor {
     #[cfg(test)]
     if let Some(floor) = PROBE_FLOOR_OVERRIDE.with(|cell| cell.get()) {
@@ -615,10 +624,13 @@ pub(crate) fn probe_floor_setting() -> ProbeFloor {
 
 fn parse_probe_floor(raw: Option<&str>) -> ProbeFloor {
     let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
-        return ProbeFloor::Default;
+        return ProbeFloor::Pages;
     };
     if raw.eq_ignore_ascii_case("pages") || raw.eq_ignore_ascii_case("legacy") {
         return ProbeFloor::Pages;
+    }
+    if raw.eq_ignore_ascii_case("fast") {
+        return ProbeFloor::Fast;
     }
     match raw.parse::<usize>() {
         Ok(0) => ProbeFloor::Pages,
@@ -626,9 +638,9 @@ fn parse_probe_floor(raw: Option<&str>) -> ProbeFloor {
         Err(_) => {
             tracing::warn!(
                 value = raw,
-                "NAMIDB_VECTOR_PROBE_FLOOR_ROWS is not a number or `pages`; using the default"
+                "NAMIDB_VECTOR_PROBE_FLOOR_ROWS is not a number, `pages` or `fast`; using the default `pages`"
             );
-            ProbeFloor::Default
+            ProbeFloor::Pages
         }
     }
 }
