@@ -1302,7 +1302,12 @@ the entries under Added, Changed and Fixed have the detail.
   lost 18 to 110 of them in each of 40 restarts; with the vendored
   foyer-storage now taking the sequence and submitting under one lock per
   flusher, none in 80. The 3.7 test of small reads after a restart, which
-  failed about one run in ten, passes 80 of 80.
+  failed about one run in ten, passed 100 of 100 runs alone and 240 of 240
+  with twelve at once. Two caches in one process also no longer share a
+  small read's store fetch: the cache that led it wrote the bytes to its own
+  device only, so the other went back to the store after an eviction or a
+  restart (in 3.7.0 too; it took caches over stores holding the same paths
+  and versions, as the tests of one process do).
 - Counters: ranged GETs of coalesced fine-page runs (vector re-rank)
   are now counted in `namidb_object_store_reads_total{path="range"}` (3.7
   left them out: the vector run above showed 0 GETs per statement against

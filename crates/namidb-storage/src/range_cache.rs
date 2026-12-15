@@ -364,7 +364,7 @@ fn fetch_origin() -> FetchOrigin {
     Arc::new(std::sync::atomic::AtomicU8::new(FETCH_FROM_STORE))
 }
 
-/// Small-read spans in flight at once, process-wide. Above it a small read
+/// Small-read spans in flight at once, per cache. Above it a small read
 /// fetches its span without joining the single-flight map (still correct,
 /// only possibly a duplicate GET).
 const MAX_SMALL_READ_SPAN_FLIGHTS: usize = 4096;
@@ -393,14 +393,16 @@ struct SpanRead {
 }
 
 /// In-flight device-span fetches by storage key, so concurrent small reads
-/// that miss inside one span share one GET of it.
-fn small_read_span_flights(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, SpanFlight>> {
-    static FLIGHTS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, SpanFlight>>,
-    > = std::sync::OnceLock::new();
-    FLIGHTS.get_or_init(Default::default)
-}
+/// that miss inside one span share one GET of it. One map per cache: the
+/// GET's leader writes the span to its own cache's device, so a read of
+/// another cache that joined it would get its bytes but leave its own
+/// device without the span, and go back to the store after an eviction or
+/// a restart. Storage keys do not name the cache (two caches over stores
+/// that hold the same paths and e-tags have equal keys), so a process-wide
+/// map let such caches join each other's GETs (in 3.7.0 too: the
+/// range-cache restart test failed about one run in ten when other fault
+/// tests of the same process read the same fixture at the same time).
+type SpanFlights = Arc<std::sync::Mutex<std::collections::HashMap<String, SpanFlight>>>;
 
 /// Device-tier behaviour of a hybrid cache. Every switch defaults to the 3.6
 /// behaviour; turning one off restores what 3.5.4 did.
@@ -1774,6 +1776,8 @@ pub struct ImmutableRangeCache {
     index: Arc<IndexReservation>,
     /// The device was opened with direct I/O (see [`DirectIoMode`]).
     direct_io: bool,
+    /// This cache's small-read span GETs in flight ([`SpanFlights`]).
+    span_flights: SpanFlights,
     // Holding the file keeps the cache directory process-exclusive. Foyer's
     // filesystem device does not lock the directory itself.
     _directory_lock: Option<Arc<File>>,
@@ -1859,6 +1863,7 @@ impl ImmutableRangeCache {
                 counters: Arc::new(RangeCacheCounters::default()),
                 index,
                 direct_io: false,
+                span_flights: SpanFlights::default(),
                 _directory_lock: None,
             });
         };
@@ -1934,6 +1939,7 @@ impl ImmutableRangeCache {
             counters: Arc::new(RangeCacheCounters::default()),
             index,
             direct_io,
+            span_flights: SpanFlights::default(),
             _directory_lock: directory_lock,
         };
         // The device is recovered: size the index reservation by what it
@@ -2177,6 +2183,7 @@ impl ImmutableRangeCache {
                 Arc::new(AtomicUsize::new(config.memory_capacity_bytes())),
             )),
             direct_io: false,
+            span_flights: SpanFlights::default(),
             _directory_lock: None,
         };
         // A device that does not open leaves its whole RAM budget to the
@@ -2820,7 +2827,7 @@ impl ImmutableRangeCache {
                     .boxed()
                     .shared();
                 let flight = {
-                    let mut flights = small_read_span_flights().lock().unwrap();
+                    let mut flights = self.span_flights.lock().unwrap();
                     let full = flights.len() >= MAX_SMALL_READ_SPAN_FLIGHTS;
                     match flights.entry(storage_key.clone()) {
                         std::collections::hash_map::Entry::Occupied(entry) => {
@@ -2836,7 +2843,7 @@ impl ImmutableRangeCache {
                 match flight {
                     Some((flight, from)) => {
                         let result = flight.clone().await;
-                        let mut flights = small_read_span_flights().lock().unwrap();
+                        let mut flights = self.span_flights.lock().unwrap();
                         if flights
                             .get(&storage_key)
                             .is_some_and(|current| current.ptr_eq(&flight))
