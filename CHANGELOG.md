@@ -181,7 +181,9 @@ the entries under Added, Changed and Fixed have the detail.
   3.7.0 acknowledged such a write (a map parameter or literal with a
   1,025-byte key, `range(1, 1000001)`, a list of 900,000 80-character
   strings), then failed every flush of the namespace. The check is the
-  measure the flush runs, stopped at the first limit crossed.
+  measure the flush runs, stopped at the first limit crossed. A store
+  3.7.0 left in that state opens and reads on 3.8.0; deleting the node
+  that holds the value lets the next flush through.
 - A list or map literal that would nest more than 32,768 levels (built
   level by level at run time, such as `reduce(acc = [], i IN range(1, n) |
   [acc])`) is refused with 400 `eval_error`. 3.7.0 aborted the whole
@@ -2187,7 +2189,9 @@ the entries under Added, Changed and Fixed have the detail.
   one on its eighth). Plans over 1 MiB are no longer copied into it (a plan
   the statement cache keeps, which comes back at the same address, keeps
   its analysis without a copy, so a repeated long statement is analysed
-  once), and a long parse or plan gives its memory back when it ends: 8 runs each of a
+  once: a 1,300-step `MATCH` sent six times takes 0.00 s per repeat, as on
+  3.7.0, against 0.15 s in a build that analysed it every time), and a
+  long parse or plan gives its memory back when it ends: 8 runs each of a
   1,376-step and a 1,800-step `MATCH` with that cache off now stay under
   370 MB and 525 MB resident on 1 GiB, and the largest pattern the budget
   admits there (1,832 steps) ran 6 times under 515 MB.
