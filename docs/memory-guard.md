@@ -99,6 +99,15 @@ A ceiling under 8 GiB is a small plan. Unless `NAMIDB_MEMORY_SMALL_PLAN=0`:
 | a statement's guaranteed share of the shared query pool | min(per-query budget / 8, pool / 16, 64 MiB) | min(per-query budget / 8, pool / 8) |
 | cache reclaim threshold | 85% of the ceiling | 90% |
 | idle runtime thread kept for | 10 s | 60 s |
+| transparent huge pages (`MIMALLOC_ALLOW_THP` still wins) | off for the process | the kernel's setting |
+
+Huge pages are off because, where the kernel's mode is `always`, the
+allocator's heap is backed by 2 MiB pages: a 64 KiB stretch it gives back
+and touches again costs a whole 2 MiB page, so resident memory stays far
+above the memory in use and no purge brings it down. On a 1 GiB engine
+taking 100 vector rows a second that held 826-1,002 MiB resident with
+9-121 MiB in use; the guard refused every statement until the kernel
+killed the process.
 
 For every plan a concurrent write's fork reserves at most 1/16 of the
 ceiling for its projected growth (it reserved up to the whole projection
