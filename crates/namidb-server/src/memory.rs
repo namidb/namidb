@@ -2334,6 +2334,18 @@ pub fn allocator_thread_returns() -> u64 {
     THREAD_RETURNS.load(Ordering::Relaxed)
 }
 
+/// 3.8: give the calling thread's free pages back now, whatever the mode.
+/// Called after a long statement was parsed or planned: its planning
+/// temporaries (hundreds of MB for a long pattern) are freed by then, and
+/// the next long statement may plan on another thread, whose heap cannot
+/// reuse them (two 1,800-step plans in a row passed 1 GiB that way).
+pub(crate) fn return_thread_memory() {
+    if let Some(reclaim) = ALLOCATOR_RECLAIM.get() {
+        reclaim();
+        THREAD_RETURNS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Called on a blocking thread when the statement it ran ends: give this
 /// thread's free pages back now if a process-wide purge ran since it last
 /// did (3.8 W9, [`global_purge`]), or in prompt-return mode (the allocator

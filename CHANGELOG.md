@@ -2048,6 +2048,29 @@ the entries under Added, Changed and Fixed have the detail.
 
 ### Fixed
 
+- **One `CREATE` with tens of thousands of parts took minutes, and long
+  statements could starve the health probe (also in 3.7.0).** Each
+  anonymous node of a pattern searched for its internal name from the
+  first one again, so the time grew with the square of the parts: on a
+  2-core engine a `CREATE` of 8,192 / 16,384 / 32,768 nodes took 3.3 /
+  13.6 / 57 s and 65,536 nodes (a 1.4 MB statement) gave no answer within
+  150 s, past the write timeout, on 3.7.0 as on 3.8.0 before this fix; now
+  0.09 / 0.25 / 0.49 / 0.88 s. The same `CREATE` with one relationship per
+  part (2.5 MB at 65,536) now takes 0.27 / 0.58 / 1.17 / 5.6 s (3.7.0 and
+  3.8.0 before: 13.7 s at 8,192, 58 s at 16,384); from 32,768 to 65,536
+  relationship parts it still grows faster than linear, because each part's
+  name is inserted into the row's sorted bindings. Such a `CREATE` now
+  honours the statement's timeout and cancellation between its parts:
+  with a 2 s write timeout a 65,536-relationship `CREATE` stopped after
+  2.3 s with nothing written (before, 9 s; parse and plan are not under the
+  timeout). Statements of 8 KiB or
+  more are now parsed and planned with the worker's other tasks handed to
+  the rest of the pool, and a parse or plan that took long gives its
+  memory back when it ends: two 16,384-part `CREATE`s at once left
+  `/v0/livez` unanswered on a 2-core engine for 13.6 s on 3.7.0 and 17.7 s
+  on 3.8.0 before this fix, and four 2,048-step `MATCH`es at once for
+  9.7 s; now `/v0/livez` answers throughout (longest gap 0.3 s).
+
 - **Merged-away vector delta segments held the flat-tail caches for two
   minutes (also in 3.7.0).** The resident codes and decoded rows of a vector
   delta left the caches only after 120 s without a query, so under

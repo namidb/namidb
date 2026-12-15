@@ -1020,6 +1020,11 @@ struct LowerCtx {
     /// their types (empty = any), for relationship uniqueness. `None`
     /// outside a MATCH pattern.
     clause_rels: Option<Vec<(String, Vec<String>)>>,
+    /// Every `__anon<N>` below this is in `bindings` (see
+    /// [`anonymous_alias`]); reset wherever a binding is removed, so the
+    /// search for the first unused name does not restart at 0 for each
+    /// anonymous node of a long pattern (quadratic in the parts).
+    anon_floor: usize,
 }
 
 impl LowerCtx {
@@ -1028,6 +1033,7 @@ impl LowerCtx {
             bindings: BTreeSet::new(),
             anon_counter: 0,
             clause_rels: None,
+            anon_floor: 0,
         }
     }
 
@@ -1138,6 +1144,7 @@ impl LowerCtx {
 
     fn reset_to(&mut self, names: impl IntoIterator<Item = String>) {
         self.bindings = names.into_iter().collect();
+        self.anon_floor = 0;
     }
 }
 
@@ -1315,6 +1322,7 @@ fn lower_match_body(
     }
     for name in hoisted_endpoints {
         ctx.bindings.remove(&name);
+        ctx.anon_floor = 0;
     }
     Ok(plan)
 }
@@ -1734,6 +1742,7 @@ fn lower_exists_subplan(
 ) -> Result<LogicalPlan, LowerError> {
     let mut sub = LowerCtx::new();
     sub.bindings = outer_ctx.bindings.clone();
+    sub.anon_floor = 0;
     lower_unique_element(elem, &mut sub)
 }
 
@@ -1837,6 +1846,7 @@ fn lower_exists_subquery_block(
 ) -> Result<LogicalPlan, LowerError> {
     let mut sub = LowerCtx::new();
     sub.bindings = outer_ctx.bindings.clone();
+    sub.anon_floor = 0;
     let named = crate::optimize::match_clause_aliases(&mc.patterns, mc.where_.as_ref());
     let input = mc
         .patterns
@@ -1856,6 +1866,7 @@ fn lower_pattern_comprehension_subplan(
 ) -> Result<LogicalPlan, LowerError> {
     let mut sub = LowerCtx::new();
     sub.bindings = outer_ctx.bindings.clone();
+    sub.anon_floor = 0;
     // The WHERE and the projection run on the subplan's rows: the outer
     // variables they read travel in its Argument.
     let mut reads = crate::optimize::expression_aliases(&pc.projection);
@@ -2661,13 +2672,16 @@ fn wrap_extra_label_filters(
         })
 }
 
-fn anonymous_alias(ctx: &LowerCtx) -> String {
+fn anonymous_alias(ctx: &mut LowerCtx) -> String {
     // Returns the first unused `__anon<N>` name without inserting it. The
     // caller is responsible for `ctx.introduce(&alias, span)?` immediately
-    // afterwards, which makes the name visible for subsequent calls.
-    for i in 0..usize::MAX {
+    // afterwards, which makes the name visible for subsequent calls. The
+    // search starts at `anon_floor` (every name below it is bound), so the
+    // names are the same as a search from 0 would give.
+    for i in ctx.anon_floor..usize::MAX {
         let candidate = format!("__anon{}", i);
         if !ctx.bindings.contains(&candidate) {
+            ctx.anon_floor = i;
             return candidate;
         }
     }
@@ -3566,6 +3580,7 @@ fn lower_foreach(
 
     if newly_introduced {
         ctx.bindings.remove(&fe.variable.name);
+        ctx.anon_floor = 0;
     }
 
     Ok(LogicalPlan::Foreach {

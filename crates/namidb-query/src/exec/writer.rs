@@ -3360,8 +3360,14 @@ async fn apply_create(
 ) -> Result<Row, ExecError> {
     // 3.6 c-edges: nodes this pattern creates for this row (fresh endpoints
     // even past the statement-wide `created_node_ids` cap).
-    let mut row_created: Vec<NodeId> = Vec::new();
+    // A set: a pattern of many parts checks every relationship's endpoints
+    // against it (a list made 65,536 parts quadratic).
+    let mut row_created: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    // One pattern may have tens of thousands of parts: honour the statement's
+    // timeout and cancellation between them, not only between rows.
+    let mut probe = crate::exec::limits::DeadlineProbe::new();
     for elem in elements {
+        probe.tick()?;
         match elem {
             CreateElement::Node {
                 alias,
@@ -3449,7 +3455,7 @@ async fn apply_create(
                     .map_err(ExecError::from)?;
                 outcome.nodes_created += 1;
                 note_created_node(outcome, id);
-                row_created.push(id);
+                row_created.insert(id);
                 let node_value = NodeValue {
                     heap: Default::default(),
                     id,
