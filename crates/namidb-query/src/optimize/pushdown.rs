@@ -804,10 +804,14 @@ fn tolerant_copies(
         }
         let rewritten = crate::plan::lower::substitute_aliases(term, &substitutions, &keep_as_var);
         let rewritten_aliases = expression_aliases(&rewritten);
+        // Above an `UNWIND`, a copy spares only the projection's other
+        // computed values on the rows it drops: placed only when there are
+        // some (see [`stops_on_unwind`]).
+        let computes_only_what_it_reads = rebound.iter().all(|alias| refs.contains(alias));
         if rewritten_aliases
             .iter()
             .any(|alias| rebound.contains(alias))
-            || stops_on_unwind(input, &rewritten_aliases)
+            || (computes_only_what_it_reads && stops_on_unwind(input, &rewritten_aliases))
         {
             continue;
         }
@@ -840,10 +844,14 @@ fn tolerant_copies(
 
 /// Whether a copy reading `aliases` would stop right below the projection:
 /// its input (past any `Filter`) is an `UNWIND` that binds one of them. Such
-/// a copy filters no operator's input (the projection above is all it would
-/// spare) and evaluates the conjunct a second time on every row, which made
+/// a copy filters no operator's input; it evaluates the conjunct a second
+/// time on every row and spares only the projection's other computed values
+/// on the rows it drops. When the projection computes nothing but what the
+/// conjunct reads (pass-throughs aside), it spares nothing, and it made
 /// `UNWIND range(...) AS i WITH i * 2 + 1 AS x WHERE x % 3 = 0 ...` about
-/// 20% slower than 3.7.0; no copy is placed there.
+/// 20% slower than 3.7.0: no copy is placed there. When the projection also
+/// computes other values (`WITH i % 10 AS x, [i, toString(i)] AS l WHERE
+/// x = 0`), the copy is kept: it spares computing them on the dropped rows.
 fn stops_on_unwind(input: &LogicalPlan, aliases: &BTreeSet<String>) -> bool {
     let mut plan = input;
     while let LogicalPlan::Filter { input, .. } = plan {

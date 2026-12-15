@@ -69,8 +69,10 @@ async fn the_optimizers_copy_still_drops_rows_and_keeps_errors() {
 /// A filter on an alias computed from an `UNWIND` element gets no copy: the
 /// copy would stop right above the `UNWIND`, filter no operator's input and
 /// evaluate the conjunct twice per row (about 20% slower than 3.7.0 on
-/// `UNWIND range(...) AS i WITH i * 2 + 1 AS x WHERE x % 3 = 0`). Over a
-/// scan the copy is still placed, and both answer as before.
+/// `UNWIND range(...) AS i WITH i * 2 + 1 AS x WHERE x % 3 = 0`), when the
+/// projection computes nothing but what the filter reads. When it computes
+/// other values too, or over a scan, the copy is still placed, and all
+/// answer as before.
 #[tokio::test]
 async fn no_copy_stops_right_above_an_unwind() {
     let mut w = WriterSession::open(
@@ -103,6 +105,13 @@ async fn no_copy_stops_right_above_an_unwind() {
         assert!(!text.contains("prefilter"), "{q}\n{text}");
         assert_eq!(count(q).await, "Some(Integer(334))", "{q}");
     }
+    // The projection also computes a value the filter does not read: the
+    // copy spares computing it on the rows it drops, so it is placed.
+    let wider = "UNWIND range(1, 1000) AS i WITH i % 10 AS x, [i, toString(i)] AS l \
+                 WHERE x = 0 RETURN count(l) AS n";
+    let text = explain(wider);
+    assert!(text.contains("prefilter"), "{text}");
+    assert_eq!(count(wider).await, "Some(Integer(100))");
     let scan = "MATCH (p:P) WITH p, p.i * 2 AS t WHERE t > 10 RETURN count(*) AS n";
     let text = explain(scan);
     assert!(text.contains("prefilter"), "{text}");

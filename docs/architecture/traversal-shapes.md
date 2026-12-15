@@ -112,9 +112,12 @@ would drop and a row on which the copy raises still reaches the original,
 which raises as before. The copy descends like any conjunct (never across a
 `DISTINCT` or an aggregate) and is placed once, however many optimizer rounds
 run. No copy is placed when it would stop right above an `UNWIND` that binds
-what it reads (`UNWIND range(1, 1000000) AS i WITH i * 2 + 1 AS x WHERE
-x % 3 = 0`): there it would filter no operator's input and only evaluate the
-conjunct a second time on every row. EXPLAIN shows it as `(prefilter) (...)`
+what it reads and the projection computes nothing but what the filter reads
+(`UNWIND range(1, 1000000) AS i WITH i * 2 + 1 AS x WHERE x % 3 = 0`): there
+it would filter no operator's input and only evaluate the conjunct a second
+time on every row. When the projection also computes other values (`WITH i %
+10 AS x, [i, toString(i)] AS l WHERE x = 0`), the copy is placed: it spares
+computing them on the rows it drops. EXPLAIN shows it as `(prefilter) (...)`
 on the Filter that holds it. `namidb_pushdown_computed_copies_total` counts the copies planned (a cached
 plan counts once).
 
