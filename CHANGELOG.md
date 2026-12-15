@@ -1939,10 +1939,15 @@ the entries under Added, Changed and Fixed have the detail.
     otherwise earn inline runs for costly content of the same size. Only
     functions audited as following the size of their arguments may run
     inline (an allow-list: a function added later stays off the inline path
-    until it is audited), and `btrim($s, $chars)` now looks characters up in
-    a set, so its work follows `|s| + |chars|` (it scanned `$chars` for
-    every character: 30 KB of each took 175 ms). It
-    uses the same bounded inline
+    until it is audited; `valueType` is not on it, since its cost grows with
+    the number of distinct types in a list), and `btrim($s, $chars)` scans
+    `$chars` as 3.7 did for the first characters it trims and switches to a
+    set (a bitmap for ASCII) once that scan would cost more, so its work
+    follows `|s| + |chars|` (3.7 scanned `$chars` for every character: 30
+    KB of each took 175 ms) while a short call costs what it did in 3.7
+    (over 1,000,000 rows with a 17- or 40-byte set: 1.10 times 3.7.0's
+    time, as for the same query without `btrim`, 1.07). It uses the same
+    bounded inline
     slots as the 3.7 inline reads (at most half the workers at once), and
     `NAMIDB_HTTP_INLINE_READ_US=0` still runs every read on its own thread.
     Anchored reads keep the 3.7 rule (four fast runs in a row first).
