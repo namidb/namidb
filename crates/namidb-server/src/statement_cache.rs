@@ -250,6 +250,9 @@ impl StatementCache {
             plans.by_text.clear();
         }
         plans.by_text.insert(text, Arc::clone(&plan));
+        // Executed again at this address: its plan analysis is kept too,
+        // without a copy of the plan (large plans are never copied).
+        namidb_query::exec::routing_cache::keep(&plan);
         Ok(plan)
     }
 }

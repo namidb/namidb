@@ -13,6 +13,14 @@
 //! analysed afresh. Every switch the analysis reads is a process setting in
 //! the server, so a hit returns what a fresh analysis would.
 //!
+//! 3.8: a plan the caller keeps in an `Arc` (the server's statement cache)
+//! can be registered with [`keep`]. Its analysis is then kept with a `Weak`
+//! to that very allocation instead of a copy of the plan: a hit requires the
+//! `Weak` to be alive and to point at the plan being executed, which makes it
+//! the same, unchanged plan (a live `Arc` is immutable, and the allocation a
+//! `Weak` holds is never reused by another plan). That costs no copy, so it
+//! covers large plans too, which are never copied (see [`MAX_PLAN_BYTES`]).
+//!
 //! Off unless the process turns it on ([`enable_from_env`], called by the
 //! server binary; `NAMIDB_ROUTING_CACHE=0` keeps it off): tests flip
 //! per-thread switches the analysis reads, between two executions of plans
@@ -20,7 +28,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::exec::walker::PlanRouting;
 use crate::plan::logical::LogicalPlan;
@@ -64,6 +72,72 @@ struct Entry {
     routing: Arc<PlanRouting>,
 }
 
+/// The analysis of a plan registered with [`keep`]: no copy of the plan, a
+/// `Weak` to the caller's allocation.
+struct Kept {
+    plan: Weak<LogicalPlan>,
+    routing: OnceLock<Arc<PlanRouting>>,
+}
+
+fn kept() -> &'static Mutex<HashMap<usize, Arc<Kept>>> {
+    static KEPT: OnceLock<Mutex<HashMap<usize, Arc<Kept>>>> = OnceLock::new();
+    KEPT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Register `plan`, which the caller keeps and executes again at the same
+/// address (the server's statement cache), so its analysis is reused for as
+/// long as the caller keeps it, whatever its size. Holds only a `Weak` (the
+/// plan's top allocation stays reserved, its contents are freed with the last
+/// `Arc`). No effect while the cache is off.
+pub fn keep(plan: &Arc<LogicalPlan>) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let root = Arc::as_ptr(plan) as usize;
+    let mut map = kept().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(held) = map.get(&root) {
+        if held.plan.as_ptr() as usize == root && held.plan.strong_count() > 0 {
+            return;
+        }
+    }
+    if map.len() >= MAX_ENTRIES && !map.contains_key(&root) {
+        map.retain(|_, held| held.plan.strong_count() > 0);
+        if map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+    }
+    map.insert(
+        root,
+        Arc::new(Kept {
+            plan: Arc::downgrade(plan),
+            routing: OnceLock::new(),
+        }),
+    );
+}
+
+/// The analysis of `plan` when it is a plan registered with [`keep`] and
+/// still kept by its caller.
+fn kept_routing(plan: &LogicalPlan, root: usize) -> Option<Arc<PlanRouting>> {
+    let held = kept()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&root)
+        .cloned()?;
+    let alive = held.plan.upgrade()?;
+    if !std::ptr::eq(Arc::as_ptr(&alive), plan) {
+        return None;
+    }
+    let mut fresh = false;
+    let routing = held.routing.get_or_init(|| {
+        fresh = true;
+        Arc::new(PlanRouting::analyze(plan))
+    });
+    if !fresh {
+        HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    Some(Arc::clone(routing))
+}
+
 fn cache() -> &'static Mutex<HashMap<usize, Arc<Entry>>> {
     static CACHE: OnceLock<Mutex<HashMap<usize, Arc<Entry>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -88,6 +162,7 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
     if !on {
         cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        kept().lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -109,6 +184,9 @@ fn routing_with(plan: &LogicalPlan, enabled: bool) -> Arc<PlanRouting> {
         return Arc::new(PlanRouting::analyze(plan));
     }
     let root = plan as *const LogicalPlan as usize;
+    if let Some(routing) = kept_routing(plan, root) {
+        return routing;
+    }
     let mut ops = Vec::with_capacity(32);
     operators(plan, &mut ops);
     let held = cache()
@@ -174,6 +252,46 @@ mod tests {
             .contains_key(&(&*big as *const LogicalPlan as usize)));
         let small = Box::new(plan("MATCH (n:P {k: 1})-[:R]->(m) RETURN m.x"));
         assert!(small_enough(&small));
+    }
+
+    /// A long statement's plan, kept by the statement cache and executed
+    /// again at the same address, reuses its analysis without being copied
+    /// (it was analysed afresh on every execution: 0.15 s for 1,300 steps).
+    #[test]
+    fn a_kept_large_plan_reuses_its_analysis_without_a_copy() {
+        let mut q = String::from("MATCH (a0:Deep)");
+        for i in 1..=600 {
+            q.push_str(&format!("-->(a{i})"));
+        }
+        q.push_str(" RETURN count(*) AS c");
+        let big = Arc::new(plan(&q));
+        assert!(!small_enough(&big));
+        let root = Arc::as_ptr(&big) as usize;
+        // Not registered: analysed afresh each time, as before.
+        assert!(!Arc::ptr_eq(
+            &routing_with(&big, true),
+            &routing_with(&big, true)
+        ));
+        // Registered (only while the cache is on; a direct call here).
+        kept().lock().unwrap().insert(
+            root,
+            Arc::new(Kept {
+                plan: Arc::downgrade(&big),
+                routing: OnceLock::new(),
+            }),
+        );
+        let first = routing_with(&big, true);
+        assert!(Arc::ptr_eq(&first, &routing_with(&big, true)));
+        assert!(!cache().lock().unwrap().contains_key(&root), "no copy");
+        // An equal plan elsewhere is analysed anew.
+        let copy = Arc::new((*big).clone());
+        assert!(!Arc::ptr_eq(&first, &routing_with(&copy, true)));
+        // Once the caller lets the plan go, the entry no longer answers.
+        let weak = Arc::downgrade(&big);
+        drop(big);
+        assert!(weak.upgrade().is_none());
+        assert!(kept_routing(&copy, root).is_none());
+        kept().lock().unwrap().remove(&root);
     }
 
     #[test]
