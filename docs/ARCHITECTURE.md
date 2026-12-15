@@ -302,11 +302,23 @@ marked `under_write_pressure`: opportunistic vector rebuilds (the row bound,
 the idle rule, layout and RaBitQ upgrades) are not planned, and a generation
 whose flushes the stall stopped is not taken for idle. Repairs, Building
 activations, the segment cap and the flat-tail cap
-(`NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`, default 131,072 rows) still
-plan. Outside pressure a vector rebuild is due at the larger of the fixed row
-bound (32,768) and `NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT` (default 25)
-of the base, within that cap, so the base grows geometrically between
-rebuilds.
+(`NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`) still plan. Outside pressure
+a vector rebuild is due at the larger of the fixed row bound (32,768) and
+`NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT` (default 25) of the base,
+within that cap, so the base grows geometrically between rebuilds until the
+cap decides. Every query scans the flat tail exactly, from the resident codes
+and decoded rows (`NAMIDB_VECTOR_CODE_CACHE_BYTES`,
+`NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`) while they hold it and from pages
+past them, so an unset cap is derived per index from those budgets at its
+dimension: 75 % of the rows they hold, never below 32,768 nor above 131,072
+(32,768 at 768 and 1,024 dimensions with the defaults, 131,072 at 128). A
+session that installs a manifest without a vector segment (merged away)
+drops that segment's resident codes and rows at once, and the caches refuse
+it for two minutes to a query still reading the older manifest. Above cap x 4
+base rows a rebuild comes every cap rows, so the total rebuild work of a long
+load grows with the square of its size; making it linear with a bounded
+query cost needs a clustered tier for the tail, a format change 3.8 does not
+make.
 
 Inside one prepare, every node and edge bucket merge is independent, so up to
 `NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (default the build slots, at most 4)
