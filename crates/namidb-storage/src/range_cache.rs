@@ -102,13 +102,29 @@ fn object_reads_from_env(name: &str, default: usize) -> usize {
 pub const DEFAULT_RANGE_CACHE_SHARDS: usize = 64;
 /// `NAMIDB_RANGE_CACHE_SHARDS`: RAM-tier shards, 1-1024.
 pub const RANGE_CACHE_SHARDS_ENV: &str = "NAMIDB_RANGE_CACHE_SHARDS";
-/// `NAMIDB_RANGE_CACHE_EVICTION`: `s3fifo` or `lru` (see
+/// `NAMIDB_RANGE_CACHE_EVICTION`: `auto`, `s3fifo` or `lru` (see
 /// [`RangeCacheEviction`]).
 pub const RANGE_CACHE_EVICTION_ENV: &str = "NAMIDB_RANGE_CACHE_EVICTION";
+
+/// Smallest RAM tier (at open) that [`RangeCacheEviction::Auto`] evicts
+/// with S3-FIFO; a smaller one evicts with LRU, as 3.7 did.
+pub const S3FIFO_MIN_RAM_TIER_BYTES: usize = 256 * 1024 * 1024;
 
 /// Eviction policy of the range cache's RAM tier (3.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeCacheEviction {
+    /// The default: [`Self::S3Fifo`] for a RAM tier of at least
+    /// [`S3FIFO_MIN_RAM_TIER_BYTES`] when the cache opens, [`Self::Lru`]
+    /// below. A small tier is a small part of the working set, so most
+    /// lookups miss and every miss inserts a page that evicts another under
+    /// its shard's write lock. S3-FIFO's eviction walks its main queue,
+    /// re-queueing every entry still marked as read since its last pass,
+    /// before it finds one to drop, and the pages of a vector search are
+    /// read several times each, so the lock can be held long enough that
+    /// readers of the shard wait (a 1 GiB engine, 256 MiB cache maximum,
+    /// k = 100 searches at 64 connections: about 350 statements/s with
+    /// S3-FIFO, 465-475 with LRU, 392-400 for 3.7).
+    Auto,
     /// Least recently used (3.7). Every hit takes its shard's write lock to
     /// move the entry, and so does dropping the hit's handle.
     Lru,
@@ -121,6 +137,7 @@ pub enum RangeCacheEviction {
 impl RangeCacheEviction {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
             "lru" => Some(Self::Lru),
             "s3fifo" | "s3-fifo" => Some(Self::S3Fifo),
             _ => None,
@@ -129,21 +146,33 @@ impl RangeCacheEviction {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Lru => "lru",
             Self::S3Fifo => "s3fifo",
         }
     }
 
+    /// The policy a RAM tier of `memory_capacity` bytes runs with:
+    /// [`Self::Auto`] picks by size, the others are kept.
+    pub fn resolve(self, memory_capacity: usize) -> Self {
+        match self {
+            Self::Auto if memory_capacity >= S3FIFO_MIN_RAM_TIER_BYTES => Self::S3Fifo,
+            Self::Auto => Self::Lru,
+            other => other,
+        }
+    }
+
     fn config(self) -> EvictionConfig {
         match self {
-            Self::Lru => LruConfig::default().into(),
+            // `open` resolves `Auto` first; LRU is 3.7's policy.
+            Self::Lru | Self::Auto => LruConfig::default().into(),
             Self::S3Fifo => S3FifoConfig::default().into(),
         }
     }
 }
 
 /// Default RAM-tier eviction policy.
-pub const DEFAULT_RANGE_CACHE_EVICTION: RangeCacheEviction = RangeCacheEviction::S3Fifo;
+pub const DEFAULT_RANGE_CACHE_EVICTION: RangeCacheEviction = RangeCacheEviction::Auto;
 
 /// Maximum number of authoritative range GETs issued concurrently by one
 /// pinned source, including cache misses from overlapping batch reads.
@@ -797,7 +826,8 @@ pub struct RangeCacheConfig {
     /// that many shards of one largest entry each.
     pub memory_shards: usize,
     /// RAM-tier eviction policy (`NAMIDB_RANGE_CACHE_EVICTION`, default
-    /// [`DEFAULT_RANGE_CACHE_EVICTION`]).
+    /// [`DEFAULT_RANGE_CACHE_EVICTION`]); [`ImmutableRangeCache::open`]
+    /// resolves [`RangeCacheEviction::Auto`] by the tier's size.
     pub eviction: RangeCacheEviction,
     /// Headroom of the by-use persistent-index reservation above what the
     /// index measures (default [`DEFAULT_INDEX_RESERVATION_HEADROOM_BYTES`]).
@@ -963,7 +993,7 @@ impl RangeCacheConfig {
             eviction: match optional_nonempty_env(RANGE_CACHE_EVICTION_ENV)? {
                 Some(raw) => RangeCacheEviction::parse(&raw).ok_or_else(|| {
                     RangeCacheError::Configuration(format!(
-                        "{RANGE_CACHE_EVICTION_ENV} must be s3fifo or lru, got {raw:?}"
+                        "{RANGE_CACHE_EVICTION_ENV} must be auto, s3fifo or lru, got {raw:?}"
                     ))
                 })?,
                 None => DEFAULT_RANGE_CACHE_EVICTION,
@@ -1830,6 +1860,8 @@ impl ImmutableRangeCache {
             .max(1);
         let memory_shards =
             (memory_capacity / maximum_resident_weight).clamp(1, config.memory_shards.max(1));
+        // The policy is chosen once, for the tier the cache opens with.
+        config.eviction = config.eviction.resolve(memory_capacity);
         let weighter = |key: &String, value: &Bytes| key.len().saturating_add(value.len());
         let admits = move |key: &String, value: &Bytes| {
             let weight = key.len().saturating_add(value.len());
@@ -7808,10 +7840,57 @@ mod tests {
             RangeCacheEviction::parse("lru"),
             Some(RangeCacheEviction::Lru)
         );
+        assert_eq!(
+            RangeCacheEviction::parse(" Auto "),
+            Some(RangeCacheEviction::Auto)
+        );
         assert_eq!(RangeCacheEviction::parse("lfu"), None);
-        for eviction in [RangeCacheEviction::Lru, RangeCacheEviction::S3Fifo] {
+        for eviction in [
+            RangeCacheEviction::Auto,
+            RangeCacheEviction::Lru,
+            RangeCacheEviction::S3Fifo,
+        ] {
             assert_eq!(RangeCacheEviction::parse(eviction.as_str()), Some(eviction));
         }
+    }
+
+    /// By default a RAM tier below `S3FIFO_MIN_RAM_TIER_BYTES` evicts with
+    /// LRU (3.7; S3-FIFO's eviction under the shard lock made a 1 GiB
+    /// engine's vector searches slower than 3.7), a larger one with S3-FIFO;
+    /// an explicit policy is kept whatever the size.
+    #[tokio::test]
+    async fn default_eviction_follows_the_ram_tier_size() {
+        assert_eq!(DEFAULT_RANGE_CACHE_EVICTION, RangeCacheEviction::Auto);
+        assert_eq!(
+            RangeCacheConfig::memory_only(64 * 1024 * 1024).eviction,
+            RangeCacheEviction::Auto
+        );
+        let auto = RangeCacheEviction::Auto;
+        assert_eq!(auto.resolve(40 * 1024 * 1024), RangeCacheEviction::Lru);
+        assert_eq!(
+            auto.resolve(S3FIFO_MIN_RAM_TIER_BYTES - 1),
+            RangeCacheEviction::Lru
+        );
+        assert_eq!(
+            auto.resolve(S3FIFO_MIN_RAM_TIER_BYTES),
+            RangeCacheEviction::S3Fifo
+        );
+        for size in [1024 * 1024, S3FIFO_MIN_RAM_TIER_BYTES] {
+            for eviction in [RangeCacheEviction::Lru, RangeCacheEviction::S3Fifo] {
+                assert_eq!(eviction.resolve(size), eviction);
+            }
+        }
+        // The opened cache runs (and reports) the resolved policy.
+        let cache = ImmutableRangeCache::open(memory_config(2 * 1024 * 1024))
+            .await
+            .unwrap();
+        assert_eq!(cache.config().eviction, RangeCacheEviction::Lru);
+        cache.close().await.unwrap();
+        let mut config = memory_config(2 * 1024 * 1024);
+        config.eviction = RangeCacheEviction::S3Fifo;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
+        assert_eq!(cache.config().eviction, RangeCacheEviction::S3Fifo);
+        cache.close().await.unwrap();
     }
 
     /// Both RAM-tier policies keep the weight bound and serve hits, and the
