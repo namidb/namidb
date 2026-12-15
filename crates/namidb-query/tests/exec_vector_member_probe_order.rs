@@ -364,11 +364,15 @@ async fn filtered_search_takes_the_3_5_5_member_route_by_default() {
         );
         assert_eq!(took.route(Route::MemberProbe), 0, "{context}: {took:?}");
         assert_eq!(took.rounds, 1, "{context}: {took:?}");
+        // The opt-in member probe reads every member's row, so it returns
+        // the exact top-`k` of the members (60/60 index builds on 3.8 and
+        // on 3.7.0 at k = 10 and 40).
+        let members_top = exact(&model, keep, &query, k);
         let (first_rows, took, got) = measured(
             &snapshot,
             &cypher,
             &params,
-            None,
+            Some(&members_top),
             Mode::ProbeFirst,
             &context,
         )
