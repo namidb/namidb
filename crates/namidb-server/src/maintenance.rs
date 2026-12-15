@@ -1461,6 +1461,7 @@ pub(crate) async fn run_sweep(
             bytes_freed = report.bytes_freed,
             superseded = report.superseded_reclaimed,
             retired_versions_loaded = report.retired_versions_loaded,
+            live_versions_loaded = report.live_versions_loaded,
             wal_segments = report.wal_segments_reclaimed,
             manifest_snapshots = report.manifest_snapshots_reclaimed,
             "orphan sweep between compaction passes stopped at its budget; the next tick resumes it"
@@ -1477,6 +1478,7 @@ pub(crate) async fn run_sweep(
             superseded = report.superseded_reclaimed,
             superseded_bytes_freed = report.superseded_bytes_freed,
             retired_versions_loaded = report.retired_versions_loaded,
+            live_versions_loaded = report.live_versions_loaded,
             manifest_snapshots = report.manifest_snapshots_reclaimed,
             manifest_bytes_freed = report.manifest_bytes_freed,
             pointer_files = report.pointer_files_reclaimed,

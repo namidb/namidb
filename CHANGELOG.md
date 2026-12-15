@@ -1000,6 +1000,18 @@ the entries under Added, Changed and Fixed have the detail.
   frees what was superseded more than an hour earlier; that was not
   measured. With the default 300 s interval the
   sweep runs at most once per 5 minutes.
+  A read replica (`--role replica`) now moves its retention lease up to
+  the oldest version one of its reads still uses within 10 s (one small
+  write per 10 s while new versions arrive, none while idle). The lease
+  only moved when it was renewed, once per half its 15-minute TTL, so
+  during a load the sweep could free nothing the replica had already left
+  behind. In a 21-minute load of 8 writers (an 8-dimensional vector index
+  and a full-text index, the settings above; mean of the store sizes
+  sampled every 30 s while it held 6 to 7 M documents) the
+  store held 24.6 GB with a replica before this change and 12.9 GB with one
+  after it, against 14.8 to 20.9 GB in three runs without a replica
+  (3.7.0: 17.9 GB with a replica, 17.6 GB without). A version a replica
+  read still uses is never freed.
 - **A statement fetches each bloom of a compacted-away SST once.**
   Installing a compaction prunes its inputs from the shared SST cache and
   stops the cache admitting them again. A statement whose snapshot was

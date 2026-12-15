@@ -82,6 +82,17 @@ pub const FOLLOWER_MAX_VERSION_AGE: Duration = crate::reader::MAX_VERSION_AGE;
 /// Default interval between identity checks of the served pointer.
 pub const DEFAULT_IDENTITY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Least time between two writes of the standing lease that only raise its
+/// floor. Renewal alone is due once per half TTL (7.5 minutes by default);
+/// a floor that waited that long held the sweep's horizon minutes behind
+/// the head under sustained ingest, so every sweep had to load (and keep)
+/// every manifest version of those minutes: with a replica attached, a
+/// 21-minute ingest at about 70 commits a second left the sweep almost
+/// nothing to reclaim. The floor now follows the oldest version a read
+/// still uses within this interval, at the cost of one small PUT per
+/// interval while new versions arrive (none while the namespace is idle).
+pub const LEASE_FLOOR_ADVANCE_EVERY: Duration = Duration::from_secs(10);
+
 fn env_flag_off(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| {
         let v = v.trim();
@@ -1262,16 +1273,26 @@ impl Follower {
         })
     }
 
-    /// Renew the standing lease when half its TTL has passed, raising its
-    /// floor to the oldest version an in-process read still uses. Without a
-    /// lease (read-only credentials), retry a write once per half TTL.
+    /// Renew the standing lease when half its TTL has passed, or raise its
+    /// floor to the oldest version an in-process read still uses once that
+    /// moved and [`LEASE_FLOOR_ADVANCE_EVERY`] has passed since the last
+    /// write. Without a lease (read-only credentials), retry a write once
+    /// per half TTL.
     async fn maintain_lease(&self, state: &mut FollowState) {
         let horizon = self.cell.retention_horizon();
         let ttl = self.options.lease_ttl;
         match &mut state.lease {
             Some(pin) => {
-                let due = unix_now() >= pin.expires_at_unix - ttl_secs(ttl) / 2;
-                if !due {
+                let now = unix_now();
+                let renewal_due = now >= pin.expires_at_unix - ttl_secs(ttl) / 2;
+                // Written at `expires_at_unix - ttl`: raise the floor at most
+                // once per `LEASE_FLOOR_ADVANCE_EVERY`, and only when a read
+                // no longer uses the version it names.
+                let advance_due = horizon > pin.version()
+                    && now
+                        >= pin.expires_at_unix - ttl_secs(ttl)
+                            + ttl_secs(LEASE_FLOOR_ADVANCE_EVERY);
+                if !renewal_due && !advance_due {
                     return;
                 }
                 FOLLOWER_COUNTERS
@@ -2446,6 +2467,112 @@ mod tests {
         for path in &old_ssts {
             assert!(
                 store.head(path).await.is_err(),
+                "{path} outlived its readers"
+            );
+        }
+        assert_eq!(
+            follower
+                .snapshot()
+                .borrow()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    /// The standing lease's floor follows the head within
+    /// `LEASE_FLOOR_ADVANCE_EVERY` instead of once per half TTL (with a
+    /// replica attached, the floor lagged minutes behind a busy writer and
+    /// the sweep reclaimed almost nothing), and still never passes a version
+    /// a read uses.
+    #[tokio::test]
+    async fn the_lease_floor_follows_the_head_soon_but_never_passes_a_read() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let paths = paths("follow-advance");
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        for name in ["a", "b"] {
+            writer
+                .upsert_node(
+                    "Person",
+                    NodeId::from_uuid(Uuid::now_v7()),
+                    &person(name, 1),
+                )
+                .unwrap();
+            writer.commit_batch().await.unwrap();
+            let schema = writer.snapshot().manifest().manifest.schema.clone();
+            writer.flush(schema).await.unwrap();
+        }
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
+        let opened = follower.manifest_version();
+        let held = follower.snapshot();
+        let schema = writer.snapshot().manifest().manifest.schema.clone();
+        writer.compact_l0(&schema).await.unwrap();
+        follower.refresh().await.unwrap();
+        assert!(follower.manifest_version() > opened);
+        let ttl = ttl_secs(DEFAULT_PIN_TTL);
+        let advance = ttl_secs(LEASE_FLOOR_ADVANCE_EVERY);
+        // Backdate the last lease write by `seconds` (renewal not yet due).
+        let written_ago = |seconds: i64| {
+            let follower = &follower;
+            async move {
+                follower
+                    .state
+                    .lock()
+                    .await
+                    .lease
+                    .as_mut()
+                    .unwrap()
+                    .expires_at_unix = unix_now() + ttl - seconds;
+            }
+        };
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let sweep = || async {
+            crate::sweep_orphans(&ms, u64::MAX, Duration::ZERO, 4, true)
+                .await
+                .unwrap();
+        };
+
+        // A read still holds the opening version: the floor stays there,
+        // however long ago the lease was written, and the sweep keeps it.
+        written_ago(advance + 1).await;
+        follower.maintain().await;
+        assert_eq!(pin_versions(&store, &paths).await, vec![opened]);
+        sweep().await;
+        assert_eq!(held.borrow().scan_label("Person").await.unwrap().len(), 2);
+
+        // The read is done. A lease written just now is not rewritten ...
+        drop(held);
+        written_ago(0).await;
+        follower.maintain().await;
+        assert_eq!(pin_versions(&store, &paths).await, vec![opened]);
+        // ... but once the advance interval has passed (long before the
+        // half-TTL renewal), the floor moves up to the served version.
+        written_ago(advance + 1).await;
+        follower.maintain().await;
+        assert_eq!(
+            pin_versions(&store, &paths).await,
+            vec![follower.manifest_version()]
+        );
+        assert!(advance + 1 < ttl / 2);
+
+        // The sweep now reclaims what only the opening version read, and
+        // the follower still reads everything.
+        let old_bodies = ms.load_manifest_at(opened).await.unwrap();
+        sweep().await;
+        for sst in &old_bodies.ssts {
+            let path = Path::from(format!(
+                "{}/{}",
+                paths.namespace_prefix().as_ref(),
+                sst.path
+            ));
+            assert!(
+                store.head(&path).await.is_err(),
                 "{path} outlived its readers"
             );
         }
