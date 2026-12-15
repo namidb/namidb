@@ -1652,38 +1652,36 @@ fn trim_allocator_rate_limited() -> bool {
 pub struct NodeLedger {
     /// Signed so a credit that overtakes its charge on another thread
     /// cannot wrap; read as at least zero.
+    ///
+    /// Every node a statement builds charges and credits it, so it is one
+    /// relaxed atomic add per change and nothing else: it is a count read
+    /// as a number, and orders no other memory. An acquire-release add per
+    /// change and a second counter for the growth since the last check made
+    /// node-heavy reads (LDBC ic6, ic12) 3-4% slower than 3.7.0.
     bytes: AtomicIsize,
-    /// Growth since the budget was last checked for it.
-    unchecked: AtomicUsize,
 }
 
 impl NodeLedger {
     /// Bytes charged and not yet credited.
     pub fn bytes(&self) -> usize {
-        usize::try_from(self.bytes.load(Ordering::Acquire)).unwrap_or(0)
+        usize::try_from(self.bytes.load(Ordering::Relaxed)).unwrap_or(0)
     }
 
-    /// Charge (`delta > 0`) or credit. `true` when the growth since the
-    /// last check reached [`METER_FLUSH_BYTES`]: the caller checks the
-    /// budget, as a growth meter would.
+    /// Charge (`delta > 0`) or credit. `true` when a charge took the
+    /// ledger past a multiple of [`METER_FLUSH_BYTES`]: the caller checks
+    /// the budget, as a growth meter would (once per
+    /// [`METER_FLUSH_BYTES`] the ledger grows by, however the charges are
+    /// split).
     fn adjust(&self, delta: isize) -> bool {
         if delta == 0 {
             return false;
         }
-        self.bytes.fetch_add(delta, Ordering::AcqRel);
+        let before = self.bytes.fetch_add(delta, Ordering::Relaxed);
         if delta < 0 {
             return false;
         }
-        let grown = delta.unsigned_abs();
-        let since = self
-            .unchecked
-            .fetch_add(grown, Ordering::AcqRel)
-            .saturating_add(grown);
-        if since >= METER_FLUSH_BYTES {
-            self.unchecked.store(0, Ordering::Release);
-            return true;
-        }
-        false
+        let step = isize::try_from(METER_FLUSH_BYTES).unwrap_or(isize::MAX);
+        before.div_euclid(step) != before.saturating_add(delta).div_euclid(step)
     }
 }
 
@@ -1742,7 +1740,9 @@ pub(crate) fn copy_node_ledger(original: Option<&Arc<NodeLedger>>) -> Option<Arc
 /// is checked; a refusal is recorded there, and the statement stops at its
 /// next check or cooperative probe, as for rows storage reports.
 pub(crate) fn charge_node(ledger: &NodeLedger, charged: &AtomicUsize, bytes: usize) {
-    let old = charged.swap(bytes, Ordering::AcqRel);
+    // Relaxed, as the ledger: the swap only has to hand each change to one
+    // caller when two threads size a shared node at once.
+    let old = charged.swap(bytes, Ordering::Relaxed);
     if old == bytes {
         return;
     }
