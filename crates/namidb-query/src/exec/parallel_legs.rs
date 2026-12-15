@@ -227,7 +227,7 @@ impl StatementScope {
 /// Stack of the second leg's thread: the server's runtime threads' size
 /// (a leg's future is polled on this stack, as the statement's is on its
 /// own; a debug build's futures are large).
-const LEG_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+const LEG_THREAD_STACK_BYTES: usize = crate::STATEMENT_THREAD_STACK_BYTES;
 
 /// Run `first` on this thread and the future `second` makes on a second
 /// thread, both to completion, and return both outputs. Only call this

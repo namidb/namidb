@@ -160,6 +160,17 @@ the entries under Added, Changed and Fixed have the detail.
   fails the statement (`late binding: node ... was proven but cannot be
   read`) instead of returning a stub (`NAMIDB_LATE_BIND=0` restores the
   3.7 route).
+- A statement deeper than 4,096 plan levels, or whose patterns have more
+  than 2,048 relationship steps, gets 400 `parse_error` (Bolt
+  `Neo.ClientError.Statement.SyntaxError`, code E012, "statement is too
+  deep") before it is planned. Levels are clauses, `WHERE`, `ORDER BY`,
+  `SKIP`, `LIMIT`, aggregating projections, `UNION` parts, subquery
+  expressions, pattern parts, relationship steps after a pattern's first,
+  labels after a node's first and property-map entries after the first of
+  a matched node or relationship; the patterns a `CREATE` or `MERGE`
+  writes do not count. 3.7.0 answered no statement above about 2,700
+  levels or 2,048 steps: past about 1,350 chained clauses it aborted the
+  whole process (see **Fixed**). No switch.
 
 **Search**
 
@@ -1923,6 +1934,23 @@ the entries under Added, Changed and Fixed have the detail.
   binding off; over about 100,000 rows, 34.5 MB and 157 ms against 13.1 MB
   and 129 ms (test build). Nothing falls back on the LDBC SF1 Interactive
   complex reads. See `docs/architecture/late-binding.md`.
+- **One deep statement aborted the server process (also in 3.7.0).** About
+  1,350 or more chained clauses (`WITH`, `UNWIND`, `MATCH`, `CALL`, `UNION`
+  parts), nested `CALL { ... }` or `FOREACH` blocks, relationship steps or
+  label alternatives, a matched node's or relationship's property map of
+  about 1,400 entries, or about 6,500 chained property or
+  index accesses (`m.a.a...`, `l[0][0]...`), overflowed the statement's
+  stack in the planner, `EXPLAIN`, execution or the plan's drop, and the
+  overflow aborted the process with every other request in it. The parser now
+  refuses such statements before planning (see **Breaking and behaviour
+  changes**; four chained accesses count as one level of the existing
+  2,048-level expression bound), and statements run on 64 MiB stacks
+  instead of 16 MiB. Every shape 3.7.0 answered still answers. Planning a
+  long `MATCH` pattern is also quadratic in its steps (4,000 steps took
+  18 s and 2.4 GB), hence the 2,048-step cap. A write statement of nested
+  `FOREACH` blocks (or nested writing `CALL` subqueries) also took time
+  doubling with each level before it ran (24 levels 0.7 s, 32 levels more
+  than a minute); it is now linear.
 
 ## [3.7.0] - 2026-12-08
 

@@ -28,8 +28,18 @@ struct Args {
     watch: bool,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // 3.8: statements run on the runtime's threads; give them the server's
+    // statement stack (tokio's 2 MiB default overflowed, aborting the
+    // process, on a statement of a few hundred chained clauses).
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(namidb_query::STATEMENT_THREAD_STACK_BYTES)
+        .build()?
+        .block_on(serve())
+}
+
+async fn serve() -> anyhow::Result<()> {
     // stdout is the JSON-RPC channel; route logs to stderr to keep it clean.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

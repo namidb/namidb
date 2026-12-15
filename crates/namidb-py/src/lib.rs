@@ -85,9 +85,10 @@ const AUTO_PROCESS_MEMORY_PERCENT: usize = 80;
 /// Share of the process ceiling that all concurrent queries of one client
 /// may hold together.
 const QUERY_POOL_PERCENT: usize = 75;
-/// Stack size of the runtime threads Cypher statements run on: twice the
-/// usual 8 MiB main-thread stack the calling thread used to give them.
-const QUERY_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+/// Stack size of the runtime threads Cypher statements run on: the server's
+/// (a statement may build a plan up to the parser's depth limit, and every
+/// pass over it recurses once per level).
+const QUERY_THREAD_STACK_BYTES: usize = namidb_query::STATEMENT_THREAD_STACK_BYTES;
 /// How often a thread waiting for a query checks for Ctrl-C.
 const SIGNAL_POLL: Duration = Duration::from_millis(50);
 

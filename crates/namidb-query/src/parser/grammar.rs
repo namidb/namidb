@@ -50,6 +50,35 @@ const MAX_EXPRESSION_DEPTH: usize = 128;
 /// long list of small expressions (`[-1.5, -2.5, ...]`) is not affected.
 const MAX_EXPRESSION_TREE_DEPTH: usize = 2_048;
 
+/// Cap on how deep one statement's plan can grow, in [`Parser::spend_depth`]
+/// units: one per clause, one more per `WHERE`, `ORDER BY`, `SKIP`, `LIMIT`
+/// and aggregating projection, one per pattern part, relationship step past
+/// the first of a pattern, label past the first of a node and property past
+/// the first of a node's or relationship's property map (not in the
+/// patterns a `CREATE` or `MERGE` writes, which one operator writes), one
+/// per `UNION`, and one per subquery expression (`EXISTS { … }`,
+/// `COUNT { … }`, `COLLECT { … }`). Lowering turns each of these into at
+/// least one more level of a chain-shaped plan, and lowering, the optimiser
+/// passes, `EXPLAIN`, execution and dropping the plan recurse once per
+/// level: 4,096 chained `WITH` clauses overflowed the 16 MiB query stack and
+/// aborted the whole process (3.7.0 already did at about 1,350). The units
+/// are counted over the whole statement as it is parsed, so the parser
+/// itself stops early, before a nested `CALL { … }` or `FOREACH` drives its
+/// own recursion any deeper. The server runs statements on 64 MiB stacks,
+/// where every shape measured fits this limit at least twice over; 3.7.0
+/// answered no statement above about 2,700 units (it overflowed before).
+pub const MAX_STATEMENT_DEPTH: usize = 4_096;
+
+/// Cap on the relationship steps of one statement's patterns (outside the
+/// patterns a `CREATE` or `MERGE` writes). Planning a pattern keeps its
+/// relationships pairwise distinct, which costs time and memory quadratic in
+/// its steps:
+/// 4,000 steps took 18 s and 2.4 GB to plan, 2,048 take about 3.5 s and
+/// 650 MB. 3.7.0 answered at most 2,048 steps (in a pattern predicate, and
+/// in an `EXISTS` of 2,048 one-step parts; it overflowed its stack at 2,112)
+/// and 1,344 in a `MATCH`.
+pub const MAX_PATTERN_STEPS: usize = 2_048;
+
 /// Binding power above every binary operator: parsing at it reads one
 /// operand (a unary `-`/`+` operand), recursion-guarded like any other.
 const UNARY_OPERAND_BP: u8 = 17;
@@ -79,6 +108,17 @@ struct Parser<'src> {
     /// Numbers the hidden variables comparison chains bind (see
     /// [`build_comparison_chain`]).
     chain_counter: usize,
+    /// Plan-depth units the statement has spent so far, bounded by
+    /// [`MAX_STATEMENT_DEPTH`] (see [`Self::spend_depth`]).
+    statement_depth: usize,
+    /// Parsing the patterns of a `CREATE` or `MERGE` clause: one write
+    /// operator writes them all, however many parts and steps they have, so
+    /// they spend no depth (expressions inside them still do). 3.7.0 wrote
+    /// 8,192-step `CREATE` and `MERGE` paths.
+    in_write_patterns: bool,
+    /// Relationship steps the statement's patterns have, bounded by
+    /// [`MAX_PATTERN_STEPS`].
+    pattern_steps: usize,
 }
 
 /// Outcome, end position and tree depth (see [`Parser::frame_depths`]) of a
@@ -98,7 +138,82 @@ impl<'src> Parser<'src> {
             frame_depths: Vec::new(),
             node_paren_memo: NodeParenMemo::new(),
             chain_counter: 0,
+            statement_depth: 0,
+            in_write_patterns: false,
+            pattern_steps: 0,
         }
+    }
+
+    /// Spend `units` of the statement's plan-depth budget
+    /// ([`MAX_STATEMENT_DEPTH`]); past it the statement is refused (E012).
+    ///
+    /// Units are counted over the whole statement, not along one path of
+    /// its plan, so a text re-parsed while backtracking can only count
+    /// again (refusing earlier, never later), and a memoised replay (see
+    /// [`Self::parse_node_like_paren`]) was already counted when first
+    /// parsed.
+    fn spend_depth(&mut self, units: usize) -> Result<(), ParseError> {
+        self.statement_depth = self.statement_depth.saturating_add(units);
+        if self.statement_depth > MAX_STATEMENT_DEPTH {
+            return Err(ParseError::new(
+                ErrorCode::RecursionLimit,
+                format!(
+                    "statement is too deep: more than {MAX_STATEMENT_DEPTH} levels of clauses, \
+                     pattern steps, UNION parts and subqueries; split it into several \
+                     statements, or pass long lists of values as a list parameter"
+                ),
+                self.peek_span(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Self::spend_depth`] for a pattern part, step or label, except in the
+    /// patterns a `CREATE` or `MERGE` writes.
+    fn spend_pattern_depth(&mut self, units: usize) -> Result<(), ParseError> {
+        if self.in_write_patterns {
+            return Ok(());
+        }
+        self.spend_depth(units)
+    }
+
+    /// One relationship step of a pattern: one of the statement's
+    /// [`MAX_PATTERN_STEPS`], and a depth unit unless it is the first step of
+    /// its pattern (whose part already spent one: a part reached by one step
+    /// plans one level, 3.7.0 answered 2,048 such parts in one `EXISTS`).
+    /// Neither in the patterns a `CREATE` or `MERGE` writes.
+    fn spend_pattern_step(&mut self, first: bool) -> Result<(), ParseError> {
+        if self.in_write_patterns {
+            return Ok(());
+        }
+        self.pattern_steps = self.pattern_steps.saturating_add(1);
+        if self.pattern_steps > MAX_PATTERN_STEPS {
+            return Err(ParseError::new(
+                ErrorCode::RecursionLimit,
+                format!(
+                    "statement is too deep: its patterns have more than {MAX_PATTERN_STEPS} \
+                     relationship steps; use a variable-length relationship (`-[*1..n]->`) \
+                     or split the pattern over several statements"
+                ),
+                self.peek_span(),
+            ));
+        }
+        if first {
+            return Ok(());
+        }
+        self.spend_depth(1)
+    }
+
+    /// A projection that aggregates plans an aggregation besides the
+    /// projection: one more unit.
+    fn spend_aggregation_depth(&mut self, items: &[ProjectionItem]) -> Result<(), ParseError> {
+        if items
+            .iter()
+            .any(|item| expression_aggregates(&item.expression))
+        {
+            self.spend_depth(1)?;
+        }
+        Ok(())
     }
 
     // ──────────────────────────── helpers ────────────────────────────
@@ -334,6 +449,7 @@ impl<'src> Parser<'src> {
         let mut tail = Vec::new();
         while let Some(Token::Union) = self.peek() {
             let union_start = self.peek_span().start;
+            self.spend_depth(1).map_err(|e| vec![e])?;
             self.bump();
             let all = self.eat(&Token::All).is_some();
             let part = self.parse_single_query().map_err(|e| vec![e])?;
@@ -382,6 +498,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_clause(&mut self) -> Result<Clause, ParseError> {
+        self.spend_depth(1)?;
         match self.peek() {
             Some(Token::Match) => self.parse_match_clause(false).map(Clause::Match),
             Some(Token::Optional) => {
@@ -514,6 +631,7 @@ impl<'src> Parser<'src> {
         }
 
         let where_ = if self.eat(&Token::Where).is_some() {
+            self.spend_depth(1)?;
             Some(self.parse_expression()?)
         } else {
             None
@@ -537,6 +655,7 @@ impl<'src> Parser<'src> {
         self.expect(&Token::Return)?;
         let distinct = self.eat(&Token::Distinct).is_some();
         let items = self.parse_projection_list()?;
+        self.spend_aggregation_depth(&items)?;
         let (order_by, skip, limit) = self.parse_return_tail()?;
         let end = limit
             .as_ref()
@@ -559,8 +678,10 @@ impl<'src> Parser<'src> {
         self.expect(&Token::With)?;
         let distinct = self.eat(&Token::Distinct).is_some();
         let items = self.parse_projection_list()?;
+        self.spend_aggregation_depth(&items)?;
         let (order_by, skip, limit) = self.parse_return_tail()?;
         let where_ = if self.eat(&Token::Where).is_some() {
+            self.spend_depth(1)?;
             Some(self.parse_expression()?)
         } else {
             None
@@ -586,6 +707,7 @@ impl<'src> Parser<'src> {
     fn parse_return_tail(&mut self) -> Result<ReturnTail, ParseError> {
         let mut order_by = Vec::new();
         if self.eat(&Token::Order).is_some() {
+            self.spend_depth(1)?;
             self.expect(&Token::By)?;
             order_by.push(self.parse_order_item()?);
             while self.eat(&Token::Comma).is_some() {
@@ -593,11 +715,13 @@ impl<'src> Parser<'src> {
             }
         }
         let skip = if self.eat(&Token::Skip).is_some() {
+            self.spend_depth(1)?;
             Some(self.parse_expression()?)
         } else {
             None
         };
         let limit = if self.eat(&Token::Limit).is_some() {
+            self.spend_depth(1)?;
             Some(self.parse_expression()?)
         } else {
             None
@@ -664,16 +788,23 @@ impl<'src> Parser<'src> {
     fn parse_create_clause(&mut self) -> Result<CreateClause, ParseError> {
         let start = self.peek_span().start;
         self.expect(&Token::Create)?;
-        let mut patterns = Vec::new();
-        patterns.push(self.parse_pattern_part()?);
-        while self.eat(&Token::Comma).is_some() {
-            patterns.push(self.parse_pattern_part()?);
-        }
+        self.in_write_patterns = true;
+        let patterns = self.parse_create_patterns();
+        self.in_write_patterns = false;
+        let patterns = patterns?;
         let end = patterns.last().map(|p| p.span.end).unwrap_or(start);
         Ok(CreateClause {
             patterns,
             span: SourceSpan::new(start, end),
         })
+    }
+
+    fn parse_create_patterns(&mut self) -> Result<Vec<PatternPart>, ParseError> {
+        let mut patterns = vec![self.parse_pattern_part()?];
+        while self.eat(&Token::Comma).is_some() {
+            patterns.push(self.parse_pattern_part()?);
+        }
+        Ok(patterns)
     }
 
     /// `CREATE VECTOR INDEX <name> [IF NOT EXISTS] ON :<Label>(<property>)
@@ -1956,7 +2087,10 @@ impl<'src> Parser<'src> {
     fn parse_merge_clause(&mut self) -> Result<MergeClause, ParseError> {
         let start = self.peek_span().start;
         self.expect(&Token::Merge)?;
-        let pattern = self.parse_pattern_part()?;
+        self.in_write_patterns = true;
+        let pattern = self.parse_pattern_part();
+        self.in_write_patterns = false;
+        let pattern = pattern?;
         let mut actions = Vec::new();
         let mut end = pattern.span.end;
         while self.eat(&Token::On).is_some() {
@@ -2160,6 +2294,7 @@ impl<'src> Parser<'src> {
     // ───────────────────────── patterns ──────────────────────────────
 
     fn parse_pattern_part(&mut self) -> Result<PatternPart, ParseError> {
+        self.spend_pattern_depth(1)?;
         let start = self.peek_span().start;
         let binding = if matches!(
             self.peek(),
@@ -2272,6 +2407,14 @@ impl<'src> Parser<'src> {
         // falls back to a paren expression when that parses.
         let (pos, depth) = (self.pos, self.depth);
         let pattern = self.parse_pattern_element();
+        // A pattern past the statement's limits is refused as such, not
+        // re-read as a parenthesised expression that then fails on its
+        // first arrow.
+        if let Err(error) = &pattern {
+            if error.code == ErrorCode::RecursionLimit {
+                return Err(error.clone());
+            }
+        }
         if let Ok(element) = &pattern {
             if !element.chain.is_empty() {
                 let element = pattern?;
@@ -2327,6 +2470,7 @@ impl<'src> Parser<'src> {
             if !matches!(self.peek(), Some(Token::Minus) | Some(Token::ArrowLeft)) {
                 break;
             }
+            self.spend_pattern_step(chain.is_empty())?;
             let rel = self.parse_relationship_pattern()?;
             let node = self.parse_node_pattern()?;
             end = node.span.end;
@@ -2352,6 +2496,8 @@ impl<'src> Parser<'src> {
             None
         };
         let (labels, label_disjunction) = self.parse_label_list(true)?;
+        // Each label past the first is one more filter (or alternative).
+        self.spend_pattern_depth(labels.len().saturating_sub(1))?;
         let properties = self.parse_pattern_properties()?;
         let rparen = self.expect_in(&Token::RParen, "node pattern")?;
         let end = rparen.span.end;
@@ -2370,7 +2516,13 @@ impl<'src> Parser<'src> {
     /// for a bare `$name` reference (the bulk-insert idiom).
     fn parse_pattern_properties(&mut self) -> Result<Option<PatternProperties>, ParseError> {
         if self.check(&Token::LBrace) {
-            return Ok(Some(PatternProperties::Literal(self.parse_map_literal()?)));
+            let map = self.parse_map_literal()?;
+            // A matched pattern checks each entry as one more conjunct of
+            // its filter (3.7.0 overflowed its 16 MiB stack at 1,384 of
+            // them, 3.8 its 64 MiB one at about 18,000). A written
+            // pattern's map is flat.
+            self.spend_pattern_depth(map.entries.len().saturating_sub(1))?;
+            return Ok(Some(PatternProperties::Literal(map)));
         }
         if matches!(self.peek(), Some(Token::Parameter(_))) {
             let spanned = self.bump().expect("peeked a parameter");
@@ -2618,7 +2770,9 @@ impl<'src> Parser<'src> {
             ));
         }
         self.frame_depths.push(0);
+        let in_write = std::mem::take(&mut self.in_write_patterns);
         let result = self.parse_expr_bp_inner(min_bp);
+        self.in_write_patterns = in_write;
         let nested = self.frame_depths.pop().unwrap_or(0);
         self.depth -= 1;
         let (expr, operators) = result?;
@@ -2851,11 +3005,45 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// A primary and its chain of property accesses, indexes, slices and
+    /// label tests. Each link wraps the expression so far, one tree level
+    /// deeper (a label test `n:A:B:…` one per label); the chain counts
+    /// toward the enclosing expression's tree depth like an operand nested
+    /// that deep, an access, index or slice as a quarter of a level (3.7.0
+    /// answered 6,400 chained accesses, a long chain of them had no bound).
     fn parse_postfix(&mut self) -> Result<Expression, ParseError> {
+        // Measure this operand's own depth, then fold it into the frame's.
+        let outer = self.frame_depths.last_mut().map(std::mem::take);
+        let mut quarters = 0usize;
+        let result = self.parse_postfix_chain(&mut quarters);
+        if let (Some(top), Some(outer)) = (self.frame_depths.last_mut(), outer) {
+            *top = outer.max(top.saturating_add(quarters.div_ceil(4)));
+        }
+        result
+    }
+
+    /// Count `quarters` more quarter levels of postfix depth; an error once
+    /// the operand would be deeper than [`MAX_EXPRESSION_TREE_DEPTH`].
+    fn spend_postfix_depth(
+        &mut self,
+        quarters: &mut usize,
+        more: usize,
+        span: SourceSpan,
+    ) -> Result<(), ParseError> {
+        *quarters = quarters.saturating_add(more);
+        let inner = self.frame_depths.last().copied().unwrap_or(0);
+        if inner.saturating_add(quarters.div_ceil(4)) > MAX_EXPRESSION_TREE_DEPTH {
+            return Err(self.tree_depth_error(span));
+        }
+        Ok(())
+    }
+
+    fn parse_postfix_chain(&mut self, quarters: &mut usize) -> Result<Expression, ParseError> {
         let mut expr = self.parse_primary()?;
         loop {
             match self.peek() {
                 Some(Token::Dot) => {
+                    self.spend_postfix_depth(quarters, 1, self.peek_span())?;
                     self.bump();
                     let key = self.expect_name()?;
                     let span = SourceSpan::new(expr.span.start, key.span.end);
@@ -2869,6 +3057,7 @@ impl<'src> Parser<'src> {
                     };
                 }
                 Some(Token::LBracket) => {
+                    self.spend_postfix_depth(quarters, 1, self.peek_span())?;
                     self.bump();
                     // index or range
                     let from = if self.check(&Token::Range) {
@@ -2918,7 +3107,14 @@ impl<'src> Parser<'src> {
                     // multiple labels, so the executor's membership builtin and
                     // the optimizer's `is_synthetic_label_eq` both recognise it.
                     // `NOT n:Person` comes for free: parse_unary wraps this.
+                    let labels_span = self.peek_span();
                     let (labels, disjunction) = self.parse_label_list(false)?;
+                    // Checked before the chain is built: one level per label.
+                    self.spend_postfix_depth(
+                        quarters,
+                        labels.len().saturating_mul(4),
+                        labels_span,
+                    )?;
                     let join_op = if disjunction {
                         BinaryOp::Or
                     } else {
@@ -3200,6 +3396,12 @@ impl<'src> Parser<'src> {
             // To avoid ambiguity, we only take the dot-form when peek_at(1) is `(`.
             let next_id = self.expect_name()?;
             segments.push(next_id);
+            // Unless a call follows, each segment past the first becomes a
+            // property access, one more tree level for every four (the
+            // budget `parse_postfix` applies to an access chain).
+            if segments.len() > 4 * MAX_EXPRESSION_TREE_DEPTH {
+                return Err(self.tree_depth_error(self.peek_span()));
+            }
             if !self.check(&Token::LParen) && !self.check(&Token::Dot) {
                 break;
             }
@@ -3304,6 +3506,7 @@ impl<'src> Parser<'src> {
 
         // Multiple segments and no `(` → first segment is variable, remaining
         // become property accesses chained. We reverse the build.
+        self.note_tree_depth((segments.len() - 1).div_ceil(4));
         let first = segments.remove(0);
         let mut expr = Expression {
             kind: ExpressionKind::Variable(first.clone()),
@@ -3529,6 +3732,7 @@ impl<'src> Parser<'src> {
         word: Identifier,
         kind: SubqueryKind,
     ) -> Result<Expression, ParseError> {
+        self.spend_depth(1)?;
         self.expect(&Token::LBrace)?;
         let qstart = self.peek_span().start;
         let (head, tail) = if self.check(&Token::LParen) {
@@ -3562,6 +3766,7 @@ impl<'src> Parser<'src> {
             let mut tail = Vec::new();
             while matches!(self.peek(), Some(Token::Union)) {
                 let union_start = self.peek_span().start;
+                self.spend_depth(1)?;
                 self.bump();
                 let all = self.eat(&Token::All).is_some();
                 let part = self.parse_brace_terminated_single_query()?;
@@ -3597,6 +3802,7 @@ impl<'src> Parser<'src> {
     /// `EXISTS { (a)-[:R]->(b) [WHERE <pred>] }`. Captured as a single
     /// [`MatchClause`] (multiple comma-separated patterns + an inner WHERE).
     fn parse_exists_subquery(&mut self, exists_id: Identifier) -> Result<Expression, ParseError> {
+        self.spend_depth(1)?;
         self.expect(&Token::LBrace)?;
         let mc = if self.check(&Token::Match) {
             self.parse_match_clause(false)?
@@ -3770,6 +3976,32 @@ fn chain_operand_needs_binding(expr: &Expression) -> bool {
         _ => {}
     });
     volatile && !aggregate
+}
+
+/// Whether `expr` calls an aggregate function (outside nested subqueries).
+fn expression_aggregates(expr: &Expression) -> bool {
+    let mut aggregate = false;
+    visit_expression_tree(expr, &mut |e| {
+        if let ExpressionKind::FunctionCall { name, .. } = &e.kind {
+            let n = name.joined().to_ascii_lowercase();
+            if matches!(
+                n.as_str(),
+                "count"
+                    | "sum"
+                    | "avg"
+                    | "min"
+                    | "max"
+                    | "collect"
+                    | "stdev"
+                    | "stdevp"
+                    | "percentilecont"
+                    | "percentiledisc"
+            ) {
+                aggregate = true;
+            }
+        }
+    });
+    aggregate
 }
 
 /// Variant-only equality (ignores embedded data like `Token::Ident("a") == Token::Ident("b")`).
@@ -5348,6 +5580,292 @@ mod tests {
         let n = MAX_EXPRESSION_DEPTH - 8;
         let src = format!("RETURN {}1{}", "(".repeat(n), ")".repeat(n));
         let _ = ok(&src);
+    }
+
+    /// 3.8 (f8): the statements behind the depth limit, built `n` deep.
+    /// Every shape recursed once per level somewhere between the parser and
+    /// the plan's drop; at 4,096 levels and more each one overflowed the
+    /// query stack and aborted the whole server (3.7.0 included).
+    fn deep_statements(n: usize) -> Vec<(&'static str, String)> {
+        let mut call_nested = "RETURN 1 AS x".to_string();
+        let mut call_union = "RETURN 1 AS x".to_string();
+        for _ in 0..n {
+            call_nested = format!("CALL {{ {call_nested} }} RETURN x");
+        }
+        for _ in 0..n.div_ceil(3) {
+            call_union = format!("CALL {{ {call_union} UNION RETURN 2 AS x }} RETURN x");
+        }
+        let arms = |all: &str| {
+            (0..n)
+                .map(|i| format!("RETURN {i} AS x"))
+                .collect::<Vec<_>>()
+                .join(all)
+        };
+        vec![
+            (
+                "with",
+                format!("WITH 1 AS s{} RETURN s", " WITH s + 1 AS s".repeat(n)),
+            ),
+            (
+                "with_where",
+                format!(
+                    "WITH 1 AS s{} RETURN s",
+                    " WITH s AS s WHERE s > 0".repeat(n)
+                ),
+            ),
+            (
+                "with_order_limit",
+                format!(
+                    "WITH 1 AS s{} RETURN s",
+                    " WITH s ORDER BY s LIMIT 5".repeat(n)
+                ),
+            ),
+            (
+                "with_agg",
+                format!("WITH 1 AS s{} RETURN s", " WITH sum(s) AS s".repeat(n)),
+            ),
+            (
+                "unwind",
+                format!(
+                    "{}RETURN 1",
+                    (0..n)
+                        .map(|i| format!("UNWIND [1] AS u{i} "))
+                        .collect::<String>()
+                ),
+            ),
+            (
+                "match_hops",
+                format!("MATCH (a){} RETURN count(*)", "-->()".repeat(n)),
+            ),
+            (
+                "pattern_predicate",
+                format!("MATCH (a) WHERE (a){} RETURN count(a)", "-->()".repeat(n)),
+            ),
+            (
+                "exists_parts",
+                format!(
+                    "MATCH (a) WHERE EXISTS {{ {} }} RETURN count(a)",
+                    (0..n)
+                        .map(|i| format!("(a)-->(b{i})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ),
+            (
+                "match_clauses",
+                format!(
+                    "{}RETURN 1",
+                    (0..n).map(|i| format!("MATCH (a{i}) ")).collect::<String>()
+                ),
+            ),
+            (
+                "create_chain",
+                format!(
+                    "{}RETURN 1",
+                    (0..n)
+                        .map(|i| format!("CREATE (a{i}:C) "))
+                        .collect::<String>()
+                ),
+            ),
+            (
+                "label_alternatives",
+                format!(
+                    "MATCH (n:{}) RETURN n",
+                    (0..n)
+                        .map(|i| format!("L{i}"))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                ),
+            ),
+            ("union", arms(" UNION ")),
+            ("union_all", arms(" UNION ALL ")),
+            ("call_nested", call_nested),
+            ("call_union_nested", call_union),
+            (
+                "call_chain",
+                format!(
+                    "{}RETURN x0",
+                    (0..n)
+                        .map(|i| format!("CALL {{ RETURN {i} AS x{i} }} "))
+                        .collect::<String>()
+                ),
+            ),
+            (
+                "foreach_nested",
+                format!(
+                    "CREATE (n:F) {}SET n.v = 1{}",
+                    (0..n)
+                        .map(|i| format!("FOREACH (x{i} IN [1] | "))
+                        .collect::<String>(),
+                    ")".repeat(n)
+                ),
+            ),
+            (
+                "exists_in_where",
+                format!(
+                    "MATCH (a) WHERE {} RETURN a",
+                    (0..n)
+                        .map(|i| format!("EXISTS {{ MATCH (a)-->(b{i}) }}"))
+                        .collect::<Vec<_>>()
+                        .join(" AND ")
+                ),
+            ),
+            (
+                "property_chain",
+                format!("WITH {{a: 1}} AS m RETURN m{} AS x", ".a".repeat(4 * n)),
+            ),
+            (
+                "label_test_chain",
+                format!(
+                    "MATCH (n) WHERE n{} RETURN n",
+                    (0..n).map(|i| format!(":L{i}")).collect::<String>()
+                ),
+            ),
+        ]
+    }
+
+    /// Run `f` on a thread with a stack large enough for a debug build's
+    /// parser frames (the release server runs statements on
+    /// [`crate::STATEMENT_THREAD_STACK_BYTES`]).
+    fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .expect("parser thread panicked");
+    }
+
+    #[test]
+    fn statements_deeper_than_the_limit_are_refused_not_overflowed() {
+        on_big_stack(|| {
+            for n in [MAX_STATEMENT_DEPTH + 1, 65_536] {
+                for (shape, src) in deep_statements(n) {
+                    let errors = parse(&src).expect_err(shape);
+                    assert_eq!(errors[0].code, ErrorCode::RecursionLimit, "{shape} at {n}");
+                    if shape == "with" {
+                        assert!(
+                            errors[0].message.contains("statement is too deep"),
+                            "{}",
+                            errors[0].message
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn statements_as_deep_as_3_7_answered_still_parse() {
+        // The deepest of each shape 3.7.0 answered before its stack
+        // overflowed (a probe of the 3.7.0 image, bisected per shape; the
+        // nested shapes are counted in levels): 3.8 must answer them all.
+        on_big_stack(|| {
+            let answered = [
+                ("with", 1_344),
+                ("with_where", 676),
+                ("with_order_limit", 676),
+                ("with_agg", 676),
+                ("unwind", 1_344),
+                ("match_hops", 1_344),
+                ("match_clauses", 1_344),
+                ("create_chain", 1_344),
+                ("label_alternatives", 1_344),
+                ("union", 1_344),
+                ("union_all", 1_344),
+                ("call_nested", 1_344),
+                ("call_union_nested", 3 * 448),
+                ("call_chain", 1_344),
+                ("pattern_predicate", 2_048),
+                ("exists_parts", 2_048),
+            ];
+            for (shape, n) in answered {
+                let src = deep_statements(n)
+                    .into_iter()
+                    .find(|(name, _)| *name == shape)
+                    .unwrap()
+                    .1;
+                if let Err(errors) = parse(&src) {
+                    panic!("{shape} at {n}: {:?}", errors[0]);
+                }
+            }
+            // 6,400 chained property accesses and indexes (3.7.0 overflowed
+            // at 6,528); the chain budget allows four per tree level.
+            let chain = format!("WITH {{a: 1}} AS m RETURN m{} AS x", ".a".repeat(6_400));
+            assert!(parse(&chain).is_ok());
+            let chain = format!("WITH [1] AS l RETURN l{} AS x", "[0]".repeat(6_400));
+            assert!(parse(&chain).is_ok());
+            let chain = format!(
+                "WITH {{a: 1}} AS m RETURN m{} AS x",
+                ".a".repeat(4 * MAX_EXPRESSION_TREE_DEPTH + 1)
+            );
+            assert_eq!(err_code(&chain), ErrorCode::RecursionLimit);
+            // One more relationship step than a statement's patterns may
+            // have, even far below the depth limit.
+            let steps = format!(
+                "MATCH (a){} RETURN count(*)",
+                "-->()".repeat(MAX_PATTERN_STEPS + 1)
+            );
+            let errors = parse(&steps).expect_err("steps");
+            assert!(
+                errors[0].message.contains("relationship steps"),
+                "{:?}",
+                errors[0]
+            );
+            // A matched node's or relationship's property map: one conjunct
+            // per entry.
+            let entries = (0..=MAX_STATEMENT_DEPTH)
+                .map(|i| format!("p{i}: {i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            for src in [
+                format!("MATCH (n {{{entries}}}) RETURN n"),
+                format!("MATCH ()-[r {{{entries}}}]->() RETURN r"),
+            ] {
+                assert_eq!(err_code(&src), ErrorCode::RecursionLimit);
+            }
+        });
+    }
+
+    #[test]
+    fn wide_statements_are_not_deep() {
+        // Long lists, maps, property maps, CASE branches and projections are
+        // flat: no part of the depth budget, however long.
+        let n = 20_000;
+        let items = |f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(", ");
+        for src in [
+            format!("UNWIND [{}] AS x RETURN x", items(&|i| i.to_string())),
+            format!("RETURN {{{}}} AS m", items(&|i| format!("k{i}: {i}"))),
+            format!("CREATE (n:P {{{}}})", items(&|i| format!("p{i}: {i}"))),
+            format!("WITH 1 AS s RETURN {}", items(&|i| format!("s AS a{i}"))),
+            format!(
+                "MATCH (n) WHERE n.k IN [{}] RETURN n",
+                items(&|i| i.to_string())
+            ),
+            format!(
+                "WITH 1 AS s RETURN CASE {} ELSE 0 END AS x",
+                (0..n)
+                    .map(|i| format!("WHEN s = {i} THEN {i} "))
+                    .collect::<String>()
+            ),
+            format!("RETURN coalesce({}) AS x", items(&|_| "null".to_string())),
+            format!("MATCH (n) SET {}", items(&|i| format!("n.p{i} = {i}"))),
+            // One write operator creates every part and step of a CREATE
+            // (3.7.0 answered 8,192 parts).
+            format!("CREATE {}", items(&|i| format!("(:P {{i: {i}}})"))),
+            format!("CREATE (a:P){}", "-[:R]->(:P)".repeat(n)),
+            format!(
+                "CREATE {}",
+                items(&|i| format!("(:P {{i: {i}}})-[:R]->(:P)"))
+            ),
+            // ... and of a MERGE (3.7.0 merged an 8,192-step path).
+            format!("MERGE (a:P {{k: 1}}){}", "-[:R]->(:P)".repeat(n)),
+            format!("MERGE (n:P {{{}}})", items(&|i| format!("p{i}: {i}"))),
+        ] {
+            if let Err(errors) = parse(&src) {
+                panic!("{}: {:?}", &src[..40], errors[0]);
+            }
+        }
     }
 
     #[test]

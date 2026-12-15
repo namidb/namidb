@@ -2618,3 +2618,86 @@ async fn bolt_reset_interrupts_a_running_in_tx_statement_and_frees_the_writer() 
     goodbye(&mut b).await;
     task.abort();
 }
+
+/// 3.8: a statement deeper than the parser's limit (8,192 chained `WITH`
+/// clauses, `UNION` parts or nested `CALL` blocks; 3.7.0 overflowed its
+/// stack and aborted the process from about 1,376) gets a syntax FAILURE on
+/// Bolt, and the same connection keeps serving after RESET.
+#[test]
+fn bolt_too_deep_statements_fail_and_the_session_recovers() {
+    // A test build's frames are far larger than a release server's.
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(1024 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(too_deep_statements_on_bolt())
+        })
+        .expect("thread")
+        .join()
+        .expect("bolt deep statements");
+}
+
+async fn too_deep_statements_on_bolt() {
+    let (bolt_addr, task) = boot_bolt("bolt-deep", Duration::from_secs(30)).await;
+    let mut stream = TcpStream::connect(bolt_addr).await.expect("connect bolt");
+    handshake(&mut stream).await;
+    hello_and_logon(&mut stream, "test-token").await;
+    let n = 8_192;
+    let mut with = String::from("WITH 0 AS x0");
+    for i in 1..n {
+        with.push_str(&format!(" WITH x{} + 1 AS x{i}", i - 1));
+    }
+    with.push_str(&format!(" RETURN x{} AS x", n - 1));
+    let union = vec!["RETURN 1 AS x"; n].join(" UNION ");
+    let call = format!(
+        "{}RETURN 1 AS x{} RETURN x",
+        "CALL { ".repeat(n),
+        " }".repeat(n)
+    );
+    for (shape, statement) in [("with", with), ("union", union), ("call", call)] {
+        let run = Value::Struct {
+            tag: struct_tag::RUN,
+            fields: vec![
+                Value::String(statement),
+                Value::Map(BTreeMap::new()),
+                Value::Map(BTreeMap::new()),
+            ],
+        };
+        send_msg(&mut stream, &pack(&run)).await;
+        let meta = match recv_msg(&mut stream).await {
+            Response::Failure(meta) => meta,
+            other => panic!("{shape}: a too-deep statement must fail, got {other:?}"),
+        };
+        assert_eq!(
+            meta.get("code"),
+            Some(&Value::String(
+                "Neo.ClientError.Statement.SyntaxError".into()
+            )),
+            "{shape}: {meta:?}"
+        );
+        match meta.get("message") {
+            Some(Value::String(message)) => {
+                assert!(message.contains("too deep"), "{shape}: {message}")
+            }
+            other => panic!("{shape}: FAILURE missing message: {other:?}"),
+        }
+        let reset = Value::Struct {
+            tag: struct_tag::RESET,
+            fields: vec![],
+        };
+        send_msg(&mut stream, &pack(&reset)).await;
+        match recv_msg(&mut stream).await {
+            Response::Success(_) => {}
+            other => panic!("{shape}: RESET should recover to READY, got {other:?}"),
+        }
+        let (_fields, rows) = pull_all(&mut stream, "RETURN 1 AS one").await;
+        assert_eq!(rows.len(), 1, "{shape}: the session still serves");
+    }
+    stream.shutdown().await.ok();
+    task.abort();
+}

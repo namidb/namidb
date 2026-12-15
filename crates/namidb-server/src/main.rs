@@ -871,7 +871,9 @@ fn main() -> anyhow::Result<()> {
         // left-deep expression (`1 + 1 + ...`, a generated `OR` list)
         // recurses once per operand, and tokio's 2 MiB default stack
         // overflowed — aborting the whole server — at about a thousand.
-        .thread_stack_size(16 * 1024 * 1024)
+        // 3.8: a long chain of clauses recurses once per plan level, up to
+        // the parser's statement depth limit; 16 MiB overflowed below it.
+        .thread_stack_size(namidb_query::STATEMENT_THREAD_STACK_BYTES)
         // One async worker per CPU this process may actually use (std reads
         // the cgroup CPU quota, so a `--cpus 2` container gets two, not the
         // host's core count).
