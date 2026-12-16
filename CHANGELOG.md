@@ -2237,10 +2237,15 @@ the entries under Added, Changed and Fixed have the detail.
   13.6 / 57 s and 65,536 nodes (a 1.4 MB statement) gave no answer within
   150 s, past the write timeout, on 3.7.0 as on 3.8.0 before this fix; now
   0.09 / 0.25 / 0.49 / 0.88 s. The same `CREATE` with one relationship per
-  part (2.5 MB at 65,536) now takes 0.27 / 0.58 / 1.17 / 5.6 s (3.7.0 and
-  3.8.0 before: 13.7 s at 8,192, 58 s at 16,384); from 32,768 to 65,536
-  relationship parts it still grows faster than linear, because each part's
-  name is inserted into the row's sorted bindings. Such a `CREATE` now
+  part (2.5 MB at 65,536) took 0.27 / 0.58 / 1.17 / 5.6 s in a 3.8 build
+  (3.7.0: 13.7 s at 8,192, 58 s at 16,384); from 32,768 parts it still grew
+  faster than linear, because each part's name was inserted into the
+  row's sorted bindings one at a time, shifting every name after it. A
+  pattern of 64 parts or more now binds its new nodes and relationships
+  in one sorted merge (before any part that reads one of them, and at the
+  end): a test counts the binding entries moved and finds the same work
+  per part at 8,192, 32,768 and 131,072 relationship parts (at most two
+  moves per part). Timings of this build are not measured yet. Such a `CREATE` now
   honours the statement's timeout and cancellation between its parts:
   with a 2 s write timeout a 65,536-relationship `CREATE` stopped after
   2.3 s with nothing written (before, 9 s; parse and plan are not under the
@@ -2482,10 +2487,6 @@ affects 3.7.0 unless it says otherwise.
   KiB or more; a shorter statement with many relationship steps plans on
   it. Two 1,600-step `MATCH`es (8,014 bytes) planned at once on a 2-core
   engine left `/v0/livez` unanswered for 1.44 s (the probe timeout is 2 s).
-- **Relationship-part `CREATE` grows faster than linear past 32,768
-  parts** (5.6-8.3 s at 65,536 parts on 2 cores, 3.6 times the time at
-  32,768): each part's name is inserted into the row's sorted bindings.
-  Still 7-50 times faster than 3.7.0 at every size measured.
 - **Filtered vector search, member scan.** A filtered search whose members
   are spread over the corpus can miss a true top-`k` member: 21 of 57,600
   searches over 1,800 index builds at 16 dimensions (the widening route was
