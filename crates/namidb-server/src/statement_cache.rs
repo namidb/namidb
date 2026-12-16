@@ -57,11 +57,13 @@ const MAX_ENTRIES: usize = 1024;
 /// of MiB per namespace that no cache budget or memory-guard reclaim sees.
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Statements at least this long are parsed with the runtime worker's other
-/// tasks handed to the rest of the pool first ([`off_worker`]): their parse
-/// can take long. 3.8: planning is decided by its cost instead
-/// ([`PlanCost::plans_off_worker`]): a short pattern can take seconds to
-/// plan, a long list of literals microseconds.
+/// Statements at least this long are parsed and planned with the runtime
+/// worker's other tasks handed to the rest of the pool first
+/// ([`off_worker`]): their parse can take long, and so can planning a long
+/// written pattern (a `CREATE` of thousands of parts), which the plan cost
+/// does not count. 3.8: a shorter statement is planned that way too when
+/// its cost says so ([`PlanCost::plans_off_worker`]): a short pattern of
+/// many relationship steps can take long to plan.
 const OFF_WORKER_STATEMENT_BYTES: usize = 8 * 1024;
 
 /// Process-wide budget of the statement caches without a memory ceiling,
@@ -575,10 +577,9 @@ impl StatementCache {
         catalog: &Arc<StatsCatalog>,
         cost: PlanCost,
     ) -> Result<Arc<LogicalPlan>, LowerError> {
+        let costly = cost.plans_off_worker() || text.len() >= OFF_WORKER_STATEMENT_BYTES;
         let (plan, bytes) = measured(cost.planning_bytes(), || {
-            off_worker(cost.plans_off_worker(), || {
-                namidb_query::plan(parsed, catalog).map(Arc::new)
-            })
+            off_worker(costly, || namidb_query::plan(parsed, catalog).map(Arc::new))
         });
         let plan = plan?;
         if !enabled() || text.len() > MAX_STATEMENT_BYTES {
@@ -727,8 +728,9 @@ mod tests {
     fn plans_are_kept_within_the_memory_budget() {
         let catalog = Arc::new(StatsCatalog::default());
         let budget = budget_bytes();
-        // Planning 400 steps takes about 25 MB, past a quarter of 64 MiB.
-        let big = chain(400, 0);
+        // Planning 1,100 steps is charged 16 KiB a step (17.2 MiB, the
+        // measure without the counting allocator), past a quarter of 64 MiB.
+        let big = chain(1_100, 0);
         assert!(
             PlanCost::of(&namidb_query::parse(&big).unwrap(), big.len()).planning_bytes()
                 > budget / ENTRY_BUDGET_DIVISOR
@@ -743,9 +745,9 @@ mod tests {
         );
         assert!(entries_not_kept() >= 1);
         assert!(!cache.maps.plans.lock().unwrap().by_text.contains_key(&big));
-        // Plans of 300 steps (about 14 MB each) are kept, up to the budget.
+        // Plans of 800 steps (12.5 MiB each) are kept, up to the budget.
         for salt in 1..=8 {
-            let text = chain(300, salt);
+            let text = chain(800, salt);
             let q = cache.parse(&text).unwrap();
             let plan = cache.plan(&text, &q, 1, &catalog).unwrap();
             assert!(cached_bytes() <= budget, "{} > {budget}", cached_bytes());

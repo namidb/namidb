@@ -127,10 +127,11 @@ the entries under Added, Changed and Fixed have the detail.
   **Fixed**). On every plan a
   concurrent write's fork reserves at most 1/16 of the ceiling, and the
   watchdog returns retained memory (`NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`);
-  under an 8 GiB ceiling it also does so after 2 s with no statement running
-  or started (`NAMIDB_MEMORY_PURGE_IDLE_MS`, off above 8 GiB: the next
-  statement pays the page faults, LDBC SF1 ic6 +2.5% and ic12 +4.7% against
-  3.7.0 with it on).
+  under an 8 GiB ceiling it also does so once per idle period, after 2 s
+  with no statement running or started (`NAMIDB_MEMORY_PURGE_IDLE_MS`). At
+  8 GiB and above, and with `NAMIDB_MEMORY_SMALL_PLAN=0`, the idle purge is
+  off by default, as 3.7 never purged when idle: after a purge the next
+  statement takes fresh pages from the kernel on every thread.
 - Statements hold each node once in their memory budget
   (`NAMIDB_NODE_CHARGE=holder` restores 3.7's per-holder charge), so fewer
   413 `query_memory_limit` and 503 `memory_pressure` refusals.
@@ -149,8 +150,14 @@ the entries under Added, Changed and Fixed have the detail.
   than 80% of `NAMIDB_MEMORY_MAX_BYTES`: a statement waits in line for its
   planning within its admission window and is then refused with a retryable
   503 `memory_pressure` (`details.reason: "planning"`), or with 413
-  `query_memory_limit` at once when its planning alone is past that limit
-  (on a 256 MiB ceiling, a pattern of more than about 1,160 relationships).
+  `query_memory_limit` at once when its planning alone is past that limit.
+  Planning is estimated as the planner charges it, 16 KiB per relationship
+  step, so a statement the parser accepts (2,048 steps at most, 32 MiB) is
+  never past that limit on a ceiling of 40 MiB or more, and long
+  statements plan side by side: on a 410 MiB ceiling ten 2,048-step
+  statements at once, on a 1.6 GB ceiling four 1,500-step ones with room
+  to spare. A statement waits only when more than that are planned at
+  once, or when the memory in use leaves no room for its planning.
 - The parse and plan caches share one budget (`NAMIDB_STATEMENT_CACHE_MAX_BYTES`,
   a sixteenth of the ceiling between 4 and 64 MiB, 64 MiB without one): a
   statement whose plan is larger than a quarter of it (roughly one pattern
@@ -386,8 +393,8 @@ the entries under Added, Changed and Fixed have the detail.
   node views share one node-view share inside the maximum (3.7 gave each
   follower a share of its own outside it; no switch). The range-page
   request is the larger of 1.5 GiB and a quarter of the maximum, evicted
-  over 64 shards with S3-FIFO when the tier is at least 256 MiB and with
-  LRU below (`NAMIDB_RANGE_CACHE_EVICTION=lru`,
+  over 64 shards with S3-FIFO, except a tier under 256 MiB in front of a
+  local store, which keeps LRU (`NAMIDB_RANGE_CACHE_EVICTION=lru`,
   `NAMIDB_RANGE_CACHE_SHARDS=8` restore 3.7 at every size).
 - Metrics whose meaning changed: `namidb_range_cache_lookups_total{outcome="disk_hit"}`
   includes small reads served from a device span;
@@ -1140,14 +1147,16 @@ the entries under Added, Changed and Fixed have the detail.
   too, since checking the switch at every allocation would cost more than
   the count, and nothing reads it).
 - **Small plans.** Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0`
-  turns it off): mimalloc purge delay 1 s (was 10 s), a statement's
+  turns it off): mimalloc purge delay 1 s (was 10 s; 0 at a ceiling of
+  2 GiB or less, see **Fixed**), a statement's
   guaranteed share of the query pool is min(budget/8, pool/16, 64 MiB),
   caches are reclaimed at 85% (was 90%) and idle runtime threads leave
   after 10 s (was 60 s). For every plan a concurrent write's fork reserves
   at most 1/16 of the ceiling for its projected growth.
 - **Retained memory is returned.** The watchdog purges when RSS minus
-  in use is above 10% of the ceiling (at most every 5 s) and once per idle
-  period after 2 s with no statement running. After a 20 s burst of 8
+  in use is above 10% of the ceiling (at most every 5 s) and, under an
+  8 GiB ceiling, once per idle period after 2 s with no statement running
+  or started. After a 20 s burst of 8
   hybrid k=40 clients on the 6 GiB plan, RSS fell from 943 to 860 MiB in
   1 s and to 730 MiB in 30 s (before this change: 1,078, then 937 MiB after 30 s).
   What stays (about 300 MiB over 420 MiB in use) did not go with more
@@ -1531,10 +1540,10 @@ the entries under Added, Changed and Fixed have the detail.
   cache maximum, 4 GiB device), 3.7 reported 15,213 remote fetches and
   10,092 disk hits for 206 object-store range reads; 3.8 reports 177 remote
   fetches for 177 reads and 24,923 disk hits.
-- Range cache: the RAM tier evicts with S3-FIFO over up to 64 shards
-  when it is at least 256 MiB, with LRU below (3.7: LRU over 8 at every
-  size; see **Breaking and behaviour changes** for why a small tier keeps
-  LRU). A hit takes the shard's read lock instead of its write
+- Range cache: the RAM tier evicts with S3-FIFO over up to 64 shards,
+  except a tier under 256 MiB in front of a local store, which keeps LRU
+  (3.7: LRU over 8 at every size; see **Breaking and behaviour changes**
+  for why). A hit takes the shard's read lock instead of its write
   lock, and a small probation queue keeps pages read once from pushing out
   pages read again. Graph point reads with the working set resident (2 GiB
   cache maximum, 16 cores, 64 connections): 65,000-66,000 statements/s at
@@ -1550,14 +1559,12 @@ the entries under Added, Changed and Fixed have the detail.
   below, which shrink the range tier from 41.9 to 38.8 MiB at that maximum,
   not the eviction policy: at that size LRU over 8 shards was 0-4.7 %
   behind S3-FIFO over 64 per phase (one LRU run against the first S3-FIFO
-  run; 2.3-4.3 % against the second). A tier that small now evicts with
-  LRU by default (S3-FIFO made a 1 GiB engine's `k = 100` vector searches
-  up to 16 % slower than 3.7.0; see **Breaking and behaviour changes**),
-  so on this graph read the default now runs with LRU, which gave 480.5
-  / 474.3 statements/s in the second and third warm phases over 8 shards
-  and 485.3 / 474.9 over 64, against 498.6 / 483.0 with S3-FIFO and
-  507.0-510.8 / 495.5-500.3 for 3.7 (one LRU run each).
-  `NAMIDB_RANGE_CACHE_EVICTION=s3fifo` gives the S3-FIFO figures. On the
+  run; 2.3-4.3 % against the second). In front of an object store, as in
+  this run, the default keeps S3-FIFO at every tier size (see **Breaking
+  and behaviour changes**); with `NAMIDB_RANGE_CACHE_EVICTION=lru` this
+  graph read gave 480.5 / 474.3 statements/s in the second and third warm
+  phases over 8 shards and 485.3 / 474.9 over 64, against 498.6 / 483.0
+  with S3-FIFO and 507.0-510.8 / 495.5-500.3 for 3.7 (one LRU run each). On the
   same graph set over a local store at that maximum (a 1 GiB engine; three
   passes of 12,000 statements at 16 connections; two runs of each build)
   LRU kept S3-FIFO's hit ratio and store reads: in the repeated pass
@@ -2302,8 +2309,8 @@ the entries under Added, Changed and Fixed have the detail.
   its planning at the same time, so on an engine with a 410 MiB ceiling in
   a 512 MiB container two 1,300-step `MATCH`es right after two 1,000-step
   ones got the process killed. Planning is now admitted before it starts,
-  from an estimate read from the parse (about 320 bytes per pair of
-  relationships kept distinct): statements being planned at once share at
+  from an estimate read from the parse (16 KiB per relationship step, what
+  the planner charges): statements being planned at once share at
   most the query pool, or the planner's floor when that is larger, never
   more than 80% of the ceiling, and a planning starts only when the memory
   in use plus its estimate stays under the ceiling. A statement waits in
@@ -2315,15 +2322,19 @@ the entries under Added, Changed and Fixed have the detail.
   `MATCH` is answered (the release candidate was killed by the 1,440-step
   one after the other two). On that machine, slower than a production
   engine, the second 1,300-step statement, planned after the first, ran
-  past the 10 s statement timeout and got 504.
+  past the 10 s statement timeout and got 504. These runs were made while
+  planning memory still grew with the square of the steps and the estimate
+  was about 320 bytes per pair of relationships; since planning is linear
+  (see **Long patterns could get a small engine OOM-killed**) such
+  statements take a few MB each and are admitted together.
 - **Statements that are expensive to plan stalled the health probes (also
   in 3.7.0).** Planning moved off the request workers only for statements
   of 8 KiB or more, so four distinct 1,500-step `MATCH`es (7.5 KB each)
   planned at once on a 1-CPU engine left `/v0/livez` unanswered past a
   10 s probe timeout and `/<db>/v0/health` for 3.5 s (measured on a
-  development machine). Planning now moves off the workers by its cost,
-  read from the parse (about 128 relationship steps in one clause, or 512
-  steps or 256 clauses in all), whatever the text size: on the same
+  development machine). Planning now also moves off the workers by its
+  cost, read from the parse (about 128 relationship steps in one clause,
+  or 512 steps or 256 clauses in all), whatever the text size: on the same
   machine the worst `/v0/livez` over six runs was 0.17 s and the worst
   health probe 0.17 s.
 - **A value an earlier release acknowledged no longer blocks every flush of
@@ -2710,9 +2721,10 @@ affects 3.7.0 unless it says otherwise.
   request), IS2, IS6 and IS7 2-4% less, and IS1 was level on average
   (passes from -19% to +26%). Part of what is left on IC2 is the memory
   guard's count of the memory in use (a wrapper around every allocation
-  and free): `NAMIDB_MEMORY_GUARD_BASIS=rss` turns the count off (and
-  restores the 3.7 guard) and recovered part of the difference on IC2 in
-  earlier rounds; what is left on IC1 is not explained. This one is
+  and free): `NAMIDB_MEMORY_GUARD_BASIS=rss` (the 3.7 guard), which in
+  those earlier builds also turned the count off, recovered part of the
+  difference on IC2 in earlier rounds (the released wrapper counts with
+  either basis); what is left on IC1 is not explained. This one is
   specific to 3.8.0. In the last paired rounds IC12 was still 2.2-2.9%
   and IC6 1.1% slower, which the per-node cost of charging nodes once
   explained (`NAMIDB_NODE_CHARGE=holder` made IC12 2% faster than 3.7.0);

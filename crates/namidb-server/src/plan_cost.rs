@@ -1,21 +1,23 @@
 //! 3.8: what planning a parsed statement will cost, read from its parse.
 //!
-//! Planning a pattern keeps its relationships pairwise distinct: every
-//! relationship step of a `MATCH` clause (or of a pattern predicate, an
-//! `EXISTS`, a pattern comprehension) is paired with each earlier step of
-//! the same clause whose types can match the same relationship. Planning
-//! time and memory grow with those pairs, quadratically in the steps: a
-//! 1,500-step `MATCH` (7.5 KB of text) takes seconds and about 300 MB to
-//! plan, while a 16 KB statement of literals plans in microseconds. The
-//! statement's text size says nothing about it, so the server decides from
-//! this cost, read from the parse, where a statement is planned (off the
-//! request workers, [`PlanCost::plans_off_worker`]) and how much memory
-//! its planning is charged ([`PlanCost::planning_bytes`]).
+//! Planning memory is linear in the relationship steps of a statement's
+//! read patterns: the planner charges [`namidb_query::PLAN_BYTES_PER_STEP`]
+//! per step (each `MATCH` step, `shortestPath` hops, the steps of an
+//! `EXISTS`, a pattern predicate or a pattern comprehension; none for the
+//! patterns a `CREATE` or `MERGE` writes), well above what a step measures,
+//! and the estimate here charges the same. A long pattern still keeps its
+//! relationships pairwise distinct, and each step of it is still visited by
+//! every optimizer pass, so the time to plan it grows with its steps and
+//! its pairs (one 1,500-step `MATCH` plans in a fraction of a second, a
+//! 16 KB statement of literals in microseconds). The statement's text size
+//! says nothing about it, so the server decides from this cost, read from
+//! the parse, where a statement is planned (off the request workers,
+//! [`PlanCost::plans_off_worker`]) and how much memory its planning is
+//! charged ([`PlanCost::planning_bytes`]).
 //!
-//! The pairs are counted as the planner counts them (each step against the
-//! earlier steps of its clause with overlapping types; none in the patterns
-//! a `CREATE` or `MERGE` writes, none in a `shortestPath`), so the estimate
-//! follows the planner's own bound ([`namidb_query::PLAN_BYTES_PER_UNIQUE_PAIR`]).
+//! The pairs are counted as the planner keeps them distinct (each step
+//! against the earlier steps of its clause with overlapping types; none in
+//! the patterns a `CREATE` or `MERGE` writes, none in a `shortestPath`).
 
 use std::collections::HashMap;
 
@@ -48,7 +50,8 @@ pub struct PlanCost {
     pub steps: usize,
     /// Clauses, nested ones included.
     pub clauses: usize,
-    /// Relationship pairs its planning keeps distinct.
+    /// Relationship pairs its planning keeps distinct (how long it plans,
+    /// not how much memory: see [`PlanCost::planning_bytes`]).
     pub pairs: u64,
 }
 
@@ -73,13 +76,11 @@ impl PlanCost {
             || self.clauses >= OFF_WORKER_CLAUSES
     }
 
-    /// The memory its planning takes at its peak, as the planner bounds it.
+    /// The memory its planning takes at its peak, as the planner bounds it:
+    /// [`namidb_query::PLAN_BYTES_PER_STEP`] per relationship step.
     pub fn planning_bytes(&self) -> usize {
-        usize::try_from(
-            self.pairs
-                .saturating_mul(namidb_query::PLAN_BYTES_PER_UNIQUE_PAIR),
-        )
-        .unwrap_or(usize::MAX)
+        usize::try_from((self.steps as u64).saturating_mul(namidb_query::PLAN_BYTES_PER_STEP))
+            .unwrap_or(usize::MAX)
     }
 
     fn query(&mut self, query: &Query) {
@@ -312,10 +313,13 @@ mod tests {
         assert_eq!(c.steps, 1_500);
         assert_eq!(c.pairs, 1_500 * 1_499 / 2);
         assert!(c.plans_off_worker());
+        // Planning memory is linear in the steps, as the planner charges
+        // it: 1,500 steps are 24 MiB, not the 270 MB of one name per pair.
         assert_eq!(
             c.planning_bytes() as u64,
-            c.pairs * namidb_query::PLAN_BYTES_PER_UNIQUE_PAIR
+            c.steps as u64 * namidb_query::PLAN_BYTES_PER_STEP
         );
+        assert_eq!(c.planning_bytes(), 1_500 * 16 * 1024);
         // Far below the 8 KiB that decided it before.
         let text = chain(200);
         assert!(text.len() < 8 * 1024);

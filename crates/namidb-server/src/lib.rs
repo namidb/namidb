@@ -1587,8 +1587,9 @@ pub async fn run_with_memory_limits(
     // (S3-FIFO in front of an object store), so record it before the cache
     // opens.
     namidb_storage::range_cache::note_primary_store_uri(&config.store_uri);
-    // 3.8: planning memory counts against the per-query budget too (a
-    // pattern's relationship-uniqueness pairs grow with its square).
+    // 3.8: planning memory counts against the per-query budget too (it
+    // grows linearly with the relationship steps of the statement's
+    // patterns, charged per step).
     namidb_query::set_plan_memory_limit(query_memory_max_bytes);
     // 3.8 W1 (ingest-stall fix 7): a malformed NAMIDB_SEARCH_LSM_* value
     // stops the boot here, naming the variable, instead of failing every

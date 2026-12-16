@@ -97,7 +97,8 @@ const SMALL_PLAN_PURGE_DELAY_MS: i64 = 1_000;
 /// faults.
 pub const PROMPT_PURGE_MAX_BYTES: usize = 2 << 30;
 /// `NAMIDB_MEMORY_PURGE_IDLE_MS` (default 2000 under an 8 GiB ceiling, off
-/// above it; `0` = off): once no statement has run or started for this
+/// at 8 GiB and above or with [`SMALL_PLAN_ENV`] `=0`; `0` = off): once no
+/// statement has run or started for this
 /// long, every runtime thread hands its free pages back if the allocator
 /// holds at least [`IDLE_PURGE_MIN_BYTES`] (or 1% of the ceiling) more than
 /// is in use. Needs a ceiling and the `in_use` basis.
@@ -106,8 +107,7 @@ pub const PROMPT_PURGE_MAX_BYTES: usize = 2 << 30;
 /// the kernel again (page faults). On an 8 GiB or larger ceiling 3.7 never
 /// purged when idle and the busy-time purges ([`PURGE_RETAINED_ENV`], the
 /// reclaim and probe purges near the ceiling) still return memory, so the
-/// idle purge is a small-plan default only (LDBC SF1 ic6 +2.5%, ic12 +4.7%
-/// against 3.7.0 with it on, paired).
+/// idle purge is a small-plan default only.
 pub const PURGE_IDLE_ENV: &str = "NAMIDB_MEMORY_PURGE_IDLE_MS";
 const DEFAULT_PURGE_IDLE: Duration = Duration::from_secs(2);
 const IDLE_PURGE_MIN_BYTES: usize = 32 << 20;
@@ -2349,7 +2349,7 @@ fn planning_units(bytes: usize) -> usize {
 /// 3.8: what statements being planned may take at once under a memory
 /// ceiling of `max_bytes` whose query pool is `pool_bytes`: the pool, or the
 /// planner's own floor ([`namidb_query::PLAN_MEMORY_FLOOR_BYTES`], which
-/// lets one 1,448-step pattern plan whatever the query budget) when that is
+/// lets 20,480 relationship steps plan whatever the query budget) when that is
 /// larger, but never more than [`PLANNING_MAX_PERCENT`] of the ceiling. Zero
 /// (no limit) without a ceiling.
 ///
@@ -2412,14 +2412,14 @@ impl PlanningTooLarge {
             message: format!(
                 "planning this statement needs about {} bytes, more than the {} bytes \
                  statements may take for planning on this engine ({}% of \
-                 NAMIDB_MEMORY_MAX_BYTES at most): its patterns keep about {} pairs of \
-                 relationships distinct (about {} bytes each); split the pattern into \
-                 several MATCH clauses or give the engine more memory",
+                 NAMIDB_MEMORY_MAX_BYTES at most): its patterns have about {} relationship \
+                 steps (about {} bytes each); split it into several statements or give \
+                 the engine more memory",
                 self.needed_bytes,
                 self.capacity_bytes,
                 PLANNING_MAX_PERCENT,
-                self.needed_bytes as u64 / namidb_query::PLAN_BYTES_PER_UNIQUE_PAIR,
-                namidb_query::PLAN_BYTES_PER_UNIQUE_PAIR
+                self.needed_bytes as u64 / namidb_query::PLAN_BYTES_PER_STEP,
+                namidb_query::PLAN_BYTES_PER_STEP
             ),
             span,
         }
@@ -3581,8 +3581,9 @@ mod tests {
                 .with_admission_wait(Duration::from_secs(5)),
         );
         let (capacity, _) = governor.planning_bytes();
-        // Two 1,300-step patterns: about 270 MB each.
-        let plan = 844_350usize * namidb_query::PLAN_BYTES_PER_UNIQUE_PAIR as usize;
+        // Two statements of 17,280 relationship steps across their
+        // patterns: 270 MiB of planning each.
+        let plan = 17_280usize * namidb_query::PLAN_BYTES_PER_STEP as usize;
         assert!(plan < capacity && 2 * plan > capacity);
         let far = tokio::time::Instant::now() + Duration::from_secs(5);
         let first = governor.admit_planning(plan, far).await.unwrap();
@@ -3618,8 +3619,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(governor.planning_bytes().1, 0);
-        // Two 1,000-step patterns (about 160 MB each) plan together.
-        let small_plan = 499_500usize * namidb_query::PLAN_BYTES_PER_UNIQUE_PAIR as usize;
+        // Two statements of 10,000 steps (about 160 MB each) plan together.
+        let small_plan = 10_000usize * namidb_query::PLAN_BYTES_PER_STEP as usize;
         let a = governor.admit_planning(small_plan, far).await.unwrap();
         let b = tokio::time::timeout(
             Duration::from_millis(500),
@@ -3648,6 +3649,83 @@ mod tests {
         assert_eq!(governor.planning_bytes().1, 0);
         let open = Arc::new(MemoryGovernor::new(0));
         assert!(open.admit_planning(usize::MAX / 2, far).await.is_ok());
+    }
+
+    /// 3.8: planning memory is linear in the steps (16 KiB charged per
+    /// step), so on the 1.6 GB engine four distinct 1,500-step `MATCH`es
+    /// planned at once are all admitted at once. With the estimate of one
+    /// name per pair of relationships (about 360 MB each) the fourth waited
+    /// behind the other three, and could be refused when its window ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn four_long_plans_are_planned_together_on_a_small_engine() {
+        let max = 1_717_986_916usize;
+        let governor = Arc::new(
+            MemoryGovernor::new(max)
+                .with_samplers(fixed_rss_100_mib, fixed_in_use_10_mib)
+                .with_admission_wait(Duration::from_secs(5)),
+        );
+        let (capacity, _) = governor.planning_bytes();
+        let plans: Vec<usize> = (0..4)
+            .map(|i| {
+                let text = format!(
+                    "MATCH (a:Deep{i}){} RETURN count(*) AS c",
+                    "-->()".repeat(1_500)
+                );
+                let parsed = namidb_query::parse(&text).unwrap();
+                crate::plan_cost::PlanCost::of(&parsed, text.len()).planning_bytes()
+            })
+            .collect();
+        for &bytes in &plans {
+            // Counted by the planning admission, at 16 KiB per step.
+            assert_eq!(bytes, 1_500 * 16 * 1024);
+            assert!(bytes >= PLANNING_GATE_MIN_BYTES);
+        }
+        assert!(plans.iter().sum::<usize>() < capacity);
+        // All four at once, none waiting: a deadline that leaves no room to
+        // wait for another to end.
+        let near = tokio::time::Instant::now() + Duration::from_millis(100);
+        let admitted = futures::future::join_all(
+            plans
+                .iter()
+                .map(|&bytes| governor.admit_planning(bytes, near)),
+        )
+        .await;
+        let permits: Vec<PlanningPermit> = admitted
+            .into_iter()
+            .map(|r| r.expect("every plan is admitted"))
+            .collect();
+        assert_eq!(governor.planning_bytes().1, plans.iter().sum::<usize>());
+        assert_eq!(governor.planning_refusals(), [0, 0]);
+        drop(permits);
+        assert_eq!(governor.planning_bytes().1, 0);
+
+        // The longest statement the parser accepts (2,048 steps, 32 MiB of
+        // planning): ten plan at once on a 410 MiB ceiling (320 MiB for
+        // planning), the eleventh waits for one of them.
+        let small = Arc::new(
+            MemoryGovernor::new(429_496_728)
+                .with_samplers(fixed_rss_100_mib, fixed_in_use_10_mib)
+                .with_admission_wait(Duration::from_secs(5)),
+        );
+        let longest = crate::plan_cost::PlanCost {
+            steps: namidb_query::MAX_PATTERN_STEPS,
+            ..Default::default()
+        }
+        .planning_bytes();
+        assert_eq!(longest, 32 << 20);
+        let near = tokio::time::Instant::now() + Duration::from_millis(100);
+        let ten: Vec<PlanningPermit> =
+            futures::future::join_all((0..10).map(|_| small.admit_planning(longest, near)))
+                .await
+                .into_iter()
+                .map(|r| r.expect("ten 2,048-step plans fit"))
+                .collect();
+        let near = tokio::time::Instant::now() + Duration::from_millis(60);
+        assert!(matches!(
+            small.admit_planning(longest, near).await,
+            Err(PlanningRefusal::Busy(_))
+        ));
+        drop(ten);
     }
 
     /// 3.8: a plan whose estimate does not fit under the ceiling with the
@@ -4432,7 +4510,10 @@ mod tests {
         }
         let max = 1usize << 30;
         let idle_after = purge_idle_with(None, max);
-        assert_eq!(idle_after, DEFAULT_PURGE_IDLE, "a 1 GiB ceiling is a small plan");
+        assert_eq!(
+            idle_after, DEFAULT_PURGE_IDLE,
+            "a 1 GiB ceiling is a small plan"
+        );
         let retained = percent(max, 20);
         let mut idle = IdlePurge::default();
         let mut started = 0u64;

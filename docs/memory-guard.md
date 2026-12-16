@@ -87,8 +87,8 @@ included, and its readiness probe for as long as it idled.
 
 A statement's parse and plan are kept per namespace for reuse. A plan can
 be far larger than its text: one `MATCH` of 1,500 relationship steps (7.5 KB)
-plans to about 200 MB, because every pair of its relationships is kept
-distinct. The caches of all namespaces now share one budget, measured as
+plans to a few MB (about 2 KB per step; before 3.8.0 every pair of its
+relationships was listed and the plan held about 200 MB). The caches of all namespaces now share one budget, measured as
 each entry is built (the bytes the building thread kept): a sixteenth of the
 ceiling, between 4 and 64 MiB (64 MiB without a ceiling;
 `NAMIDB_STATEMENT_CACHE_MAX_BYTES` sets it). An entry larger than a quarter
@@ -100,13 +100,15 @@ reclaim, those analyses are forgotten too
 (`namidb_plan_analyses_forgotten_total`).
 
 Planning cannot be stopped half way the way a running statement is, so it is
-admitted before it starts, from an estimate read from the parse (about 320
-bytes per pair of relationships the planner keeps distinct):
+admitted before it starts, from an estimate read from the parse: 16 KiB per
+relationship step of the statement's read patterns, what the planner itself
+charges against the per-query budget (a step measures about 2 KB):
 
 - statements being planned at once may take, together, the query pool (75%
-  of the ceiling) or the planner's own floor (320 MiB, one pattern of about
-  1,448 relationships) when that is larger, but never more than 80% of the
-  ceiling;
+  of the ceiling) or the planner's own floor (320 MiB, 20,480 steps) when
+  that is larger, but never more than 80% of the ceiling, so on every plan
+  many 2,048-step patterns (32 MiB each) plan at once (four 1,500-step
+  patterns on a 1.6 GB ceiling are admitted together);
 - a planning also starts only when the memory in use plus its estimate stays
   under the ceiling;
 - a statement waits in line (first come, first served) within its admission
@@ -114,9 +116,10 @@ bytes per pair of relationships the planner keeps distinct):
   `details.reason: "planning"`; one whose planning alone is past the limit
   gets 413 `query_memory_limit` at once.
 
-Plans estimated under 1 MiB are not counted. A statement that is expensive to
+Plans estimated under 1 MiB (64 steps) are not counted. A statement that is expensive to
 plan (about 128 relationship steps in one clause, 512 steps or 256 clauses in
-all) is planned off the request workers, whatever its text size, so the
+all), like any statement of 8 KiB or more, is planned off the request
+workers, whatever its text size, so the
 health probes and other connections keep being served.
 
 ## Purges
@@ -140,12 +143,14 @@ Purges run:
   `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` of the ceiling (10%), at most once
   every 5 s,
 - from the watchdog, once per idle period, after
-  `NAMIDB_MEMORY_PURGE_IDLE_MS` (2 s under an 8 GiB ceiling, off above it)
-  with no statement running or started and at least 32 MiB (or 1% of the
-  ceiling) retained. The next statement takes fresh pages from the kernel
-  on every thread, which 3.7 never made it do: on larger ceilings that cost
-  LDBC SF1 ic6 2.5% and ic12 4.7% against 3.7.0, so it is a small-plan
-  default.
+  `NAMIDB_MEMORY_PURGE_IDLE_MS` with no statement running or started (a
+  statement that started and ended between two watchdog ticks counts) and
+  at least 32 MiB (or 1% of the ceiling) retained. The default is 2 s under
+  an 8 GiB ceiling and off at 8 GiB and above (or with
+  `NAMIDB_MEMORY_SMALL_PLAN=0`): the next statement takes fresh pages from
+  the kernel on every thread, which 3.7 never made it do. On those plans
+  retained memory under `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` of the
+  ceiling is not returned while the process is idle.
 
 `namidb_memory_purges_total{trigger="reclaim|probe|idle|retained"}` counts
 them.
@@ -197,7 +202,7 @@ plan).
 |---|---|---|
 | `NAMIDB_MEMORY_GUARD_BASIS` | `in_use` | `in_use`: guard the memory in use, with the 105% RSS backstop. `rss`: the 3.7 guard on RSS alone; the allocator wrapper keeps counting (an inlined thread-local add per allocation and per free, cheaper than checking the switch there), but nothing reads the count. Any other value stops the start-up. |
 | `NAMIDB_MEMORY_SMALL_PLAN` | on | `0` keeps the large-plan defaults under 8 GiB. |
-| `NAMIDB_MEMORY_PURGE_IDLE_MS` | `2000` under an 8 GiB ceiling, off above | Idle time (no statement running or started) before the once-per-idle-period purge; `0` turns it off. |
+| `NAMIDB_MEMORY_PURGE_IDLE_MS` | `2000` under an 8 GiB ceiling, off at 8 GiB and above or with `NAMIDB_MEMORY_SMALL_PLAN=0` | Idle time (no statement running or started) before the once-per-idle-period purge; `0` turns it off. |
 | `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` | `10` | Retained memory (RSS minus in use), as a share of the ceiling, above which the watchdog purges. |
 | `NAMIDB_STATEMENT_CACHE_MAX_BYTES` | 1/16 of the ceiling, 4-64 MiB (64 MiB without one) | Process-wide budget of the parse and plan caches (3.8). `0` keeps nothing; `NAMIDB_STATEMENT_CACHE=off` turns the caches off. |
 
