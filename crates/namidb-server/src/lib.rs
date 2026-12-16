@@ -2330,6 +2330,13 @@ pub async fn run_with_memory_limits(
                             ) {
                                 state_for_flush.writer_health.note_flush_succeeded();
                             }
+                            // A deferred claim (the first write or flush)
+                            // completes the open's report.
+                            if state_for_flush.writer_health.stored_values().is_none() {
+                                state_for_flush.writer_health.set_stored_values(
+                                    w.stored_value_report().map(|r| r.to_string()),
+                                );
+                            }
                             state_for_flush.snapshot.store(w.owned_snapshot());
                             state_for_flush
                                 .memtable_bytes_gauge
@@ -9690,6 +9697,11 @@ async fn run_admin_flush(state: AppState) -> Response {
         Ok(outcome) => {
             state.writer_health.clear_persistence_degraded();
             state.writer_health.note_flush_succeeded();
+            if state.writer_health.stored_values().is_none() {
+                state
+                    .writer_health
+                    .set_stored_values(w.stored_value_report().map(|r| r.to_string()));
+            }
             state.snapshot.store(w.owned_snapshot());
             state
                 .memtable_bytes_gauge

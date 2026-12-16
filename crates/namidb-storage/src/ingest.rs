@@ -1557,6 +1557,7 @@ impl WriterSession {
         session.prune_sst_cache();
         writer_local_cache_registry()
             .register(&session.property_index_cache, &session.unique_index);
+        session.scan_replayed_rows();
         session.start_indexed_count_seed();
         Ok(session)
     }
@@ -4862,9 +4863,10 @@ impl WriterSession {
     }
 
     /// Seed [`Self::node_keys`] with every node property name a durable row
-    /// holds: the node SSTs' catalogs and the memtable replayed at open.
-    /// A failed read leaves the names counted so far (the flush keeps its
-    /// own check), with a warning.
+    /// holds: the node SSTs' catalogs, added to the names of the memtable
+    /// replayed at open ([`Self::scan_replayed_rows`]). A failed read leaves
+    /// the names counted so far, with a warning. A count past the catalog
+    /// is noted in [`Self::stored_value_report`].
     async fn seed_node_property_keys(&mut self) {
         match self.snapshot().flushed_node_property_names().await {
             Ok(flushed) => self.node_keys.extend_known(&flushed),
@@ -4872,6 +4874,29 @@ impl WriterSession {
                 tracing::warn!(%error, "could not read the flushed node property names at open")
             }
         }
+        let names = self.node_keys.len();
+        if let Some(limit) = self.node_keys.max_properties() {
+            if names > limit {
+                tracing::warn!(
+                    namespace = %self.manifest_store.paths().namespace_prefix(),
+                    names,
+                    limit,
+                    "the nodes hold more distinct property names than the property page \
+                     catalog: node SSTs are written without property pages and new names are \
+                     refused until the extra properties are removed"
+                );
+                self.stored_value_report
+                    .get_or_insert_with(StoredValueReport::default)
+                    .node_property_names = Some((names, limit));
+            }
+        }
+    }
+
+    /// Count the property names of the node rows replayed from the WAL, and
+    /// note the rows the current write checks would refuse (an earlier
+    /// release acknowledged them) in [`Self::stored_value_report`], with a
+    /// warning. Runs when a session is assembled from a recovered memtable.
+    fn scan_replayed_rows(&mut self) {
         let mut report = StoredValueReport::default();
         for (key, entry) in self.memtable.iter() {
             let MemOp::Upsert(payload) = &entry.op else {
@@ -4904,12 +4929,6 @@ impl WriterSession {
                         report.note_relationship(edge_type, *src, *dst, nesting);
                     }
                 }
-            }
-        }
-        let names = self.node_keys.len();
-        if let Some(limit) = self.node_keys.max_properties() {
-            if names > limit {
-                report.node_property_names = Some((names, limit));
             }
         }
         if report.is_empty() {

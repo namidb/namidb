@@ -1746,6 +1746,10 @@ async fn complete_deferred_claim(
         match writer.complete_claim().await {
             Ok(()) => {
                 state.snapshot.store(writer.owned_snapshot());
+                // The claim counted the flushed property names too.
+                state
+                    .writer_health
+                    .set_stored_values(writer.stored_value_report().map(|r| r.to_string()));
                 let report = *writer.open_report();
                 observe_namespace_open(NamespaceOpenPhase::Claim, report.claim);
                 observe_namespace_open(NamespaceOpenPhase::WalList, report.wal_list);
