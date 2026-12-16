@@ -146,6 +146,22 @@ the entries under Added, Changed and Fixed have the detail.
   is never below 320 MiB (one pattern of about 1,448 relationships), so a
   small budget (no memory ceiling on a host of 1 GiB gives 256 MiB) still
   plans every pattern 3.7.0 could. With the budget at `0` nothing changes.
+- With a memory ceiling, statements being planned at once share at most
+  the query pool, or the planner's floor when that is larger, never more
+  than 80% of `NAMIDB_MEMORY_MAX_BYTES`: a statement waits in line for its
+  planning within its admission window and is then refused with a retryable
+  503 `memory_pressure` (`details.reason: "planning"`), or with 413
+  `query_memory_limit` at once when its planning alone is past that limit
+  (on a 256 MiB ceiling, a pattern of more than about 1,160 relationships).
+- The parse and plan caches share one budget (`NAMIDB_STATEMENT_CACHE_MAX_BYTES`,
+  a sixteenth of the ceiling between 4 and 64 MiB, 64 MiB without one): a
+  statement whose plan is larger than a quarter of it (roughly one pattern
+  of more than 80 relationships on the smallest budget, 320 on the full
+  64 MiB) is planned again each time it is sent instead of being reused.
+- Over the memory ceiling with no statement running, the guard admits one
+  statement at a time after its reclaim, and the readiness probe reports
+  memory pressure only while a statement is running (both refused for as
+  long as the memory stayed high before).
 
 **Cypher and schema**
 
@@ -416,6 +432,15 @@ the entries under Added, Changed and Fixed have the detail.
 
 ### Added
 
+- **Statement cache and planning memory in `/v0/metrics`.**
+  `namidb_statement_cache_bytes` and `namidb_statement_cache_budget_bytes`
+  (the parse and plan caches of every namespace and their budget,
+  `NAMIDB_STATEMENT_CACHE_MAX_BYTES`), `namidb_statement_cache_not_kept_total`,
+  `namidb_statement_cache_clears_total`, `namidb_plan_analyses_forgotten_total`,
+  `namidb_planning_reserved_bytes`,
+  `namidb_planning_capacity_bytes`,
+  `namidb_planning_refusals_total{reason="busy|too_large"}` and
+  `namidb_memory_idle_admissions_total`. See `docs/memory-guard.md`.
 - **Where a write's time goes.** `/v0/metrics` gains
   `namidb_write_phase_seconds{protocol,phase}` (phases `resolve`: endpoint
   and unique-key lookups, `execute`: the plan on a fork, `fork_apply`:
@@ -2177,6 +2202,59 @@ the entries under Added, Changed and Fixed have the detail.
 
 ### Fixed
 
+- **An engine could keep refusing every statement after planning long
+  patterns (3.8.0 release candidate).** The statement cache kept every plan
+  it built, bounded only by entries and text: the plan of one 1,500-step
+  `MATCH` (7.5 KB of text) holds about 200 MB, so an engine with a 1.6 GB
+  ceiling that answered eight such distinct statements kept 1.6 GB of plans
+  that nothing reused, and refused every statement (`RETURN 1` included)
+  and its readiness probe with 503 `memory_pressure` for as long as it
+  idled; only a restart ended it. The parse and plan caches of all
+  namespaces now share one budget, measured as each entry is built (a
+  sixteenth of `NAMIDB_MEMORY_MAX_BYTES`, between 4 and 64 MiB; 64 MiB
+  without a ceiling; `NAMIDB_STATEMENT_CACHE_MAX_BYTES`): an entry over a
+  quarter of it is served but not kept, the analysis kept with a cached
+  plan (about as large as the plan, and kept until 512 plans had been
+  cached) is forgotten once the plans given up add up to the budget, and
+  the memory guard's reclaim empties the caches. And the guard no longer
+  leaves an idle engine refusing everything: over the ceiling with nothing
+  running it reclaims, then admits one statement at a time, and the
+  readiness probe reports memory pressure only while something is running.
+  Measured on a development machine with a 2 GiB engine: after two rounds
+  of four such statements the release candidate held 2.05 GB and refused
+  `RETURN 1` for the 40 s it was watched; 3.8.0 holds 14 MB in use and
+  answers at once. With the cache budget raised so that the plans stay
+  over the ceiling, it still answers `RETURN 1` and the readiness probe
+  within 5 s, one statement at a time.
+- **Concurrent long plans could get a small engine OOM-killed (also in
+  3.7.0).** Every statement could take the planner's floor (320 MiB) for
+  its planning at the same time, so on an engine with a 410 MiB ceiling in
+  a 512 MiB container two 1,300-step `MATCH`es right after two 1,000-step
+  ones got the process killed. Planning is now admitted before it starts,
+  from an estimate read from the parse (about 320 bytes per pair of
+  relationships kept distinct): statements being planned at once share at
+  most the query pool, or the planner's floor when that is larger, never
+  more than 80% of the ceiling, and a planning starts only when the memory
+  in use plus its estimate stays under the ceiling. A statement waits in
+  line within its admission window, then gets a retryable 503
+  `memory_pressure` (`details.reason: "planning"`); one whose planning alone
+  is past that limit gets 413 `query_memory_limit`. Measured on a
+  development machine: the release candidate was killed in 2 of 2 runs,
+  3.8.0 in 0 of 10 (peak 322 MB), and a single 1,000-, 1,300- or 1,440-step
+  `MATCH` is answered (the release candidate was killed by the 1,440-step
+  one after the other two). On that machine, slower than a production
+  engine, the second 1,300-step statement, planned after the first, ran
+  past the 10 s statement timeout and got 504.
+- **Statements that are expensive to plan stalled the health probes (also
+  in 3.7.0).** Planning moved off the request workers only for statements
+  of 8 KiB or more, so four distinct 1,500-step `MATCH`es (7.5 KB each)
+  planned at once on a 1-CPU engine left `/v0/livez` unanswered past a
+  10 s probe timeout and `/<db>/v0/health` for 3.5 s (measured on a
+  development machine). Planning now moves off the workers by its cost,
+  read from the parse (about 128 relationship steps in one clause, or 512
+  steps or 256 clauses in all), whatever the text size: on the same
+  machine the worst `/v0/livez` over three runs was 0.14 s and the worst
+  health probe 0.09 s.
 - **Long patterns could get a small engine OOM-killed (also in 3.7.0).**
   Planning a pattern of 2,048 relationship steps took about 620 MB and was
   not counted by the query memory budget, so a 1 GiB, 2-core engine was
@@ -2438,8 +2516,11 @@ affects 3.7.0 unless it says otherwise.
   (413 `query_memory_limit`, never below 320 MiB, see **Breaking and
   behaviour changes**) instead of letting it exhaust the process; one
   uniqueness check over the whole path, linear in memory, is not in 3.8.0.
-  Split such a pattern into several `MATCH` clauses (they are not kept
-  distinct from each other).
+  Statements being planned at once share a bounded part of the ceiling
+  (see **Fixed**), so on a small engine such statements are planned one at
+  a time and can wait or be refused with a retryable 503. Split such a
+  pattern into several `MATCH` clauses (they are not kept distinct from
+  each other).
 - **A periodic orphan sweep under sustained ingest waits for the longest
   compaction step.** It gets the gate between two steps of a compaction
   pass, not within a time bound: behind one Nodes merge it waited 4.4 and
@@ -2447,11 +2528,6 @@ affects 3.7.0 unless it says otherwise.
   idle its first sweep waited 5.5 minutes behind one catch-up step (3.7.0
   did not sweep at all during such a load). Superseded objects stay in the
   store that long.
-- **Short statements that are expensive to plan are planned on the
-  request worker.** Parse and plan move off the worker for statements of 8
-  KiB or more; a shorter statement with many relationship steps plans on
-  it. Two 1,600-step `MATCH`es (8,014 bytes) planned at once on a 2-core
-  engine left `/v0/livez` unanswered for 1.44 s (the probe timeout is 2 s).
 - **Relationship-part `CREATE` grows faster than linear past 32,768
   parts** (5.6-8.3 s at 65,536 parts on 2 cores, 3.6 times the time at
   32,768): each part's name is inserted into the row's sorted bindings.
