@@ -1160,21 +1160,47 @@ the entries under Added, Changed and Fixed have the detail.
   from 12.0 and 4.7 minutes to 7.6 and 3.7 minutes, the sweeps freed 1.7
   and 1.5 GB during the load instead of 1.0 and 0.7 GB, and the store held
   9.0 and 5.7 GB at the end of the load instead of 10.7 and 6.8 GB; the
-  rows written differed by 1.1 % and 0.1 %. A single step still runs to
-  its end first, so the sweep's wait is bounded by the longest step, not
-  by a time: the 7.6 minutes were one Nodes merge under that write load,
-  and a sweep waited 4.4 minutes behind one merge in a later run. The
+  rows written differed by 1.1 % and 0.1 %. A single step can still run
+  for minutes (the 7.6 minutes above were one Nodes merge under that write
+  load, and a sweep waited 4.4 minutes behind one merge in a later run), so
+  the sweep no longer waits for it: when the gate has not come within 5 s
+  (counted inside `NAMIDB_SWEEP_IDLE_WAIT`), the sweep runs beside the
+  steps in flight without the gate. It then starts at most
+  `NAMIDB_SWEEP_IDLE_WAIT` (30 s by default) after it is due, whatever
+  step runs, and the worker's next step does not wait for it. Beside
+  steps, nothing a running or about-to-commit step reads or writes is
+  deleted: every step is registered from before it takes its basis to
+  after it installed or discarded its uploads; the sweep keeps everything
+  the basis manifest of each step in flight references (and that manifest
+  body), and a basis whose body is missing stops the sweep before it
+  deletes anything; it keeps every unreferenced SST object younger than
+  the oldest step in flight plus 15 minutes (a margin for clock skew, as
+  for a full-text re-analysis), so an upload not yet installed stays
+  whatever `--sweep-min-age` says; and it leaves `build/` and restore
+  point thinning to a sweep that holds the gate. A true orphan older than
+  that is still removed. Tests hold a long merge before it reads its
+  inputs (with its inputs merged away by another compaction meanwhile),
+  while it writes its outputs, between its upload and its manifest commit
+  and between the body and the pointer of that commit, run a sweep there,
+  and then let it finish or kill it and reopen the store: every object a
+  manifest or the step references is still there, the true orphan and the
+  dead step's uploads are gone, and every row reads back.
+  `NAMIDB_SWEEP_BESIDE_STEPS=0` restores the wait for the gate without a
+  bound. The restore point window refresh between sweeps no longer waits
+  for the gate at all (it deletes nothing); it and every sweep take a
+  separate per-namespace sweep slot instead, so two of them never run at
+  once. The
   search delta runs beside a long step go on while a sweep waits (a sweep
   cannot get in before the long step ends anyway), so the indexes' delta
-  segments do not pile up toward their ceiling meanwhile; the sweep gets
-  the gate when the long step ends, behind at most one delta run. A sweep taken between passes runs for at most
+  segments do not pile up toward their ceiling meanwhile. A sweep taken
+  between passes, or beside steps, runs for at most
   `NAMIDB_SWEEP_BUSY_BUDGET` (default `5s`) and the next tick resumes it:
   it deletes up to 16 objects at once (never past a pin re-check) and
   starts no retired-manifest load past the middle of the budget. Listing
   the store is not cut short, so with very many objects such a sweep can
   run past the budget.
   The retention horizon, the age guards and the restore point window are
-  unchanged. New metrics: `namidb_sweep_periodic_total{entry="idle"|"between_passes"}`,
+  unchanged. New metrics: `namidb_sweep_periodic_total{entry="idle"|"between_passes"|"beside_steps"}`,
   `namidb_sweep_periodic_wait_seconds_total` and
   `namidb_sweep_periodic_last_start_seconds`.
   Measured with a small-L0 ingest setup (1.5 M documents
@@ -2440,13 +2466,17 @@ affects 3.7.0 unless it says otherwise.
   uniqueness check over the whole path, linear in memory, is not in 3.8.0.
   Split such a pattern into several `MATCH` clauses (they are not kept
   distinct from each other).
-- **A periodic orphan sweep under sustained ingest waits for the longest
-  compaction step.** It gets the gate between two steps of a compaction
-  pass, not within a time bound: behind one Nodes merge it waited 4.4 and
-  7.6 minutes in soaks with 8 writers, and when a loaded store was reopened
-  idle its first sweep waited 5.5 minutes behind one catch-up step (3.7.0
-  did not sweep at all during such a load). Superseded objects stay in the
-  store that long.
+- **A periodic orphan sweep beside a long compaction step keeps more.**
+  The sweep no longer waits for a long step (before it waited 4.4 and 7.6
+  minutes behind one Nodes merge in soaks with 8 writers); it runs beside
+  it within `NAMIDB_SWEEP_IDLE_WAIT`. Beside a step it keeps the objects
+  of the step's basis manifest until the step ends, and every unreferenced
+  SST object younger than the step plus 15 minutes, so with a
+  `--sweep-min-age` below that, orphans of failed uploads wait longer; it
+  leaves `build/` and restore point thinning to a sweep that gets the
+  gate. The replica soak that measures this change under sustained ingest
+  (sweep starts, store size, ingest rate, data safety against the build
+  before) was not run for 3.8.0 on a quiet machine.
 - **Short statements that are expensive to plan are planned on the
   request worker.** Parse and plan move off the worker for statements of 8
   KiB or more; a shorter statement with many relationship steps plans on
