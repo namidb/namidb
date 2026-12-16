@@ -112,6 +112,85 @@ pub(crate) struct CompactionScheduler {
     /// installs (review rW3-2), see [`MergeActivationHandshake`].
     merge_activation: StdMutex<MergeActivationHandshake>,
     merge_activation_changed: tokio::sync::Notify,
+    /// Every compaction step of this namespace from before it takes its
+    /// basis to after it installed or discarded its uploads, with that basis
+    /// once taken (see [`StepInFlight`]). A periodic sweep that runs beside
+    /// steps keeps what they read and write
+    /// ([`Self::protect_steps_in_flight`]).
+    steps_in_flight: StdMutex<StepsInFlight>,
+    /// One sweep or restore point window refresh of this namespace at a
+    /// time (periodic, admin, at open). The maintenance gate did this alone
+    /// until a periodic sweep could run beside compaction steps without it.
+    /// Taken after the gate by a caller that takes both.
+    sweep_slot: tokio::sync::Mutex<()>,
+    /// Test override: periodic sweeps never run beside steps on this
+    /// scheduler ([`sweep_beside_steps_enabled`] decides otherwise).
+    #[cfg(test)]
+    beside_steps_off: std::sync::atomic::AtomicBool,
+}
+
+/// [`CompactionScheduler::steps_in_flight`].
+#[derive(Debug, Default)]
+struct StepsInFlight {
+    next_id: u64,
+    /// Start (registration) and basis version, by step id.
+    steps: std::collections::BTreeMap<u64, (Instant, Option<u64>)>,
+}
+
+/// One compaction step registered in
+/// [`CompactionScheduler::steps_in_flight`] while it lives. Registered
+/// before the step takes its basis (so before it reads or uploads
+/// anything); the basis version is recorded under the writer lock that
+/// captured it; dropped after the step installed its outputs or discarded
+/// them, or when the step is abandoned.
+pub(crate) struct StepInFlight<'a> {
+    scheduler: &'a CompactionScheduler,
+    id: u64,
+}
+
+impl StepInFlight<'_> {
+    /// The step's basis is manifest `version`.
+    fn took_basis(&self, version: u64) {
+        if let Some(step) = self
+            .scheduler
+            .steps_in_flight
+            .lock()
+            .expect("steps in flight poisoned")
+            .steps
+            .get_mut(&self.id)
+        {
+            step.1 = Some(version);
+        }
+    }
+}
+
+impl Drop for StepInFlight<'_> {
+    fn drop(&mut self) {
+        self.scheduler
+            .steps_in_flight
+            .lock()
+            .expect("steps in flight poisoned")
+            .steps
+            .remove(&self.id);
+    }
+}
+
+/// The sweep guard: the sweep slot, and the write side of the maintenance
+/// gate unless the sweep runs beside compaction steps
+/// ([`CompactionScheduler::periodic_sweep_guard`]).
+pub(crate) struct SweepGuard<'a> {
+    scheduler: &'a CompactionScheduler,
+    gate: Option<RwLockWriteGuard<'a, ()>>,
+    _slot: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> SweepGuard<'a> {
+    /// The scheduler whose steps in flight the sweep must keep what they
+    /// read and write for ([`guarded_cycle`]); `None` when this guard holds
+    /// the gate, so no step is in flight.
+    pub(crate) fn beside_steps(&self) -> Option<&'a CompactionScheduler> {
+        self.gate.is_none().then_some(self.scheduler)
+    }
 }
 
 /// Keeps the first-build lane from activating a generation under a Nodes
@@ -291,12 +370,17 @@ struct TextReanalysisSlot {
 
 /// What [`CompactionScheduler::periodic_sweep_guard`] got (3.8 W11).
 pub(crate) struct PeriodicSweepEntry<'a> {
-    /// The sweep guard: no compaction pass runs while it is held.
-    pub(crate) guard: RwLockWriteGuard<'a, ()>,
+    /// The sweep guard: with the gate, no compaction pass runs while it is
+    /// held; without it ([`Self::beside_steps`]), the sweep keeps what the
+    /// steps in flight read and write ([`SweepGuard::beside_steps`]).
+    pub(crate) guard: SweepGuard<'a>,
     /// The burst had not drained within the idle wait (or a pass was queued
-    /// when the guard came, or a first-build lane or admin drain runs): the
-    /// sweep runs between two passes.
+    /// when the guard came, or a first-build lane or admin drain runs, or
+    /// the sweep runs beside steps): the sweep runs under the busy budget.
     pub(crate) between_passes: bool,
+    /// The gate did not come within [`SWEEP_GATE_TRY`]: the sweep runs
+    /// beside the compaction steps in flight.
+    pub(crate) beside_steps: bool,
     /// From the start of the wait to the guard.
     pub(crate) waited: Duration,
 }
@@ -304,8 +388,15 @@ pub(crate) struct PeriodicSweepEntry<'a> {
 impl PeriodicSweepEntry<'_> {
     /// Count the entry and log a sweep that runs between passes.
     pub(crate) fn observe(&self, namespace: &str, metrics: &Metrics) {
-        metrics.observe_periodic_sweep_entry(self.between_passes, self.waited);
-        if self.between_passes {
+        metrics.observe_periodic_sweep_entry(self.between_passes, self.beside_steps, self.waited);
+        if self.beside_steps {
+            info!(
+                namespace,
+                waited_ms = self.waited.as_millis() as u64,
+                "a compaction step is still running; the orphan sweep runs beside it and keeps \
+                 what the steps in flight read and write"
+            );
+        } else if self.between_passes {
             info!(
                 namespace,
                 waited_ms = self.waited.as_millis() as u64,
@@ -376,6 +467,33 @@ pub(crate) fn busy_sweep_options(
 /// sweeps again instead of waiting for the next due one.
 pub(crate) fn sweep_stopped_by_budget(cycle: &GuardedCycle) -> bool {
     matches!(cycle, GuardedCycle::Swept(Ok(report)) if report.stopped_by_budget)
+}
+
+/// How long a periodic sweep waits for the maintenance gate between two
+/// compaction steps before it runs beside the steps in flight instead
+/// ([`CompactionScheduler::periodic_sweep_guard`]). Part of the idle wait,
+/// not added to it.
+pub(crate) const SWEEP_GATE_TRY: Duration = Duration::from_secs(5);
+
+/// Extra age a sweep beside compaction steps leaves to unreferenced objects,
+/// beyond the age of the oldest step in flight: covers clock skew between
+/// this host and the object store's `last_modified`, as for a re-analysis.
+const STEP_SWEEP_MARGIN: Duration = Duration::from_secs(15 * 60);
+
+/// `NAMIDB_SWEEP_BESIDE_STEPS` (default on): a periodic sweep that does not
+/// get the maintenance gate within [`SWEEP_GATE_TRY`] runs beside the
+/// compaction steps in flight. `0` (or `false`, `off`, `no`) waits for the
+/// gate without a bound, as 3.8.0-rc did.
+pub(crate) fn sweep_beside_steps_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_SWEEP_BESIDE_STEPS")
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        )
+    })
 }
 
 /// Default of `NAMIDB_SWEEP_IDLE_WAIT` (3.8 W11).
@@ -640,9 +758,98 @@ impl CompactionScheduler {
     }
 
     /// Exclude every current or newly-triggered compaction pass while the
-    /// caller lists and deletes orphaned immutable objects.
-    pub(crate) async fn sweep_guard(&self) -> RwLockWriteGuard<'_, ()> {
-        self.maintenance_gate.write().await
+    /// caller lists and deletes orphaned immutable objects (an admin sweep,
+    /// the window refresh at open): the gate, then the sweep slot.
+    pub(crate) async fn sweep_guard(&self) -> SweepGuard<'_> {
+        let gate = self.maintenance_gate.write().await;
+        SweepGuard {
+            scheduler: self,
+            gate: Some(gate),
+            _slot: self.sweep_slot.lock().await,
+        }
+    }
+
+    /// The guard of a periodic restore point window refresh with no sweep:
+    /// the sweep slot only. A refresh writes the window lease and deletes
+    /// nothing, so compaction steps go on; the slot keeps it from racing
+    /// another refresh (an admin sweep's).
+    pub(crate) async fn window_refresh_guard(&self) -> SweepGuard<'_> {
+        SweepGuard {
+            scheduler: self,
+            gate: None,
+            _slot: self.sweep_slot.lock().await,
+        }
+    }
+
+    /// Register a compaction step ([`StepInFlight`]) until the returned
+    /// guard drops.
+    pub(crate) fn enter_step(&self) -> StepInFlight<'_> {
+        let mut steps = self
+            .steps_in_flight
+            .lock()
+            .expect("steps in flight poisoned");
+        let id = steps.next_id;
+        steps.next_id += 1;
+        steps.steps.insert(id, (Instant::now(), None));
+        StepInFlight {
+            scheduler: self,
+            id,
+        }
+    }
+
+    /// Compaction steps registered now.
+    #[cfg(test)]
+    pub(crate) fn steps_in_flight(&self) -> usize {
+        self.steps_in_flight
+            .lock()
+            .expect("steps in flight poisoned")
+            .steps
+            .len()
+    }
+
+    /// `options` for a sweep that runs beside compaction steps
+    /// ([`namidb_storage::InFlightSteps`]). Called once the pass has fixed
+    /// its clock ([`SweepOptions::now`]): a step registered later uploads
+    /// after that clock, so the margin keeps its outputs too, and takes its
+    /// basis at or above the horizon the caller computed before.
+    pub(crate) fn protect_steps_in_flight(&self, options: SweepOptions) -> SweepOptions {
+        let mut options = options;
+        let steps = self
+            .steps_in_flight
+            .lock()
+            .expect("steps in flight poisoned");
+        let oldest = steps.steps.values().map(|(started, _)| *started).min();
+        let mut in_flight = namidb_storage::InFlightSteps::new(
+            oldest.map_or(Duration::ZERO, |started| started.elapsed()) + STEP_SWEEP_MARGIN,
+        );
+        for basis in steps.steps.values().filter_map(|(_, basis)| *basis) {
+            if !in_flight.keep_version(basis) {
+                // More steps than the set holds: keep every version from
+                // this basis up (always safe, only more to load).
+                options.retention_horizon = options.retention_horizon.min(basis);
+            }
+        }
+        options.in_flight = Some(in_flight);
+        options
+    }
+
+    /// Whether periodic sweeps of this scheduler may run beside steps.
+    fn beside_steps_enabled(&self) -> bool {
+        #[cfg(test)]
+        let off = self
+            .beside_steps_off
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let off = false;
+        !off && sweep_beside_steps_enabled()
+    }
+
+    /// Test override: never run periodic sweeps of this scheduler beside
+    /// steps (the 3.8.0-rc behaviour).
+    #[cfg(test)]
+    pub(crate) fn disable_sweeps_beside_steps(&self) {
+        self.beside_steps_off
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The flush build slot (`flush_build`): one off-lock flush of this
@@ -800,42 +1007,96 @@ impl CompactionScheduler {
         }
     }
 
-    /// The sweep guard for a periodic sweep (3.8 W11). Waits at most
-    /// `idle_wait` for the current burst to drain, then takes the guard
-    /// whether or not it drained, between two passes and without queueing
-    /// on the gate ([`Self::between_passes_sweep_guard`]). A sweep that runs
-    /// between passes also runs under a budget ([`sweep_busy_budget`]).
+    /// The sweep guard for a periodic sweep (3.8). Takes the sweep slot,
+    /// waits for the current burst to drain, then for the gate between two
+    /// steps, and runs beside the steps in flight when neither came: the
+    /// sweep starts at most [`sweep_idle_wait`] (at least
+    /// [`SWEEP_GATE_TRY`]) after it is due, whatever step runs.
     ///
-    /// What makes the sweep safe is the guard, not idleness: every pass
-    /// (worker, first-build lane, admin drain) holds the read side of
+    /// With the gate, the sweep is safe because no step is in flight: every
+    /// pass (worker, first-build lane, admin drain) holds the read side of
     /// `maintenance_gate` from its basis to its install, or to the discard
-    /// of an abandoned prepare's uploads, so while the write side is held no
-    /// pass is between an upload and its install. Every step of a worker
-    /// pass takes its own basis, installs or discards its own uploads and
-    /// holds the gate for itself ([`PassGate::PerStep`]); the worker starts
-    /// no new step while the sweep waits, so the guard comes as soon as the
-    /// steps in flight end (not the whole pass, which chains minutes of
-    /// them under sustained ingest), and the next step waits only for the
-    /// sweep itself, which the budget bounds. Waiting for idle first only spares a short
-    /// burst that pause. Under sustained ingest the scheduler never goes
-    /// idle: 3.7 waited for it without a bound, so the sweep never ran and
-    /// superseded objects piled up in the store (and the restore point
-    /// window refresh and the read-fence probe of the same loop stopped
-    /// with it).
+    /// of an abandoned prepare's uploads. Every step of a worker pass takes
+    /// the gate for itself ([`PassGate::PerStep`]) and the worker starts no
+    /// new step while a sweep waits for the gate, so the gate usually comes
+    /// as soon as the steps in flight end. A single step can run for minutes
+    /// under sustained ingest (a Nodes merge took 449 s once), and a sweep
+    /// that waited for it did not run for that long. So after
+    /// [`SWEEP_GATE_TRY`] the sweep stops waiting and runs beside the steps
+    /// in flight, without the gate: [`guarded_cycle`] then keeps every
+    /// manifest version a step in flight reads and every object one may
+    /// have uploaded ([`Self::protect_steps_in_flight`],
+    /// [`namidb_storage::InFlightSteps`]). Such a sweep runs under the busy
+    /// budget like one between passes.
+    ///
+    /// Waiting for idle first only spares a short burst the sweep's pause.
+    /// Under sustained ingest the scheduler never goes idle: 3.7 waited for
+    /// it without a bound, so the sweep never ran and superseded objects
+    /// piled up in the store (and the restore point window refresh and the
+    /// read-fence probe of the same loop stopped with it).
+    ///
+    /// `NAMIDB_SWEEP_BESIDE_STEPS=0` restores the 3.8.0-rc wait: at most
+    /// `idle_wait` for idle, then for the gate without a bound.
     pub(crate) async fn periodic_sweep_guard(&self, idle_wait: Duration) -> PeriodicSweepEntry<'_> {
-        let started = Instant::now();
-        let drained = tokio::time::timeout(idle_wait, self.wait_idle())
-            .await
-            .is_ok();
-        let guard = self.between_passes_sweep_guard().await;
+        // Tokio's clock (the same as the system's outside tests) so tests can
+        // measure the wait in virtual time.
+        let started = tokio::time::Instant::now();
+        if !self.beside_steps_enabled() {
+            let drained = tokio::time::timeout(idle_wait, self.wait_idle())
+                .await
+                .is_ok();
+            // The gate first, then the slot, as an admin sweep takes them.
+            let gate = self.between_passes_sweep_guard().await;
+            let slot = self.sweep_slot.lock().await;
+            let between_passes =
+                !drained || self.worker_active() || self.back_to_back_loop_running();
+            return PeriodicSweepEntry {
+                guard: SweepGuard {
+                    scheduler: self,
+                    gate: Some(gate),
+                    _slot: slot,
+                },
+                between_passes,
+                beside_steps: false,
+                waited: started.elapsed(),
+            };
+        }
+        let drained =
+            tokio::time::timeout(idle_wait.saturating_sub(SWEEP_GATE_TRY), self.wait_idle())
+                .await
+                .is_ok();
+        // The slot, then at most `SWEEP_GATE_TRY` for the gate: a caller
+        // that holds the gate and waits for the slot (an admin sweep) waits
+        // at most that long plus this sweep, which runs beside it.
+        let slot = self.sweep_slot.lock().await;
+        let gate = self.sweep_gate_within(SWEEP_GATE_TRY).await;
+        let beside_steps = gate.is_none();
         // A first-build lane or an admin drain waits for the sweep before
         // its next pass, like the worker: the sweep runs under the budget.
-        let between_passes = !drained || self.worker_active() || self.back_to_back_loop_running();
+        let between_passes =
+            beside_steps || !drained || self.worker_active() || self.back_to_back_loop_running();
         PeriodicSweepEntry {
-            guard,
+            guard: SweepGuard {
+                scheduler: self,
+                gate,
+                _slot: slot,
+            },
             between_passes,
+            beside_steps,
             waited: started.elapsed(),
         }
+    }
+
+    /// The write side of the gate if it comes within `wait`, taken between
+    /// two passes without queueing on the gate
+    /// ([`Self::between_passes_sweep_guard`]); `None` otherwise.
+    async fn sweep_gate_within(&self, wait: Duration) -> Option<RwLockWriteGuard<'_, ()>> {
+        if let Ok(guard) = self.maintenance_gate.try_write() {
+            return Some(guard);
+        }
+        tokio::time::timeout(wait, self.between_passes_sweep_guard())
+            .await
+            .ok()
     }
 
     /// Whether a compaction worker of this namespace is running or queued.
@@ -1204,6 +1465,8 @@ impl SweepSettings {
             // ([`busy_sweep_options`]); the admin sweep runs to the end.
             deadline: None,
             max_retired_versions: 0,
+            // Set by `guarded_cycle` for a sweep beside compaction steps.
+            in_flight: None,
         }
     }
 
@@ -1356,10 +1619,16 @@ pub(crate) enum GuardedCycle {
 ///
 /// The window is refreshed before the sweep reads the pins, so the sweep
 /// keeps exactly the configured history.
+///
+/// `beside_steps` is the scheduler whose compaction steps may be in flight
+/// (the caller's [`SweepGuard::beside_steps`]): once the cycle has fixed its
+/// clock, the sweep keeps what they read and write
+/// ([`CompactionScheduler::protect_steps_in_flight`]).
 pub(crate) async fn guarded_cycle(
     manifest_store: &namidb_storage::ManifestStore,
     settings: &SweepSettings,
     sweep: Option<SweepOptions>,
+    beside_steps: Option<&CompactionScheduler>,
     namespace: &str,
     metrics: &Metrics,
 ) -> GuardedCycle {
@@ -1387,6 +1656,11 @@ pub(crate) async fn guarded_cycle(
     let options = SweepOptions {
         now: Some(clock.now(settings.clock)),
         ..options
+    };
+    // After the clock is fixed (see `protect_steps_in_flight`).
+    let options = match beside_steps {
+        Some(scheduler) => scheduler.protect_steps_in_flight(options),
+        None => options,
     };
     let result = run_sweep(manifest_store, options, namespace, metrics)
         .await
@@ -1421,7 +1695,7 @@ pub(crate) async fn open_restore_point_window(
         .await;
         return;
     }
-    let _ = guarded_cycle(manifest_store, settings, None, namespace, metrics).await;
+    let _ = guarded_cycle(manifest_store, settings, None, None, namespace, metrics).await;
 }
 
 /// Run one orphan sweep for a namespace, log it, and publish the store
@@ -2993,6 +3267,10 @@ async fn run_scoped_pass(
     } else {
         None
     };
+    // Registered from before the basis to after the install or the discard
+    // of the uploads (it drops last): a periodic sweep beside this step
+    // keeps its basis and everything it uploads.
+    let step = scheduler.enter_step();
     let basis = {
         let wait_started = Instant::now();
         let writer = writer.lock().await;
@@ -3009,6 +3287,7 @@ async fn run_scoped_pass(
         let basis = writer
             .compaction_basis()
             .under_write_pressure(write_pressure);
+        step.took_basis(basis.base_manifest().version);
         if let Some(merge) = &nodes_merge {
             merge.captured(basis.base_manifest());
         }
@@ -3341,11 +3620,13 @@ async fn run_scoped_pass(
     };
     drop(install_hold);
     drop(writer);
-    // Still under this pass's compaction guard, so the janitor is not
-    // listing concurrently; the deletes run off the writer lock.
+    // Still under this pass's compaction guard and registered as in flight,
+    // so a sweep neither lists under the gate nor deletes these beside the
+    // step; the deletes run off the writer lock.
     if let Some((store, prefix, unreferenced)) = discard {
         discard_unreferenced_uploads(&store, &prefix, unreferenced, namespace).await;
     }
+    drop(step);
     result
 }
 
@@ -4835,7 +5116,9 @@ mod tests {
     /// periodic sweep still gets its guard, between two passes: it waits
     /// for the running pass to end (never starts during one) and keeps the
     /// next pass out until it is done.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // Virtual time: every wait below is a
+    // tokio timer, so the timing assertions hold however loaded the machine.
+    #[tokio::test(start_paused = true)]
     async fn a_periodic_sweep_runs_between_passes_when_compaction_never_goes_idle() {
         let scheduler = Arc::new(CompactionScheduler::new());
         let metrics = Metrics::new("test", Duration::ZERO);
@@ -4927,8 +5210,11 @@ mod tests {
     /// of a `CREATE INDEX`, an admin drain) starts at once instead of after
     /// the running pass AND the whole sweep. The sweep still runs between
     /// passes, once the gate is free.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // Virtual time: every wait below is a
+    // tokio timer, so the timing assertions hold however loaded the machine.
+    #[tokio::test(start_paused = true)]
     async fn a_waiting_periodic_sweep_does_not_hold_back_the_first_build_lane() {
+        use tokio::time::Instant;
         let scheduler = Arc::new(CompactionScheduler::new());
         assert_eq!(
             scheduler.admit(CompactionTrigger::Reactive),
@@ -4986,7 +5272,9 @@ mod tests {
     /// Review rW1011-1: the sweep no longer queues on the gate, so the worker
     /// yields to it between two passes: a worker with back-to-back passes
     /// (sustained ingest) cannot starve it, and no pass runs while it does.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // Virtual time: every wait below is a
+    // tokio timer, so the timing assertions hold however loaded the machine.
+    #[tokio::test(start_paused = true)]
     async fn a_busy_worker_lets_a_waiting_sweep_in_between_two_passes() {
         let scheduler = Arc::new(CompactionScheduler::new());
         let stop = Arc::new(AtomicBool::new(false));
@@ -5039,9 +5327,12 @@ mod tests {
     /// minutes, and the sweep with it), and no step runs while it holds the
     /// gate. A caller that holds the gate for the whole pass (an admin
     /// drain) takes none per step.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // Virtual time: every wait below is a
+    // tokio timer, so the timing assertions hold however loaded the machine.
+    #[tokio::test(start_paused = true)]
     async fn a_waiting_sweep_gets_the_gate_between_two_steps_of_one_pass() {
         use std::sync::atomic::AtomicUsize;
+        use tokio::time::Instant;
         let scheduler = Arc::new(CompactionScheduler::new());
         assert!(step_guard(&scheduler, PassGate::HeldByCaller)
             .await
@@ -5124,9 +5415,12 @@ mod tests {
     /// to park for the whole long step, 329 s beside a 258 s merge in a
     /// soak, so delta segments could reach their ceiling), and the sweep
     /// still gets the gate within the long step plus one delta run.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // Virtual time: every wait below is a
+    // tokio timer, so the timing assertions hold however loaded the machine.
+    #[tokio::test(start_paused = true)]
     async fn delta_runs_go_on_beside_a_long_step_while_a_sweep_waits() {
         use std::sync::atomic::AtomicUsize;
+        use tokio::time::Instant;
         let scheduler = Arc::new(CompactionScheduler::new());
         assert!(matches!(
             scheduler.admit(CompactionTrigger::Periodic),
@@ -5227,8 +5521,11 @@ mod tests {
     /// let it in after 51 ms). The loop now lets a waiting sweep in after
     /// its current pass, and no pass of it runs while the sweep holds the
     /// gate.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // Virtual time: every wait below is a
+    // tokio timer, so the timing assertions hold however loaded the machine.
+    #[tokio::test(start_paused = true)]
     async fn back_to_back_drain_passes_let_a_waiting_sweep_in_within_one_pass() {
+        use tokio::time::Instant;
         let scheduler = Arc::new(CompactionScheduler::new());
         let in_pass = Arc::new(AtomicBool::new(false));
         let drain = {
@@ -5285,8 +5582,11 @@ mod tests {
     /// pass runs, the sweep cannot get in, and the loop's passes go on rather
     /// than queue behind that pass AND the sweep (the first fix's property,
     /// now for every pass of the loop, not only its first).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // Virtual time: every wait below is a
+    // tokio timer, so the timing assertions hold however loaded the machine.
+    #[tokio::test(start_paused = true)]
     async fn back_to_back_passes_do_not_wait_for_a_sweep_that_waits_for_another_pass() {
+        use tokio::time::Instant;
         let scheduler = Arc::new(CompactionScheduler::new());
         let (in_pass_tx, in_pass_rx) = tokio::sync::oneshot::channel();
         let pass_done = Arc::new(AtomicBool::new(false));
@@ -5343,7 +5643,9 @@ mod tests {
     /// waits for it before its next pass. Before, `between_passes` looked at
     /// the worker only, so such a sweep had no deadline (W11 measured 7.6 to
     /// 41.2 s unbudgeted sweeps).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // Virtual time: every wait below is a
+    // tokio timer, so the timing assertions hold however loaded the machine.
+    #[tokio::test(start_paused = true)]
     async fn a_sweep_let_in_between_drain_passes_runs_under_the_busy_budget() {
         let scheduler = Arc::new(CompactionScheduler::new());
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -5383,6 +5685,7 @@ mod tests {
                 thin: None,
                 deadline: None,
                 max_retired_versions: 0,
+                in_flight: None,
             },
             entry.between_passes,
             DEFAULT_SWEEP_BUSY_BUDGET,
@@ -5710,6 +6013,569 @@ mod tests {
                 "{path} is referenced by the current manifest"
             );
         }
+    }
+
+    /// Where [`PausingStore`] holds a compaction step.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum StepStage {
+        /// At its first input GET: nothing read yet.
+        BeforeInputsAreRead,
+        /// Before its second output PUT: one output uploaded, more to come.
+        WhileOutputsAreWritten,
+        /// Before the manifest body PUT of its install: every output
+        /// uploaded, nothing committed.
+        BetweenUploadAndCommit,
+        /// Before the pointer CAS of its install: the body is written, the
+        /// commit is not published.
+        AboutToCommit,
+    }
+
+    /// Holds one compaction step at a [`StepStage`] until released, records
+    /// the SST objects uploaded since it was armed, and lists every object
+    /// whose name contains `planted-` two hours older than it is.
+    #[derive(Debug)]
+    struct PausingStore {
+        inner: Arc<dyn ObjectStore>,
+        armed: std::sync::Mutex<Option<StepStage>>,
+        sst_puts: std::sync::atomic::AtomicUsize,
+        uploads: std::sync::Mutex<Vec<object_store::path::Path>>,
+        paused: Notify,
+        release: Notify,
+    }
+
+    impl PausingStore {
+        fn new(inner: Arc<dyn ObjectStore>) -> Self {
+            Self {
+                inner,
+                armed: std::sync::Mutex::new(None),
+                sst_puts: std::sync::atomic::AtomicUsize::new(0),
+                uploads: std::sync::Mutex::new(Vec::new()),
+                paused: Notify::new(),
+                release: Notify::new(),
+            }
+        }
+
+        fn arm(&self, stage: StepStage) {
+            self.sst_puts.store(0, Ordering::SeqCst);
+            self.uploads.lock().unwrap().clear();
+            *self.armed.lock().unwrap() = Some(stage);
+        }
+
+        fn uploads(&self) -> Vec<object_store::path::Path> {
+            self.uploads.lock().unwrap().clone()
+        }
+
+        /// Pause here when `stage` is armed and `hit` holds; disarms.
+        async fn maybe_pause(&self, stage: StepStage, hit: bool) {
+            let take = {
+                let mut armed = self.armed.lock().unwrap();
+                let take = hit && *armed == Some(stage);
+                if take {
+                    *armed = None;
+                }
+                take
+            };
+            if take {
+                self.paused.notify_one();
+                self.release.notified().await;
+            }
+        }
+
+        async fn before_put(&self, location: &object_store::path::Path) {
+            let path = location.as_ref();
+            if path.contains("/sst/") {
+                let n = self.sst_puts.fetch_add(1, Ordering::SeqCst) + 1;
+                self.maybe_pause(StepStage::WhileOutputsAreWritten, n == 2)
+                    .await;
+            } else if path.contains("/manifest/pointer/") {
+                self.maybe_pause(StepStage::AboutToCommit, true).await;
+            } else if path.contains("/manifest/v") {
+                self.maybe_pause(StepStage::BetweenUploadAndCommit, true)
+                    .await;
+            }
+        }
+
+        fn after_put(&self, location: &object_store::path::Path) {
+            if location.as_ref().contains("/sst/") {
+                self.uploads.lock().unwrap().push(location.clone());
+            }
+        }
+    }
+
+    impl std::fmt::Display for PausingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PausingStore({})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for PausingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.before_put(location).await;
+            let out = self.inner.put_opts(location, payload, opts).await;
+            self.after_put(location);
+            out
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.before_put(location).await;
+            let out = self.inner.put_multipart_opts(location, opts).await;
+            self.after_put(location);
+            out
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.maybe_pause(
+                StepStage::BeforeInputsAreRead,
+                location.as_ref().contains("/sst/"),
+            )
+            .await;
+            self.inner.get_opts(location, options).await
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            use futures::StreamExt;
+            self.inner
+                .list(prefix)
+                .map(|meta| {
+                    meta.map(|mut meta| {
+                        if meta.location.as_ref().contains("planted-") {
+                            meta.last_modified -= chrono::Duration::hours(2);
+                        }
+                        meta
+                    })
+                })
+                .boxed()
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+    }
+
+    /// Every object the published manifest references, and every one an
+    /// unpublished manifest body above it references (a commit whose pointer
+    /// is owed), as absolute paths.
+    async fn referenced_objects(
+        store: &Arc<dyn ObjectStore>,
+        paths: &namidb_storage::NamespacePaths,
+    ) -> Vec<object_store::path::Path> {
+        use futures::TryStreamExt;
+        let manifest_store = namidb_storage::ManifestStore::new(store.clone(), paths.clone());
+        let current = manifest_store.load_current().await.unwrap().manifest;
+        let mut rels = namidb_storage::manifest_object_paths(&current);
+        let bodies: Vec<_> = store
+            .list(Some(&paths.manifest_dir()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        for meta in bodies {
+            let Some(version) = meta
+                .location
+                .filename()
+                .and_then(|name| name.strip_prefix('v'))
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            else {
+                continue;
+            };
+            if version > current.version {
+                let above = manifest_store.load_manifest_at(version).await.unwrap();
+                rels.extend(namidb_storage::manifest_object_paths(&above));
+            }
+        }
+        let prefix = paths.namespace_prefix();
+        rels.into_iter()
+            .map(|rel| object_store::path::Path::from(format!("{}/{rel}", prefix.as_ref())))
+            .collect()
+    }
+
+    async fn assert_all_exist(
+        store: &Arc<dyn ObjectStore>,
+        objects: &[object_store::path::Path],
+        what: &str,
+    ) {
+        use object_store::ObjectStoreExt;
+        for path in objects {
+            assert!(store.head(path).await.is_ok(), "{what}: {path} was deleted");
+        }
+    }
+
+    async fn assert_rows_readable(state: &AppState, ids: &[NodeId]) {
+        let snapshot = state.snapshot.load();
+        for id in ids {
+            assert!(
+                snapshot
+                    .borrow()
+                    .lookup_node("Person", *id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "node {id:?} lost"
+            );
+        }
+    }
+
+    /// A periodic sweep with the tightest guards (every unprotected object is
+    /// reclaimable at once), run the way the maintenance loop runs it.
+    async fn periodic_sweep(
+        state: &AppState,
+        manifest_store: &namidb_storage::ManifestStore,
+        idle_wait: Duration,
+    ) -> (bool, Duration, JanitorReport) {
+        let settings = SweepSettings {
+            min_age: Duration::ZERO,
+            superseded_min_age: Duration::ZERO,
+            ..SweepSettings::default()
+        };
+        let entry = state
+            .compaction_scheduler
+            .periodic_sweep_guard(idle_wait)
+            .await;
+        let horizon = state.snapshot.retention_horizon();
+        let options = busy_sweep_options(
+            state
+                .compaction_scheduler
+                .sweep_options(settings.options(horizon)),
+            entry.between_passes,
+            Duration::ZERO,
+        );
+        let cycle = guarded_cycle(
+            manifest_store,
+            &settings,
+            Some(options),
+            entry.guard.beside_steps(),
+            &state.namespace,
+            &state.metrics,
+        )
+        .await;
+        let GuardedCycle::Swept(Ok(report)) = cycle else {
+            panic!("the sweep did not run: {cycle:?}");
+        };
+        (entry.beside_steps, entry.waited, report)
+    }
+
+    /// A periodic sweep in the middle of a long Nodes merge, at `stage`,
+    /// runs beside it (it does not wait for the step), keeps everything the
+    /// step reads and has uploaded and everything a manifest references, and
+    /// removes a true orphan. Without `crash`, the step then installs; with
+    /// it, the process dies at that point and the store is reopened, and a
+    /// sweep then removes what the dead step left and keeps everything the
+    /// manifest references. The data reads back either way.
+    async fn sweep_in_the_middle_of_a_merge(stage: StepStage, crash: bool) {
+        use object_store::ObjectStoreExt;
+        let name = format!("maintenance-beside-{stage:?}-{crash}").to_lowercase();
+        let (_unused, paths) = namidb_storage::parse_uri(&format!("memory://{name}")).unwrap();
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let pausing = Arc::new(PausingStore::new(inner.clone()));
+        let store: Arc<dyn ObjectStore> = pausing.clone();
+        let writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let state = Arc::new(AppState::new(writer, None, name.clone()));
+        let manifest_store = namidb_storage::ManifestStore::new(store.clone(), paths.clone());
+        let ids = [NodeId::new(), NodeId::new(), NodeId::new()];
+        for (id, label) in ids.iter().zip(["first", "second", "third"]) {
+            commit_and_flush(&state, *id, label).await;
+        }
+        let orphan = paths.sst_object(0, "planted-orphan.parquet");
+        store
+            .put(
+                &orphan,
+                object_store::PutPayload::from(b"abandoned".to_vec()),
+            )
+            .await
+            .unwrap();
+        let inputs = referenced_objects(&store, &paths).await;
+
+        // The step holds the gate, as every step of a worker pass does.
+        pausing.arm(stage);
+        let step = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _gate = state.compaction_scheduler.compaction_guard().await;
+                run_nodes_pass(&state).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), pausing.paused.notified())
+            .await
+            .unwrap_or_else(|_| panic!("the merge never reached {stage:?}"));
+        assert_eq!(state.compaction_scheduler.steps_in_flight(), 1);
+        // What the step uploaded so far (before the competing compaction
+        // below, whose outputs a manifest references).
+        let uploaded = pausing.uploads();
+        if stage == StepStage::BeforeInputsAreRead {
+            // Another compaction merges the same inputs away meanwhile, so
+            // only the step's basis still references them.
+            let mut writer = state.writer.lock().await;
+            writer
+                .compact_l0(&Schema::empty())
+                .await
+                .expect("competing compaction");
+            state.snapshot.store(writer.owned_snapshot());
+        }
+        match stage {
+            StepStage::BeforeInputsAreRead => assert!(uploaded.is_empty()),
+            StepStage::WhileOutputsAreWritten => assert_eq!(uploaded.len(), 1),
+            StepStage::BetweenUploadAndCommit | StepStage::AboutToCommit => {
+                assert!(uploaded.len() >= 2, "{uploaded:?}")
+            }
+        }
+
+        // The sweep is due: it does not wait for the step.
+        let (beside, waited, report) = tokio::time::timeout(
+            Duration::from_secs(60),
+            periodic_sweep(&state, &manifest_store, Duration::ZERO),
+        )
+        .await
+        .expect("the sweep waited for the step in flight");
+        assert!(beside, "the step holds the gate: the sweep runs beside it");
+        assert!(waited >= SWEEP_GATE_TRY, "{waited:?}");
+        assert_all_exist(&store, &inputs, "an input of the step in flight").await;
+        assert_all_exist(&store, &uploaded, "an upload of the step in flight").await;
+        assert_all_exist(
+            &store,
+            &referenced_objects(&store, &paths).await,
+            "a manifest reference",
+        )
+        .await;
+        assert!(
+            store.head(&orphan).await.is_err(),
+            "a true orphan must be removed beside the step: {report:?}"
+        );
+        if stage == StepStage::BeforeInputsAreRead {
+            assert_eq!(report.in_flight_versions_kept, 1, "{report:?}");
+        }
+        if matches!(
+            stage,
+            StepStage::WhileOutputsAreWritten | StepStage::BetweenUploadAndCommit
+        ) {
+            // Referenced by nothing yet: kept only because the step runs.
+            assert!(report.skipped_in_flight >= uploaded.len(), "{report:?}");
+        }
+
+        if crash {
+            // The process dies with the step at `stage`.
+            step.abort();
+            assert!(step.await.unwrap_err().is_cancelled());
+            assert_eq!(state.compaction_scheduler.steps_in_flight(), 0);
+            drop(state);
+            let writer = WriterSession::open(store.clone(), paths.clone())
+                .await
+                .unwrap();
+            let reopened = AppState::new(writer, None, name);
+            let (beside, _, after) =
+                periodic_sweep(&reopened, &manifest_store, Duration::ZERO).await;
+            assert!(!beside, "no step runs after the reopen");
+            let referenced = referenced_objects(&store, &paths).await;
+            assert_all_exist(&store, &referenced, "a manifest reference after the reopen").await;
+            for path in &uploaded {
+                if !referenced.contains(path) {
+                    assert!(
+                        store.head(path).await.is_err(),
+                        "{path}, left by the dead step, must be removed: {after:?}"
+                    );
+                }
+            }
+            assert_rows_readable(&reopened, &ids).await;
+            return;
+        }
+
+        pausing.release.notify_one();
+        let pass = tokio::time::timeout(Duration::from_secs(60), step)
+            .await
+            .expect("the step ends")
+            .unwrap();
+        if stage == StepStage::BeforeInputsAreRead {
+            // It read every input (none was deleted) and then lost its
+            // install to the competing compaction.
+            assert!(
+                matches!(pass, Err(namidb_storage::Error::Precondition(_))),
+                "{pass:?}"
+            );
+        } else {
+            assert!(
+                matches!(pass, Ok(CompactionPass::Applied { .. })),
+                "{pass:?}"
+            );
+        }
+        assert_eq!(state.compaction_scheduler.steps_in_flight(), 0);
+        let (_, _, after) = periodic_sweep(&state, &manifest_store, Duration::ZERO).await;
+        let referenced = referenced_objects(&store, &paths).await;
+        assert_all_exist(&store, &referenced, "a manifest reference after the step").await;
+        // The merged-away inputs are reclaimed once no step reads them.
+        for path in inputs.iter().filter(|path| !referenced.contains(path)) {
+            assert!(store.head(path).await.is_err(), "{path}: {after:?}");
+        }
+        assert_rows_readable(&state, &ids).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sweep_before_a_merge_reads_its_inputs_keeps_them() {
+        sweep_in_the_middle_of_a_merge(StepStage::BeforeInputsAreRead, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sweep_while_a_merge_writes_its_outputs_keeps_them() {
+        sweep_in_the_middle_of_a_merge(StepStage::WhileOutputsAreWritten, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sweep_between_a_merge_upload_and_its_commit_keeps_the_upload() {
+        sweep_in_the_middle_of_a_merge(StepStage::BetweenUploadAndCommit, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sweep_while_a_merge_publishes_its_commit_keeps_the_upload() {
+        sweep_in_the_middle_of_a_merge(StepStage::AboutToCommit, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_crash_before_a_merge_reads_its_inputs_loses_nothing() {
+        sweep_in_the_middle_of_a_merge(StepStage::BeforeInputsAreRead, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_crash_while_a_merge_writes_its_outputs_loses_nothing() {
+        sweep_in_the_middle_of_a_merge(StepStage::WhileOutputsAreWritten, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_crash_between_a_merge_upload_and_its_commit_loses_nothing() {
+        sweep_in_the_middle_of_a_merge(StepStage::BetweenUploadAndCommit, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_crash_while_a_merge_publishes_its_commit_loses_nothing() {
+        sweep_in_the_middle_of_a_merge(StepStage::AboutToCommit, true).await;
+    }
+
+    /// The sweep starts within its idle wait (30 s by default) of being
+    /// due, whatever step runs: here the worker never goes idle and one step
+    /// holds the gate for an hour. It waits for idle, then at most
+    /// `SWEEP_GATE_TRY` for the gate (announced, so the worker starts no new
+    /// step meanwhile), then runs beside the step; the worker's next step
+    /// does not wait for it. With the 3.8.0-rc behaviour the sweep waits for
+    /// the step. Virtual time: nothing here depends on how loaded the
+    /// machine is.
+    #[tokio::test(start_paused = true)]
+    async fn a_sweep_starts_within_its_bound_beside_an_hour_long_step() {
+        for beside in [true, false] {
+            let scheduler = Arc::new(CompactionScheduler::new());
+            if !beside {
+                scheduler.disable_sweeps_beside_steps();
+            }
+            assert_eq!(
+                scheduler.admit(CompactionTrigger::Periodic),
+                Admission::StartWorker
+            );
+            let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+            let long_step = {
+                let scheduler = Arc::clone(&scheduler);
+                tokio::spawn(async move {
+                    let _step = step_guard(&scheduler, PassGate::PerStep).await;
+                    held_tx.send(()).unwrap();
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                })
+            };
+            held_rx.await.unwrap();
+            let due = tokio::time::Instant::now();
+            let entry = tokio::time::timeout(
+                Duration::from_secs(600),
+                scheduler.periodic_sweep_guard(DEFAULT_SWEEP_IDLE_WAIT),
+            )
+            .await;
+            if !beside {
+                assert!(entry.is_err(), "the 3.8.0-rc sweep waits for the step");
+                long_step.abort();
+                scheduler.worker_dropped();
+                continue;
+            }
+            let entry = entry.expect("the sweep waited for the hour-long step");
+            let started = due.elapsed();
+            assert!(started <= DEFAULT_SWEEP_IDLE_WAIT, "{started:?}");
+            assert!(
+                started >= DEFAULT_SWEEP_IDLE_WAIT - SWEEP_GATE_TRY,
+                "{started:?}"
+            );
+            assert!(entry.beside_steps && entry.between_passes);
+            assert!(entry.guard.beside_steps().is_some());
+            // No longer waiting: the worker's next step starts beside the
+            // sweep.
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                step_guard(&scheduler, PassGate::PerStep),
+            )
+            .await
+            .expect("the next step waited for a sweep that runs beside it");
+            drop(entry);
+            long_step.abort();
+            scheduler.worker_dropped();
+        }
+    }
+
+    /// A refresh of the restore point window takes the sweep slot only:
+    /// it does not wait for a step that holds the gate, and an admin sweep
+    /// (the gate, then the slot) waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_window_refresh_does_not_wait_for_a_step() {
+        let scheduler = Arc::new(CompactionScheduler::new());
+        let gate = scheduler.compaction_guard().await;
+        let refresh =
+            tokio::time::timeout(Duration::from_secs(1), scheduler.window_refresh_guard())
+                .await
+                .expect("the refresh waited for the step");
+        assert!(refresh.beside_steps().is_some());
+        drop(gate);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), scheduler.sweep_guard())
+                .await
+                .is_err(),
+            "an admin sweep must wait for a refresh in progress"
+        );
+        drop(refresh);
+        let admin = scheduler.sweep_guard().await;
+        assert!(admin.beside_steps().is_none());
     }
 
     /// G2: within the allowed skew the cycle judges every cutoff at the

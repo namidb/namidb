@@ -2491,11 +2491,13 @@ pub async fn run_with_memory_limits(
                 // pass out while the sweep lists and deletes: a pass holds
                 // the read side from its basis to its install, so none is
                 // between an upload and its install. A sweep first waits a
-                // bounded time for the burst to drain, then runs between
-                // two passes (3.8 W11: 3.7 waited for idle without a bound,
-                // and under sustained ingest the sweep never ran). A tick
-                // that only refreshes the window takes the guard too, so
-                // the refresh never races an admin sweep's.
+                // bounded time for the burst to drain, then for the gate
+                // between two steps (3.8: 3.7 waited for idle without a
+                // bound, and under sustained ingest the sweep never ran), and
+                // runs beside the steps in flight when the gate does not come
+                // in time, keeping what they read and write. A tick that only
+                // refreshes the window takes the sweep slot, so the refresh
+                // never races an admin sweep's.
                 let (_sweep_guard, between_passes) = if sweep_due {
                     let entry = state_for_maint
                         .compaction_scheduler
@@ -2504,12 +2506,12 @@ pub async fn run_with_memory_limits(
                     entry.observe(&state_for_maint.namespace, &state_for_maint.metrics);
                     (entry.guard, entry.between_passes)
                 } else {
-                    // A window refresh, taken between two passes without
-                    // queueing on the gate (review rW1011-1).
+                    // A window refresh: the sweep slot only; it deletes
+                    // nothing, so compaction steps go on.
                     (
                         state_for_maint
                             .compaction_scheduler
-                            .between_passes_sweep_guard()
+                            .window_refresh_guard()
                             .await,
                         false,
                     )
@@ -2549,6 +2551,7 @@ pub async fn run_with_memory_limits(
                     &maint_manifest_store,
                     &sweep,
                     options,
+                    _sweep_guard.beside_steps(),
                     &state_for_maint.namespace,
                     &state_for_maint.metrics,
                 )
@@ -8665,6 +8668,7 @@ async fn admin_sweep_run(
         target.history,
         &settings,
         Some(options),
+        _sweep_guard.beside_steps(),
         target.namespace,
         target.metrics,
     )

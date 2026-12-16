@@ -391,7 +391,7 @@ struct SweepGuardMetrics {
     thin_bytes_deleted: AtomicU64,
     thin_skipped_live: AtomicU64,
     /// 3.8 W11: periodic sweeps by how they entered (`[idle, between_passes]`).
-    periodic_entries: [AtomicU64; 2],
+    periodic_entries: [AtomicU64; 3],
     /// 3.8 W11: time periodic sweeps waited for their guard, in microseconds.
     periodic_wait_us: AtomicU64,
     /// 3.8 W11: when the latest periodic sweep started (Unix seconds).
@@ -470,9 +470,19 @@ impl Metrics {
     /// 3.8 W11: count one periodic sweep that got its guard after `waited`,
     /// with the compaction scheduler idle or between two passes of a burst
     /// that had not drained within `NAMIDB_SWEEP_IDLE_WAIT`.
-    pub fn observe_periodic_sweep_entry(&self, between_passes: bool, waited: Duration) {
+    pub fn observe_periodic_sweep_entry(
+        &self,
+        between_passes: bool,
+        beside_steps: bool,
+        waited: Duration,
+    ) {
         let g = &self.sweep_guards;
-        g.periodic_entries[usize::from(between_passes)].fetch_add(1, Ordering::Relaxed);
+        let entry = if beside_steps {
+            2
+        } else {
+            usize::from(between_passes)
+        };
+        g.periodic_entries[entry].fetch_add(1, Ordering::Relaxed);
         g.periodic_wait_us.fetch_add(
             u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -1115,10 +1125,10 @@ impl Metrics {
         }
         let _ = writeln!(
             out,
-            "# HELP namidb_sweep_periodic_total Periodic orphan sweeps by how they started: with the compaction scheduler idle, or between two passes of a burst that did not drain within NAMIDB_SWEEP_IDLE_WAIT."
+            "# HELP namidb_sweep_periodic_total Periodic orphan sweeps by how they started: with the compaction scheduler idle, between two compaction steps of a burst that did not drain within NAMIDB_SWEEP_IDLE_WAIT, or beside the steps in flight when the gate did not come between two steps in time."
         );
         let _ = writeln!(out, "# TYPE namidb_sweep_periodic_total counter");
-        for (entry, i) in [("idle", 0), ("between_passes", 1)] {
+        for (entry, i) in [("idle", 0), ("between_passes", 1), ("beside_steps", 2)] {
             let _ = writeln!(
                 out,
                 "namidb_sweep_periodic_total{{entry=\"{entry}\"}} {}",
