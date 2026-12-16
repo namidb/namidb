@@ -4025,6 +4025,12 @@ fn render_planning_memory(out: &mut String, memory: &crate::memory::MemoryGovern
             crate::statement_cache::clears(),
         ),
         (
+            "namidb_plan_analyses_forgotten_total",
+            "Times the analyses kept with cached plans were forgotten (the plans given up \
+             since the last time reached the statement cache budget, or a reclaim).",
+            crate::statement_cache::analyses_forgotten(),
+        ),
+        (
             "namidb_memory_idle_admissions_total",
             "Statements admitted over the memory ceiling, one at a time, because no statement \
              was running after a reclaim.",

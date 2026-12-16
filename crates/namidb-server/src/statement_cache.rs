@@ -34,7 +34,7 @@
 //! cache ([`clear_all`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use namidb_query::parser::ParseError;
@@ -84,6 +84,60 @@ static CHARGED: AtomicUsize = AtomicUsize::new(0);
 static NOT_KEPT: AtomicU64 = AtomicU64::new(0);
 /// Times [`clear_all`] emptied the caches.
 static CLEARS: AtomicU64 = AtomicU64::new(0);
+/// Whether this process turned the plan-analysis cache on
+/// ([`enable_routing_cache_from_env`]).
+static ROUTING_ON: AtomicBool = AtomicBool::new(false);
+/// Bytes of plans whose analysis was kept with them
+/// (`routing_cache::keep`) that the caches gave up since the analyses were
+/// last forgotten.
+static ROUTED_GIVEN_UP: AtomicUsize = AtomicUsize::new(0);
+/// Times the kept plan analyses were forgotten.
+static ANALYSES_FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Turn the plan-analysis cache on unless `NAMIDB_ROUTING_CACHE` is
+/// `0`/`false`/`off`/`no` (the server binary calls it once at boot).
+pub fn enable_routing_cache_from_env() {
+    namidb_query::exec::routing_cache::enable_from_env();
+    let on = std::env::var("NAMIDB_ROUTING_CACHE")
+        .map(|raw| {
+            !matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true);
+    ROUTING_ON.store(on, Ordering::Relaxed);
+}
+
+/// 3.8: the analysis of a kept plan (`routing_cache::keep`) is about as
+/// large as the plan, and the analysis cache lets it go only when it is
+/// full (512 plans), not when the statement cache gives the plan up: one
+/// 1,500-step plan kept its 190 MB analysis after the plan was gone.
+/// Forget every kept analysis (they are rebuilt on use) once the plans
+/// given up since the last time add up to the budget, so what outlives its
+/// plan stays within about the budget.
+fn routed_plan_given_up(bytes: usize) {
+    let given_up = ROUTED_GIVEN_UP
+        .fetch_add(bytes, Ordering::Relaxed)
+        .saturating_add(bytes);
+    if given_up > budget_bytes() {
+        forget_plan_analyses();
+    }
+}
+
+fn forget_plan_analyses() {
+    ROUTED_GIVEN_UP.store(0, Ordering::Relaxed);
+    if ROUTING_ON.load(Ordering::Relaxed) {
+        namidb_query::exec::routing_cache::set_enabled(false);
+        namidb_query::exec::routing_cache::set_enabled(true);
+        ANALYSES_FORGOTTEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Times the kept plan analyses were forgotten (process total).
+pub fn analyses_forgotten() -> u64 {
+    ANALYSES_FORGOTTEN.load(Ordering::Relaxed)
+}
 
 /// The process-wide budget of the statement caches, in bytes: a sixteenth
 /// of the memory ceiling, between 4 and 64 MiB (64 MiB without a ceiling),
@@ -247,6 +301,7 @@ pub fn clear_all() -> usize {
     if freed > 0 {
         CLEARS.fetch_add(1, Ordering::Relaxed);
     }
+    forget_plan_analyses();
     freed
 }
 
@@ -275,11 +330,16 @@ impl Default for StatementCache {
 struct Charged<V> {
     value: V,
     bytes: usize,
+    /// A plan whose analysis was kept with it (`routing_cache::keep`).
+    routed: bool,
 }
 
 impl<V> Drop for Charged<V> {
     fn drop(&mut self) {
         CHARGED.fetch_sub(self.bytes, Ordering::Relaxed);
+        if self.routed {
+            routed_plan_given_up(self.bytes);
+        }
     }
 }
 
@@ -373,9 +433,22 @@ impl<V> Bounded<V> {
             }
         }
         self.text_bytes = self.text_bytes.saturating_add(text.len());
-        self.map
-            .insert(text.to_owned(), Charged { value, bytes });
+        self.map.insert(
+            text.to_owned(),
+            Charged {
+                value,
+                bytes,
+                routed: false,
+            },
+        );
         true
+    }
+
+    /// The entry of `text` had its analysis kept with it.
+    fn mark_routed(&mut self, text: &str) {
+        if let Some(entry) = self.map.get_mut(text) {
+            entry.routed = ROUTING_ON.load(Ordering::Relaxed);
+        }
     }
 }
 
@@ -483,7 +556,13 @@ impl StatementCache {
         if let Some(hit) = self.cached_plan(text, catalog) {
             return Ok(hit);
         }
-        self.plan_now(text, parsed, version, catalog, PlanCost::of(parsed, text.len()))
+        self.plan_now(
+            text,
+            parsed,
+            version,
+            catalog,
+            PlanCost::of(parsed, text.len()),
+        )
     }
 
     /// Plan `parsed` now (off the request worker when `cost` says so) and
@@ -530,6 +609,7 @@ impl StatementCache {
             // copied). A plan the cache does not keep is not registered:
             // its analysis would outlive it.
             namidb_query::exec::routing_cache::keep(&plan);
+            plans.by_text.mark_routed(text);
         }
         Ok(plan)
     }
@@ -596,13 +676,53 @@ mod tests {
     }
 
     fn chain(n: usize, salt: usize) -> String {
-        format!("MATCH (a:Deep{salt}){} RETURN count(*) AS c", "-->()".repeat(n))
+        format!(
+            "MATCH (a:Deep{salt}){} RETURN count(*) AS c",
+            "-->()".repeat(n)
+        )
     }
 
     /// 3.8: an engine that answered a few distinct long patterns kept every
     /// plan (about 200 MB each at 1,500 steps) and refused every statement
     /// after that. A plan larger than a quarter of the budget is planned
     /// and served but not kept, and what is kept stays within the budget.
+    #[test]
+    fn analyses_kept_with_plans_go_when_their_plans_go() {
+        // Turns the process-wide plan-analysis cache on.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "analyses_kept_with_plans_go_when_their_plans_go",
+        ) {
+            return;
+        }
+        std::env::set_var(STATEMENT_CACHE_MAX_BYTES_ENV, (16usize << 20).to_string());
+        std::env::set_var("NAMIDB_ROUTING_CACHE", "1");
+        enable_routing_cache_from_env();
+        assert_eq!(budget_bytes(), 16 << 20);
+        let catalog = Arc::new(StatsCatalog::default());
+        let cache = StatementCache::default();
+        // Plans of 100 steps (a few MB each, with their analyses) kept and
+        // given up for newer ones: otherwise every analysis stays until 512
+        // plans have been kept.
+        for salt in 1..=40 {
+            let text = chain(100, salt);
+            let q = cache.parse(&text).unwrap();
+            let plan = cache.plan(&text, &q, 1, &catalog).unwrap();
+            assert!(Arc::ptr_eq(
+                &plan,
+                &cache.plan(&text, &q, 1, &catalog).unwrap()
+            ));
+        }
+        let forgotten = analyses_forgotten();
+        assert!(forgotten >= 1, "the analyses outlived their plans");
+        assert!(ROUTED_GIVEN_UP.load(Ordering::Relaxed) <= budget_bytes());
+        // The memory guard's reclaim forgets them too.
+        clear_all();
+        assert!(analyses_forgotten() > forgotten);
+        assert_eq!(ROUTED_GIVEN_UP.load(Ordering::Relaxed), 0);
+        namidb_query::exec::routing_cache::set_enabled(false);
+    }
+
     #[test]
     fn plans_are_kept_within_the_memory_budget() {
         let catalog = Arc::new(StatsCatalog::default());
@@ -617,7 +737,10 @@ mod tests {
         let q = cache.parse(&big).unwrap();
         let first = cache.plan(&big, &q, 1, &catalog).unwrap();
         let again = cache.plan(&big, &q, 1, &catalog).unwrap();
-        assert!(!Arc::ptr_eq(&first, &again), "a plan this large is not kept");
+        assert!(
+            !Arc::ptr_eq(&first, &again),
+            "a plan this large is not kept"
+        );
         assert!(entries_not_kept() >= 1);
         assert!(!cache.maps.plans.lock().unwrap().by_text.contains_key(&big));
         // Plans of 300 steps (about 14 MB each) are kept, up to the budget.
