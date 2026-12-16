@@ -13,8 +13,9 @@ use std::sync::Arc;
 use namidb_core::id::{NamespaceId, NodeId};
 use namidb_core::schema::Schema;
 use namidb_core::value::Value;
+use namidb_storage::ingest::OpenBootstrap;
 use namidb_storage::manifest::SstKind;
-use namidb_storage::{NamespacePaths, NodeWriteRecord, WriterSession};
+use namidb_storage::{NamespacePaths, NodeWriteRecord, SessionCaches, WriterSession};
 use object_store::memory::InMemory;
 use object_store::ObjectStore;
 
@@ -128,6 +129,25 @@ async fn values_an_earlier_release_acknowledged_flush_and_read_back() {
     writer.commit_batch().await.unwrap();
     check_all(&writer, &rows, "memtable").await;
     drop(writer);
+
+    // An open that defers its writer claim (as a server's does) reports
+    // them before the claim.
+    let prepared = WriterSession::open_prepared(
+        store.clone(),
+        ns.clone(),
+        SessionCaches::none(),
+        Default::default(),
+        OpenBootstrap::Never,
+    )
+    .await
+    .unwrap()
+    .expect("the namespace exists");
+    assert!(!prepared.is_claimed());
+    assert_eq!(
+        prepared.stored_value_report().map(|report| report.nodes),
+        Some(5)
+    );
+    drop(prepared);
 
     // The open reports the replayed rows the pages cannot store.
     let mut writer = WriterSession::open(store.clone(), ns.clone())
