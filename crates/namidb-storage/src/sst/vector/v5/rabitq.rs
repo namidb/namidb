@@ -134,6 +134,18 @@ const MEMBER_CANDIDATE_CAP: usize = 16_384;
 /// are re-ranked exactly and stay under [`MEMBER_CANDIDATE_CAP`].
 const MEMBER_BOUND_WIDENING: f32 = 2.0;
 
+/// The widening that turns the statistical bound into one that cannot fail
+/// (`NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1`). A row's code `ō` is `α·o +
+/// sqrt(1-α²)·e` for its unit rotated residual `o` and a unit `e ⊥ o`, so
+/// the estimate `|r|·<ō, P y>/α` of `<r, y>` errs by `|r|·sqrt(1-α²)/α ·
+/// <e, P y>`, at most the row's `e` factor times `|P y| = |q - c|`. The
+/// statistical bound is that times `ε / sqrt(D - 1)`; this undoes it, with
+/// a 0.1 % margin for the f32 rounding of the factors and the rotation.
+pub(crate) fn exact_member_widening(padded: usize) -> f32 {
+    let padded = padded as f32;
+    (padded - 1.0).max(1.0).sqrt() / epsilon() * 1.001
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only: build bases as releases before the section did.
@@ -1432,6 +1444,12 @@ enum Offered {
 struct Selector {
     k: usize,
     cap: usize,
+    /// Whether `cap` limits the candidates by count (an exact member scan
+    /// keeps every candidate its bound admits; `cap` then only paces the
+    /// pruning by threshold).
+    capped: bool,
+    /// Candidates held when the next prune runs.
+    prune_at: usize,
     lower: BinaryHeap<MinF32>,
     threshold: f32,
     candidates: Vec<Candidate>,
@@ -1442,10 +1460,20 @@ impl Selector {
         Self {
             k,
             cap,
+            capped: true,
+            prune_at: cap.saturating_mul(4).max(64),
             lower: BinaryHeap::with_capacity(k + 1),
             threshold: f32::NEG_INFINITY,
             candidates: Vec::with_capacity(cap.min(4096)),
         }
+    }
+
+    /// Keep every candidate whose upper bound reaches the threshold, however
+    /// many (the exact member scan: a count cap would drop rows its bound
+    /// cannot rule out).
+    fn uncapped(mut self) -> Self {
+        self.capped = false;
+        self
     }
 
     fn workspace_bytes(k: usize, cap: usize) -> usize {
@@ -1493,8 +1521,18 @@ impl Selector {
             upper,
             factors,
         });
-        if self.candidates.len() >= self.cap.saturating_mul(4).max(64) {
+        if self.candidates.len() >= self.prune_at {
             self.prune(self.cap.saturating_mul(2));
+            if !self.capped {
+                // Pruned by threshold only: wait until the set doubles
+                // again, so a large exact set is not re-filtered per row.
+                self.prune_at = self
+                    .candidates
+                    .len()
+                    .saturating_mul(2)
+                    .max(self.cap.saturating_mul(4))
+                    .max(64);
+            }
         }
         if improved {
             Offered::Improved
@@ -1507,7 +1545,7 @@ impl Selector {
         let threshold = self.threshold;
         self.candidates
             .retain(|candidate| candidate.upper >= threshold);
-        if self.candidates.len() > keep {
+        if self.capped && self.candidates.len() > keep {
             self.candidates
                 .select_nth_unstable_by(keep, |a, b| b.estimate.total_cmp(&a.estimate));
             self.candidates.truncate(keep);
@@ -2127,7 +2165,22 @@ impl VectorV5Reader {
         }
         let mut rotate_scratch = vec![0.0f32; index.rotation.padded];
         let (mut scan_hits, mut scan_misses) = (0u64, 0u64);
+        // The member scan widens every row's bound (see
+        // [`MEMBER_BOUND_WIDENING`]); `NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1`
+        // widens it to the bound that cannot fail and keeps every candidate
+        // that bound admits.
+        let exact_members = member_scan && super::member_scan_exact_enabled();
+        let widening = if exact_members {
+            exact_member_widening(index.rotation.padded)
+        } else if members.is_some() {
+            MEMBER_BOUND_WIDENING
+        } else {
+            1.0
+        };
         let mut selector = Selector::new(final_k, cap);
+        if exact_members {
+            selector = selector.uncapped();
+        }
         let mut center = Vec::with_capacity(self.footer.dim as usize);
         let code_bytes = index.code_bytes;
         let mut eligible_rows_seen = 0usize;
@@ -2252,11 +2305,6 @@ impl VectorV5Reader {
                             }
                         }
                         Ok(true)
-                    };
-                    let widening = if members.is_some() {
-                        MEMBER_BOUND_WIDENING
-                    } else {
-                        1.0
                     };
                     let mut admitted = 0u32;
                     let mut improved = 0u32;
@@ -4642,6 +4690,174 @@ mod tests {
             let (_, exact) = truth.iter().find(|(other, _)| other == id).unwrap();
             assert!((score - exact).abs() < 1e-5);
         }
+    }
+
+    /// Unit vectors at `dim` dimensions around `+3` (non-members) or `-3`
+    /// (members, every 12th row) on the first axis, uniform noise of width
+    /// one on every axis, in a seeded order: the members are one tight
+    /// cluster far from queries taken near the other one, so their score
+    /// gaps are far below the code bound.
+    fn far_member_rows(count: u32, dim: usize, seed: u64) -> Vec<([u8; 16], Vec<f32>)> {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut rows: Vec<([u8; 16], Vec<f32>)> = (0..count)
+            .map(|ordinal| {
+                let far = ordinal.is_multiple_of(12);
+                (id(ordinal), far_member_vector(&mut rng, dim, far))
+            })
+            .collect();
+        for index in (1..rows.len()).rev() {
+            rows.swap(index, rng.gen_range(0..=index));
+        }
+        rows
+    }
+
+    fn far_member_vector(rng: &mut ChaCha8Rng, dim: usize, far: bool) -> Vec<f32> {
+        (0..dim)
+            .map(|axis| {
+                let center = match (axis, far) {
+                    (0, true) => -3.0,
+                    (0, false) => 3.0,
+                    _ => 0.0,
+                };
+                center + rng.gen_range(-0.5..0.5f32)
+            })
+            .collect()
+    }
+
+    /// A base of `rows` [`far_member_rows`] at `dim` dimensions, built with
+    /// the engine's page size and branching.
+    async fn far_member_index(rows: u32, dim: usize, seed: u64) -> VectorV5Reader {
+        let body = build_body_v5_with_filter_postings(
+            &descriptor(VectorMetric::Cosine, dim as u32),
+            far_member_rows(rows, dim, seed),
+            VectorFilterPostings::new(),
+            VectorV5BuildOptions::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .0;
+        open(&body).await
+    }
+
+    /// `(searches whose scores differ from the exact top-k, searches)` of
+    /// member scans at each of `ks` for `queries` queries near the
+    /// non-members.
+    async fn member_scan_misses(
+        reader: &VectorV5Reader,
+        dim: usize,
+        queries: usize,
+        ks: &[usize],
+        seed: u64,
+    ) -> (usize, usize) {
+        let member = |id: &[u8; 16]| row_of(id).is_multiple_of(12);
+        let members = (0..reader.point_count() as u32)
+            .filter(|ordinal| ordinal.is_multiple_of(12))
+            .count();
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let (mut misses, mut searches) = (0, 0);
+        for _ in 0..queries {
+            let query = far_member_vector(&mut rng, dim, false);
+            let deepest = ks.iter().copied().max().unwrap_or(0);
+            let truth = exact_top(reader, &query, deepest, member).await;
+            for &k in ks {
+                let result = reader
+                    .search_members(&query, k, 8, &member)
+                    .await
+                    .unwrap()
+                    .expect("a base with codes answers");
+                assert_eq!(result.eligible_rows_seen, members);
+                searches += 1;
+                let want = &truth[..k.min(truth.len())];
+                let differs = result.hits.len() != want.len()
+                    || result.hits.iter().zip(want).any(|((_, got), (_, want))| {
+                        (got - want).abs() > 1e-5 * want.abs().max(1.0)
+                    });
+                if differs {
+                    misses += 1;
+                }
+            }
+        }
+        (misses, searches)
+    }
+
+    /// [`member_scan_misses`] with `NAMIDB_VECTOR_MEMBER_SCAN_EXACT` on.
+    async fn exact_member_scan_misses(
+        reader: &VectorV5Reader,
+        dim: usize,
+        queries: usize,
+        ks: &[usize],
+        seed: u64,
+    ) -> (usize, usize) {
+        super::super::MEMBER_SCAN_EXACT_OVERRIDE.with(|cell| cell.set(Some(true)));
+        let counts = member_scan_misses(reader, dim, queries, ks, seed).await;
+        super::super::MEMBER_SCAN_EXACT_OVERRIDE.with(|cell| cell.set(None));
+        counts
+    }
+
+    /// The member scan's default bound (twice the codes' statistical error
+    /// bound, as in 3.7.0) now and then drops a true top-`k` member: a row
+    /// whose code errs past it in the queries' common direction is ranked
+    /// below rows it beats. 54,000 rows at 16 dimensions, one in twelve a
+    /// member in a tight cluster far from the queries: over 400 seeded
+    /// indexes, 4 had a search that missed (5 of 6,400 searches). This is
+    /// one of them; the bound that cannot fail
+    /// (`NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1`) answers every search exactly.
+    #[tokio::test]
+    async fn the_exact_member_scan_bound_never_misses_a_member() {
+        const DIM: usize = 16;
+        const SEED: u64 = 316;
+        let ks = [10, 50];
+        let reader = far_member_index(54_000, DIM, SEED).await;
+        let (misses, searches) = member_scan_misses(&reader, DIM, 8, &ks, SEED + 1_000).await;
+        assert_eq!(searches, 16);
+        assert!(
+            misses > 0,
+            "the default bound answered all {searches} searches exactly"
+        );
+        let (exact_misses, _) = exact_member_scan_misses(&reader, DIM, 8, &ks, SEED + 1_000).await;
+        assert_eq!(exact_misses, 0, "the exact bound missed a member");
+    }
+
+    #[test]
+    fn the_exact_member_scan_setting_is_off_unless_switched_on() {
+        for on in ["1", "true", "on", " ON ", "True"] {
+            assert!(super::super::parse_member_scan_exact(on), "{on:?}");
+        }
+        for off in ["", "0", "false", "off", "yes", "2", "exact"] {
+            assert!(!super::super::parse_member_scan_exact(off), "{off:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "census of member-scan misses over seeded indexes; set MEMBER_SCAN_CENSUS_SEEDS=from..to"]
+    async fn member_scan_miss_census() {
+        let var =
+            |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+        let seeds = var("MEMBER_SCAN_CENSUS_SEEDS", "0..4");
+        let (from, to) = seeds.split_once("..").unwrap();
+        let (from, to): (u64, u64) = (from.parse().unwrap(), to.parse().unwrap());
+        let rows: u32 = var("MEMBER_SCAN_CENSUS_ROWS", "54000").parse().unwrap();
+        let queries: usize = var("MEMBER_SCAN_CENSUS_QUERIES", "8").parse().unwrap();
+        let dim: usize = var("MEMBER_SCAN_CENSUS_DIM", "16").parse().unwrap();
+        let ks: Vec<usize> = var("MEMBER_SCAN_CENSUS_KS", "10,50")
+            .split(',')
+            .map(|k| k.trim().parse().unwrap())
+            .collect();
+        let (mut default_total, mut exact_total, mut searches_total) = (0, 0, 0);
+        for seed in from..to {
+            let reader = far_member_index(rows, dim, seed).await;
+            let (misses, searches) =
+                member_scan_misses(&reader, dim, queries, &ks, seed + 1_000).await;
+            let (exact_misses, _) =
+                exact_member_scan_misses(&reader, dim, queries, &ks, seed + 1_000).await;
+            eprintln!(
+                "CENSUS seed {seed}: default {misses}/{searches} exact {exact_misses}/{searches}"
+            );
+            default_total += misses;
+            exact_total += exact_misses;
+            searches_total += searches;
+        }
+        eprintln!("CENSUS total default {default_total} exact {exact_total} of {searches_total}");
     }
 
     /// The member scan is the exact top-`k` of its members even when its

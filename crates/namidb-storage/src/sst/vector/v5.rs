@@ -551,6 +551,48 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// `NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1` (opt-in): the member scan selects
+/// its re-rank candidates with the RaBitQ error bound that cannot fail
+/// (`|r|·sqrt(1-α²)/α · |q - c|`, see `rabitq::exact_member_widening`)
+/// instead of twice the statistical bound, and keeps every candidate that
+/// bound admits (no count cap), so it is the exact top-`k` of its members.
+/// Off by default (as 3.7.0): at 16-64 dimensions it re-ranks 2-10 times
+/// the rows and took 1.1-4.6 times as long.
+pub(crate) fn member_scan_exact_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = MEMBER_SCAN_EXACT_OVERRIDE.with(|cell| cell.get()) {
+        return enabled;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var("NAMIDB_VECTOR_MEMBER_SCAN_EXACT").unwrap_or_default();
+        let enabled = parse_member_scan_exact(&raw);
+        if enabled {
+            tracing::info!(
+                "NAMIDB_VECTOR_MEMBER_SCAN_EXACT: the vector member scan uses the bound that \
+                 cannot fail (exact top-k of its members, more rows re-ranked)"
+            );
+        }
+        enabled
+    })
+}
+
+/// `1`, `true` or `on` (case and surrounding spaces ignored) turn it on;
+/// anything else keeps the default.
+fn parse_member_scan_exact(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on"
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: force the exact member-scan bound on this thread.
+    pub(crate) static MEMBER_SCAN_EXACT_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// `NAMIDB_VECTOR_PROBE_ROWS=1`: add the row budget to the page budget.
 /// Off by default (3.5.4/3.5.5's pages only): on a 386k-row base of small
 /// leaves the row budget probed 3-6x the rows of the page budget, which made
