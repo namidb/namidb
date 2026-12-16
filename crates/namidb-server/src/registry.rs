@@ -1194,7 +1194,7 @@ impl NamespaceRegistry {
                             .await;
                         entry.observe(&ns, &metrics);
                         let between_passes = entry.between_passes;
-                        let _sweep_guard = entry.guard;
+                        let sweep_guard = entry.guard;
                         // Orphan sweep — no writer lock; the retention horizon
                         // (RFC-027) keeps it from deleting a body a live
                         // reader still references. The clock probe, then the
@@ -1209,22 +1209,25 @@ impl NamespaceRegistry {
                             &ms,
                             &sweep,
                             Some(options),
+                            sweep_guard.beside_steps(),
                             &ns,
                             &metrics,
                         )
                         .await;
+                        drop(sweep_guard);
                         resume_sweep = crate::maintenance::sweep_stopped_by_budget(&cycle);
                         if let crate::maintenance::GuardedCycle::Swept(Err(e)) = cycle {
                             error!(namespace = %ns, error = %e, "orphan sweep failed");
                         }
                     } else {
                         // Between sweeps the window lease is still refreshed
-                        // every tick, under the sweep guard like every refresh,
-                        // taken between two passes without queueing on the gate.
-                        let _sweep_guard =
-                            s.compaction_scheduler.between_passes_sweep_guard().await;
-                        let _ = crate::maintenance::guarded_cycle(&ms, &sweep, None, &ns, &metrics)
-                            .await;
+                        // every tick, under the sweep slot like every refresh
+                        // (it deletes nothing, so compaction steps go on).
+                        let _sweep_guard = s.compaction_scheduler.window_refresh_guard().await;
+                        let _ = crate::maintenance::guarded_cycle(
+                            &ms, &sweep, None, None, &ns, &metrics,
+                        )
+                        .await;
                     }
                     // Read-side fence probe (RFC-027): drop readiness if a
                     // peer writer's epoch has fenced this namespace, so a
