@@ -160,9 +160,11 @@ the entries under Added, Changed and Fixed have the detail.
   once, or when the memory in use leaves no room for its planning.
 - The parse and plan caches share one budget (`NAMIDB_STATEMENT_CACHE_MAX_BYTES`,
   a sixteenth of the ceiling between 4 and 64 MiB, 64 MiB without one): a
-  statement whose plan is larger than a quarter of it (roughly one pattern
-  of more than 80 relationships on the smallest budget, 320 on the full
-  64 MiB) is planned again each time it is sent instead of being reused.
+  statement whose parse or plan is larger than a quarter of it is planned
+  again each time it is sent instead of being reused. With planning
+  linear this takes more than one long pattern: on a release build with
+  the 4 MiB minimum, `MATCH` chains of 100 to 2,048 steps were all kept
+  (a 1,000-step one took about 0.8 MB).
 - Over the memory ceiling with no statement running, the guard admits one
   statement at a time after its reclaim, and the readiness probe reports
   memory pressure only while a statement is running (both refused for as

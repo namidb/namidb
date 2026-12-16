@@ -86,9 +86,10 @@ included, and its readiness probe for as long as it idled.
 ## Statement caches and planning
 
 A statement's parse and plan are kept per namespace for reuse. A plan can
-be far larger than its text: one `MATCH` of 1,500 relationship steps (7.5 KB)
-plans to a few MB (about 2 KB per step; before 3.8.0 every pair of its
-relationships was listed and the plan held about 200 MB). The caches of all namespaces now share one budget, measured as
+be far larger than its text, though since planning is linear not by much: a
+cached 1,000-step `MATCH` (5 KB) takes about 0.8 MB (before 3.8.0 every
+pair of a pattern's relationships was listed, and a 1,500-step plan held
+about 200 MB). The caches of all namespaces now share one budget, measured as
 each entry is built (the bytes the building thread kept): a sixteenth of the
 ceiling, between 4 and 64 MiB (64 MiB without a ceiling;
 `NAMIDB_STATEMENT_CACHE_MAX_BYTES` sets it). An entry larger than a quarter
