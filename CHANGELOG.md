@@ -298,9 +298,11 @@ the entries under Added, Changed and Fixed have the detail.
   3.7.0 in every pair measured). See **Sustained ingest keeps the L0 merge
   going** under **Changed**.
 - Vector, on a small engine: the RAM tier of the range cache picks its
-  eviction policy by its size when it opens
-  (`NAMIDB_RANGE_CACHE_EVICTION=auto`, the default): S3-FIFO from 256 MiB,
-  LRU (3.7's policy) below. With S3-FIFO at every size, a 1 GiB engine
+  eviction policy by the kind of store and its size when it opens
+  (`NAMIDB_RANGE_CACHE_EVICTION=auto`, the default). In front of an object
+  store (`s3://`, `gs://`, `az://`) it is S3-FIFO at every size; in front
+  of a local store (`file://`, `memory://`) S3-FIFO from 256 MiB and LRU
+  (3.7's policy) below. With S3-FIFO at every size, a 1 GiB engine
   (`NAMIDB_MEMORY_MAX_BYTES` 858,993,459, `NAMIDB_CACHE_MAX_BYTES`
   256 MiB, a RAM tier of about 39-54 MiB) answered `k = 100` vector
   searches at 16 and 64 connections with up to 7-16 % fewer queries per
@@ -335,9 +337,14 @@ the entries under Added, Changed and Fixed have the detail.
   interleaved runs) S3-FIFO answered `k = 100` 5-12 % faster than LRU at
   1, 4 and 16 connections and issued 11-18 % fewer object-store reads per
   statement (hit ratio 0.87 against 0.84 at one connection); both answered
-  far faster than 3.7.0. For a latency-bound store at low
-  concurrency, `s3fifo` is the better choice; 64 connections behind latency
-  were not measured. With an NVMe tier, `auto` chooses from the RAM tier
+  far faster than 3.7.0. That is why `auto` keeps S3-FIFO in front of an
+  object store, where every miss is a request with the store's latency,
+  and picks LRU only for a small tier in front of a local store, where a
+  miss is cheap and the shard lock is what limits (the server records the
+  kind of store from `--store` before the cache opens; an embedding, from
+  the first database it opens; a store of unknown kind is treated as
+  local). 64 connections behind latency were not measured. With a local
+  store and an NVMe tier, `auto` chooses from the RAM tier
   as it is when the cache opens, before the persistent index reservation
   (`used`) gives room back, so a large device can leave a tier under
   256 MiB at open and LRU for good; set the policy there. At the 1 GiB size 3.8 reports about 1.9 times 3.7's
@@ -1116,7 +1123,11 @@ the entries under Added, Changed and Fixed have the detail.
   clients; single runs). Counting costs nothing
   measurable: vector search k=10 at 64 connections on 16 cores ran
   2,516/s counting, 2,491/s with the wrapper only forwarding and 2,487/s
-  before this change (3 rounds each, spread about 2%).
+  before this change (3 rounds each, spread about 2%; measured with an
+  earlier out-of-line wrapper that skipped the count with
+  `NAMIDB_MEMORY_GUARD_BASIS=rss`; the released wrapper counts with `rss`
+  too, since checking the switch at every allocation would cost more than
+  the count, and nothing reads it).
 - **Small plans.** Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0`
   turns it off): mimalloc purge delay 1 s (was 10 s), a statement's
   guaranteed share of the query pool is min(budget/8, pool/16, 64 MiB),
@@ -1898,11 +1909,26 @@ the entries under Added, Changed and Fixed have the detail.
   statement memo, the columnar aggregate's endpoint memo and
   `NodeSimilarity`'s byte cap keep their per-holder sizes.
   `NAMIDB_NODE_CHARGE=holder` restores the 3.7 rule. Charging and
-  crediting a node is one plain counter update each: an earlier 3.8 build
-  made node-heavy reads slower than 3.7.0 with its stricter updates (on
-  one LDBC SF1 store, paired with 3.7.0 on the same cores, IC6 6% and IC12
-  7% slower; with the final 3.8.0 build IC6 took 0.2-3.3% longer and IC12
-  -1.5% to +0.9% in three paired rounds, answers unchanged).
+  crediting a node no longer touches anything shared: a node carries an
+  8-byte ticket of its statement's ledger instead of a reference-counted
+  pointer to it, and its charge and credit are added to a per-thread
+  delta that reaches the ledger's shared counter only every 64 KiB either
+  way (`NODE_LEDGER_FLUSH_BYTES`), when the thread moves to another
+  statement, and when it exits. Before, every node made four atomic
+  updates of one shared cache line (the pointer's reference count up and
+  down, the charge, the credit): an earlier 3.8 build made node-heavy reads
+  slower than 3.7.0 (on one LDBC SF1 store, paired with 3.7.0 on the same
+  cores, IC6 6% and IC12 7% slower), and with the per-node updates made
+  relaxed IC12 was still 2.2-2.9% slower on every store layout and IC6
+  1.1% in the last paired rounds, while `NAMIDB_NODE_CHARGE=holder` was
+  2% faster than 3.7.0 on IC12. A test counts the shared updates: 100,000
+  nodes built, sized and dropped under a budget now make at most two per
+  64 KiB of node heap (charges and credits) instead of 200,000. The
+  ledger a statement checks is exact for the thread that checks it and
+  misses less than 64 KiB per other thread that charged it (a statement
+  runs on its worker and the threads of its parallel legs, which flush
+  when they end); refusals still trip within one check step
+  (`METER_FLUSH_BYTES`, 256 KiB) plus that.
 
 - **`size()` of a pattern comprehension or of `COLLECT { }` counts the
   matches instead of building the list.** `size([(l)-[:T]->(a) | a.num])`
@@ -2567,7 +2593,12 @@ affects 3.7.0 unless it says otherwise.
   and free): `NAMIDB_MEMORY_GUARD_BASIS=rss` turns the count off (and
   restores the 3.7 guard) and recovered part of the difference on IC2 in
   earlier rounds; what is left on IC1 is not explained. This one is
-  specific to 3.8.0.
+  specific to 3.8.0. In the last paired rounds IC12 was still 2.2-2.9%
+  and IC6 1.1% slower, which the per-node cost of charging nodes once
+  explained (`NAMIDB_NODE_CHARGE=holder` made IC12 2% faster than 3.7.0);
+  that cost was removed afterwards (see **Node values are charged once
+  to the per-query memory budget** under **Changed**), and the paired run
+  that measures the result has not been made yet.
 - **A deep record 3.7.0 acknowledged before the upgrade.** A node property
   value nested more than 32 levels that 3.7.0 acknowledged but could not
   flush keeps every flush of its namespace failing under 3.8.0 too, until

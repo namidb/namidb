@@ -1578,6 +1578,10 @@ pub async fn run_with_memory_limits(
     query_memory_max_bytes: usize,
 ) -> anyhow::Result<()> {
     namidb_storage::validate_cache_configuration().map_err(anyhow::Error::msg)?;
+    // 3.8.0: the range cache's default eviction follows the kind of store
+    // (S3-FIFO in front of an object store), so record it before the cache
+    // opens.
+    namidb_storage::range_cache::note_primary_store_uri(&config.store_uri);
     // 3.8: planning memory counts against the per-query budget too (a
     // pattern's relationship-uniqueness pairs grow with its square).
     namidb_query::set_plan_memory_limit(query_memory_max_bytes);
