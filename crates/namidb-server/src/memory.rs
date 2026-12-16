@@ -4417,6 +4417,55 @@ mod tests {
         );
     }
 
+    /// Steady short statements keep the idle purge from firing but do not
+    /// hold back the busy purge: with a fifth of a small ceiling retained,
+    /// the retained purge runs while statements keep starting; once they
+    /// stop, the idle purge fires after the idle delay.
+    #[test]
+    fn steady_short_statements_still_get_the_retained_purge_and_idle_after() {
+        // The process-wide purge clock decides `purge_due`: own process.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "steady_short_statements_still_get_the_retained_purge_and_idle_after",
+        ) {
+            return;
+        }
+        let max = 1usize << 30;
+        let idle_after = purge_idle_with(None, max);
+        assert_eq!(idle_after, DEFAULT_PURGE_IDLE, "a 1 GiB ceiling is a small plan");
+        let retained = percent(max, 20);
+        let mut idle = IdlePurge::default();
+        let mut started = 0u64;
+        let t0 = Instant::now();
+        // First tick: the registry count is seen once, nothing to compare.
+        assert!(!idle.started_since_last_tick(Some(started)));
+        let mut triggers = Vec::new();
+        // A short statement between every two ticks for 10 s.
+        for tick in 1..=20u64 {
+            started += 1;
+            let running = usize::from(idle.started_since_last_tick(Some(started)));
+            assert_eq!(running, 1, "tick {tick}");
+            let now = t0 + Duration::from_millis(500 * tick);
+            if let Some(trigger) = idle.next(now, running, retained, max, idle_after, 10) {
+                triggers.push(trigger);
+            }
+        }
+        assert!(
+            triggers.first() == Some(&PurgeTrigger::Retained)
+                && triggers.iter().all(|t| *t == PurgeTrigger::Retained),
+            "{triggers:?}"
+        );
+        // Traffic stops: no new statement, idle after the delay (the
+        // retained trigger is left out here: 0%).
+        let stop = t0 + Duration::from_millis(500 * 21);
+        assert!(!idle.started_since_last_tick(Some(started)));
+        assert_eq!(idle.next(stop, 0, retained, max, idle_after, 0), None);
+        assert_eq!(
+            idle.next(stop + idle_after, 0, retained, max, idle_after, 0),
+            Some(PurgeTrigger::Idle)
+        );
+    }
+
     /// A statement that starts and ends between two ticks keeps the
     /// process out of idle, and the idle purge is a small-plan default.
     #[test]
