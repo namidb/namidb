@@ -3387,6 +3387,7 @@ impl WriterSession {
         self.install_current(outcome.committed.clone());
         // Reclaim cache side-map entries for SSTs this compaction merged away.
         self.prune_sst_cache();
+        self.recount_node_property_keys().await;
         Ok(outcome)
     }
 
@@ -3642,6 +3643,7 @@ impl WriterSession {
         // generation boundary so incremental MERGE memory is bounded by the
         // rows touched between flushes, not by the lifetime of the writer.
         self.unique_index.drop_partial_maps();
+        self.recount_node_property_keys().await;
         Ok(outcome)
     }
 
@@ -3825,6 +3827,7 @@ impl WriterSession {
             version = committed.manifest.version,
             "installed background flush"
         );
+        self.recount_node_property_keys().await;
         Ok(BackgroundFlushInstall::Installed(Box::new(FlushOutcome {
             committed,
             ssts_written,

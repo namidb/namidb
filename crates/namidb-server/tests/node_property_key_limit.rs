@@ -6,8 +6,10 @@
 //! compaction of the namespace failed. The count is exact at the limit, also
 //! after a restart (seeded from the flushed catalogs and the replayed
 //! memtable), and a store that already holds too many names (written with a
-//! higher limit, as 3.7.0 did) opens, reads, and flushes again once the extra
-//! properties are removed.
+//! higher limit, as 3.7.0 did) opens, reads, reports it in `/v0/health`,
+//! and flushes (without property pages for that SST). Names no node holds
+//! any more are freed at the next flush, or at the next compaction when they
+//! were already flushed, without a restart.
 //!
 //! One test: the limit is a process-wide setting.
 
@@ -47,6 +49,29 @@ async fn flush(app: &axum::Router) -> (StatusCode, String) {
     let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn compact(app: &axum::Router) -> (StatusCode, String) {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v0/admin/compact")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn health(app: &axum::Router) -> Value {
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v0/health")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
 }
 
 async fn open(store: &Arc<dyn ObjectStore>, name: &str) -> axum::Router {
@@ -197,9 +222,64 @@ async fn node_property_names_past_the_catalog_limit_are_refused_before_staging()
     assert!(status.is_success(), "flush: {status} {body}");
     drop(app);
 
+    // Names nobody holds any more are freed at the next flush (a name only
+    // the memtable held) or compaction (a name already flushed), without a
+    // restart: 3.8.0 release candidates freed them only on reopen.
+    let freed = "node-property-key-limit-freed";
+    let app = open(&store, freed).await;
+    for query in [
+        format!("CREATE (:Keep {})", props("p", 0, 40)),
+        format!("CREATE (:Gone {})", props("g", 0, 24)),
+    ] {
+        let (status, body) = send(&app, &query, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+    }
+    let (status, body) = send(&app, "CREATE (:Keep {fresh0: 1})", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "64 names: {body}");
+    let (status, body) = send(&app, "MATCH (n:Gone) DETACH DELETE n", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = flush(&app).await;
+    assert!(status.is_success(), "flush: {status} {body}");
+    let (status, body) = send(&app, "CREATE (:Keep {fresh0: 1})", json!({})).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the deleted node's names were never flushed: freed at the flush: {body}"
+    );
+    // 41 names. Flush 23 more, delete them: still held by the flushed SST
+    // until a compaction drops the deleted node.
+    let (status, body) = send(
+        &app,
+        &format!("CREATE (:Gone {})", props("h", 0, 23)),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = flush(&app).await;
+    assert!(status.is_success(), "flush: {status} {body}");
+    let (status, body) = send(&app, "MATCH (n:Gone) DETACH DELETE n", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = flush(&app).await;
+    assert!(status.is_success(), "flush: {status} {body}");
+    let (status, body) = send(&app, "CREATE (:Keep {fresh1: 1})", json!({})).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "flushed names stay: {body}"
+    );
+    let (status, body) = compact(&app).await;
+    assert!(status.is_success(), "compact: {status} {body}");
+    let (status, body) = send(&app, "CREATE (:Keep {fresh1: 1})", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "freed by the compaction: {body}");
+    assert_eq!(count(&app, "MATCH (n:Keep) RETURN count(n) AS c").await, 3);
+    assert_eq!(count(&app, "MATCH (n:Gone) RETURN count(n) AS c").await, 0);
+    drop(app);
+
     // A store written past the limit (here with a higher one, as 3.7.0
-    // allowed): it opens and reads, its flush fails, new names are refused,
-    // and removing the extra properties lets the flush through.
+    // allowed): it opens, reads, reports the names in `/v0/health`, and
+    // flushes (the node SST is written without property pages; its values
+    // read back from the SST body), new names are refused until the extra
+    // properties are gone, and then a compaction frees them.
     let poisoned = "node-property-key-limit-poisoned";
     set_limit(1000);
     let app = open(&store, poisoned).await;
@@ -220,13 +300,19 @@ async fn node_property_names_past_the_catalog_limit_are_refused_before_staging()
     drop(app);
     set_limit(64);
     let app = open(&store, poisoned).await;
+    let health = health(&app).await;
+    let stored = health["stored_values"].as_str().unwrap_or_default();
+    assert!(stored.contains("80 distinct property names"), "{health}");
+    assert!(health.get("flush").is_none(), "{health}");
     assert_eq!(count(&app, "MATCH (n:P) RETURN count(n) AS c").await, 1);
     assert_eq!(count(&app, "MATCH (n:X) RETURN n.x19 AS c").await, 1);
     let (status, body) = flush(&app).await;
     assert!(
-        !status.is_success(),
-        "flush of 80 names under a limit of 64: {body}"
+        status.is_success(),
+        "a flush writes every acknowledged row: {status} {body}"
     );
+    assert_eq!(count(&app, "MATCH (n:X) RETURN n.x19 AS c").await, 1);
+    assert_eq!(count(&app, "MATCH (n:P) RETURN n.p59 AS c").await, 1);
     let (status, body) = send(&app, "CREATE (:P {fresh: 1})", json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let (status, body) = send(&app, "CREATE (:P {p1: 7})", json!({})).await;
@@ -238,14 +324,25 @@ async fn node_property_names_past_the_catalog_limit_are_refused_before_staging()
         status.is_success(),
         "flush after the repair: {status} {body}"
     );
-    assert_eq!(count(&app, "MATCH (n:P) RETURN count(n) AS c").await, 2);
+    let (status, body) = compact(&app).await;
+    assert!(status.is_success(), "compact: {status} {body}");
+    let (status, body) = send(&app, "CREATE (:P {fresh: 1})", json!({})).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "61 names after the compaction: {body}"
+    );
+    assert_eq!(count(&app, "MATCH (n:P) RETURN count(n) AS c").await, 3);
     assert_eq!(
         count(&app, "MATCH (n:P {p1: 7}) RETURN count(n) AS c").await,
         1
     );
+    let (status, body) = flush(&app).await;
+    assert!(status.is_success(), "flush: {status} {body}");
     drop(app);
     let app = open(&store, poisoned).await;
-    assert_eq!(count(&app, "MATCH (n:P) RETURN count(n) AS c").await, 2);
+    assert_eq!(count(&app, "MATCH (n:P) RETURN count(n) AS c").await, 3);
     assert_eq!(count(&app, "MATCH (n:X) RETURN count(n) AS c").await, 0);
+    assert_eq!(count(&app, "MATCH (n:P) RETURN n.p59 AS c").await, 1);
     std::env::remove_var("NAMIDB_NODE_PROPERTY_MAX_PROPERTIES");
 }

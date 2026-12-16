@@ -176,13 +176,15 @@ the entries under Added, Changed and Fixed have the detail.
   `MERGE`, `UNWIND` batches and Parquet loads, over HTTP and Bolt. 3.7.0
   acknowledged such a write and then failed every flush and compaction of
   the namespace. The names are counted as nodes are written (one lookup
-  per property, nothing read from the store); a name whose last value was
-  removed stays counted until the namespace is opened again (the refusal
-  says so): after removing properties to make room for new names, reopen
-  the namespace (restart the engine). A namespace that 3.7.0 already took
-  past the limit opens and reads; new names are refused there, and
-  removing the extra properties (or the nodes holding them) lets the next
-  flush through.
+  per property, nothing read from the store). A name no node holds any
+  more is freed at the next flush when only unflushed writes held it, or
+  at the next compaction when it was already flushed, without a restart
+  (the refusal says so; near the limit each flush and compaction recounts
+  the names the stored rows hold). A namespace that 3.7.0 already took
+  past the limit opens, reads, says so in `/v0/health` (`stored_values`)
+  and flushes (see **Fixed**); new names are refused there until the
+  extra properties (or the nodes holding them) are removed and a
+  compaction has run.
 - A node write holding a property value the property pages cannot store
   is refused with 400 `eval_error` naming the limit and its setting,
   before anything is staged: a Map key longer than 1,024 bytes
