@@ -137,6 +137,9 @@ enum Repr {
     },
 }
 
+/// A chain hop's tail, key, chain id and position.
+type ChainParts<'a> = (&'a Option<Arc<Link>>, &'a Arc<HopKey>, u64, usize);
+
 impl UniqueRels {
     /// No relationship to compare with.
     pub const fn new() -> Self {
@@ -190,7 +193,7 @@ impl UniqueRels {
         Self::from(names)
     }
 
-    fn chain_parts(&self) -> Option<(&Option<Arc<Link>>, &Arc<HopKey>, u64, usize)> {
+    fn chain_parts(&self) -> Option<ChainParts<'_>> {
         match &self.0 {
             Repr::Chain {
                 tail,
@@ -688,7 +691,7 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             let t = &types[(seed >> 33) as usize % types.len()];
             let name = format!("r{i}");
-            let name = ((seed >> 20) % 3 != 0).then_some(name.as_str());
+            let name = (!(seed >> 20).is_multiple_of(3)).then_some(name.as_str());
             let a = chain.enter(t, name);
             let b = listed.enter(t, name);
             assert_eq!(a, b);
