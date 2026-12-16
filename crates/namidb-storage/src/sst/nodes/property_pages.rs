@@ -839,6 +839,38 @@ pub fn check_node_property_values(properties: &BTreeMap<String, Value>) -> Resul
     Ok(())
 }
 
+/// Why the property pages cannot store `properties` (a name or a value past
+/// a ceiling of the configured [`NodePropertyPageConfig`]), or `None`. The
+/// same checks the page builder runs, without encoding anything.
+pub fn node_properties_unstorable(properties: &BTreeMap<String, Value>) -> Option<String> {
+    static CONFIG: std::sync::OnceLock<NodePropertyPageConfig> = std::sync::OnceLock::new();
+    let config = CONFIG.get_or_init(|| NodePropertyPageConfig::from_env().unwrap_or_default());
+    for (name, value) in properties {
+        if name.is_empty() || name.len() > config.max_property_name_bytes {
+            return Some(format!(
+                "property name of {} bytes (names of 1 to {} bytes can be stored)",
+                name.len(),
+                config.max_property_name_bytes
+            ));
+        }
+        if matches!(value, Value::Null) {
+            continue;
+        }
+        let mut elements = 0u64;
+        match measure_value(value, 0, &mut elements, config) {
+            Ok(len) if len > 0 && len <= config.max_value_bytes => {}
+            Ok(len) => {
+                return Some(format!(
+                    "property `{name}`: encoded value requires {len} bytes, above {}",
+                    config.max_value_bytes
+                ))
+            }
+            Err(error) => return Some(format!("property `{name}`: {error}")),
+        }
+    }
+    None
+}
+
 fn measure_value(
     value: &Value,
     depth: u16,
@@ -1529,6 +1561,22 @@ pub struct NodePropertyPageBuilder {
     last_ordinal: Option<u64>,
     node_count: u64,
     cell_count: u64,
+    /// Why these pages cannot be built ([`Self::push_sorted_or_refuse`]):
+    /// a stored row holds a name or value past the pages' ceilings.
+    refused: Option<String>,
+}
+
+/// What [`NodePropertyPageBuilder::finish_or_refuse`] produced.
+#[derive(Debug)]
+pub enum NodePropertyPagesBuild {
+    /// The pages, ready to upload.
+    Pages(NodePropertyPageUpload),
+    /// A row of the SST holds a property name or value the pages cannot
+    /// store (one that an earlier release acknowledged, or more names than
+    /// the catalog holds): the SST is written without pages, and readers take
+    /// every property from its Parquet body, which holds them exactly (as for
+    /// an SST written before the pages existed). The text says which ceiling.
+    Refused(String),
 }
 
 impl NodePropertyPageBuilder {
@@ -1547,6 +1595,7 @@ impl NodePropertyPageBuilder {
             last_ordinal: None,
             node_count: 0,
             cell_count: 0,
+            refused: None,
         })
     }
 
@@ -1614,6 +1663,69 @@ impl NodePropertyPageBuilder {
         self.last_node_id = Some(node_id);
         self.last_ordinal = Some(ordinal);
         Ok(())
+    }
+
+    /// [`Self::push_sorted`] for a flush or a compaction, which must write
+    /// every stored row whatever it holds: a row whose property name or value
+    /// the pages cannot store (a ceiling of [`NodePropertyPageConfig`])
+    /// abandons the pages instead of failing, and [`Self::finish_or_refuse`]
+    /// then says why. Out-of-order rows and I/O failures still fail.
+    pub fn push_sorted_or_refuse(
+        &mut self,
+        node_id: [u8; 16],
+        ordinal: u64,
+        properties: &BTreeMap<String, Value>,
+    ) -> Result<()> {
+        if self
+            .last_node_id
+            .is_some_and(|previous| node_id <= previous)
+        {
+            return Err(Error::precondition(
+                "node property rows must be strictly NodeId-sorted",
+            ));
+        }
+        if self
+            .last_ordinal
+            .is_some_and(|previous| ordinal <= previous)
+        {
+            return Err(Error::precondition(
+                "node property ordinals must be strictly ascending",
+            ));
+        }
+        if self.refused.is_none() {
+            match self.push_sorted(node_id, ordinal, properties) {
+                Ok(()) => return Ok(()),
+                // Every content ceiling of the pages is a precondition; the
+                // order was checked above.
+                Err(Error::Precondition(reason)) => {
+                    // Free the scratch the abandoned pages held.
+                    self.sorter = CellSorter::new(self.config.sort_memory_bytes);
+                    self.refused = Some(reason);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.node_count = self
+            .node_count
+            .checked_add(1)
+            .ok_or_else(|| Error::invariant("node property node count exceeds u64"))?;
+        self.last_node_id = Some(node_id);
+        self.last_ordinal = Some(ordinal);
+        Ok(())
+    }
+
+    /// [`Self::finish`] for a builder fed by [`Self::push_sorted_or_refuse`]:
+    /// the pages, or why the SST goes without them (a row past a ceiling, or
+    /// a catalog past its name count or bytes).
+    pub fn finish_or_refuse(self) -> Result<NodePropertyPagesBuild> {
+        if let Some(reason) = self.refused {
+            return Ok(NodePropertyPagesBuild::Refused(reason));
+        }
+        match self.finish() {
+            Ok(upload) => Ok(NodePropertyPagesBuild::Pages(upload)),
+            Err(Error::Precondition(reason)) => Ok(NodePropertyPagesBuild::Refused(reason)),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn finish(self) -> Result<NodePropertyPageUpload> {

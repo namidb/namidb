@@ -13,10 +13,14 @@
 //! flush and compaction of the namespace failed.
 //!
 //! The count is a set of names: exact while no property is removed. A name
-//! whose last value was removed stays counted until the namespace is opened
-//! again (a compaction may have dropped it by then), so the refusal errs on
-//! the side of the storage, never past it. The check costs one hash lookup
-//! per property of a written node; nothing is read from the store.
+//! whose last value was removed stays counted until no stored row holds it:
+//! once the count is at least half a ceiling, every flush and compaction
+//! counts the names again from what the node SSTs and the memtable hold
+//! ([`NodeKeyBudget::replace_known`]), so a name is freed by the flush that
+//! writes its removal (when its values were never flushed) or by the
+//! compaction that merges its flushed values away. The refusal errs on the
+//! side of the storage, never past it. The check costs one hash lookup per
+//! property of a written node; nothing is read from the store.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -90,6 +94,45 @@ impl NodeKeyBudget {
         self.known.len() + self.staged_set.len()
     }
 
+    /// The property name ceiling, when checked.
+    pub(crate) fn max_properties(&self) -> Option<usize> {
+        self.limits.map(|limits| limits.max_properties)
+    }
+
+    /// Whether the count is at least half of a ceiling, where a recount
+    /// after a flush or a compaction is worth its cost (it reads the node
+    /// SSTs' name sets and decodes the memtable's node rows).
+    pub(crate) fn near_limit(&self) -> bool {
+        let Some(limits) = self.limits else {
+            return false;
+        };
+        self.len().saturating_mul(2) >= limits.max_properties
+            || (self.known_bytes + self.staged_bytes).saturating_mul(2) >= limits.max_catalog_bytes
+    }
+
+    /// Replace the durable names with `names`, a fresh count of what the
+    /// stored rows hold (the node SSTs and the memtable). A staged name that
+    /// a stored row holds too becomes durable; the others stay staged.
+    pub(crate) fn replace_known(&mut self, names: HashSet<String>) {
+        if self.limits.is_none() {
+            return;
+        }
+        self.known_bytes = names.iter().map(|name| catalog_bytes(name)).sum();
+        self.known = names;
+        let known = &self.known;
+        let mut freed = 0u64;
+        self.staged.retain(|(_, name)| {
+            let durable = known.contains(name.as_str());
+            if durable {
+                freed += catalog_bytes(name);
+            }
+            !durable
+        });
+        self.staged_set
+            .retain(|name| !known.contains(name.as_str()));
+        self.staged_bytes -= freed;
+    }
+
     /// Refuse `properties` when storing them would take the namespace's
     /// node property names past what the property pages hold, or when a
     /// name is empty or longer than they keep. Stages nothing.
@@ -126,8 +169,9 @@ impl NodeKeyBudget {
             return Err(Error::PropertyKeyLimit {
                 detail: format!(
                     "this write would give the namespace's nodes {count} distinct property \
-                     names; at most {} can be stored (the names of removed properties are \
-                     freed when the namespace is next opened)",
+                     names; at most {} can be stored (a name is freed when no node holds it \
+                     any more: at the next flush, or at the next compaction when its values \
+                     were already flushed)",
                     limits.max_properties
                 ),
                 limit: limits.max_properties as u64,
@@ -139,8 +183,9 @@ impl NodeKeyBudget {
             return Err(Error::PropertyKeyLimit {
                 detail: format!(
                     "this write would make the namespace's node property names take {bytes} \
-                     bytes of catalog; at most {} can be stored (the names of removed properties are \
-                     freed when the namespace is next opened)",
+                     bytes of catalog; at most {} can be stored (a name is freed when no node \
+                     holds it any more: at the next flush, or at the next compaction when its \
+                     values were already flushed)",
                     limits.max_catalog_bytes
                 ),
                 limit: limits.max_catalog_bytes,
@@ -241,6 +286,29 @@ mod tests {
         b.commit_prefix(1);
         assert_eq!(b.len(), 4 - 1 + 1);
         assert!(b.known.contains("d") && b.staged == vec![(0, "e".to_string())]);
+    }
+
+    #[test]
+    fn a_recount_frees_names_no_stored_row_holds() {
+        let mut b = budget(4);
+        b.extend_known(["a", "b", "c"]);
+        b.check(&props(&["d"])).unwrap();
+        b.observe(0, &props(&["d"]));
+        assert!(b.check(&props(&["e"])).is_err());
+        assert!(b.near_limit());
+        // The stored rows now hold `a` and `d` only (`d` was committed).
+        b.replace_known(["a".to_string(), "d".to_string()].into_iter().collect());
+        assert_eq!(b.len(), 2);
+        assert!(b.staged.is_empty() && b.staged_set.is_empty() && b.staged_bytes == 0);
+        assert_eq!(b.known_bytes, 2 * CATALOG_ENTRY_FIXED_BYTES + 2);
+        b.check(&props(&["e", "f"])).unwrap();
+        // A staged name no stored row holds stays staged.
+        b.observe(0, &props(&["e"]));
+        b.replace_known(["a".to_string()].into_iter().collect());
+        assert_eq!(b.len(), 2);
+        b.rollback_to(0);
+        assert_eq!(b.len(), 1);
+        assert!(!budget(10).near_limit());
     }
 
     #[test]

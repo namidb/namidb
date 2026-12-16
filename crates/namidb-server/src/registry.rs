@@ -605,6 +605,9 @@ impl NamespaceRegistry {
         // Create the snapshot from the writer's owned snapshot (required by
         // SnapshotCell::new).
         let snapshot = Arc::new(SnapshotCell::new(writer.owned_snapshot()));
+        // 3.8: what the open found among the replayed rows, for `/v0/health`.
+        let writer_health = WriterHealth::with_fence_policy(self.maintenance.fence_policy);
+        writer_health.set_stored_values(writer.stored_value_report().map(|r| r.to_string()));
 
         let state = Arc::new(NamespaceState {
             namespace: namespace.to_string(),
@@ -619,7 +622,7 @@ impl NamespaceRegistry {
             maintenance_tasks: std::sync::Mutex::new(Vec::new()),
             retired: std::sync::atomic::AtomicBool::new(false),
             quiesced: tokio::sync::OnceCell::new(),
-            writer_health: WriterHealth::with_fence_policy(self.maintenance.fence_policy),
+            writer_health,
             flush_notify: Arc::new(tokio::sync::Notify::new()),
             query_gate: (self.maintenance.max_concurrent_queries_per_namespace > 0).then(|| {
                 Arc::new(tokio::sync::Semaphore::new(
@@ -925,6 +928,7 @@ impl NamespaceRegistry {
                                                 warn!(namespace = %ns, error = %e, "flush waits for a search segment compaction");
                                             } else {
                                                 error!(namespace = %ns, error = %e, "periodic flush build failed");
+                                                s.writer_health.note_flush_failed(&e);
                                             }
                                             if e.is_local_persistence() {
                                                 s.writer_health.mark_persistence_degraded(
@@ -962,6 +966,12 @@ impl NamespaceRegistry {
                                 }
                                 retry_after = None;
                                 s.writer_health.clear_persistence_degraded();
+                                if !matches!(
+                                    installed,
+                                    Some(namidb_storage::BackgroundFlushInstall::Superseded)
+                                ) {
+                                    s.writer_health.note_flush_succeeded();
+                                }
                                 s.snapshot.store(w.owned_snapshot());
                                 (l0_trigger > 0 && w.max_l0_bucket_len() >= l0_trigger)
                                     || w.search_compaction_due()
@@ -973,6 +983,7 @@ impl NamespaceRegistry {
                                     warn!(namespace = %ns, error = %e, "flush waits for a search segment compaction");
                                 } else {
                                     error!(namespace = %ns, error = %e, "periodic flush failed");
+                                    s.writer_health.note_flush_failed(&e);
                                 }
                                 if e.is_local_persistence() {
                                     s.writer_health.mark_persistence_degraded(
@@ -1735,6 +1746,10 @@ async fn complete_deferred_claim(
         match writer.complete_claim().await {
             Ok(()) => {
                 state.snapshot.store(writer.owned_snapshot());
+                // The claim counted the flushed property names too.
+                state
+                    .writer_health
+                    .set_stored_values(writer.stored_value_report().map(|r| r.to_string()));
                 let report = *writer.open_report();
                 observe_namespace_open(NamespaceOpenPhase::Claim, report.claim);
                 observe_namespace_open(NamespaceOpenPhase::WalList, report.wal_list);

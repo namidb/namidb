@@ -87,6 +87,13 @@ pub struct WriterHealth {
     /// The namespace is served by a read replica: there is no writer, and
     /// every write intake answers "not the primary".
     read_replica: std::sync::atomic::AtomicBool,
+    /// 3.8: the last flush failures (none since the last flush that
+    /// landed), reported by `/v0/health` (`flush`).
+    flush_failure: std::sync::Mutex<Option<FlushFailure>>,
+    /// 3.8: what the open found among the replayed rows that the current
+    /// write checks would refuse, reported by `/v0/health`
+    /// (`stored_values`). Set once when the namespace opens.
+    stored_values: std::sync::Mutex<Option<String>>,
     /// Set when the registry evicts the namespace incarnation this writer
     /// belongs to. A retired writer is never reopened: a task of the old
     /// incarnation that outlived the eviction would otherwise claim the
@@ -149,6 +156,48 @@ impl WriterHealth {
             .clone()
     }
 
+    /// A flush of the namespace failed (a periodic or an admin one).
+    pub(crate) fn note_flush_failed(&self, error: &dyn std::fmt::Display) {
+        let mut slot = self.flush_failure.lock().expect("writer health poisoned");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let failure = slot.get_or_insert(FlushFailure {
+            consecutive_failures: 0,
+            failing_since_unix_ms: now_ms,
+            error: String::new(),
+        });
+        failure.consecutive_failures += 1;
+        failure.error = error.to_string();
+    }
+
+    /// A flush of the namespace landed: no failure to report any more.
+    pub(crate) fn note_flush_succeeded(&self) {
+        *self.flush_failure.lock().expect("writer health poisoned") = None;
+    }
+
+    /// The flush failures since the last flush that landed, if any.
+    pub fn flush_failure(&self) -> Option<FlushFailure> {
+        self.flush_failure
+            .lock()
+            .expect("writer health poisoned")
+            .clone()
+    }
+
+    /// Record what the open found among the replayed rows (see
+    /// [`namidb_storage::StoredValueReport`]).
+    pub(crate) fn set_stored_values(&self, report: Option<String>) {
+        *self.stored_values.lock().expect("writer health poisoned") = report;
+    }
+
+    /// What the open found among the replayed rows, if anything.
+    pub fn stored_values(&self) -> Option<String> {
+        self.stored_values
+            .lock()
+            .expect("writer health poisoned")
+            .clone()
+    }
+
     pub(crate) fn mark_persistence_degraded(&self, reason: String) {
         *self.persistence.lock().expect("writer health poisoned") = Some(reason);
     }
@@ -203,6 +252,19 @@ impl WriterHealth {
             *slot = None;
         }
     }
+}
+
+/// Flush failures of a namespace since its last flush that landed, as
+/// `/v0/health` reports them (`flush`). The rows stay in the memtable and its
+/// WAL segments; the next flush retries them.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct FlushFailure {
+    /// Flushes that failed in a row.
+    pub consecutive_failures: u64,
+    /// When the first of them failed.
+    pub failing_since_unix_ms: u64,
+    /// The last failure.
+    pub error: String,
 }
 
 /// Reason prefix for degradation set by the read-fence probe, so epoch

@@ -17041,8 +17041,11 @@ fn decode_overflow_props(slot: Option<&Option<String>>) -> Result<BTreeMap<Strin
     let Some(Some(json)) = slot else {
         return Ok(BTreeMap::new());
     };
-    let parsed: BTreeMap<String, Value> = serde_json::from_str(json)?;
-    Ok(parsed)
+    // A row nested past serde_json's default recursion limit (written
+    // before relationship values were bounded) still reads back.
+    crate::flush::parse_json_deep(json.as_bytes(), |de| {
+        <BTreeMap<String, Value> as serde::Deserialize>::deserialize(de)
+    })
 }
 
 /// Materialise the property map for one edge slot by combining the

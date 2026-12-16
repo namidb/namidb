@@ -188,6 +188,7 @@ fn manifest_205_round_trips_through_the_204_wire_prefix() {
         size_bytes: 256,
         entry_count: 17,
         property_pages: None,
+        property_pages_refused: None,
     });
     // 3.6.1: the SST's property-key set is an unknown field to older
     // decoders and must not break them.

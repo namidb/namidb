@@ -2461,7 +2461,13 @@ fn node_descriptor_needs_migration(
         || node_descriptor_needs_non_record_migration(desc, required, composite)
 }
 
+/// Whether a Nodes SST has current property pages, or was written without
+/// them because a row holds a property they cannot store (then a sidecar-only
+/// migration would refuse them again; an ordinary merge retries).
 fn node_descriptor_has_property_pages(desc: &SstDescriptor) -> bool {
+    if crate::manifest::node_property_pages_refused(desc).is_some() {
+        return true;
+    }
     crate::manifest::node_property_pages_sidecar(desc).is_some_and(|properties| {
         // Format 1 and 2 objects are both current: a format-1 object is not
         // rewritten on its own (3.7 key columns reach it through ordinary
@@ -3418,9 +3424,7 @@ async fn prepare_leveled_scoped(
                     build_node_access_sidecars_from_source(body, &locator_label, parent_sst_id)
                 })
                 .await??;
-                if locator_upload.entry_count() != source.row_count
-                    || property_upload.stats().node_count != source.row_count
-                {
+                if locator_upload.entry_count() != source.row_count {
                     return Err(Error::invariant(
                         "rebuilt node access bundle row count differs from parent Nodes SST",
                     ));
@@ -3437,19 +3441,26 @@ async fn prepare_leveled_scoped(
                         &sidecar_id,
                         locator_upload,
                     )?;
-                let (property_pages, (property_path, property_body)) =
-                    crate::flush::prepare_node_property_pages_upload_sidecar(
-                        paths,
-                        source.level.as_u32(),
-                        &source.id,
-                        &sidecar_id,
-                        property_upload,
-                    )?;
-                node_locator.property_pages = Some(property_pages);
+                // Pages a row cannot be stored in are refused (the locator
+                // still gets its exact records), and the descriptor says so,
+                // so this SST is not migrated again.
+                let mut property_sidecars = Vec::new();
+                crate::flush::attach_node_property_pages(
+                    paths,
+                    source.level.as_u32(),
+                    &source.id,
+                    &sidecar_id,
+                    source.row_count,
+                    property_upload,
+                    &mut node_locator,
+                    &mut property_sidecars,
+                )?;
                 crate::flush::put_sidecar_payload(store.clone(), &sidecar_path, sidecar_body)
                     .await?;
-                crate::flush::put_sidecar_payload(store.clone(), &property_path, property_body)
-                    .await?;
+                for (property_path, property_body) in property_sidecars {
+                    crate::flush::put_sidecar_payload(store.clone(), &property_path, property_body)
+                        .await?;
+                }
                 let mut migrated = source.clone();
                 migrated.node_locator = Some(node_locator);
                 outcome.node_rewrites.push(PreparedNodeRewrite {
@@ -5733,7 +5744,7 @@ fn build_node_access_sidecars_from_source(
     parent_sst_id: Uuid,
 ) -> Result<(
     crate::sst::paged_index::NodeLocatorRecordUpload,
-    crate::sst::nodes::property_pages::NodePropertyPageUpload,
+    crate::sst::nodes::property_pages::NodePropertyPagesBuild,
 )> {
     let mut cursor = NodeSourceCursor::open(label_def, body)?;
     cursor.ensure_positioned()?;
@@ -5748,15 +5759,17 @@ fn build_node_access_sidecars_from_source(
         let exact_record = encode_exact_node_record(&row, record.as_ref())?;
         locator.push(&row.id, &exact_record)?;
         match record {
-            Some(record) => properties.push_sorted(row.id, ordinal, &record.properties)?,
-            None => properties.push_sorted(row.id, ordinal, &BTreeMap::new())?,
+            Some(record) => {
+                properties.push_sorted_or_refuse(row.id, ordinal, &record.properties)?
+            }
+            None => properties.push_sorted_or_refuse(row.id, ordinal, &BTreeMap::new())?,
         }
         ordinal = ordinal
             .checked_add(1)
             .ok_or_else(|| Error::invariant("node property ordinal exceeds u64"))?;
         cursor.advance()?;
     }
-    Ok((locator.finish_upload()?, properties.finish()?))
+    Ok((locator.finish_upload()?, properties.finish_or_refuse()?))
 }
 
 /// Heap key for the node k-way merge: id ascending, then LSN **descending**
@@ -5863,7 +5876,7 @@ struct NodeSidecarHarvest {
     composite: crate::flush::CompositeSidecarCollector,
     label_index: LabelIndexCollector,
     node_locator_upload: crate::sst::paged_index::NodeLocatorRecordUpload,
-    property_pages_upload: crate::sst::nodes::property_pages::NodePropertyPageUpload,
+    property_pages_upload: crate::sst::nodes::property_pages::NodePropertyPagesBuild,
     per_label_property_stats: Vec<PerLabelPropertyStat>,
     /// 3.6.1: property keys of the winners (`SstDescriptor::property_keys`).
     property_keys: crate::manifest::SstPropertyKeys,
@@ -6063,10 +6076,18 @@ fn merge_node_sources(
                 }
                 match &rec {
                     Some(record) => {
-                        property_pages.push_sorted(row.id, output_ordinal, &record.properties)?;
+                        property_pages.push_sorted_or_refuse(
+                            row.id,
+                            output_ordinal,
+                            &record.properties,
+                        )?;
                     }
                     None => {
-                        property_pages.push_sorted(row.id, output_ordinal, &BTreeMap::new())?;
+                        property_pages.push_sorted_or_refuse(
+                            row.id,
+                            output_ordinal,
+                            &BTreeMap::new(),
+                        )?;
                     }
                 }
                 output_ordinal = output_ordinal
@@ -6091,11 +6112,15 @@ fn merge_node_sources(
 
     let finish = writer.finish()?;
     let node_locator_upload = node_locator_records.finish_upload()?;
-    let property_pages_upload = property_pages.finish()?;
-    if property_pages_upload.stats().node_count != finish.stats.row_count {
-        return Err(Error::invariant(
-            "compacted node property pages row count differs from Nodes SST",
-        ));
+    let property_pages_upload = property_pages.finish_or_refuse()?;
+    if let crate::sst::nodes::property_pages::NodePropertyPagesBuild::Pages(upload) =
+        &property_pages_upload
+    {
+        if upload.stats().node_count != finish.stats.row_count {
+            return Err(Error::invariant(
+                "compacted node property pages row count differs from Nodes SST",
+            ));
+        }
     }
     let (per_label_property_stats, property_keys) = stats.finish_with_keys(schema, label_dict)?;
     Ok(NodeMergeOutput {
@@ -6797,6 +6822,7 @@ async fn put_node_sst_leveled(
     // single-row CREATE, `/v0/livez`) stopped answering until it was done.
     // It runs on the maintenance pool like the merge itself
     // (`NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME=0` keeps it inline).
+    let row_count = finish.stats.row_count;
     let sidecar_paths = paths.clone();
     let sidecar_label = label.to_string();
     let property_keys = sidecars.property_keys.clone();
@@ -6846,16 +6872,16 @@ async fn put_node_sst_leveled(
                 sidecars.node_locator_upload,
             )?;
         index_sidecars.push(locator_sidecar);
-        let (property_pages, property_sidecar) =
-            crate::flush::prepare_node_property_pages_upload_sidecar(
-                &paths,
-                level.as_u32(),
-                &id,
-                &id,
-                sidecars.property_pages_upload,
-            )?;
-        node_locator.property_pages = Some(property_pages);
-        index_sidecars.push(property_sidecar);
+        crate::flush::attach_node_property_pages(
+            &paths,
+            level.as_u32(),
+            &id,
+            &id,
+            row_count,
+            sidecars.property_pages_upload,
+            &mut node_locator,
+            &mut index_sidecars,
+        )?;
         Ok((
             unique_property_indices,
             equality_property_indices,
@@ -12824,11 +12850,13 @@ mod tests {
         assert_eq!(out.finish.stats.row_count, 30);
         assert_eq!(out.finish.stats.min_lsn, 101);
         assert_eq!(out.finish.stats.max_lsn, 230);
-        assert_eq!(out.sidecars.property_pages_upload.sst_id(), output_sst_id);
-        assert_eq!(
-            out.sidecars.property_pages_upload.stats().node_count,
-            out.finish.stats.row_count
-        );
+        let crate::sst::nodes::property_pages::NodePropertyPagesBuild::Pages(pages) =
+            &out.sidecars.property_pages_upload
+        else {
+            panic!("property pages refused");
+        };
+        assert_eq!(pages.sst_id(), output_sst_id);
+        assert_eq!(pages.stats().node_count, out.finish.stats.row_count);
 
         // Decode the merged body and verify order + winners row by row.
         let reader = NodeSstReader::open(label.clone(), out.finish.body).unwrap();
@@ -13530,6 +13558,7 @@ mod tests {
             size_bytes: legacy_locator.len() as u64,
             entry_count: node.row_count,
             property_pages: None,
+            property_pages_refused: None,
         });
         assert!(
             !search_indexes_need_rebuild(&legacy.manifest),

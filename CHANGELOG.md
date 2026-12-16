@@ -162,16 +162,24 @@ the entries under Added, Changed and Fixed have the detail.
 
 **Cypher and schema**
 
-- A write that would store a node or relationship property value nested
-  more than 32 levels of lists or maps deep is refused with 400
-  `eval_error` before anything is staged, whether the value is a literal,
-  a parameter or computed (`reduce`, a comprehension, `collect`, `SET`,
-  `MERGE`). 3.7.0 acknowledged such a node write and then failed every
-  flush (33 levels and more) and, from about 62 levels, every read of the
-  namespace, also after a restart. A relationship value 33-61 levels deep,
-  which 3.7.0 could store, is refused too. No switch: the property pages
-  of 3.7.0 and 3.8.0 hold at most 32 levels. A record of 62 levels or more
-  that 3.7.0 wrote is readable and deletable again.
+- A write that would store a node property value nested more than 32
+  levels of lists or maps deep is refused with 400 `eval_error` before
+  anything is staged, whether the value is a literal, a parameter or
+  computed (`reduce`, a comprehension, `collect`, `SET`, `MERGE`). 3.7.0
+  acknowledged such a node write and then failed every flush (33 levels
+  and more) and, from about 62 levels, every read of the namespace, also
+  after a restart. No switch: the node property pages of 3.7.0 and 3.8.0
+  hold at most 32 levels. Relationship values keep every depth 3.7.0
+  stored: up to 62 levels (58 for a second or later relationship of one
+  type between the same two nodes). Only a deeper relationship value is
+  refused, with the same 400; 3.7.0 acknowledged those and then failed
+  every read and flush of the namespace (its decoder stops at 128 JSON
+  levels, which is exactly where the two limits come from). Checked against
+  `namidb/namidb-server:3.7.0` in local Docker: relationship values of 33,
+  60, 61 and 62 levels (58 for a second relationship) wrote, read,
+  flushed, compacted and read back after a restart; at 63 levels (59)
+  every read and flush failed. A record that 3.7.0 wrote past these
+  depths is readable, deletable and flushed again (see **Fixed**).
 - A node write that would give a namespace more distinct node property
   names than its property pages hold (65,536,
   `NAMIDB_NODE_PROPERTY_MAX_PROPERTIES`, or 16 MiB of names,
@@ -181,13 +189,15 @@ the entries under Added, Changed and Fixed have the detail.
   `MERGE`, `UNWIND` batches and Parquet loads, over HTTP and Bolt. 3.7.0
   acknowledged such a write and then failed every flush and compaction of
   the namespace. The names are counted as nodes are written (one lookup
-  per property, nothing read from the store); a name whose last value was
-  removed stays counted until the namespace is opened again (the refusal
-  says so): after removing properties to make room for new names, reopen
-  the namespace (restart the engine). A namespace that 3.7.0 already took
-  past the limit opens and reads; new names are refused there, and
-  removing the extra properties (or the nodes holding them) lets the next
-  flush through.
+  per property, nothing read from the store). A name no node holds any
+  more is freed at the next flush when only unflushed writes held it, or
+  at the next compaction when it was already flushed, without a restart
+  (the refusal says so; near the limit each flush and compaction recounts
+  the names the stored rows hold). A namespace that 3.7.0 already took
+  past the limit opens, reads, says so in `/v0/health` (`stored_values`)
+  and flushes (see **Fixed**); new names are refused there until the
+  extra properties (or the nodes holding them) are removed and a
+  compaction has run.
 - A node write holding a property value the property pages cannot store
   is refused with 400 `eval_error` naming the limit and its setting,
   before anything is staged: a Map key longer than 1,024 bytes
@@ -198,8 +208,8 @@ the entries under Added, Changed and Fixed have the detail.
   1,025-byte key, `range(1, 1000001)`, a list of 900,000 80-character
   strings), then failed every flush of the namespace. The check is the
   measure the flush runs, stopped at the first limit crossed. A store
-  3.7.0 left in that state opens and reads on 3.8.0; deleting the node
-  that holds the value lets the next flush through.
+  3.7.0 left in that state opens, reads and flushes on 3.8.0 (see
+  **Fixed**).
 - A list or map literal that would nest more than 32,768 levels (built
   level by level at run time, such as `reduce(acc = [], i IN range(1, n) |
   [acc])`) is refused with 400 `eval_error`. 3.7.0 aborted the whole
@@ -2278,6 +2288,32 @@ the entries under Added, Changed and Fixed have the detail.
   steps or 256 clauses in all), whatever the text size: on the same
   machine the worst `/v0/livez` over six runs was 0.17 s and the worst
   health probe 0.17 s.
+- **A value an earlier release acknowledged no longer blocks every flush of
+  its namespace (also in 3.7.0).** A node property value nested more than
+  32 levels, a Map key longer than 1,024 bytes, a value of more than
+  1,000,000 elements or more than 64 MiB, or a namespace past 65,536
+  distinct node property names, once acknowledged by 3.7.0, kept every
+  flush of its namespace failing (on 3.7.0 and on 3.8.0 before this fix)
+  and the WAL growing. The node property pages cannot store those, so the
+  flush now writes that node SST without them and marks it in the manifest
+  (`property_pages_refused`, which 3.7.0 ignores): the SST body and the
+  exact records keep every value, and they read back identically after the
+  flush, a restart and a compaction (a node value nested deeper than about
+  62 levels too: the SST body's decoder no longer stops at 128 JSON
+  levels). New writes of such values are still refused at statement time.
+  When a namespace opens, the rows replayed from its WAL that the current
+  checks refuse are logged (a warning naming up to 8 nodes or
+  relationships and the reason) and reported in `/v0/health` as
+  `stored_values`; while a namespace's flushes fail, `/v0/health` also
+  reports `flush` (failures in a row, since when, the last error) until a
+  flush lands. Checked in local Docker: a store `namidb/namidb-server:3.7.0`
+  wrote with one node of each class (a value 40 levels deep, a 1,025-byte
+  Map key, `range(1, 1000001)`, 900,000 80-character strings) failed every
+  flush on 3.7.0 and on the 3.8.0 release candidate; this build opened it,
+  reported the four nodes, flushed, flushed again and compacted, and every
+  value read back equal to what 3.7.0 returned, also after a restart. A
+  value 100 levels deep (which 3.7.0 itself could no longer read) did the
+  same.
 - **Long patterns could get a small engine OOM-killed (also in 3.7.0).**
   Planning a pattern of 2,048 relationship steps took about 620 MB and was
   not counted by the query memory budget, so a 1 GiB, 2-core engine was
@@ -2328,10 +2364,15 @@ the entries under Added, Changed and Fixed have the detail.
   13.6 / 57 s and 65,536 nodes (a 1.4 MB statement) gave no answer within
   150 s, past the write timeout, on 3.7.0 as on 3.8.0 before this fix; now
   0.09 / 0.25 / 0.49 / 0.88 s. The same `CREATE` with one relationship per
-  part (2.5 MB at 65,536) now takes 0.27 / 0.58 / 1.17 / 5.6 s (3.7.0 and
-  3.8.0 before: 13.7 s at 8,192, 58 s at 16,384); from 32,768 to 65,536
-  relationship parts it still grows faster than linear, because each part's
-  name is inserted into the row's sorted bindings. Such a `CREATE` now
+  part (2.5 MB at 65,536) took 0.27 / 0.58 / 1.17 / 5.6 s in a 3.8 build
+  (3.7.0: 13.7 s at 8,192, 58 s at 16,384); from 32,768 parts it still grew
+  faster than linear, because each part's name was inserted into the
+  row's sorted bindings one at a time, shifting every name after it. A
+  pattern of 64 parts or more now binds its new nodes and relationships
+  in one sorted merge (before any part that reads one of them, and at the
+  end): a test counts the binding entries moved and finds the same work
+  per part at 8,192, 32,768 and 131,072 relationship parts (at most two
+  moves per part). Timings of this build are not measured yet. Such a `CREATE` now
   honours the statement's timeout and cancellation between its parts:
   with a 2 s write timeout a 65,536-relationship `CREATE` stopped after
   2.3 s with nothing written (before, 9 s; parse and plan are not under the
@@ -2568,10 +2609,6 @@ affects 3.7.0 unless it says otherwise.
   idle its first sweep waited 5.5 minutes behind one catch-up step (3.7.0
   did not sweep at all during such a load). Superseded objects stay in the
   store that long.
-- **Relationship-part `CREATE` grows faster than linear past 32,768
-  parts** (5.6-8.3 s at 65,536 parts on 2 cores, 3.6 times the time at
-  32,768): each part's name is inserted into the row's sorted bindings.
-  Still 7-50 times faster than 3.7.0 at every size measured.
 - **Filtered vector search, member scan.** A filtered search whose members
   are spread over the corpus can miss a true top-`k` member: 21 of 57,600
   searches over 1,800 index builds at 16 dimensions (the widening route was
@@ -2599,12 +2636,15 @@ affects 3.7.0 unless it says otherwise.
   that cost was removed afterwards (see **Node values are charged once
   to the per-query memory budget** under **Changed**), and the paired run
   that measures the result has not been made yet.
-- **A deep record 3.7.0 acknowledged before the upgrade.** A node property
-  value nested more than 32 levels that 3.7.0 acknowledged but could not
-  flush keeps every flush of its namespace failing under 3.8.0 too, until
-  the node is deleted. 3.8.0 reads such records (also from 62 levels, where
-  3.7.0 failed every read), so `MATCH (n) WHERE ... DETACH DELETE n`
-  removes it and the next flush succeeds; 3.8.0 refuses new ones.
+- **A node SST holding a value an earlier release acknowledged has no
+  property pages.** Such an SST (see **Fixed**) answers its property reads
+  from the SST body, as 3.6 did, until its rows are rewritten to values the
+  pages can store and it is merged again. 3.7.0 opens and reads a store
+  3.8.0 flushed this way, reads the values and flushes new writes; its
+  compaction of that SST fails as every 3.7.0 flush of those rows did, until
+  the rows are rewritten or deleted (checked in local Docker). A node value
+  nested past about 62 levels stays unreadable for 3.7.0, as it was before
+  the upgrade.
 
 ## [3.7.0] - 2026-12-08
 

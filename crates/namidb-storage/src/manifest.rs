@@ -803,6 +803,15 @@ pub struct NodeLocatorDescriptor {
     pub entry_count: u64,
     #[serde(default)]
     pub property_pages: Option<NodePropertyPagesDescriptor>,
+    /// Why this SST has no property pages although it was written with them
+    /// on (3.8): a row holds a property name or value the pages cannot store
+    /// (acknowledged by an earlier release), or more names than their
+    /// catalog holds. Readers take every property from the Parquet body, as
+    /// they do for an SST written before the pages existed, and compaction
+    /// does not try to add pages to this SST on its own. Absent (and not
+    /// written) otherwise, so such a manifest reads as before in 3.7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_pages_refused: Option<String>,
 }
 
 /// Optional, range-readable schemaless property pages bound to one Nodes SST.
@@ -835,6 +844,16 @@ impl NodePropertyPagesDescriptor {
             && self.node_count == parent.row_count
             && self.size_bytes >= 272
     }
+}
+
+/// Why a Nodes SST was written without property pages, when a row held a
+/// property the pages cannot store (see
+/// [`NodeLocatorDescriptor::property_pages_refused`]).
+pub fn node_property_pages_refused(descriptor: &SstDescriptor) -> Option<&str> {
+    descriptor
+        .node_locator
+        .as_ref()
+        .and_then(|locator| locator.property_pages_refused.as_deref())
 }
 
 /// Discover the optional property object owned by a Nodes SST.
@@ -4268,6 +4287,7 @@ mod tests {
                 page_count: 1,
                 content_xxh3: 7,
             }),
+            property_pages_refused: None,
         });
         orphan.ssts.push(descriptor);
         store
@@ -5205,6 +5225,7 @@ mod tests {
                 page_count: 6,
                 content_xxh3: 0xA11C_E55A_1234_5678,
             }),
+            property_pages_refused: None,
         });
         let s = serde_json::to_string(&d).unwrap();
         let back: SstDescriptor = serde_json::from_str(&s).unwrap();
@@ -5225,6 +5246,7 @@ mod tests {
             size_bytes: 4096,
             entry_count: descriptor.row_count,
             property_pages: None,
+            property_pages_refused: None,
         });
         let mut value = serde_json::to_value(descriptor).unwrap();
         value["node_locator"]

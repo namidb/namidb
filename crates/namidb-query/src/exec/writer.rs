@@ -3366,8 +3366,15 @@ async fn apply_create(
     // One pattern may have tens of thousands of parts: honour the statement's
     // timeout and cancellation between them, not only between rows.
     let mut probe = crate::exec::limits::DeadlineProbe::new();
+    // A pattern of many parts binds each new node and relationship in
+    // `pending` and merges them into the row's sorted bindings in one pass
+    // (before an expression that reads one, and at the end): one sorted
+    // insert per part shifted every binding after it, which made a pattern
+    // past 32,768 parts quadratic.
+    let mut pending = PendingBindings::new(elements.len() >= PENDING_BINDINGS_MIN_PARTS);
     for elem in elements {
         probe.tick()?;
+        pending.merge_if_read(elem, &mut row);
         match elem {
             CreateElement::Node {
                 alias,
@@ -3376,7 +3383,7 @@ async fn apply_create(
                 properties_spread,
             } => {
                 // Back-reference: don't create if already bound.
-                if row.get(alias).is_some() {
+                if pending.get(&row, alias).is_some() {
                     continue;
                 }
                 let mut core_props = BTreeMap::new();
@@ -3466,7 +3473,11 @@ async fn apply_create(
                         .into(),
                     properties: runtime_props.into(),
                 };
-                row.set(alias.clone(), RuntimeValue::Node(Arc::new(node_value)));
+                pending.set(
+                    &mut row,
+                    alias.clone(),
+                    RuntimeValue::Node(Arc::new(node_value)),
+                );
             }
             CreateElement::Rel {
                 alias,
@@ -3477,8 +3488,8 @@ async fn apply_create(
                 properties,
                 properties_spread,
             } => {
-                let src_id = expect_node_id(&row, source_alias)?;
-                let dst_id = expect_node_id(&row, target_alias)?;
+                let src_id = expect_bound_node_id(pending.get(&row, source_alias), source_alias)?;
+                let dst_id = expect_bound_node_id(pending.get(&row, target_alias), target_alias)?;
                 let (src, dst) = match direction {
                     RelationshipDirection::Right => (src_id, dst_id),
                     RelationshipDirection::Left => (dst_id, src_id),
@@ -3544,12 +3555,106 @@ async fn apply_create(
                         properties: runtime_props,
                         ordinal,
                     };
-                    row.set(name.clone(), RuntimeValue::Rel(Box::new(rel_value)));
+                    pending.set(
+                        &mut row,
+                        name.clone(),
+                        RuntimeValue::Rel(Box::new(rel_value)),
+                    );
                 }
             }
         }
     }
+    pending.merge_into(&mut row);
     Ok(row)
+}
+
+/// Parts in one CREATE pattern from which [`PendingBindings`] batches the
+/// new bindings. Below it each part is bound at once (no alias analysis).
+const PENDING_BINDINGS_MIN_PARTS: usize = 64;
+
+/// The nodes and relationships a CREATE pattern bound and has not yet merged
+/// into the row (see `apply_create`). Disabled, every binding goes straight
+/// into the row.
+struct PendingBindings {
+    enabled: bool,
+    entries: Vec<(super::row::Name, RuntimeValue)>,
+    /// Name -> index in `entries` (the last binding of a name wins).
+    index: HashMap<String, usize>,
+}
+
+impl PendingBindings {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    /// What `name` is bound to: a pending binding, else the row's.
+    fn get<'a>(&'a self, row: &'a Row, name: &str) -> Option<&'a RuntimeValue> {
+        match self.index.get(name) {
+            Some(&at) => Some(&self.entries[at].1),
+            None => row.get(name),
+        }
+    }
+
+    fn set(&mut self, row: &mut Row, name: String, value: RuntimeValue) {
+        if !self.enabled {
+            row.set(name, value);
+            return;
+        }
+        match self.index.get(&name) {
+            Some(&at) => self.entries[at].1 = value,
+            None => {
+                self.index.insert(name.clone(), self.entries.len());
+                self.entries.push((name.into(), value));
+            }
+        }
+    }
+
+    /// Merge the pending bindings into `row` when `elem` evaluates an
+    /// expression that may read one of them.
+    fn merge_if_read(&mut self, elem: &CreateElement, row: &mut Row) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let (properties, spread) = match elem {
+            CreateElement::Node {
+                properties,
+                properties_spread,
+                ..
+            }
+            | CreateElement::Rel {
+                properties,
+                properties_spread,
+                ..
+            } => (properties, properties_spread),
+        };
+        let reads_pending = properties
+            .iter()
+            .map(|(_, expr)| expr)
+            .chain(spread.iter())
+            .any(|expr| {
+                crate::optimize::expression_aliases(expr)
+                    .iter()
+                    .any(|alias| {
+                        alias == crate::optimize::OPAQUE_ALIAS || self.index.contains_key(alias)
+                    })
+            });
+        if reads_pending {
+            self.merge_into(row);
+        }
+    }
+
+    /// Merge every pending binding into `row` in one pass.
+    fn merge_into(&mut self, row: &mut Row) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.index.clear();
+        row.bindings.insert_batch(std::mem::take(&mut self.entries));
+    }
 }
 
 // ──────────────────────────── SET ────────────────────────────────────
@@ -5820,8 +5925,8 @@ fn runtime_values_equal(a: &RuntimeValue, b: &RuntimeValue) -> bool {
 
 // ──────────────────────────── helpers ────────────────────────────────
 
-fn expect_node_id(row: &Row, alias: &str) -> Result<NodeId, ExecError> {
-    match row.get(alias) {
+fn expect_bound_node_id(bound: Option<&RuntimeValue>, alias: &str) -> Result<NodeId, ExecError> {
+    match bound {
         Some(RuntimeValue::Node(n)) => Ok(n.id),
         Some(other) => Err(ExecError::Runtime(format!(
             "CREATE/MERGE source/target `{}` must be a Node, got {}",
@@ -6024,6 +6129,157 @@ mod tests {
         };
         changed.insert("date".into(), RuntimeValue::Date(20_001));
         assert!(!runtime_values_equal(&left, &RuntimeValue::Map(changed)));
+    }
+
+    /// A chain `(n0)-[:NEXT]->(n1)-[:NEXT]->...` of `parts` relationship
+    /// parts, as the planner lowers it (`__anonN` node aliases).
+    fn chain_pattern(parts: usize) -> Vec<CreateElement> {
+        let mut elements = Vec::with_capacity(2 * parts + 1);
+        let node = |i: usize| CreateElement::Node {
+            alias: format!("__anon{i}"),
+            labels: vec!["Part".into()],
+            properties: Vec::new(),
+            properties_spread: None,
+        };
+        elements.push(node(0));
+        for i in 1..=parts {
+            elements.push(node(i));
+            elements.push(CreateElement::Rel {
+                alias: None,
+                edge_type: "NEXT".into(),
+                source_alias: format!("__anon{}", i - 1),
+                target_alias: format!("__anon{i}"),
+                direction: RelationshipDirection::Right,
+                properties: Vec::new(),
+                properties_spread: None,
+            });
+        }
+        elements
+    }
+
+    /// Binding the nodes of a CREATE pattern costs the same per part at any
+    /// size: the binding entries moved per part stay constant up to 131,072
+    /// relationship parts (one sorted insert per part moved about half the
+    /// row's bindings each time, so the count grew with the pattern).
+    #[tokio::test]
+    async fn create_pattern_binds_each_part_in_constant_work() {
+        use crate::exec::row::ENTRY_MOVES;
+        let mut per_part = Vec::new();
+        for parts in [8_192usize, 32_768, 131_072] {
+            let mut writer = WriterSession::open(store(), paths(&format!("create-parts-{parts}")))
+                .await
+                .unwrap();
+            let elements = chain_pattern(parts);
+            let mut outcome = WriteOutcome::default();
+            ENTRY_MOVES.with(|moves| moves.set(0));
+            let row = apply_create(
+                &elements,
+                Row::new(),
+                &mut writer,
+                &Params::new(),
+                &mut outcome,
+            )
+            .await
+            .unwrap();
+            let moves = ENTRY_MOVES.with(|moves| moves.get());
+            assert_eq!(outcome.nodes_created, (parts + 1) as u64);
+            assert_eq!(outcome.edges_created, parts as u64);
+            assert_eq!(row.bindings.len(), parts + 1);
+            assert!(matches!(row.get("__anon0"), Some(RuntimeValue::Node(_))));
+            assert!(matches!(
+                row.get(&format!("__anon{parts}")),
+                Some(RuntimeValue::Node(_))
+            ));
+            per_part.push(moves as f64 / parts as f64);
+        }
+        for (at, moves) in per_part.iter().enumerate() {
+            assert!(
+                *moves <= 2.0,
+                "binding moves per part {per_part:?} (size {at})"
+            );
+        }
+        // What binding each part at once (as before) costs on the same
+        // names: the moves per part grow with the pattern (about 531 per
+        // part at 8,192 parts and 6,206 at 32,768).
+        let mut one_by_one = Vec::new();
+        for parts in [8_192usize, 32_768] {
+            let mut row = Row::new();
+            ENTRY_MOVES.with(|moves| moves.set(0));
+            for i in 0..=parts {
+                row.set(format!("__anon{i}"), RuntimeValue::Null);
+            }
+            one_by_one.push(ENTRY_MOVES.with(|moves| moves.get()) as f64 / parts as f64);
+        }
+        assert!(
+            one_by_one[0] > 100.0 && one_by_one[1] > 5.0 * one_by_one[0],
+            "one insert per part: {one_by_one:?} moves per part"
+        );
+    }
+
+    /// A part of a large pattern that reads a node bound earlier in the
+    /// same pattern sees it (the pending bindings are merged first).
+    #[tokio::test]
+    async fn create_pattern_part_reads_an_earlier_node_of_the_pattern() {
+        use crate::parser::ast::{Identifier, Literal, PropertyAccess};
+        use crate::parser::SourceSpan;
+        let span = SourceSpan::new(0, 0);
+        let ident = |name: &str| Identifier {
+            name: name.into(),
+            span,
+            quoted: false,
+        };
+        let mut elements = chain_pattern(100);
+        // `(__anon0:Part {k: 7})`
+        if let CreateElement::Node { properties, .. } = &mut elements[0] {
+            properties.push((
+                "k".into(),
+                Expression {
+                    kind: ExpressionKind::Literal(Literal::Integer(7)),
+                    span,
+                },
+            ));
+        }
+        // `(reader:Part {copied: __anon0.k})`, after the chain.
+        elements.push(CreateElement::Node {
+            alias: "reader".into(),
+            labels: vec!["Part".into()],
+            properties: vec![(
+                "copied".into(),
+                Expression {
+                    kind: ExpressionKind::Property(Box::new(PropertyAccess {
+                        target: Expression {
+                            kind: ExpressionKind::Variable(ident("__anon0")),
+                            span,
+                        },
+                        key: ident("k"),
+                        span,
+                    })),
+                    span,
+                },
+            )],
+            properties_spread: None,
+        });
+        let mut writer = WriterSession::open(store(), paths("create-parts-reads"))
+            .await
+            .unwrap();
+        let mut outcome = WriteOutcome::default();
+        let row = apply_create(
+            &elements,
+            Row::new(),
+            &mut writer,
+            &Params::new(),
+            &mut outcome,
+        )
+        .await
+        .unwrap();
+        let Some(RuntimeValue::Node(reader)) = row.get("reader") else {
+            panic!("reader bound");
+        };
+        assert_eq!(
+            reader.properties.get("copied"),
+            Some(&RuntimeValue::Integer(7))
+        );
+        assert_eq!(row.bindings.len(), 102);
     }
 
     #[tokio::test]
