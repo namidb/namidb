@@ -692,7 +692,7 @@ mod tests {
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         }
     }
     fn semi_apply(input: LogicalPlan, subplan: LogicalPlan, negated: bool) -> LogicalPlan {

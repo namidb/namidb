@@ -78,7 +78,7 @@ struct Hop<'p> {
     target_labels: &'p Vec<String>,
     length: &'p Option<crate::parser::RelationshipLength>,
     back_reference: bool,
-    unique_rels: &'p Vec<String>,
+    unique_rels: &'p crate::plan::UniqueRels,
 }
 
 /// An operator of the pattern tree above its root, bottom-up order.
@@ -281,26 +281,23 @@ fn try_reselect(plan: &LogicalPlan, catalog: &StatsCatalog) -> Option<LogicalPla
         },
         None => anchor,
     };
-    for (position, &(index, inverted)) in order.iter().enumerate() {
-        let hop = hop_at(&ops, index);
-        // Uniqueness: the earlier pattern's relationships it named, then
-        // the paired relationships of the hops now before it.
-        let mut unique_rels: Vec<String> = hop
-            .unique_rels
+    // Uniqueness: the earlier pattern's relationships each hop named, then
+    // the paired relationships of the hops now before it.
+    let unique = crate::plan::unique_rels::reorder(
+        &order
             .iter()
-            .filter(|r| earlier_aliases.contains(*r))
-            .cloned()
-            .collect();
-        unique_rels.extend(order[..position].iter().filter_map(|&(earlier, _)| {
-            let earlier = hop_at(&ops, earlier);
-            let name = earlier.rel_alias.as_ref()?;
-            let paired = hop.unique_rels.contains(name)
-                || hop
-                    .rel_alias
-                    .as_ref()
-                    .is_some_and(|mine| earlier.unique_rels.contains(mine));
-            paired.then(|| name.clone())
-        }));
+            .map(|&(index, _)| {
+                let hop = hop_at(&ops, index);
+                crate::plan::unique_rels::ReorderHop {
+                    rel_alias: hop.rel_alias.as_ref(),
+                    unique_rels: hop.unique_rels,
+                }
+            })
+            .collect::<Vec<_>>(),
+        |r| earlier_aliases.contains(r),
+    );
+    for (&(index, inverted), unique_rels) in order.iter().zip(unique) {
+        let hop = hop_at(&ops, index);
         let (source, target, direction, target_labels, back_reference) = if inverted {
             (
                 hop.target_alias.clone(),

@@ -329,7 +329,7 @@ fn deanchor_one(plan: &LogicalPlan, catalog: &StatsCatalog) -> Option<LogicalPla
         back_reference: false,
         shortest: ShortestMode::None,
         path_binding: None,
-        unique_rels: Vec::new(),
+        unique_rels: crate::plan::UniqueRels::new(),
     };
     Some(LogicalPlan::Filter {
         input: Box::new(walk),

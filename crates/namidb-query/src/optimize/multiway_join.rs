@@ -308,7 +308,7 @@ struct RawExpand {
     edge_types: Vec<String>,
     direction: RelationshipDirection,
     rel_alias: Option<String>,
-    unique_rels: Vec<String>,
+    unique_rels: crate::plan::UniqueRels,
 }
 
 #[derive(Debug)]
@@ -701,7 +701,7 @@ mod tests {
             back_reference,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         }
     }
 

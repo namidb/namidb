@@ -74,7 +74,7 @@ struct Hop<'p> {
     rel_alias: &'p Option<String>,
     target_alias: &'p String,
     target_labels: &'p Vec<String>,
-    unique_rels: &'p Vec<String>,
+    unique_rels: &'p crate::plan::UniqueRels,
 }
 
 /// A plain hop: single, required, no path or shortest-path binding.
@@ -434,24 +434,20 @@ fn start_chain_from_bound_end(plan: &LogicalPlan, catalog: &StatsCatalog) -> Opt
         }
     };
     let new_order: Vec<usize> = (0..hops.len()).rev().collect();
-    for (position, &i) in new_order.iter().enumerate() {
-        let hop = &hops[i];
-        let mut unique_rels: Vec<String> = hop
-            .unique_rels
+    // Uniqueness: the bound side's relationships each hop named, then the
+    // paired hops now before it.
+    let unique = crate::plan::unique_rels::reorder(
+        &new_order
             .iter()
-            .filter(|r| produced.contains(*r))
-            .cloned()
-            .collect();
-        unique_rels.extend(new_order[..position].iter().filter_map(|&earlier| {
-            let earlier = &hops[earlier];
-            let name = earlier.rel_alias.as_ref()?;
-            let paired = hop.unique_rels.contains(name)
-                || hop
-                    .rel_alias
-                    .as_ref()
-                    .is_some_and(|mine| earlier.unique_rels.contains(mine));
-            paired.then(|| name.clone())
-        }));
+            .map(|&i| crate::plan::unique_rels::ReorderHop {
+                rel_alias: hops[i].rel_alias.as_ref(),
+                unique_rels: hops[i].unique_rels,
+            })
+            .collect::<Vec<_>>(),
+        |r| produced.contains(r),
+    );
+    for (&i, unique_rels) in new_order.iter().zip(unique) {
+        let hop = &hops[i];
         rebuilt = LogicalPlan::Expand {
             input: Box::new(rebuilt),
             source: hop.target_alias.clone(),
@@ -724,24 +720,20 @@ fn start_chain_from_in_list(plan: &LogicalPlan, catalog: &StatsCatalog) -> Optio
         }
     };
     let new_order: Vec<usize> = (0..hops.len()).rev().collect();
-    for (position, &i) in new_order.iter().enumerate() {
-        let hop = &hops[i];
-        let mut unique_rels: Vec<String> = hop
-            .unique_rels
+    // Uniqueness: the bound side's relationships each hop named, then the
+    // paired hops now before it.
+    let unique = crate::plan::unique_rels::reorder(
+        &new_order
             .iter()
-            .filter(|r| produced.contains(*r))
-            .cloned()
-            .collect();
-        unique_rels.extend(new_order[..position].iter().filter_map(|&earlier| {
-            let earlier = &hops[earlier];
-            let name = earlier.rel_alias.as_ref()?;
-            let paired = hop.unique_rels.contains(name)
-                || hop
-                    .rel_alias
-                    .as_ref()
-                    .is_some_and(|mine| earlier.unique_rels.contains(mine));
-            paired.then(|| name.clone())
-        }));
+            .map(|&i| crate::plan::unique_rels::ReorderHop {
+                rel_alias: hops[i].rel_alias.as_ref(),
+                unique_rels: hops[i].unique_rels,
+            })
+            .collect::<Vec<_>>(),
+        |r| produced.contains(r),
+    );
+    for (&i, unique_rels) in new_order.iter().zip(unique) {
+        let hop = &hops[i];
         rebuilt = LogicalPlan::Expand {
             input: Box::new(rebuilt),
             source: hop.target_alias.clone(),
@@ -871,7 +863,7 @@ mod tests {
                 ..
             } = plan
             {
-                out.push((r.clone(), unique_rels.clone()));
+                out.push((r.clone(), unique_rels.to_vec()));
             }
             for c in plan.children() {
                 find(c, out);
