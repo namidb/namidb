@@ -107,8 +107,5 @@ async fn point_reads_skip_the_early_refusal_and_the_long_read_class() {
 
     drop(long);
     drop(other);
-    queued
-        .await
-        .unwrap()
-        .expect("the queued read gets a slot");
+    queued.await.unwrap().expect("the queued read gets a slot");
 }

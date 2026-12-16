@@ -3076,11 +3076,10 @@ impl SharedFreshText {
                 }
             }
         }
-        for index in 0..parts.len() {
-            let part = &parts[index];
+        for part in parts.iter_mut() {
             if part.dead_count() >= FRESH_TEXT_PART_REWRITE_DEAD && part.dead_count() > part.live {
                 if let Some(rewritten) = merged(std::slice::from_ref(part))? {
-                    parts[index] = rewritten;
+                    *part = rewritten;
                 }
             }
         }

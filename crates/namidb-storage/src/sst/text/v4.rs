@@ -9927,7 +9927,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let exceeded = |runs: &[(String, std::result::Result<Vec<(u64, u64)>, String>)]| {
+            type Run = (String, std::result::Result<Vec<(u64, u64)>, String>);
+            let exceeded = |runs: &[Run]| {
                 runs.iter()
                     .filter_map(|(case, result)| match result {
                         Err(error) if error.contains("above its") => {

@@ -79,7 +79,7 @@ fn test_shared_max_bytes() -> Option<usize> {
 }
 
 /// Tests: override the bound (`None` restores the configured one).
-#[cfg(test)]
+#[cfg(all(test, feature = "text-index"))]
 pub(crate) fn set_fresh_text_shared_max_bytes_for_tests(bytes: Option<usize>) {
     TEST_SHARED_MAX_BYTES.store(bytes.unwrap_or(usize::MAX), Ordering::Relaxed);
 }
@@ -91,15 +91,18 @@ pub fn fresh_text_shared_bytes() -> usize {
 
 /// Whether `bytes` more would still fit the bound (a check before work that
 /// is then charged with [`FreshTextCharge`]).
+#[cfg(feature = "text-index")]
 pub(crate) fn fresh_text_fits(bytes: usize) -> bool {
     fresh_text_shared_bytes().saturating_add(bytes) <= fresh_text_shared_max_bytes()
 }
 
 /// Memory held by a part of a shared analysis, counted in
 /// [`fresh_text_shared_bytes`] until it is dropped.
+#[cfg(feature = "text-index")]
 #[derive(Debug)]
 pub(crate) struct FreshTextCharge(usize);
 
+#[cfg(feature = "text-index")]
 impl FreshTextCharge {
     /// Charge `bytes`; `None` when they would pass the bound.
     pub(crate) fn try_new(bytes: usize) -> Option<Self> {
@@ -120,6 +123,7 @@ impl FreshTextCharge {
     }
 }
 
+#[cfg(feature = "text-index")]
 impl Drop for FreshTextCharge {
     fn drop(&mut self) {
         FRESH_TEXT_SHARED_BYTES.fetch_sub(self.0, Ordering::AcqRel);

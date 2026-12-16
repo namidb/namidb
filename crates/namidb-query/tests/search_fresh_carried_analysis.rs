@@ -28,6 +28,9 @@ use namidb_storage::{NamespacePaths, NodeWriteRecord, Snapshot, WriterSession};
 use object_store::memory::InMemory;
 use object_store::ObjectStore;
 
+/// A snapshot kept from an earlier commit and the hits it answered.
+type PinnedRead = (Arc<namidb_storage::OwnedSnapshot>, Vec<Vec<(NodeId, u64)>>);
+
 const LABEL: &str = "Doc";
 const INDEX: &str = "doc_ft";
 const FRESH_BOUND: usize = 40;
@@ -321,7 +324,7 @@ fn mutate(writer: &mut WriterSession, model: &mut Model, ordinal: usize) {
         model.write(writer, id, doc);
     }
     // Relabels, both ways.
-    if ordinal % 2 == 0 {
+    if ordinal.is_multiple_of(2) {
         if let Some(id) = model.pick(LABEL) {
             let mut doc = model.docs[&id].clone();
             doc.label = "Other";
@@ -370,8 +373,7 @@ async fn reads_between_many_commits_match_a_from_scratch_scan() {
     let before = namidb_storage::route_telemetry::snapshot();
     let mut checked = 0u64;
     for round in 0..3usize {
-        let mut pinned: Option<(Arc<namidb_storage::OwnedSnapshot>, Vec<Vec<(NodeId, u64)>>)> =
-            None;
+        let mut pinned: Option<PinnedRead> = None;
         for commit in 0..12usize {
             mutate(&mut writer, &mut model, round * 1_000 + commit);
             writer.commit_batch().await.unwrap();
