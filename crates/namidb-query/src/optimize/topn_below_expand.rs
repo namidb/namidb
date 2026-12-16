@@ -79,7 +79,7 @@ pub(crate) struct TrailingExpand<'p> {
     pub(crate) target_alias: &'p str,
     pub(crate) target_labels: &'p [String],
     pub(crate) optional: bool,
-    pub(crate) unique_rels: &'p [String],
+    pub(crate) unique_rels: &'p crate::plan::UniqueRels,
 }
 
 /// The trailing hop of `TopN { input, keys }` when the rule applies (see

@@ -239,6 +239,9 @@ impl LatePlan {
     }
 }
 
+/// Longest main chain [`analyze`] looks at (operators from the root down).
+const MAX_SPINE: usize = 512;
+
 /// Plan late bindings for `plan`. `node_projection` is the projection
 /// analysis the Expand targets are bound with (an alias it does not list is
 /// not read and needs nothing); `row_label_aliases` are aliases whose labels
@@ -253,6 +256,15 @@ pub(crate) fn analyze(
         return out;
     }
     let spine = spine_of(plan);
+    // Each candidate walks the operators above its binding, so the analysis
+    // is quadratic in the spine: a plan this long (a pattern of hundreds of
+    // steps; written ones have a few) binds its nodes as usual.
+    if spine.len() > MAX_SPINE {
+        return out;
+    }
+    // Counted once for the whole plan: asking per spine hop walked the plan
+    // once per hop (quadratic in a long pattern).
+    let binder_counts = binders(plan);
     for (i, op) in spine.iter().enumerate() {
         let LogicalPlan::Expand {
             target_alias,
@@ -279,7 +291,7 @@ pub(crate) fn analyze(
         let Some(keep) = node_projection.get(alias) else {
             continue;
         };
-        if binders(plan, alias) != 1 {
+        if binder_counts.get(alias).copied().unwrap_or(0) != 1 {
             continue;
         }
         if let Some((at, before, below, carriers)) = choose(&spine[..i], alias) {
@@ -347,51 +359,67 @@ fn spine_of(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
     out
 }
 
-/// How many operators anywhere in `plan` give `alias` a new value (a bare
-/// `alias AS alias` pass-through does not count).
-fn binders(plan: &LogicalPlan, alias: &str) -> usize {
-    let passthrough =
-        |e: &Expression| matches!(&e.kind, ExpressionKind::Variable(v) if v.name == alias);
-    let here = match plan {
-        LogicalPlan::Expand {
-            target_alias,
-            back_reference,
-            rel_alias,
-            path_binding,
-            ..
-        } => {
-            usize::from(target_alias == alias && !*back_reference)
-                + usize::from(rel_alias.as_deref() == Some(alias))
-                + usize::from(path_binding.as_deref() == Some(alias))
+/// For each alias, how many operators anywhere in `plan` give it a new
+/// value (a bare `alias AS alias` pass-through does not count).
+fn binders(plan: &LogicalPlan) -> HashMap<&str, usize> {
+    fn passthrough(e: &Expression, alias: &str) -> bool {
+        matches!(&e.kind, ExpressionKind::Variable(v) if v.name == alias)
+    }
+    fn visit<'p>(plan: &'p LogicalPlan, out: &mut HashMap<&'p str, usize>) {
+        let mut bind = |alias: &'p str| *out.entry(alias).or_default() += 1;
+        match plan {
+            LogicalPlan::Expand {
+                target_alias,
+                back_reference,
+                rel_alias,
+                path_binding,
+                ..
+            } => {
+                if !*back_reference {
+                    bind(target_alias);
+                }
+                if let Some(r) = rel_alias {
+                    bind(r);
+                }
+                if let Some(p) = path_binding {
+                    bind(p);
+                }
+            }
+            LogicalPlan::NodeScan { alias: a, .. }
+            | LogicalPlan::NodeById { alias: a, .. }
+            | LogicalPlan::NodeByPropertyValue { alias: a, .. }
+            | LogicalPlan::NodeByPropertyTuple { alias: a, .. }
+            | LogicalPlan::Unwind { alias: a, .. } => bind(a),
+            LogicalPlan::Project { items, .. } => {
+                for it in items {
+                    if !passthrough(&it.expression, &it.alias) {
+                        bind(&it.alias);
+                    }
+                }
+            }
+            LogicalPlan::Aggregate {
+                group_by,
+                aggregations,
+                ..
+            } => {
+                for (e, a) in group_by {
+                    if !passthrough(e, a) {
+                        bind(a);
+                    }
+                }
+                for (a, _) in aggregations {
+                    bind(a);
+                }
+            }
+            _ => {}
         }
-        LogicalPlan::NodeScan { alias: a, .. }
-        | LogicalPlan::NodeById { alias: a, .. }
-        | LogicalPlan::NodeByPropertyValue { alias: a, .. }
-        | LogicalPlan::NodeByPropertyTuple { alias: a, .. }
-        | LogicalPlan::Unwind { alias: a, .. } => usize::from(a == alias),
-        LogicalPlan::Project { items, .. } => items
-            .iter()
-            .filter(|it| it.alias == alias && !passthrough(&it.expression))
-            .count(),
-        LogicalPlan::Aggregate {
-            group_by,
-            aggregations,
-            ..
-        } => {
-            group_by
-                .iter()
-                .filter(|(e, a)| a == alias && !passthrough(e))
-                .count()
-                + aggregations.iter().filter(|(a, _)| a == alias).count()
+        for child in plan.children() {
+            visit(child, out);
         }
-        LogicalPlan::Argument { .. } => 0,
-        _ => 0,
-    };
-    here + plan
-        .children()
-        .into_iter()
-        .map(|c| binders(c, alias))
-        .sum::<usize>()
+    }
+    let mut out = HashMap::new();
+    visit(plan, &mut out);
+    out
 }
 
 type Carriers = BTreeMap<String, Shape>;
@@ -1225,6 +1253,30 @@ mod tests {
             message.carriers,
             vec![("latestLike".to_string(), Shape::Map(map))]
         );
+    }
+
+    #[test]
+    fn a_plan_longer_than_the_spine_bound_binds_its_nodes_as_usual() {
+        // Hops in front of a grouping that defers its key: deferred while
+        // the main chain is short, bound as usual past the bound (the
+        // analysis walks the chain above every binding).
+        let with_hops = |hops: usize| {
+            let mut q = String::from("MATCH (a:A {k: 1})-[:R]->(b:B)");
+            for i in 0..hops {
+                q.push_str(&format!("-[:S]->(c{i})"));
+            }
+            q.push_str(" WITH b, count(*) AS c RETURN b.name AS n, c ORDER BY c DESC LIMIT 5");
+            q
+        };
+        assert_eq!(late(&with_hops(2)).len(), 1);
+        let long = with_hops(MAX_SPINE);
+        let late_long = std::thread::Builder::new()
+            .stack_size(crate::STATEMENT_THREAD_STACK_BYTES)
+            .spawn(move || late(&long))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(late_long.is_empty(), "{late_long:#?}");
     }
 
     #[test]

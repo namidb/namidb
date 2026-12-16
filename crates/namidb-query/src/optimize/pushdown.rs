@@ -995,7 +995,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: pred,
         };
@@ -1029,7 +1029,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: pred,
         };
@@ -1061,7 +1061,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: pred,
         };
@@ -1090,7 +1090,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: compound,
         };
@@ -1472,7 +1472,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: pred,
         };
@@ -1501,7 +1501,7 @@ mod tests {
                     back_reference: false,
                     shortest: ShortestMode::None,
                     path_binding: None,
-                    unique_rels: vec![],
+                    unique_rels: crate::plan::UniqueRels::new(),
                 }),
                 predicate: p1,
             }),
@@ -1558,7 +1558,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: pred,
         };

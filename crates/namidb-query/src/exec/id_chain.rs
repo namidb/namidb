@@ -156,7 +156,7 @@ pub(crate) struct ChainHop<'p> {
     pub rel_alias: Option<&'p str>,
     pub target_alias: &'p str,
     pub target_labels: &'p [String],
-    pub unique_rels: &'p [String],
+    pub unique_rels: &'p crate::plan::UniqueRels,
 }
 
 /// The hop an `Expand` operator is, when it is a plain single hop (not
@@ -900,7 +900,7 @@ impl IntoChain<'_> {
             rel_alias: None,
             target_alias: self.into.source,
             target_labels: &[],
-            unique_rels: &[],
+            unique_rels: &crate::plan::unique_rels::NO_UNIQUE_RELS,
         };
         let mut unique: Vec<NodeId> = Vec::new();
         let mut slot: crate::exec::id_hash::IdMap<usize> = crate::exec::id_hash::id_map(0);

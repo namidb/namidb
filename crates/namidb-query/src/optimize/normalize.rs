@@ -458,7 +458,7 @@ mod tests {
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let plan = LogicalPlan::Filter {
             input: Box::new(expand),
@@ -498,7 +498,7 @@ mod tests {
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let plan = LogicalPlan::Filter {
             input: Box::new(expand),
@@ -538,7 +538,7 @@ mod tests {
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let plan = LogicalPlan::Filter {
             input: Box::new(expand),
@@ -569,7 +569,7 @@ mod tests {
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let result = normalize_filters(plan);
         match result {
@@ -645,7 +645,7 @@ mod tests {
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let plan = LogicalPlan::Filter {
             input: Box::new(LogicalPlan::Filter {

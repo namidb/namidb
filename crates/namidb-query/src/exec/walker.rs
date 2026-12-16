@@ -3859,7 +3859,7 @@ async fn endpoint_exact2_rows(
     direction: RelationshipDirection,
     target_alias: &str,
     target_labels: &[String],
-    unique_rels: &[String],
+    unique_rels: &crate::plan::UniqueRels,
     snapshot: &Snapshot<'_>,
     edge_read_mode: EdgeReadMode,
     skip_target_materialize: bool,
@@ -4221,7 +4221,7 @@ pub(crate) async fn execute_expand(
     back_reference: bool,
     shortest: crate::plan::ShortestMode,
     path_binding: Option<&str>,
-    unique_rels: &[String],
+    unique_rels: &crate::plan::UniqueRels,
     snapshot: &Snapshot<'_>,
     edge_read_mode: EdgeReadMode,
     skip_target_materialize: bool,
@@ -4270,7 +4270,7 @@ pub(crate) async fn execute_expand_projected(
     back_reference: bool,
     shortest: crate::plan::ShortestMode,
     path_binding: Option<&str>,
-    unique_rels: &[String],
+    unique_rels: &crate::plan::UniqueRels,
     snapshot: &Snapshot<'_>,
     edge_read_mode: EdgeReadMode,
     skip_target_materialize: bool,
@@ -4369,7 +4369,7 @@ pub(crate) async fn execute_expand_projected_into(
     back_reference: bool,
     shortest: crate::plan::ShortestMode,
     path_binding: Option<&str>,
-    unique_rels: &[String],
+    unique_rels: &crate::plan::UniqueRels,
     snapshot: &Snapshot<'_>,
     edge_read_mode: EdgeReadMode,
     skip_target_materialize: bool,
@@ -6000,7 +6000,7 @@ async fn execute_expand_level_window(
     optional: bool,
     back_reference: bool,
     path_binding: Option<&str>,
-    unique_rels: &[String],
+    unique_rels: &crate::plan::UniqueRels,
     snapshot: &Snapshot<'_>,
     edge_read_mode: EdgeReadMode,
     skip_target_materialize: bool,
@@ -22912,7 +22912,7 @@ async fn execute_expand_factor(
     length: Option<crate::parser::RelationshipLength>,
     optional: bool,
     back_reference: bool,
-    unique_rels: &[String],
+    unique_rels: &crate::plan::UniqueRels,
     snapshot: &Snapshot<'_>,
     edge_read_mode: EdgeReadMode,
     skip_target_materialize: bool,
@@ -24965,6 +24965,11 @@ fn plan_result_names_its_columns(plan: &LogicalPlan) -> bool {
 /// bindings propagate a set; every other operator hands its children `None`,
 /// so the analysis is conservative by construction.
 fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
+    /// Largest set of live names a hop records for its input (see the
+    /// Expand arm below): far above any written pattern's, small enough
+    /// that a pattern of thousands of steps does not copy its whole
+    /// binding list once per hop.
+    const MAX_HOP_KEEP_NAMES: usize = 256;
     fn read(expr: &Expression, live: &mut Option<BTreeSet<String>>) {
         let Some(set) = live else {
             return;
@@ -25101,15 +25106,20 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
                 unique_rels,
                 ..
             } if crate::exec::apply_join::carry_enabled() => {
-                let child = live.map(|mut set| {
-                    set.insert(source.clone());
-                    set.insert(target_alias.clone());
-                    if let Some(rel) = rel_alias {
-                        set.insert(rel.clone());
-                    }
-                    set.extend(unique_rels.iter().cloned());
-                    set
-                });
+                let child = live
+                    .map(|mut set| {
+                        set.insert(source.clone());
+                        set.insert(target_alias.clone());
+                        if let Some(rel) = rel_alias {
+                            set.insert(rel.clone());
+                        }
+                        set.extend(unique_rels.iter().cloned());
+                        set
+                    })
+                    // Each hop keeps its own copy of the set, which grows
+                    // down a chain: past a bound, keep everything below (no
+                    // trimming), so a long pattern's analysis stays linear.
+                    .filter(|set| set.len() <= MAX_HOP_KEEP_NAMES);
                 if let Some(keep) = &child {
                     out.insert(plan as *const LogicalPlan as usize, keep.clone());
                 }

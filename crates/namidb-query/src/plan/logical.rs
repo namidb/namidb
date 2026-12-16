@@ -182,8 +182,10 @@ pub enum LogicalPlan {
         /// anonymous relationship that takes part gets an internal
         /// `__anonr<N>` alias so the row carries it. Separate MATCH clauses
         /// never constrain each other, so this only ever names relationships
-        /// of the clause that produced the hop.
-        unique_rels: Vec<String>,
+        /// of the clause that produced the hop. Held as a pointer into one
+        /// shared chain per clause (see [`crate::plan::unique_rels`]), so
+        /// a pattern's plan grows linearly with its steps.
+        unique_rels: crate::plan::UniqueRels,
     },
 
     /// Selection predicate.

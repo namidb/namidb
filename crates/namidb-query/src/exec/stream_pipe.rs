@@ -126,7 +126,7 @@ struct ExpandStage<'p> {
     target_labels: &'p [String],
     optional: bool,
     back_reference: bool,
-    unique_rels: &'p [String],
+    unique_rels: &'p crate::plan::UniqueRels,
 }
 
 enum Stage<'p> {

@@ -1089,7 +1089,7 @@ mod tests {
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let s = produced_aliases(&plan);
         assert!(s.contains("a"));

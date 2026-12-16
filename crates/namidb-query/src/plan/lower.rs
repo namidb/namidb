@@ -51,51 +51,53 @@ pub enum LowerErrorKind {
     /// Top-level union mixed with non-union clauses in unsupported way.
     InvalidUnion,
     /// The plan would need more memory than a query may use: its
-    /// relationship-uniqueness pairs (quadratic in the relationships of one
-    /// MATCH pattern) past [`set_plan_memory_limit`].
+    /// relationship steps past [`set_plan_memory_limit`] (planning memory
+    /// grows by about [`PLAN_BYTES_PER_STEP`] per step).
     PlanMemoryLimit,
 }
 
-/// Estimated bytes of planning memory per relationship-uniqueness pair: the
-/// lowered plan and the optimizer's copies of it each hold one name per
-/// pair. Measured as resident memory on 1,376 and 2,048 relationship steps
-/// (290-315 bytes per pair) and a 2,048-part EXISTS (about 165).
-pub const PLAN_BYTES_PER_UNIQUE_PAIR: u64 = 320;
+/// Estimated bytes of planning memory per relationship step of a pattern:
+/// the parsed pattern, the lowered hop, the optimiser's copies of it and
+/// the executor's analysis of the plan, as the live heap high-water mark of
+/// planning and running a long MATCH on an empty store
+/// (`tests/plan_memory_linear.rs`), rounded up. Relationship uniqueness
+/// adds a constant per step (see [`crate::plan::unique_rels`]); it used to
+/// add one name per pair of relationships.
+pub const PLAN_BYTES_PER_STEP: u64 = 16 * 1024;
 
-/// The planning bound is never below this (unless it is off): 3.7.0 planned
-/// patterns of up to 1,376 steps (above that it overflowed its stack), about
-/// 946,000 pairs, whatever the query budget; a small budget (no memory
-/// ceiling on a host of 1 GiB gives 256 MiB) must not refuse them now.
-/// 320 MiB admits one pattern of up to 1,448 relationships.
+/// The planning bound is never below this (unless it is off), so a small
+/// query budget (no memory ceiling on a host of 1 GiB gives 256 MiB) never
+/// refuses a statement the parser accepts: 320 MiB is 20,480 steps, ten
+/// times [`crate::parser::MAX_PATTERN_STEPS`].
 pub const PLAN_MEMORY_FLOOR_BYTES: u64 = 320 * 1024 * 1024;
 
-static PLAN_PAIR_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLAN_STEP_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
-    static PLAN_PAIRS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PLAN_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Bound the planning memory of one statement to `bytes` (the per-query
 /// memory budget, raised to [`PLAN_MEMORY_FLOOR_BYTES`]; `0` = no bound,
-/// the default). A statement whose relationship-uniqueness pairs would need
-/// more is refused while it is lowered ([`LowerErrorKind::PlanMemoryLimit`]),
-/// before the plan and its optimizer copies are built.
+/// the default). A statement whose relationship steps would need more is
+/// refused while it is lowered ([`LowerErrorKind::PlanMemoryLimit`]),
+/// before the plan and its optimiser copies are built.
 pub fn set_plan_memory_limit(bytes: usize) {
     let bytes = match bytes as u64 {
         0 => 0,
         b => b.max(PLAN_MEMORY_FLOOR_BYTES),
     };
-    PLAN_PAIR_LIMIT.store(
-        bytes / PLAN_BYTES_PER_UNIQUE_PAIR,
+    PLAN_STEP_LIMIT.store(
+        bytes / PLAN_BYTES_PER_STEP,
         std::sync::atomic::Ordering::Relaxed,
     );
 }
 
-/// Count `pairs` more uniqueness pairs of the statement being lowered.
-fn charge_unique_pairs(pairs: usize, span: SourceSpan) -> Result<(), LowerError> {
-    let limit = PLAN_PAIR_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
-    let total = PLAN_PAIRS.with(|cell| {
-        let total = cell.get().saturating_add(pairs as u64);
+/// Count one more relationship step of the statement being lowered.
+fn charge_plan_step(span: SourceSpan) -> Result<(), LowerError> {
+    let limit = PLAN_STEP_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    let total = PLAN_STEPS.with(|cell| {
+        let total = cell.get().saturating_add(1);
         cell.set(total);
         total
     });
@@ -104,13 +106,13 @@ fn charge_unique_pairs(pairs: usize, span: SourceSpan) -> Result<(), LowerError>
             LowerErrorKind::PlanMemoryLimit,
             format!(
                 "the plan needs more than {} bytes, the query memory budget (at least {} \
-                 for planning): its patterns keep more than {limit} pairs of relationships \
-                 distinct (about {} bytes each); \
-                 split the pattern into several MATCH clauses or raise \
+                 for planning): its patterns have more than {limit} relationship steps \
+                 (about {} bytes each); \
+                 split the pattern into several statements or raise \
                  NAMIDB_QUERY_MEMORY_MAX_BYTES",
-                limit * PLAN_BYTES_PER_UNIQUE_PAIR,
+                limit * PLAN_BYTES_PER_STEP,
                 PLAN_MEMORY_FLOOR_BYTES,
-                PLAN_BYTES_PER_UNIQUE_PAIR
+                PLAN_BYTES_PER_STEP
             ),
             span,
         ));
@@ -138,7 +140,7 @@ impl std::error::Error for LowerError {}
 
 /// Lower a parsed Query into a `LogicalPlan` tree.
 pub fn lower(query: &Query) -> Result<LogicalPlan, LowerError> {
-    PLAN_PAIRS.with(|cell| cell.set(0));
+    PLAN_STEPS.with(|cell| cell.set(0));
     lower_query(query, true)
 }
 
@@ -1086,7 +1088,7 @@ struct LowerCtx {
     /// Relationships bound so far by the MATCH clause being lowered, with
     /// their types (empty = any), for relationship uniqueness. `None`
     /// outside a MATCH pattern.
-    clause_rels: Option<Vec<(String, Vec<String>)>>,
+    clause_rels: Option<crate::plan::unique_rels::DistinctScope>,
     /// Every `__anon<N>` below this is in `bindings` (see
     /// [`anonymous_alias`]); reset wherever a binding is removed, so the
     /// search for the first unused name does not restart at 0 for each
@@ -1120,15 +1122,16 @@ impl LowerCtx {
             .filter(|p| p.shortest_path.is_none())
             .flat_map(|p| p.element.chain.iter().map(|(rel, _)| rel_type_names(rel)))
             .collect();
+        // For each relationship: does one before it, and one after it,
+        // have types that can coincide (linear in the relationships).
+        let neighbours = crate::plan::unique_rels::overlapping_neighbours(&all);
         let mut at = 0;
         for part in out.iter_mut().filter(|p| p.shortest_path.is_none()) {
             for (rel, _) in part.element.chain.iter_mut() {
-                let mine = at;
+                let (before, after) = neighbours[at];
                 at += 1;
                 let later_only = rel.length.is_some();
-                let shared = all.iter().enumerate().any(|(i, t)| {
-                    (i > mine || (i < mine && !later_only)) && rel_types_overlap(t, &all[mine])
-                });
+                let shared = after || (before && !later_only);
                 if rel.binding.is_none() && shared {
                     let name = loop {
                         let n = self.anon_counter;
@@ -1354,7 +1357,9 @@ fn lower_match_body(
     optional: bool,
     ctx: &mut LowerCtx,
 ) -> Result<LogicalPlan, LowerError> {
-    let outer_rels = ctx.clause_rels.replace(Vec::new());
+    let outer_rels = ctx
+        .clause_rels
+        .replace(crate::plan::unique_rels::DistinctScope::new());
     let mut plan = input;
     let mut where_ = m.where_.clone();
     if let Some(w) = where_.as_mut() {
@@ -1862,7 +1867,9 @@ fn lower_unique_element_reading(
         shortest_path: None,
     };
     let part = ctx.name_unique_rels(&[part]).remove(0);
-    let outer_rels = ctx.clause_rels.replace(Vec::new());
+    let outer_rels = ctx
+        .clause_rels
+        .replace(crate::plan::unique_rels::DistinctScope::new());
     let outer = ctx.bindings.clone();
     let mut named = crate::optimize::match_clause_aliases(std::slice::from_ref(&part), None);
     named.extend(reads.iter().cloned());
@@ -2515,22 +2522,10 @@ fn lower_rel_node(
         ctx.introduce(name, rel.span)?;
     }
     // Relationship uniqueness against the hops this clause bound earlier.
-    let mut unique_rels = Vec::new();
+    charge_plan_step(rel.span)?;
+    let mut unique_rels = crate::plan::UniqueRels::new();
     if let (Some(scope), ShortestMode::None) = (ctx.clause_rels.as_mut(), shortest) {
-        let types = rel_type_names(rel);
-        let pairs = scope
-            .iter()
-            .filter(|(_, other)| rel_types_overlap(other, &types))
-            .count();
-        charge_unique_pairs(pairs, rel.span)?;
-        unique_rels = scope
-            .iter()
-            .filter(|(_, other)| rel_types_overlap(other, &types))
-            .map(|(name, _)| name.clone())
-            .collect();
-        if let Some(name) = &rel_alias {
-            scope.push((name.clone(), types));
-        }
+        unique_rels = scope.enter(&rel_type_names(rel), rel_alias.as_deref());
     }
     let target_alias = target
         .binding
@@ -2635,12 +2630,6 @@ fn plan_rel_alias(plan: &LogicalPlan) -> Option<String> {
 
 fn rel_type_names(rel: &RelationshipPattern) -> Vec<String> {
     rel.types.iter().map(|t| t.name.clone()).collect()
-}
-
-/// Whether two relationship patterns can match the same relationship by
-/// type. No types means any type.
-fn rel_types_overlap(a: &[String], b: &[String]) -> bool {
-    a.is_empty() || b.is_empty() || a.iter().any(|t| b.contains(t))
 }
 
 fn previous_source(plan: &LogicalPlan) -> Result<String, LowerError> {

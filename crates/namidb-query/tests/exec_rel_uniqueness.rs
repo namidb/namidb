@@ -358,7 +358,7 @@ fn lowering_marks_the_later_hop_against_the_earlier_one() {
             ..
         } = plan
         {
-            out.push((rel_alias.clone(), unique_rels.clone()));
+            out.push((rel_alias.clone(), unique_rels.to_vec()));
         }
         for c in plan.children() {
             expands(c, out);

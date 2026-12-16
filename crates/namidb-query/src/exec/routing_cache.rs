@@ -235,13 +235,23 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_large_plan_is_not_copied_into_the_cache() {
-        let mut q = String::from("MATCH (a0:Deep)");
-        for i in 1..=600 {
-            q.push_str(&format!("-->(a{i})"));
+    /// A statement whose plan's `Debug` form is over 1 MiB: 500 steps with
+    /// 2,500-byte variable names (a plan's size is linear in its steps; it
+    /// was quadratic when each hop listed every earlier relationship, and
+    /// 600 plain steps were enough).
+    fn large_statement() -> String {
+        let pad = "x".repeat(2500);
+        let mut q = format!("MATCH (a0{pad}:Deep)");
+        for i in 1..=500 {
+            q.push_str(&format!("-->(a{i}{pad})"));
         }
         q.push_str(" RETURN count(*) AS c");
+        q
+    }
+
+    #[test]
+    fn a_large_plan_is_not_copied_into_the_cache() {
+        let q = large_statement();
         let big = Box::new(plan(&q));
         assert!(!small_enough(&big));
         let first = routing_with(&big, true);
@@ -259,11 +269,7 @@ mod tests {
     /// (it was analysed afresh on every execution: 0.15 s for 1,300 steps).
     #[test]
     fn a_kept_large_plan_reuses_its_analysis_without_a_copy() {
-        let mut q = String::from("MATCH (a0:Deep)");
-        for i in 1..=600 {
-            q.push_str(&format!("-->(a{i})"));
-        }
-        q.push_str(" RETURN count(*) AS c");
+        let q = large_statement();
         let big = Arc::new(plan(&q));
         assert!(!small_enough(&big));
         let root = Arc::as_ptr(&big) as usize;
