@@ -83,8 +83,12 @@ Purges run:
   `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` of the ceiling (10%), at most once
   every 5 s,
 - from the watchdog, once per idle period, after
-  `NAMIDB_MEMORY_PURGE_IDLE_MS` (2 s) with no statement running and at least
-  32 MiB (or 1% of the ceiling) retained.
+  `NAMIDB_MEMORY_PURGE_IDLE_MS` (2 s under an 8 GiB ceiling, off above it)
+  with no statement running or started and at least 32 MiB (or 1% of the
+  ceiling) retained. The next statement takes fresh pages from the kernel
+  on every thread, which 3.7 never made it do: on larger ceilings that cost
+  LDBC SF1 ic6 2.5% and ic12 4.7% against 3.7.0, so it is a small-plan
+  default.
 
 `namidb_memory_purges_total{trigger="reclaim|probe|idle|retained"}` counts
 them.
@@ -122,7 +126,7 @@ plan).
 |---|---|---|
 | `NAMIDB_MEMORY_GUARD_BASIS` | `in_use` | `in_use`: guard the memory in use, with the 105% RSS backstop. `rss`: the 3.7 guard on RSS alone; the allocator then only forwards and does not count. Any other value stops the start-up. |
 | `NAMIDB_MEMORY_SMALL_PLAN` | on | `0` keeps the large-plan defaults under 8 GiB. |
-| `NAMIDB_MEMORY_PURGE_IDLE_MS` | `2000` | Idle time before the once-per-idle-period purge; `0` turns it off. |
+| `NAMIDB_MEMORY_PURGE_IDLE_MS` | `2000` under an 8 GiB ceiling, off above | Idle time (no statement running or started) before the once-per-idle-period purge; `0` turns it off. |
 | `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` | `10` | Retained memory (RSS minus in use), as a share of the ceiling, above which the watchdog purges. |
 
 The live bound of read admission (`NAMIDB_READ_LIVE_MEMORY_PERCENT`, 3.8)
