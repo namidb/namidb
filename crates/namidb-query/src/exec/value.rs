@@ -183,7 +183,10 @@ pub struct NodeHeapMemo {
     size: std::sync::atomic::AtomicUsize,
     /// Bytes this node has charged to `ledger` (0 without one).
     charged: std::sync::atomic::AtomicUsize,
-    ledger: Option<Arc<crate::exec::memory::NodeLedger>>,
+    /// The statement ledger the node charges: a slot number and generation,
+    /// not a reference (see [`crate::exec::memory::NodeLedger`] for the
+    /// cost per node).
+    ledger: Option<crate::exec::memory::NodeLedgerTicket>,
 }
 
 impl Default for NodeHeapMemo {
@@ -197,7 +200,7 @@ impl Default for NodeHeapMemo {
 
 impl NodeHeapMemo {
     #[inline]
-    fn with_ledger(ledger: Option<Arc<crate::exec::memory::NodeLedger>>) -> Self {
+    fn with_ledger(ledger: Option<crate::exec::memory::NodeLedgerTicket>) -> Self {
         NodeHeapMemo {
             size: std::sync::atomic::AtomicUsize::new(0),
             charged: std::sync::atomic::AtomicUsize::new(0),
@@ -250,7 +253,7 @@ impl NodeHeapMemo {
     /// change charges or credits the difference. No-op without a ledger.
     #[inline]
     pub(crate) fn charge(&self, bytes: usize) {
-        if let Some(ledger) = &self.ledger {
+        if let Some(ledger) = self.ledger {
             crate::exec::memory::charge_node(ledger, &self.charged, bytes);
         }
     }
@@ -259,7 +262,7 @@ impl NodeHeapMemo {
 impl Drop for NodeHeapMemo {
     #[inline]
     fn drop(&mut self) {
-        if let Some(ledger) = &self.ledger {
+        if let Some(ledger) = self.ledger {
             crate::exec::memory::credit_node(ledger, *self.charged.get_mut());
         }
     }
@@ -271,7 +274,7 @@ impl Clone for NodeHeapMemo {
     /// none is in scope).
     #[inline]
     fn clone(&self) -> Self {
-        NodeHeapMemo::with_ledger(crate::exec::memory::copy_node_ledger(self.ledger.as_ref()))
+        NodeHeapMemo::with_ledger(crate::exec::memory::copy_node_ledger(self.ledger))
     }
 }
 
