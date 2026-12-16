@@ -780,7 +780,9 @@ fn main() -> anyhow::Result<()> {
     raise_open_file_limit();
     // 3.7: each cached plan is analysed once, not per execution
     // (`NAMIDB_ROUTING_CACHE=0` analyses every execution).
-    namidb_query::exec::routing_cache::enable_from_env();
+    // 3.8: through the statement cache, which forgets the analyses of the
+    // plans it gave up.
+    namidb_server::statement_cache::enable_routing_cache_from_env();
 
     let cli = Cli::parse();
     if cli.prepare_rollback {

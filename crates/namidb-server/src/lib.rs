@@ -45,6 +45,7 @@ mod maintenance;
 pub mod memory;
 pub mod metrics;
 pub mod panic_log;
+mod plan_cost; // 3.8
 pub mod prepare_rollback; // xCompat-1
 mod read_body; // 3.6 gate r4 (T03.B)
 pub mod recovery;
@@ -2934,6 +2935,8 @@ async fn admit_http_cypher_request(
         Ok(reservation) => reservation,
         Err(pressure) => return memory_pressure_observation(started, pressure).response,
     };
+    let mut admission = admission;
+    admission.idle_grant = reservation.holds_idle_grant();
 
     let response = admission.scope(next.run(req)).await;
     // Keep projected JSON/query amplification charged through extraction,
@@ -3158,6 +3161,15 @@ fn parse_error_response(error: String) -> Response {
         "Neo.ClientError.Statement.SyntaxError",
         "42001",
     )
+}
+
+/// 3.8: the response of a statement that was not planned: the planner's
+/// error, or the planning admission's refusal.
+fn plan_failure_response(failure: statement_cache::PlanFailure) -> Response {
+    match failure {
+        statement_cache::PlanFailure::Lower(e) => plan_error_response(&e),
+        statement_cache::PlanFailure::Refused(refusal) => refusal.into_response(),
+    }
 }
 
 fn plan_error_response(e: &namidb_query::LowerError) -> Response {
@@ -3487,6 +3499,10 @@ pub struct RequestAdmission {
     pub arrived: std::time::Instant,
     /// When its admission wait ends.
     pub deadline: tokio::time::Instant,
+    /// 3.8: the request was admitted over the memory ceiling because no
+    /// statement was running ([`memory::MemoryHeadroomReservation::holds_idle_grant`]):
+    /// the later memory checks of the same request let it through.
+    pub idle_grant: bool,
 }
 
 impl RequestAdmission {
@@ -3495,7 +3511,15 @@ impl RequestAdmission {
         Self {
             arrived: std::time::Instant::now(),
             deadline: tokio::time::Instant::now() + window,
+            idle_grant: false,
         }
+    }
+
+    /// 3.8: whether the request this task is serving holds the idle grant.
+    pub fn current_holds_idle_grant() -> bool {
+        REQUEST_ADMISSION
+            .try_with(|admission| admission.idle_grant)
+            .unwrap_or(false)
     }
 
     /// The read deadline for this statement under `query_timeout`, counted
@@ -5348,7 +5372,8 @@ fn health_response(
 ) -> Response {
     let writer_error = writer_health.degraded_reason();
     let writer_degraded = writer_error.is_some();
-    let memory_pressure = memory.over_limit();
+    // 3.8: not while nothing is running (the guard reclaims and admits).
+    let memory_pressure = memory.refusing_for_memory();
     let degraded = writer_degraded || memory_pressure;
     // 3.8 W8: a degraded namespace answers its own 503 first.
     if !degraded {
@@ -7824,19 +7849,24 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
     // Plan against the latest published snapshot — no writer lock yet.
     let owned = state.snapshot.load();
     let catalog = state.catalog_for(&owned.manifest().manifest);
-    let plan = match state.statement_cache.plan(
-        &req.query,
-        &parsed,
-        owned.manifest().manifest.version,
-        &catalog,
-    ) {
+    let plan = match state
+        .statement_cache
+        .plan_admitted(
+            &req.query,
+            &parsed,
+            owned.manifest().manifest.version,
+            &catalog,
+            &state.memory,
+        )
+        .await
+    {
         Ok(p) => p,
         Err(e) => {
             return ObservedQuery {
                 kind: None,
                 ok: false,
                 elapsed: started.elapsed(),
-                response: plan_error_response(&e),
+                response: plan_failure_response(e),
             };
         }
     };
@@ -8055,7 +8085,14 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 let catalog = state.catalog_for(manifest);
                 match state
                     .statement_cache
-                    .plan(&req.query, &parsed, manifest.version, &catalog)
+                    .plan_admitted(
+                        &req.query,
+                        &parsed,
+                        manifest.version,
+                        &catalog,
+                        &state.memory,
+                    )
+                    .await
                 {
                     // The plan it runs is the one the authorization hook
                     // judged: a re-planned read is checked again, and keeps
@@ -9776,7 +9813,11 @@ async fn dispatch_health_multi(
     wants_warm: bool,
 ) -> Response {
     let _ = shared.memory.sample();
-    if shared.memory.over_limit() {
+    // 3.8: an open namespace answers while nothing is running (the guard
+    // reclaims and then admits); opening one waits for memory.
+    if shared.memory.refusing_for_memory()
+        || (shared.memory.over_limit() && shared.registry.get_if_open(&namespace).await.is_none())
+    {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ErrorBody {
@@ -9874,6 +9915,13 @@ async fn dispatch_cypher_multi(
 ) -> Response {
     let _in_flight = shared.metrics.track_in_flight();
 
+    // 3.8: a request admitted over the ceiling because nothing was running
+    // serves an open namespace; it does not recover a cold one.
+    if RequestAdmission::current_holds_idle_grant()
+        && shared.registry.get_if_open(namespace).await.is_none()
+    {
+        return memory_pressure_refusal(shared.memory.refuse_cold_open()).into_response();
+    }
     // Get or create the namespace state.
     let ns_state = match shared.registry.get_or_open(namespace).await {
         Ok(ns) => ns,
@@ -10526,19 +10574,24 @@ async fn run_cypher_multi(
     // O(ssts)), so a read-heavy namespace does not rebuild it every query.
     let owned = ns_state.snapshot.load();
     let catalog = ns_state.catalog_for(&owned.manifest().manifest);
-    let plan = match ns_state.statement_cache.plan(
-        &req.query,
-        &parsed,
-        owned.manifest().manifest.version,
-        &catalog,
-    ) {
+    let plan = match ns_state
+        .statement_cache
+        .plan_admitted(
+            &req.query,
+            &parsed,
+            owned.manifest().manifest.version,
+            &catalog,
+            &shared.memory,
+        )
+        .await
+    {
         Ok(p) => p,
         Err(e) => {
             return ObservedQuery {
                 kind: None,
                 ok: false,
                 elapsed: started.elapsed(),
-                response: plan_error_response(&e),
+                response: plan_failure_response(e),
             };
         }
     };
@@ -10743,7 +10796,14 @@ async fn run_cypher_multi(
                 let catalog = ns_state.catalog_for(manifest);
                 match ns_state
                     .statement_cache
-                    .plan(&req.query, &parsed, manifest.version, &catalog)
+                    .plan_admitted(
+                        &req.query,
+                        &parsed,
+                        manifest.version,
+                        &catalog,
+                        &shared.memory,
+                    )
+                    .await
                 {
                     // A re-planned read is authorized again (see
                     // `run_cypher`).
@@ -12273,17 +12333,30 @@ mod tests {
     async fn real_rss_ceiling_rejects_queries_and_recovers() {
         let (store, paths) = namidb_storage::parse_uri("memory://rss-ceiling").unwrap();
         let writer = WriterSession::open(store, paths).await.unwrap();
-        let tiny = Arc::new(memory::MemoryGovernor::new(64 * 1024));
+        // 1 MiB of resident set: under the process's, but over what one
+        // small request asks for (a request larger than the whole ceiling
+        // is refused even when nothing runs).
+        let tiny = Arc::new(
+            memory::MemoryGovernor::new(1 << 20).with_guard_basis(memory::GuardBasis::Rss),
+        );
         if tiny.sample().is_none() {
             // Platform without a resident-set source: nothing real to test.
             return;
         }
         assert!(
             tiny.over_limit(),
-            "a 64 KiB ceiling must sit below any real process RSS"
+            "a 1 MiB ceiling must sit below any real process RSS"
         );
         let state = AppState::new(writer, None, "rss-ceiling".into())
             .with_memory_governor(Arc::clone(&tiny));
+        // 3.8: with nothing running the guard admits one statement at a
+        // time over the ceiling (below); with a statement running it
+        // refuses.
+        let running = state.metrics.queries().register(
+            metrics::Protocol::Http,
+            "rss-ceiling",
+            "MATCH (n) RETURN n",
+        );
         let app = build_router(state);
         let body = serde_json::to_vec(&serde_json::json!({"query": "RETURN 1 AS v"})).unwrap();
         let response = app
@@ -12313,6 +12386,28 @@ mod tests {
             .unwrap()
             .starts_with("process memory pressure"));
         assert!(tiny.rejected_queries() > 0, "the rejection must be counted");
+
+        // 3.8: nothing running any more: admitted after the reclaim.
+        drop(running);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v0/cypher")
+                    .header("content-type", "application/json")
+                    .header(axum::http::header::CONTENT_LENGTH, body.len().to_string())
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "an idle engine over its ceiling admits one statement at a time"
+        );
+        assert!(tiny.idle_grants() > 0);
 
         // Recovery: the same server shape under a sane ceiling serves.
         let (store, paths) = namidb_storage::parse_uri("memory://rss-ceiling-ok").unwrap();
@@ -13545,6 +13640,13 @@ mod tests {
         let state = AppState::new(writer, None, "memory-test".into())
             .with_memory_governor(Arc::clone(&governor));
         let app = build_router(state.clone());
+        // 3.8: a statement running, so the guard refuses (with nothing
+        // running it would admit one statement at a time).
+        let _running = state.metrics.queries().register(
+            metrics::Protocol::Http,
+            "memory-test",
+            "MATCH (n) RETURN n",
+        );
 
         // Malformed JSON would be a 400 if the handler's Json extractor ran.
         let malformed = app
@@ -17264,7 +17366,11 @@ mod tests {
             metrics.clone(),
             registry::MaintenanceConfig::default(),
         ));
-        let governor = Arc::new(memory::MemoryGovernor::new(1));
+        // Under the process's resident set, over what one small request asks
+        // for (3.8: such a request alone is refused even when nothing runs).
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 20).with_guard_basis(memory::GuardBasis::Rss),
+        );
         let shared = SharedAppState::new_with_memory(
             Arc::clone(&registry),
             Arc::new(AuthConfig::open()),
@@ -17279,6 +17385,11 @@ mod tests {
             Arc::clone(&governor),
             Duration::ZERO,
             "default".to_string(),
+        );
+        let running = shared.metrics.queries().register(
+            metrics::Protocol::Http,
+            "busy",
+            "MATCH (n) RETURN n",
         );
         let app = build_multi_tenant_router(shared);
 
@@ -17303,6 +17414,32 @@ mod tests {
         );
         assert_eq!(governor.rejected_queries(), 1);
 
+        // 3.8: with nothing running the guard admits one statement at a
+        // time over the ceiling, but such a statement does not recover a
+        // cold namespace either.
+        drop(running);
+        let body = serde_json::to_vec(&serde_json::json!({"query": "RETURN 1 AS v"})).unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cold/v0/cypher")
+                    .header("content-type", "application/json")
+                    .header(axum::http::header::CONTENT_LENGTH, body.len().to_string())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(governor.idle_grants() > 0);
+        assert!(
+            registry.is_empty().await,
+            "an idle admission must not recover/open a cold namespace"
+        );
+        assert_eq!(governor.rejected_queries(), 2);
+
         let flush = app
             .oneshot(
                 Request::builder()
@@ -17320,7 +17457,7 @@ mod tests {
         );
         assert_eq!(
             governor.rejected_queries(),
-            1,
+            2,
             "admin maintenance is not a rejected query"
         );
     }

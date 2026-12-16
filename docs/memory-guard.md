@@ -62,6 +62,57 @@ The 503 body keeps `details.reason: "process_ceiling"` and adds
 `details.rss_bytes`. `details.resident_bytes` is the measure the guard
 compared, which on the `in_use` basis is the memory in use.
 
+### Nothing running
+
+Over the ceiling with no statement running (none registered, none being
+planned), waiting cannot help: nothing will end and give memory back. The
+watchdog's reclaim runs (it also empties the statement caches, below), and
+if the process is still over the ceiling the guard admits **one statement
+at a time** (`namidb_memory_idle_admissions_total`); its later checks in the
+same request let it through, and it still runs under its own budget and the
+running-statement stop. It does not open a namespace that is not open
+(recovering one only adds memory): that request gets the 503. The readiness probe (`/v0/health`,
+`/<db>/v0/health` of an open namespace) reports memory pressure only while
+something is running. Before 3.8.0, an engine whose memory stayed over the
+ceiling after its statements ended refused every statement, `RETURN 1`
+included, and its readiness probe for as long as it idled.
+
+## Statement caches and planning
+
+A statement's parse and plan are kept per namespace for reuse. A plan can
+be far larger than its text: one `MATCH` of 1,500 relationship steps (7.5 KB)
+plans to about 200 MB, because every pair of its relationships is kept
+distinct. The caches of all namespaces now share one budget, measured as
+each entry is built (the bytes the building thread kept): a sixteenth of the
+ceiling, between 4 and 64 MiB (64 MiB without a ceiling;
+`NAMIDB_STATEMENT_CACHE_MAX_BYTES` sets it). An entry larger than a quarter
+of it is served but not kept, older entries are given up for newer ones, and
+a reclaim at the ceiling empties every cache (they are rebuilt on use). The
+analysis kept with a cached plan (which operators read what) is about as
+large as the plan: once the plans given up add up to the budget, or at a
+reclaim, those analyses are forgotten too
+(`namidb_plan_analyses_forgotten_total`).
+
+Planning cannot be stopped half way the way a running statement is, so it is
+admitted before it starts, from an estimate read from the parse (about 320
+bytes per pair of relationships the planner keeps distinct):
+
+- statements being planned at once may take, together, the query pool (75%
+  of the ceiling) or the planner's own floor (320 MiB, one pattern of about
+  1,448 relationships) when that is larger, but never more than 80% of the
+  ceiling;
+- a planning also starts only when the memory in use plus its estimate stays
+  under the ceiling;
+- a statement waits in line (first come, first served) within its admission
+  window, then gets a retryable 503 `memory_pressure` with
+  `details.reason: "planning"`; one whose planning alone is past the limit
+  gets 413 `query_memory_limit` at once.
+
+Plans estimated under 1 MiB are not counted. A statement that is expensive to
+plan (about 128 relationship steps in one clause, 512 steps or 256 clauses in
+all) is planned off the request workers, whatever its text size, so the
+health probes and other connections keep being served.
+
 ## Purges
 
 A purge asks mimalloc to give back the free memory it keeps
@@ -128,6 +179,7 @@ plan).
 | `NAMIDB_MEMORY_SMALL_PLAN` | on | `0` keeps the large-plan defaults under 8 GiB. |
 | `NAMIDB_MEMORY_PURGE_IDLE_MS` | `2000` under an 8 GiB ceiling, off above | Idle time (no statement running or started) before the once-per-idle-period purge; `0` turns it off. |
 | `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` | `10` | Retained memory (RSS minus in use), as a share of the ceiling, above which the watchdog purges. |
+| `NAMIDB_STATEMENT_CACHE_MAX_BYTES` | 1/16 of the ceiling, 4-64 MiB (64 MiB without one) | Process-wide budget of the parse and plan caches (3.8). `0` keeps nothing; `NAMIDB_STATEMENT_CACHE=off` turns the caches off. |
 
 The live bound of read admission (`NAMIDB_READ_LIVE_MEMORY_PERCENT`, 3.8)
 compares the same memory in use minus the caches.
@@ -144,6 +196,15 @@ compares the same memory in use minus the caches.
 - `namidb_memory_purges_total{trigger}`,
   `namidb_memory_purge_thread_collects_total`,
   `namidb_memory_purge_sweep_tasks_total`.
+- `namidb_memory_idle_admissions_total`: statements admitted one at a time
+  over the ceiling while nothing was running.
+- `namidb_statement_cache_bytes`, `namidb_statement_cache_budget_bytes`,
+  `namidb_statement_cache_not_kept_total`,
+  `namidb_statement_cache_clears_total`,
+  `namidb_plan_analyses_forgotten_total`: the statement caches.
+- `namidb_planning_reserved_bytes`, `namidb_planning_capacity_bytes`,
+  `namidb_planning_refusals_total{reason="busy|too_large"}`: the planning
+  admission.
 
 `namidb_memory_resident_bytes`, `namidb_memory_rejected_queries_total` and
 `namidb_query_memory_stops_total{reason}` are unchanged.

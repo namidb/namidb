@@ -1243,8 +1243,15 @@ impl ServerBackend {
         let plan = match self
             .state
             .statement_cache
-            .plan(cypher, &parsed, owned.manifest().manifest.version, &catalog)
-            .map_err(map_lower_err)
+            .plan_admitted(
+                cypher,
+                &parsed,
+                owned.manifest().manifest.version,
+                &catalog,
+                &self.state.memory,
+            )
+            .await
+            .map_err(map_plan_failure)
         {
             Ok(p) => p,
             Err(e) => {
@@ -1723,12 +1730,18 @@ impl ServerBackend {
                 Some(newer) => {
                     let manifest = &newer.snapshot().manifest().manifest;
                     let catalog = self.state.catalog_for(manifest);
-                    match self.state.statement_cache.plan(
-                        cypher,
-                        &parsed,
-                        manifest.version,
-                        &catalog,
-                    ) {
+                    match self
+                        .state
+                        .statement_cache
+                        .plan_admitted(
+                            cypher,
+                            &parsed,
+                            manifest.version,
+                            &catalog,
+                            &self.state.memory,
+                        )
+                        .await
+                    {
                         // A re-planned read is authorized again (see the
                         // HTTP `run_cypher`).
                         Ok(replanned)
@@ -2056,8 +2069,15 @@ impl ServerBackend {
         let plan = match self
             .state
             .statement_cache
-            .plan(cypher, &parsed, owned.manifest().manifest.version, &catalog)
-            .map_err(map_lower_err)
+            .plan_admitted(
+                cypher,
+                &parsed,
+                owned.manifest().manifest.version,
+                &catalog,
+                &self.state.memory,
+            )
+            .await
+            .map_err(map_plan_failure)
         {
             Ok(p) => p,
             Err(e) => {
@@ -2372,7 +2392,7 @@ impl ServerBackend {
         // memory headroom; RESET or a disconnect ends the wait.
         let request = self.take_run_admission();
         let admitted = tokio::select! {
-            admitted = self.state.memory.admit_query_until(Some(request.deadline)) => admitted,
+            admitted = request.scope(self.state.memory.admit_query_until(Some(request.deadline))) => admitted,
             _ = cancellation.cancelled() => {
                 let obs = disconnected_observation(admission_started, None);
                 self.state.metrics.observe_query(
@@ -2529,7 +2549,7 @@ impl Backend for ServerBackend {
             .try_lock()
             .map(|slot| slot.is_some())
             .unwrap_or(true);
-        let request =
+        let mut request =
             (!in_tx).then(|| crate::RequestAdmission::starting_now(self.admission_window()));
         let reservation = self
             .state
@@ -2537,6 +2557,9 @@ impl Backend for ServerBackend {
             .reserve_query_headroom_until(projected, request.map(|r| r.deadline))
             .await
             .map_err(memory_pressure_error)?;
+        if let Some(request) = request.as_mut() {
+            request.idle_grant = reservation.holds_idle_grant();
+        }
         *self
             .pending_admission
             .lock()
@@ -2976,6 +2999,15 @@ fn map_storage_err(e: namidb_storage::Error) -> BackendError {
         return BackendError::Other(format!("{e}"));
     }
     BackendError::Storage(format!("{e}"))
+}
+
+/// 3.8: a statement that was not planned: the planner's error, or the
+/// planning admission's refusal.
+fn map_plan_failure(failure: crate::statement_cache::PlanFailure) -> BackendError {
+    match failure {
+        crate::statement_cache::PlanFailure::Lower(e) => map_lower_err(e),
+        crate::statement_cache::PlanFailure::Refused(refusal) => refusal.into_bolt(),
+    }
 }
 
 fn map_lower_err(e: LowerError) -> BackendError {
