@@ -2205,7 +2205,14 @@ the entries under Added, Changed and Fixed have the detail.
   relationships and the reason) and reported in `/v0/health` as
   `stored_values`; while a namespace's flushes fail, `/v0/health` also
   reports `flush` (failures in a row, since when, the last error) until a
-  flush lands.
+  flush lands. Checked in local Docker: a store `namidb/namidb-server:3.7.0`
+  wrote with one node of each class (a value 40 levels deep, a 1,025-byte
+  Map key, `range(1, 1000001)`, 900,000 80-character strings) failed every
+  flush on 3.7.0 and on the 3.8.0 release candidate; this build opened it,
+  reported the four nodes, flushed, flushed again and compacted, and every
+  value read back equal to what 3.7.0 returned, also after a restart. A
+  value 100 levels deep (which 3.7.0 itself could no longer read) did the
+  same.
 
 - **Long patterns could get a small engine OOM-killed (also in 3.7.0).**
   Planning a pattern of 2,048 relationship steps took about 620 MB and was
@@ -2513,8 +2520,11 @@ affects 3.7.0 unless it says otherwise.
   property pages.** Such an SST (see **Fixed**) answers its property reads
   from the SST body, as 3.6 did, until its rows are rewritten to values the
   pages can store and it is merged again. 3.7.0 opens and reads a store
-  3.8.0 flushed this way; its compaction of that SST fails as every 3.7.0
-  flush of those rows did, until the rows are rewritten or deleted.
+  3.8.0 flushed this way, reads the values and flushes new writes; its
+  compaction of that SST fails as every 3.7.0 flush of those rows did, until
+  the rows are rewritten or deleted (checked in local Docker). A node value
+  nested past about 62 levels stays unreadable for 3.7.0, as it was before
+  the upgrade.
 
 ## [3.7.0] - 2026-12-08
 
