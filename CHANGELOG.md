@@ -2223,9 +2223,9 @@ the entries under Added, Changed and Fixed have the detail.
   Measured on a development machine with a 2 GiB engine: after two rounds
   of four such statements the release candidate held 2.05 GB and refused
   `RETURN 1` for the 40 s it was watched; 3.8.0 holds 14 MB in use and
-  answers at once. With the cache budget raised so that the plans stay
-  over the ceiling, it still answers `RETURN 1` and the readiness probe
-  within 5 s, one statement at a time.
+  answers at once. The idle rule was checked on its own by keeping the
+  memory over the ceiling with nothing running: `RETURN 1` and the
+  readiness probe answered at every 5 s poll.
 - **Concurrent long plans could get a small engine OOM-killed (also in
   3.7.0).** Every statement could take the planner's floor (320 MiB) for
   its planning at the same time, so on an engine with a 410 MiB ceiling in
@@ -2253,8 +2253,8 @@ the entries under Added, Changed and Fixed have the detail.
   development machine). Planning now moves off the workers by its cost,
   read from the parse (about 128 relationship steps in one clause, or 512
   steps or 256 clauses in all), whatever the text size: on the same
-  machine the worst `/v0/livez` over three runs was 0.14 s and the worst
-  health probe 0.09 s.
+  machine the worst `/v0/livez` over six runs was 0.17 s and the worst
+  health probe 0.17 s.
 - **Long patterns could get a small engine OOM-killed (also in 3.7.0).**
   Planning a pattern of 2,048 relationship steps took about 620 MB and was
   not counted by the query memory budget, so a 1 GiB, 2-core engine was
