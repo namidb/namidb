@@ -193,6 +193,9 @@ impl<'a> SweepGuard<'a> {
     }
 }
 
+/// A search generation as the handshake names it: its kind and its key.
+type SearchGenerationKey = (namidb_storage::search_lsm::SearchLsmKind, String);
+
 /// Keeps the first-build lane from activating a generation under a Nodes
 /// merge the worker prepared while that generation was Building (review
 /// rW3-2). Such a merge captured the generation as Building, so its install
@@ -210,12 +213,10 @@ impl<'a> SweepGuard<'a> {
 /// - while a first base waits to install or installs, no Nodes merge takes
 ///   its basis, so the merge after it cannot capture the generation as
 ///   Building either.
+///
 /// A merge that captured none of the base's generations (one prepared
 /// before the DDL, which the catalog change abandons anyway) does not hold
 /// the base back.
-/// A search generation as the handshake names it: its kind and its key.
-type SearchGenerationKey = (namidb_storage::search_lsm::SearchLsmKind, String);
-
 #[derive(Debug, Default)]
 struct MergeActivationHandshake {
     /// Nodes merges in flight (the worker's, an admin drain's), from before
