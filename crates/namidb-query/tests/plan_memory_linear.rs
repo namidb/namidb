@@ -121,7 +121,11 @@ struct Measure {
 /// store. `None` when the statement is refused (parse or lowering).
 fn measure(steps: usize) -> Option<Measure> {
     let beyond_parser = steps > namidb_query::MAX_PATTERN_STEPS;
-    let prebuilt = if beyond_parser { statement(steps) } else { None };
+    let prebuilt = if beyond_parser {
+        statement(steps)
+    } else {
+        None
+    };
     std::thread::Builder::new()
         .stack_size(namidb_query::STATEMENT_THREAD_STACK_BYTES)
         .spawn(move || {
@@ -171,8 +175,8 @@ fn measure(steps: usize) -> Option<Measure> {
 #[test]
 #[ignore = "prints a measurement table; run by hand"]
 fn report_planning_memory() {
-    let steps = std::env::var("NAMIDB_PLAN_PROFILE_STEPS")
-        .unwrap_or_else(|_| "500,1000,1500,2000".into());
+    let steps =
+        std::env::var("NAMIDB_PLAN_PROFILE_STEPS").unwrap_or_else(|_| "500,1000,1500,2000".into());
     println!("steps\tplan_peak_bytes\tbytes_per_step\trun_peak_bytes\tplan_ms\trun_ms");
     for n in steps.split(',').map(|s| s.trim().parse::<usize>().unwrap()) {
         match measure(n) {

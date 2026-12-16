@@ -23,8 +23,8 @@ pub use logical::{
     output_columns, AggregateExpr, LogicalPlan, OrderKey, ProcNodeProjection, ProcedureLimitHint,
     ProjectionItem, RowCount, ShortestMode,
 };
-pub use unique_rels::{set_pairwise_unique_rels_for_tests, UniqueRels};
 pub use lower::{
     lower, set_endpoint_value_hoist_for_tests, set_plan_memory_limit, LowerError, LowerErrorKind,
     PLAN_BYTES_PER_STEP, PLAN_MEMORY_FLOOR_BYTES,
 };
+pub use unique_rels::{set_pairwise_unique_rels_for_tests, UniqueRels};

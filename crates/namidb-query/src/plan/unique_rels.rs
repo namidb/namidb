@@ -435,8 +435,9 @@ impl DistinctScope {
     /// binds a name, add it for the hops after it.
     pub(crate) fn enter(&mut self, types: &[String], name: Option<&str>) -> UniqueRels {
         if let Some(listed) = &mut self.listed {
-            let overlap =
-                |a: &[String], b: &[String]| a.is_empty() || b.is_empty() || a.iter().any(|t| b.contains(t));
+            let overlap = |a: &[String], b: &[String]| {
+                a.is_empty() || b.is_empty() || a.iter().any(|t| b.contains(t))
+            };
             let names: Vec<String> = listed
                 .iter()
                 .filter(|(_, other)| overlap(other, types))
@@ -566,7 +567,10 @@ fn reorder_chains(hops: &[ReorderHop<'_>], keep: &dyn Fn(&str) -> bool) -> Optio
     }
     // A named hop's own link sits at its position (the hops after it in
     // the original order listed it from there).
-    let names: HashSet<&str> = parts.iter().filter_map(|h| h.name.map(|n| n.as_str())).collect();
+    let names: HashSet<&str> = parts
+        .iter()
+        .filter_map(|h| h.name.map(|n| n.as_str()))
+        .collect();
     for h in &parts {
         if let (Some(name), Some(l)) = (h.name, links.get(&(h.chain, h.at))) {
             if l.name != *name {
@@ -652,7 +656,10 @@ mod tests {
         assert!(scope.enter(&k, Some("r1")).is_empty());
         assert_eq!(names(&scope.enter(&l, Some("r2"))), Vec::<String>::new());
         assert_eq!(names(&scope.enter(&k, Some("r3"))), vec!["r1"]);
-        assert_eq!(names(&scope.enter(&any, Some("r4"))), vec!["r1", "r2", "r3"]);
+        assert_eq!(
+            names(&scope.enter(&any, Some("r4"))),
+            vec!["r1", "r2", "r3"]
+        );
         assert_eq!(names(&scope.enter(&kl, None)), vec!["r1", "r2", "r3", "r4"]);
         let r = scope.enter(&l, Some("r5"));
         assert_eq!(r.len(), 2);
@@ -676,7 +683,9 @@ mod tests {
         set_pairwise_unique_rels_for_tests(false);
         let mut seed = 7u64;
         for i in 0..300 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let t = &types[(seed >> 33) as usize % types.len()];
             let name = format!("r{i}");
             let name = ((seed >> 20) % 3 != 0).then_some(name.as_str());
@@ -739,7 +748,8 @@ mod tests {
         let keep = |n: &str| n == "x";
         let fast = reorder_chains(&hops, &keep).expect("chain form");
         let explicit: Vec<UniqueRels> = {
-            let lists: Vec<UniqueRels> = rels.iter().map(|r| UniqueRels::from(r.to_vec())).collect();
+            let lists: Vec<UniqueRels> =
+                rels.iter().map(|r| UniqueRels::from(r.to_vec())).collect();
             let hops: Vec<ReorderHop<'_>> = (1..spec.len())
                 .rev()
                 .map(|i| ReorderHop {

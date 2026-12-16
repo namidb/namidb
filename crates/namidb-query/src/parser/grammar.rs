@@ -70,13 +70,13 @@ const MAX_EXPRESSION_TREE_DEPTH: usize = 2_048;
 pub const MAX_STATEMENT_DEPTH: usize = 4_096;
 
 /// Cap on the relationship steps of one statement's patterns (outside the
-/// patterns a `CREATE` or `MERGE` writes). Planning a pattern keeps its
-/// relationships pairwise distinct, which costs time and memory quadratic in
-/// its steps:
-/// 4,000 steps took 18 s and 2.4 GB to plan, 2,048 take about 3.5 s and
-/// 650 MB. 3.7.0 answered at most 2,048 steps (in a pattern predicate, and
-/// in an `EXISTS` of 2,048 one-step parts; it overflowed its stack at 2,112)
-/// and 1,344 in a `MATCH`.
+/// patterns a `CREATE` or `MERGE` writes). It was set when planning kept a
+/// pattern's relationships distinct with one check per pair (4,000 steps
+/// took 18 s and 2.4 GB to plan); planning is linear in the steps now (see
+/// [`crate::plan::unique_rels`]), and the cap stays where 3.7.0 stopped:
+/// it answered at most 2,048 steps (in a pattern predicate, and in an
+/// `EXISTS` of 2,048 one-step parts; it overflowed its stack at 2,112) and
+/// 1,344 in a `MATCH`.
 pub const MAX_PATTERN_STEPS: usize = 2_048;
 
 /// Binding power above every binary operator: parsing at it reads one

@@ -1357,7 +1357,9 @@ fn lower_match_body(
     optional: bool,
     ctx: &mut LowerCtx,
 ) -> Result<LogicalPlan, LowerError> {
-    let outer_rels = ctx.clause_rels.replace(crate::plan::unique_rels::DistinctScope::new());
+    let outer_rels = ctx
+        .clause_rels
+        .replace(crate::plan::unique_rels::DistinctScope::new());
     let mut plan = input;
     let mut where_ = m.where_.clone();
     if let Some(w) = where_.as_mut() {
@@ -1865,7 +1867,9 @@ fn lower_unique_element_reading(
         shortest_path: None,
     };
     let part = ctx.name_unique_rels(&[part]).remove(0);
-    let outer_rels = ctx.clause_rels.replace(crate::plan::unique_rels::DistinctScope::new());
+    let outer_rels = ctx
+        .clause_rels
+        .replace(crate::plan::unique_rels::DistinctScope::new());
     let outer = ctx.bindings.clone();
     let mut named = crate::optimize::match_clause_aliases(std::slice::from_ref(&part), None);
     named.extend(reads.iter().cloned());

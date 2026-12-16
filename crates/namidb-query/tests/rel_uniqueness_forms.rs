@@ -311,7 +311,11 @@ fn long_patterns_keep_the_same_lists_in_both_forms() {
     let mut q = String::from("MATCH (a0)");
     for i in 1..=300 {
         let types = ["", ":K", ":L", ":K|L"][i % 4];
-        let name = if i % 3 == 0 { format!("r{i}") } else { String::new() };
+        let name = if i % 3 == 0 {
+            format!("r{i}")
+        } else {
+            String::new()
+        };
         q.push_str(&format!("-[{name}{types}]->(a{i})"));
     }
     q.push_str(", (a0)-[:L]-(z) RETURN count(*) AS c");
