@@ -107,13 +107,99 @@ pub const RANGE_CACHE_SHARDS_ENV: &str = "NAMIDB_RANGE_CACHE_SHARDS";
 pub const RANGE_CACHE_EVICTION_ENV: &str = "NAMIDB_RANGE_CACHE_EVICTION";
 
 /// Smallest RAM tier (at open) that [`RangeCacheEviction::Auto`] evicts
-/// with S3-FIFO; a smaller one evicts with LRU, as 3.7 did.
+/// with S3-FIFO in front of a local store; a smaller one evicts with LRU,
+/// as 3.7 did. In front of a remote object store `Auto` is S3-FIFO at every
+/// size (see [`StoreLocality`]).
 pub const S3FIFO_MIN_RAM_TIER_BYTES: usize = 256 * 1024 * 1024;
+
+/// What kind of store the process's range cache sits in front of, as far
+/// as [`RangeCacheEviction::Auto`] is concerned (3.8.0).
+///
+/// Behind a remote object store a miss costs a request with the store's
+/// latency, so the policy with the higher hit ratio wins even when its
+/// eviction holds a shard lock longer: on a 1 GiB engine with a 20 ms store
+/// (Cohere 40k, k = 100 at 1-16 connections) S3-FIFO answered 5-12% more
+/// searches than LRU and issued 11-18% fewer reads per statement. On a local
+/// store a miss is cheap and the lock is what limits, so a small tier keeps
+/// LRU (8-36% faster there at 16-64 connections).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreLocality {
+    /// Not said (an embedding that never called
+    /// [`note_primary_store_uri`]): `Auto` chooses by the tier's size alone,
+    /// as for a local store.
+    Unknown,
+    /// `file://` and `memory://` stores.
+    Local,
+    /// `s3://`, `gs://` and `az://` object stores.
+    Remote,
+}
+
+impl StoreLocality {
+    /// The kind of store a NamiDB storage URI names.
+    pub fn of_uri(uri: &str) -> Self {
+        let scheme = uri
+            .trim()
+            .split_once("://")
+            .map(|(scheme, _)| scheme.to_ascii_lowercase());
+        match scheme.as_deref() {
+            Some("file" | "memory") => Self::Local,
+            Some("s3" | "gs" | "az") => Self::Remote,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Local => 1,
+            Self::Remote => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Local,
+            2 => Self::Remote,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+static PRIMARY_STORE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Record the store this process serves (the server's `--store`, the first
+/// database an embedding opens), before the shared range cache opens: its
+/// [`RangeCacheEviction::Auto`] policy follows the kind of store. The first
+/// store recorded wins; a URI of no known kind records nothing.
+pub fn note_primary_store_uri(uri: &str) {
+    let locality = StoreLocality::of_uri(uri);
+    if locality != StoreLocality::Unknown {
+        let _ =
+            PRIMARY_STORE.compare_exchange(0, locality.code(), Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// The store recorded by [`note_primary_store_uri`].
+pub fn primary_store_locality() -> StoreLocality {
+    StoreLocality::from_code(PRIMARY_STORE.load(Ordering::Acquire))
+}
 
 /// Eviction policy of the range cache's RAM tier (3.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeCacheEviction {
-    /// The default: [`Self::S3Fifo`] for a RAM tier of at least
+    /// The default: [`Self::S3Fifo`] in front of a remote object store
+    /// ([`StoreLocality::Remote`]) whatever the tier's size, where a miss
+    /// costs a request and S3-FIFO's higher hit ratio wins (a 20 ms store:
+    /// 5-12% more `k = 100` searches, 11-18% fewer reads). In front of a
+    /// local store: [`Self::S3Fifo`] for a RAM tier of at least
     /// [`S3FIFO_MIN_RAM_TIER_BYTES`] when the cache opens, [`Self::Lru`]
     /// below. A small tier is a small part of the working set, so most
     /// lookups miss and every miss inserts a page that evicts another under
@@ -152,10 +238,12 @@ impl RangeCacheEviction {
         }
     }
 
-    /// The policy a RAM tier of `memory_capacity` bytes runs with:
-    /// [`Self::Auto`] picks by size, the others are kept.
-    pub fn resolve(self, memory_capacity: usize) -> Self {
+    /// The policy a RAM tier of `memory_capacity` bytes in front of a
+    /// `store` runs with: [`Self::Auto`] picks by the kind of store and the
+    /// tier's size, the others are kept.
+    pub fn resolve(self, memory_capacity: usize, store: StoreLocality) -> Self {
         match self {
+            Self::Auto if store == StoreLocality::Remote => Self::S3Fifo,
             Self::Auto if memory_capacity >= S3FIFO_MIN_RAM_TIER_BYTES => Self::S3Fifo,
             Self::Auto => Self::Lru,
             other => other,
@@ -827,8 +915,12 @@ pub struct RangeCacheConfig {
     pub memory_shards: usize,
     /// RAM-tier eviction policy (`NAMIDB_RANGE_CACHE_EVICTION`, default
     /// [`DEFAULT_RANGE_CACHE_EVICTION`]); [`ImmutableRangeCache::open`]
-    /// resolves [`RangeCacheEviction::Auto`] by the tier's size.
+    /// resolves [`RangeCacheEviction::Auto`] by [`Self::store`] and the
+    /// tier's size.
     pub eviction: RangeCacheEviction,
+    /// The kind of store the cache fronts (default: what
+    /// [`note_primary_store_uri`] recorded when the configuration was built).
+    pub store: StoreLocality,
     /// Headroom of the by-use persistent-index reservation above what the
     /// index measures (default [`DEFAULT_INDEX_RESERVATION_HEADROOM_BYTES`]).
     pub index_reservation_headroom_bytes: usize,
@@ -851,6 +943,7 @@ impl RangeCacheConfig {
             device_min_entry_bytes: DISK_MIN_ENTRY_BYTES,
             memory_shards: DEFAULT_RANGE_CACHE_SHARDS,
             eviction: DEFAULT_RANGE_CACHE_EVICTION,
+            store: primary_store_locality(),
             index_reservation_headroom_bytes: DEFAULT_INDEX_RESERVATION_HEADROOM_BYTES,
         }
     }
@@ -892,6 +985,7 @@ impl RangeCacheConfig {
             device_min_entry_bytes: DISK_MIN_ENTRY_BYTES,
             memory_shards: DEFAULT_RANGE_CACHE_SHARDS,
             eviction: DEFAULT_RANGE_CACHE_EVICTION,
+            store: primary_store_locality(),
             index_reservation_headroom_bytes: DEFAULT_INDEX_RESERVATION_HEADROOM_BYTES,
         }
     }
@@ -998,6 +1092,7 @@ impl RangeCacheConfig {
                 })?,
                 None => DEFAULT_RANGE_CACHE_EVICTION,
             },
+            store: primary_store_locality(),
             index_reservation_headroom_bytes: DEFAULT_INDEX_RESERVATION_HEADROOM_BYTES,
         };
         let mut config = config;
@@ -1860,8 +1955,9 @@ impl ImmutableRangeCache {
             .max(1);
         let memory_shards =
             (memory_capacity / maximum_resident_weight).clamp(1, config.memory_shards.max(1));
-        // The policy is chosen once, for the tier the cache opens with.
-        config.eviction = config.eviction.resolve(memory_capacity);
+        // The policy is chosen once, for the store and the tier the cache
+        // opens with.
+        config.eviction = config.eviction.resolve(memory_capacity, config.store);
         let weighter = |key: &String, value: &Bytes| key.len().saturating_add(value.len());
         let admits = move |key: &String, value: &Bytes| {
             let weight = key.len().saturating_add(value.len());
@@ -1886,6 +1982,7 @@ impl ImmutableRangeCache {
                 range_cache_max_entry_bytes = config.max_entry_bytes,
                 range_cache_shards = memory_shards,
                 range_cache_eviction = config.eviction.as_str(),
+                range_cache_store = config.store.as_str(),
                 range_cache_hybrid = false,
                 "opened immutable object-range cache"
             );
@@ -1961,6 +2058,7 @@ impl ImmutableRangeCache {
             range_cache_max_entry_bytes = config.max_entry_bytes,
             range_cache_shards = memory_shards,
             range_cache_eviction = config.eviction.as_str(),
+            range_cache_store = config.store.as_str(),
             range_cache_hybrid = config.is_hybrid(),
             range_cache_direct_io = direct_io,
             "opened immutable object-range cache"
@@ -7854,10 +7952,11 @@ mod tests {
         }
     }
 
-    /// By default a RAM tier below `S3FIFO_MIN_RAM_TIER_BYTES` evicts with
-    /// LRU (3.7; S3-FIFO's eviction under the shard lock made a 1 GiB
-    /// engine's vector searches slower than 3.7), a larger one with S3-FIFO;
-    /// an explicit policy is kept whatever the size.
+    /// By default a RAM tier below `S3FIFO_MIN_RAM_TIER_BYTES` in front of
+    /// a local store (or an unknown one) evicts with LRU (3.7; S3-FIFO's
+    /// eviction under the shard lock made a 1 GiB engine's vector searches
+    /// slower than 3.7), a larger one with S3-FIFO; an explicit policy is
+    /// kept whatever the size.
     #[tokio::test]
     async fn default_eviction_follows_the_ram_tier_size() {
         assert_eq!(DEFAULT_RANGE_CACHE_EVICTION, RangeCacheEviction::Auto);
@@ -7866,31 +7965,93 @@ mod tests {
             RangeCacheEviction::Auto
         );
         let auto = RangeCacheEviction::Auto;
-        assert_eq!(auto.resolve(40 * 1024 * 1024), RangeCacheEviction::Lru);
-        assert_eq!(
-            auto.resolve(S3FIFO_MIN_RAM_TIER_BYTES - 1),
-            RangeCacheEviction::Lru
-        );
-        assert_eq!(
-            auto.resolve(S3FIFO_MIN_RAM_TIER_BYTES),
-            RangeCacheEviction::S3Fifo
-        );
+        for store in [StoreLocality::Local, StoreLocality::Unknown] {
+            assert_eq!(
+                auto.resolve(40 * 1024 * 1024, store),
+                RangeCacheEviction::Lru
+            );
+            assert_eq!(
+                auto.resolve(S3FIFO_MIN_RAM_TIER_BYTES - 1, store),
+                RangeCacheEviction::Lru
+            );
+            assert_eq!(
+                auto.resolve(S3FIFO_MIN_RAM_TIER_BYTES, store),
+                RangeCacheEviction::S3Fifo
+            );
+        }
         for size in [1024 * 1024, S3FIFO_MIN_RAM_TIER_BYTES] {
-            for eviction in [RangeCacheEviction::Lru, RangeCacheEviction::S3Fifo] {
-                assert_eq!(eviction.resolve(size), eviction);
+            for store in [
+                StoreLocality::Local,
+                StoreLocality::Remote,
+                StoreLocality::Unknown,
+            ] {
+                for eviction in [RangeCacheEviction::Lru, RangeCacheEviction::S3Fifo] {
+                    assert_eq!(eviction.resolve(size, store), eviction);
+                }
             }
         }
         // The opened cache runs (and reports) the resolved policy.
-        let cache = ImmutableRangeCache::open(memory_config(2 * 1024 * 1024))
-            .await
-            .unwrap();
+        let mut config = memory_config(2 * 1024 * 1024);
+        config.store = StoreLocality::Local;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
         assert_eq!(cache.config().eviction, RangeCacheEviction::Lru);
         cache.close().await.unwrap();
         let mut config = memory_config(2 * 1024 * 1024);
+        config.store = StoreLocality::Local;
         config.eviction = RangeCacheEviction::S3Fifo;
         let cache = ImmutableRangeCache::open(config).await.unwrap();
         assert_eq!(cache.config().eviction, RangeCacheEviction::S3Fifo);
         cache.close().await.unwrap();
+    }
+
+    /// In front of a remote object store the default is S3-FIFO at every
+    /// tier size (a miss costs a request: S3-FIFO's higher hit ratio wins
+    /// there); `lru` set explicitly still wins. The kind of store comes from
+    /// the store's URI.
+    #[tokio::test]
+    async fn default_eviction_is_s3fifo_in_front_of_an_object_store() {
+        let auto = RangeCacheEviction::Auto;
+        for size in [
+            1024 * 1024,
+            40 * 1024 * 1024,
+            S3FIFO_MIN_RAM_TIER_BYTES - 1,
+            S3FIFO_MIN_RAM_TIER_BYTES,
+            4 * S3FIFO_MIN_RAM_TIER_BYTES,
+        ] {
+            assert_eq!(
+                auto.resolve(size, StoreLocality::Remote),
+                RangeCacheEviction::S3Fifo,
+                "{size}"
+            );
+            assert_eq!(
+                RangeCacheEviction::Lru.resolve(size, StoreLocality::Remote),
+                RangeCacheEviction::Lru
+            );
+        }
+        let mut config = memory_config(2 * 1024 * 1024);
+        config.store = StoreLocality::Remote;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
+        assert_eq!(cache.config().eviction, RangeCacheEviction::S3Fifo);
+        cache.close().await.unwrap();
+        let mut config = memory_config(2 * 1024 * 1024);
+        config.store = StoreLocality::Remote;
+        config.eviction = RangeCacheEviction::Lru;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
+        assert_eq!(cache.config().eviction, RangeCacheEviction::Lru);
+        cache.close().await.unwrap();
+
+        for (uri, kind) in [
+            ("s3://bucket/prefix?ns=t", StoreLocality::Remote),
+            ("S3://bucket?ns=t", StoreLocality::Remote),
+            ("gs://bucket?ns=t", StoreLocality::Remote),
+            ("az://account/container?ns=t", StoreLocality::Remote),
+            ("file:///data?ns=t", StoreLocality::Local),
+            ("memory://t", StoreLocality::Local),
+            ("ftp://elsewhere", StoreLocality::Unknown),
+            ("not a uri", StoreLocality::Unknown),
+        ] {
+            assert_eq!(StoreLocality::of_uri(uri), kind, "{uri}");
+        }
     }
 
     /// Both RAM-tier policies keep the weight bound and serve hits, and the

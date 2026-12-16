@@ -509,6 +509,9 @@ impl Client {
             )?,
         ));
         let (store, paths) = parse_uri(uri)?;
+        // 3.8.0: the shared range cache's default eviction follows the kind
+        // of store the process opened first.
+        namidb_storage::range_cache::note_primary_store_uri(uri);
         if !read_only {
             configure_spool_dir(uri, spool_dir)?;
         }
