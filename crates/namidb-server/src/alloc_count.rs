@@ -72,6 +72,10 @@ thread_local! {
     static PENDING: Cell<isize> = const { Cell::new(UNARMED) };
     /// This thread's shard ([`UNASSIGNED`] until its first count).
     static SHARD: Cell<usize> = const { Cell::new(UNASSIGNED) };
+    /// What this thread has flushed into the process counters so far, in
+    /// all (see [`thread_counted_bytes`]). Only the out-of-line paths touch
+    /// it: the inlined count is unchanged.
+    static FLUSHED: Cell<isize> = const { Cell::new(0) };
 }
 
 /// Add `delta` bytes to this thread's running count. Inlined into every
@@ -118,6 +122,7 @@ fn note_slow(mut next: isize) {
     };
     if !(-FLUSH_BYTES..FLUSH_BYTES).contains(&next) {
         COUNTERS[shard].0.fetch_add(next, Ordering::Relaxed);
+        let _ = FLUSHED.try_with(|flushed| flushed.set(flushed.get().wrapping_add(next)));
         next = 0;
     }
     let _ = PENDING.try_with(|pending| pending.set(next));
@@ -226,8 +231,34 @@ pub fn flush_thread() {
         let delta = pending.replace(0);
         if delta != 0 {
             COUNTERS[shard].0.fetch_add(delta, Ordering::Relaxed);
+            let _ = FLUSHED.try_with(|flushed| flushed.set(flushed.get().wrapping_add(delta)));
         }
     });
+}
+
+/// Bytes this thread allocated and has not freed itself, since it started:
+/// what it flushed plus what it holds unflushed. The difference of two
+/// readings on one thread is what the work between them kept (memory it
+/// allocated and freed in between cancels out; memory it hands to another
+/// thread that frees it there still counts here). Zero before the thread's
+/// first count, and always zero when no [`CountingAlloc`] is the global
+/// allocator.
+pub fn thread_counted_bytes() -> isize {
+    let Ok(shard) = SHARD.try_with(Cell::get) else {
+        return 0;
+    };
+    if shard == UNASSIGNED {
+        return 0;
+    }
+    let flushed = FLUSHED.try_with(Cell::get).unwrap_or(0);
+    let pending = PENDING.try_with(Cell::get).unwrap_or(0);
+    flushed.wrapping_add(pending)
+}
+
+/// Whether [`thread_counted_bytes`] measures anything: a [`CountingAlloc`]
+/// is the global allocator and counting is on.
+pub fn thread_counting() -> bool {
+    INSTALLED.load(Ordering::Acquire) && ENABLED.load(Ordering::Relaxed)
 }
 
 /// The sum of the process counters: bytes allocated and not freed, minus
@@ -407,6 +438,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A thread's own count rises by what it keeps and is unchanged by what
+    /// it allocates and frees again, whatever the flush threshold did in
+    /// between; other threads' allocations do not move it.
+    #[test]
+    fn a_threads_own_count_measures_what_it_kept() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::spawn(|| {
+            // Arm this thread's count first (its first count takes the
+            // out-of-line path).
+            churn(1, 64, true);
+            let before = thread_counted_bytes();
+            let kept = Layout::from_size_align(3 << 20, 16).unwrap();
+            // SAFETY: non-zero layout, freed below.
+            let p = unsafe { COUNTING.alloc(kept) };
+            assert!(!p.is_null());
+            churn(512, 4096, false);
+            let small = Layout::from_size_align(100, 8).unwrap();
+            // SAFETY: non-zero layout, freed below.
+            let q = unsafe { COUNTING.alloc(small) };
+            std::thread::spawn(|| churn(64, 1 << 16, false))
+                .join()
+                .unwrap();
+            assert_eq!(thread_counted_bytes() - before, (3 << 20) + 100);
+            // SAFETY: allocated above with these layouts.
+            unsafe {
+                COUNTING.dealloc(q, small);
+                COUNTING.dealloc(p, kept);
+            }
+            assert_eq!(thread_counted_bytes(), before);
+        })
+        .join()
+        .unwrap();
     }
 
     /// Live bytes rise by what is held and fall back when it is freed;
