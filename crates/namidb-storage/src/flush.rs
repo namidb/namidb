@@ -343,33 +343,53 @@ const DEEP_JSON_MAX_NESTING: usize = 65_536;
 /// and the node or relationship can be deleted.
 fn decode_json_record<T>(bytes: &[u8]) -> Result<T>
 where
-    T: serde::de::DeserializeOwned + Send + 'static,
+    T: serde::de::DeserializeOwned + Send,
 {
-    match serde_json::from_slice(bytes) {
+    parse_json_deep(bytes, |de| T::deserialize(de))
+}
+
+/// Run `parse` over the JSON document `json` (it need not consume it; the
+/// rest must be whitespace). A document nested past serde_json's default
+/// recursion limit of 128 (a stored property value more than about 62 levels
+/// deep, which 3.7.0 acknowledged) is parsed again without the limit on a
+/// thread with a large stack, up to [`DEEP_JSON_MAX_NESTING`]. Every stored
+/// JSON form of a node or relationship goes through here (the WAL record, the
+/// exact record, the SST overflow column), so such a row reads back
+/// identically wherever it is.
+pub(crate) fn parse_json_deep<T, F>(json: &[u8], parse: F) -> Result<T>
+where
+    T: Send,
+    F: Fn(&mut serde_json::Deserializer<serde_json::de::SliceRead<'_>>) -> serde_json::Result<T>
+        + Sync,
+{
+    let once = |unbounded: bool| -> serde_json::Result<T> {
+        let mut de = serde_json::Deserializer::from_slice(json);
+        if unbounded {
+            de.disable_recursion_limit();
+        }
+        let value = parse(&mut de)?;
+        de.end()?;
+        Ok(value)
+    };
+    match once(false) {
         Ok(value) => Ok(value),
         Err(error) if error.to_string().starts_with("recursion limit exceeded") => {
-            let nesting = json_nesting(bytes);
-            if nesting > DEEP_JSON_MAX_NESTING {
+            if json_nesting(json) > DEEP_JSON_MAX_NESTING {
                 return Err(Error::Json(error));
             }
-            let owned = bytes.to_vec();
-            std::thread::Builder::new()
-                .name("namidb-deep-record".into())
-                .stack_size(256 * 1024 * 1024)
-                .spawn(move || {
-                    let mut de = serde_json::Deserializer::from_slice(&owned);
-                    de.disable_recursion_limit();
-                    let value = T::deserialize(&mut de)?;
-                    de.end()?;
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .name("namidb-deep-record".into())
+                    .stack_size(256 * 1024 * 1024)
                     // Dropping a deeply nested value recurses too: the caller
                     // drops it on its own stack only if it keeps it, and the
                     // depth here is bounded by DEEP_JSON_MAX_NESTING.
-                    Ok::<T, serde_json::Error>(value)
-                })
-                .map_err(Error::Io)?
-                .join()
-                .map_err(|_| Error::invariant("deep record decode thread panicked"))?
-                .map_err(Error::Json)
+                    .spawn_scoped(scope, || once(true))
+                    .map_err(Error::Io)?
+                    .join()
+                    .map_err(|_| Error::invariant("deep record decode thread panicked"))?
+                    .map_err(Error::Json)
+            })
         }
         Err(error) => Err(Error::Json(error)),
     }
@@ -1385,7 +1405,7 @@ fn build_node_sst_pooled(
 /// One independent piece of the node SST.
 enum NodePart {
     Body(NodeSstFinish),
-    Pages(crate::sst::nodes::property_pages::NodePropertyPageUpload),
+    Pages(crate::sst::nodes::property_pages::NodePropertyPagesBuild),
     Locator(
         (
             crate::manifest::NodeLocatorDescriptor,
@@ -1438,9 +1458,9 @@ fn prepare_node_pending_parallel(
                     };
                     let empty = BTreeMap::new();
                     let properties = record.as_ref().map_or(&empty, |record| &record.properties);
-                    builder.push_sorted(row.id, ordinal, properties)?;
+                    builder.push_sorted_or_refuse(row.id, ordinal, properties)?;
                 }
-                NodePart::Pages(builder.finish()?)
+                NodePart::Pages(builder.finish_or_refuse()?)
             }
             2 => {
                 let mut locator_records = crate::sst::paged_index::NodeLocatorRecordBuilder::new();
@@ -1539,16 +1559,16 @@ fn prepare_node_pending_parallel(
     }
     let stats = finish.stats;
     index_sidecars.push(locator_sidecar);
-    let property_stats = property_upload.stats();
-    if property_upload.sst_id() != id || property_stats.node_count != stats.row_count {
-        return Err(Error::invariant(
-            "node property pages are not bound to their Nodes SST",
-        ));
-    }
-    let (property_pages, property_sidecar) =
-        prepare_node_property_pages_upload_sidecar(paths, lvl, &id, &id, property_upload)?;
-    node_locator.property_pages = Some(property_pages);
-    index_sidecars.push(property_sidecar);
+    attach_node_property_pages(
+        paths,
+        lvl,
+        &id,
+        &id,
+        stats.row_count,
+        property_upload,
+        &mut node_locator,
+        &mut index_sidecars,
+    )?;
     let descriptor = SstDescriptor {
         id,
         kind: SstKind::Nodes,
@@ -2125,27 +2145,21 @@ fn prepare_node_pending(
         locator_records.push(&row.id, &encode_exact_node_record(row, record.as_ref())?)?;
         let empty = BTreeMap::new();
         let properties = record.as_ref().map_or(&empty, |record| &record.properties);
-        property_builder.push_sorted(row.id, ordinal, properties)?;
+        property_builder.push_sorted_or_refuse(row.id, ordinal, properties)?;
     }
     let (mut node_locator, locator_sidecar) =
         prepare_node_locator_sidecar(paths, level.as_u32(), &id, locator_records)?;
     index_sidecars.push(locator_sidecar);
-    let property_upload = property_builder.finish()?;
-    let property_stats = property_upload.stats();
-    if property_upload.sst_id() != id || property_stats.node_count != stats.row_count {
-        return Err(Error::invariant(
-            "node property pages are not bound to their Nodes SST",
-        ));
-    }
-    let (property_pages, property_sidecar) = prepare_node_property_pages_upload_sidecar(
+    attach_node_property_pages(
         paths,
         level.as_u32(),
         &id,
         &id,
-        property_upload,
+        stats.row_count,
+        property_builder.finish_or_refuse()?,
+        &mut node_locator,
+        &mut index_sidecars,
     )?;
-    node_locator.property_pages = Some(property_pages);
-    index_sidecars.push(property_sidecar);
 
     let (per_label_property_stats, property_keys) =
         compute_per_label_property_stats_and_keys(rows, schema, label_dict)?;
@@ -2233,6 +2247,7 @@ pub(crate) fn prepare_node_locator_upload_sidecar(
         size_bytes: upload.size_bytes(),
         entry_count: upload.entry_count(),
         property_pages: None,
+        property_pages_refused: None,
     };
     Ok((
         descriptor,
@@ -2278,6 +2293,72 @@ pub(crate) fn prepare_node_property_pages_upload_sidecar(
         descriptor,
         (object_path, SidecarPayload::NodePropertyPages(upload)),
     ))
+}
+
+/// Attach the outcome of a node property page build to the locator of the
+/// Nodes SST `parent_sst_id` (of `row_count` rows): the pages and their
+/// sidecar upload, or, when a row held a property the pages cannot store
+/// ([`NodePropertyPagesBuild::Refused`]), no pages and the reason, so the
+/// flush or compaction still writes every row. Readers then take the SST's
+/// properties from its Parquet body, which holds them exactly.
+///
+/// [`NodePropertyPagesBuild::Refused`]: crate::sst::nodes::property_pages::NodePropertyPagesBuild::Refused
+pub(crate) fn attach_node_property_pages(
+    paths: &NamespacePaths,
+    level: u32,
+    parent_sst_id: &Uuid,
+    object_path_id: &Uuid,
+    row_count: u64,
+    built: crate::sst::nodes::property_pages::NodePropertyPagesBuild,
+    node_locator: &mut crate::manifest::NodeLocatorDescriptor,
+    sidecars: &mut Vec<(Path, SidecarPayload)>,
+) -> Result<()> {
+    match built {
+        crate::sst::nodes::property_pages::NodePropertyPagesBuild::Pages(upload) => {
+            if upload.sst_id() != *parent_sst_id || upload.stats().node_count != row_count {
+                return Err(Error::invariant(
+                    "node property pages are not bound to their Nodes SST",
+                ));
+            }
+            let (pages, sidecar) = prepare_node_property_pages_upload_sidecar(
+                paths,
+                level,
+                parent_sst_id,
+                object_path_id,
+                upload,
+            )?;
+            node_locator.property_pages = Some(pages);
+            node_locator.property_pages_refused = None;
+            sidecars.push(sidecar);
+        }
+        crate::sst::nodes::property_pages::NodePropertyPagesBuild::Refused(reason) => {
+            note_property_pages_refused();
+            tracing::warn!(
+                sst = %parent_sst_id,
+                rows = row_count,
+                %reason,
+                "a stored node holds a property the property pages cannot store; this node SST \
+                 is written without property pages and its properties are read from the SST \
+                 body (find the node by the reason and rewrite or delete it to get the pages \
+                 back at the next compaction)"
+            );
+            node_locator.property_pages = None;
+            node_locator.property_pages_refused = Some(reason);
+        }
+    }
+    Ok(())
+}
+
+static PROPERTY_PAGES_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_property_pages_refused() {
+    PROPERTY_PAGES_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Node SSTs this process wrote without property pages because a row held a
+/// property the pages cannot store ([`attach_node_property_pages`]).
+pub fn node_property_pages_refused_total() -> u64 {
+    PROPERTY_PAGES_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Build the per-SST label membership sidecar. Observations are externally

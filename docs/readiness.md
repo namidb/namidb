@@ -24,6 +24,30 @@ An orchestrator, load balancer or the hosted data plane should route traffic
 to a node only once `?ready=warm` is 200; liveness probes stay on
 `/v0/livez`.
 
+## Flush failures and stored values (3.8)
+
+Two more fields of the `/v0/health` body describe the namespace's durable
+state. Neither changes `status` or the answer code: the rows they name stay
+readable, and durable in the WAL.
+
+- `flush`, present while the namespace's flushes fail (periodic or
+  `/v0/admin/flush`) and absent once one lands:
+  `{"consecutive_failures": 3, "failing_since_unix_ms": 1765756800000,
+  "error": "..."}`. A flush waiting for a search segment compaction is not
+  counted. Until a flush lands the WAL and the memtable keep growing, so
+  alert on it.
+- `stored_values`, present when the namespace's open found rows replayed
+  from its WAL that the current write checks would refuse (values an
+  earlier release acknowledged): node values the property pages cannot
+  store (nested past 32 levels, a Map key past 1,024 bytes, more than
+  1,000,000 elements or 64 MiB), relationship rows nested past 127 JSON
+  levels, more distinct node property names than the catalog holds. It
+  names up to 8 rows of each kind and why; the same text is logged as a
+  warning at open. Such rows are kept: the flush writes the node SST that
+  holds them without property pages (its reads use the SST body), and
+  rewriting the values or deleting the nodes brings the pages back at the
+  next merge.
+
 ## The `warm` object
 
 ```json

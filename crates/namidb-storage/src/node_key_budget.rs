@@ -90,6 +90,45 @@ impl NodeKeyBudget {
         self.known.len() + self.staged_set.len()
     }
 
+    /// The property name ceiling, when checked.
+    pub(crate) fn max_properties(&self) -> Option<usize> {
+        self.limits.map(|limits| limits.max_properties)
+    }
+
+    /// Whether the count is at least half of a ceiling, where a recount
+    /// after a flush or a compaction is worth its cost (it reads the node
+    /// SSTs' name sets and decodes the memtable's node rows).
+    pub(crate) fn near_limit(&self) -> bool {
+        let Some(limits) = self.limits else {
+            return false;
+        };
+        self.len().saturating_mul(2) >= limits.max_properties
+            || (self.known_bytes + self.staged_bytes).saturating_mul(2) >= limits.max_catalog_bytes
+    }
+
+    /// Replace the durable names with `names`, a fresh count of what the
+    /// stored rows hold (the node SSTs and the memtable). A staged name that
+    /// a stored row holds too becomes durable; the others stay staged.
+    pub(crate) fn replace_known(&mut self, names: HashSet<String>) {
+        if self.limits.is_none() {
+            return;
+        }
+        self.known_bytes = names.iter().map(|name| catalog_bytes(name)).sum();
+        self.known = names;
+        let known = &self.known;
+        let mut freed = 0u64;
+        self.staged.retain(|(_, name)| {
+            let durable = known.contains(name.as_str());
+            if durable {
+                freed += catalog_bytes(name);
+            }
+            !durable
+        });
+        self.staged_set
+            .retain(|name| !known.contains(name.as_str()));
+        self.staged_bytes -= freed;
+    }
+
     /// Refuse `properties` when storing them would take the namespace's
     /// node property names past what the property pages hold, or when a
     /// name is empty or longer than they keep. Stages nothing.

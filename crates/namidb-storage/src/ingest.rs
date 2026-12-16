@@ -447,6 +447,10 @@ pub struct WriterSession {
     /// 3.8: distinct node property names, checked before a node is staged
     /// ([`crate::node_key_budget`]).
     node_keys: crate::node_key_budget::NodeKeyBudget,
+    /// 3.8: what the open found among the rows replayed from the WAL that
+    /// the current write checks would refuse (an earlier release
+    /// acknowledged them). `None` when nothing.
+    stored_value_report: Option<StoredValueReport>,
     /// Namespace label dictionary. Seeded from the manifest at `open` and
     /// extended as `upsert_node*` interns new label names; stamped onto every
     /// committed manifest so a node's on-row `LabelId`s always resolve to names.
@@ -1537,6 +1541,7 @@ impl WriterSession {
             memtable_pin: Arc::default(),
             pending_types: PendingTypes::default(),
             node_keys: crate::node_key_budget::NodeKeyBudget::from_env()?,
+            stored_value_report: None,
             open_report: report,
             claim,
             fw1: Default::default(),
@@ -2914,7 +2919,8 @@ impl WriterSession {
         I: IntoIterator<Item = String>,
     {
         // Refused before anything is staged: a value the property pages
-        // cannot hold would be acknowledged and then block every flush.
+        // cannot hold is kept by a flush (the SST is written without property
+        // pages), but loses the pages' fast reads, and 3.7.0 cannot flush it.
         crate::flush::check_property_depth(
             &record.properties,
             crate::flush::MAX_PROPERTY_VALUE_DEPTH,
@@ -2924,6 +2930,35 @@ impl WriterSession {
         // Likewise a value the property pages cannot hold (a Map key past
         // the name limit, too many elements, too many encoded bytes).
         crate::sst::nodes::property_pages::check_node_property_values(&record.properties)?;
+        self.stage_node_upsert(labels, id, record)
+    }
+
+    /// [`Self::upsert_node_with_labels`] without the value checks: stages a
+    /// record as a release before 3.8 acknowledged it (a value nested past
+    /// 32 levels, a Map key past 1,024 bytes, more than 1,000,000 elements
+    /// or 64 MiB), so tests can reproduce a store such a release wrote.
+    #[doc(hidden)]
+    pub fn upsert_node_unchecked_for_tests<I>(
+        &mut self,
+        labels: I,
+        id: NodeId,
+        record: &NodeWriteRecord,
+    ) -> Result<u64>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        self.stage_node_upsert(labels, id, record)
+    }
+
+    fn stage_node_upsert<I>(
+        &mut self,
+        labels: I,
+        id: NodeId,
+        record: &NodeWriteRecord,
+    ) -> Result<u64>
+    where
+        I: IntoIterator<Item = String>,
+    {
         self.ensure_claimed_for_staging()?;
         let lsn = self.alloc_lsn();
         let mut label_ids: Vec<u32> = labels
@@ -4834,16 +4869,107 @@ impl WriterSession {
                 tracing::warn!(%error, "could not read the flushed node property names at open")
             }
         }
+        let mut report = StoredValueReport::default();
+        for (key, entry) in self.memtable.iter() {
+            let MemOp::Upsert(payload) = &entry.op else {
+                continue;
+            };
+            match key {
+                MemKey::Node { id, .. } => match NodeWriteRecord::decode(payload) {
+                    Ok(record) => {
+                        self.node_keys.extend_known(record.properties.keys());
+                        if let Some(reason) =
+                            crate::sst::nodes::property_pages::node_properties_unstorable(
+                                &record.properties,
+                            )
+                        {
+                            report.note_node(*id, reason);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not count a replayed node's property names");
+                    }
+                },
+                MemKey::Edge {
+                    edge_type,
+                    src,
+                    dst,
+                } => {
+                    // Only a row that 3.7.0 could not decode: a byte scan.
+                    let nesting = crate::flush::json_nesting(payload);
+                    if nesting > crate::flush::EDGE_RECORD_MAX_JSON_NESTING {
+                        report.note_relationship(edge_type, *src, *dst, nesting);
+                    }
+                }
+            }
+        }
+        let names = self.node_keys.len();
+        if let Some(limit) = self.node_keys.max_properties() {
+            if names > limit {
+                report.node_property_names = Some((names, limit));
+            }
+        }
+        if report.is_empty() {
+            self.stored_value_report = None;
+        } else {
+            tracing::warn!(
+                namespace = %self.manifest_store.paths().namespace_prefix(),
+                report = %report,
+                "rows written before this release hold values the current write checks refuse; \
+                 they are kept and read back as stored: the flush writes the node SST holding \
+                 them without property pages, and a relationship row nested that deep cannot be \
+                 read by 3.7.0 (rewrite or delete these rows to get the pages back)"
+            );
+            self.stored_value_report = Some(report);
+        }
+    }
+
+    /// What the open found among the rows replayed from the WAL that the
+    /// current write checks would refuse (see [`StoredValueReport`]).
+    pub fn stored_value_report(&self) -> Option<&StoredValueReport> {
+        self.stored_value_report.as_ref()
+    }
+
+    /// Count the node property names again from what the stored rows hold
+    /// now (the node SSTs of the current manifest and the memtable), after a
+    /// flush or a compaction, so a name whose values were all removed stops
+    /// counting against the property page catalog without a reopen. Only
+    /// when the count is at least half a ceiling
+    /// ([`crate::node_key_budget::NodeKeyBudget::near_limit`]); a failed read
+    /// keeps the count as it was.
+    async fn recount_node_property_keys(&mut self) {
+        if !self.node_keys.near_limit() {
+            return;
+        }
+        let flushed = match self.snapshot().flushed_node_property_names().await {
+            Ok(flushed) => flushed,
+            Err(error) => {
+                tracing::warn!(%error, "could not recount the flushed node property names");
+                return;
+            }
+        };
+        let mut names: std::collections::HashSet<String> = flushed.into_iter().collect();
         for (key, entry) in self.memtable.iter() {
             let (MemKey::Node { .. }, MemOp::Upsert(payload)) = (key, &entry.op) else {
                 continue;
             };
             match NodeWriteRecord::decode(payload) {
-                Ok(record) => self.node_keys.extend_known(record.properties.keys()),
+                Ok(record) => names.extend(record.properties.into_keys()),
                 Err(error) => {
-                    tracing::warn!(%error, "could not count a replayed node's property names");
+                    tracing::warn!(%error, "could not recount a node's property names");
+                    return;
                 }
             }
+        }
+        let before = self.node_keys.len();
+        self.node_keys.replace_known(names);
+        let after = self.node_keys.len();
+        if after < before {
+            tracing::info!(
+                before,
+                after,
+                "node property names no stored row holds any more were freed"
+            );
         }
     }
 
@@ -6011,24 +6137,89 @@ pub(crate) fn forget_retired_vector_segments(before: &Manifest, after: &Manifest
     );
 }
 
-/// [`crate::flush::check_property_depth`] for a relationship's stored
-/// properties: each relationship's own values at most
-/// [`crate::flush::MAX_PROPERTY_VALUE_DEPTH`] levels deep. The parallel-row
-/// property holds the other relationships' values four levels down
-/// (`edges` list, entry map, `properties` map), so it gets four more.
-fn check_edge_property_depth(
-    properties: &std::collections::BTreeMap<String, namidb_core::value::Value>,
-) -> Result<()> {
-    let limit = crate::flush::MAX_PROPERTY_VALUE_DEPTH;
-    for (name, value) in properties {
-        let limit = if name == crate::parallel_edges::PARALLEL_PROPERTY {
-            limit + 4
-        } else {
-            limit
-        };
-        crate::flush::check_value_depth(name, value, limit)?;
+/// Rows replayed at open that the current write checks would refuse
+/// because an earlier release acknowledged them: node values the property
+/// pages cannot store, relationship rows nested past what 3.7.0 decodes, a
+/// node property name count past the catalog. Logged at open and reported by
+/// `/v0/health`; the rows themselves are kept and flushed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoredValueReport {
+    /// Nodes whose values the property pages cannot store.
+    pub nodes: u64,
+    /// Up to [`StoredValueReport::SAMPLE`] of them, with the reason.
+    pub node_sample: Vec<(NodeId, String)>,
+    /// Relationship rows nested past
+    /// [`crate::flush::EDGE_RECORD_MAX_JSON_NESTING`].
+    pub relationships: u64,
+    /// Up to [`StoredValueReport::SAMPLE`] of them: type, source, target and
+    /// the row's JSON nesting.
+    pub relationship_sample: Vec<(String, NodeId, NodeId, usize)>,
+    /// Distinct node property names counted at open, and the catalog limit,
+    /// when past it.
+    pub node_property_names: Option<(usize, usize)>,
+}
+
+impl StoredValueReport {
+    /// Rows of each kind named in the report.
+    pub const SAMPLE: usize = 8;
+
+    fn note_node(&mut self, id: NodeId, reason: String) {
+        self.nodes += 1;
+        if self.node_sample.len() < Self::SAMPLE {
+            self.node_sample.push((id, reason));
+        }
     }
-    Ok(())
+
+    fn note_relationship(&mut self, edge_type: &str, src: NodeId, dst: NodeId, nesting: usize) {
+        self.relationships += 1;
+        if self.relationship_sample.len() < Self::SAMPLE {
+            self.relationship_sample
+                .push((edge_type.to_string(), src, dst, nesting));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes == 0 && self.relationships == 0 && self.node_property_names.is_none()
+    }
+}
+
+impl std::fmt::Display for StoredValueReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        if self.nodes > 0 {
+            let sample: Vec<String> = self
+                .node_sample
+                .iter()
+                .map(|(id, reason)| format!("node {id}: {reason}"))
+                .collect();
+            parts.push(format!(
+                "{} node(s) hold a property value the property pages cannot store ({})",
+                self.nodes,
+                sample.join("; ")
+            ));
+        }
+        if self.relationships > 0 {
+            let sample: Vec<String> = self
+                .relationship_sample
+                .iter()
+                .map(|(edge_type, src, dst, nesting)| {
+                    format!("({src})-[:{edge_type}]->({dst}) nested {nesting} JSON levels")
+                })
+                .collect();
+            parts.push(format!(
+                "{} relationship row(s) nest deeper than 3.7.0 reads ({})",
+                self.relationships,
+                sample.join("; ")
+            ));
+        }
+        if let Some((names, limit)) = self.node_property_names {
+            parts.push(format!(
+                "the nodes hold {names} distinct property names, past the property page \
+                 catalog's {limit}"
+            ));
+        }
+        f.write_str(&parts.join("; "))
+    }
 }
 
 #[cfg(test)]

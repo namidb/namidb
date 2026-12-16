@@ -161,7 +161,8 @@ pub use ingest::DropConstraintTarget;
 pub use ingest::{
     clear_shared_caches, prune_shared_caches, AutoIndexOutcome, BackgroundFlush,
     BackgroundFlushInstall, BuiltBackgroundFlush, CommitOutcome, HintedDdlOutcome,
-    PropertyTypeHint, SessionCaches, StageMark, StagedValue, TextAnalyzerChange, WriterSession,
+    PropertyTypeHint, SessionCaches, StageMark, StagedValue, StoredValueReport, TextAnalyzerChange,
+    WriterSession,
 };
 // 3.6 fw1: commit pipeline and unique point seeds.
 pub use ingest::{

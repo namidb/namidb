@@ -383,7 +383,9 @@ pub(crate) fn decode_node_extra_properties(
         .filter(|c| !c.is_null(row))
     {
         out = match keep {
-            None => serde_json::from_str(json.value(row))?,
+            None => crate::flush::parse_json_deep(json.value(row).as_bytes(), |de| {
+                <BTreeMap<String, Value> as serde::Deserialize>::deserialize(de)
+            })?,
             Some(keep) => decode_selected_json(json.value(row), keep)?,
         };
     }
@@ -472,10 +474,7 @@ fn json_has_non_null_key(json: &str, key: &str) -> Result<bool> {
         }
     }
 
-    let mut deserializer = serde_json::Deserializer::from_str(json);
-    let found = deserializer.deserialize_map(HasKey(key))?;
-    deserializer.end()?;
-    Ok(found)
+    crate::flush::parse_json_deep(json.as_bytes(), |de| de.deserialize_map(HasKey(key)))
 }
 
 /// Parse only the `keep` entries of an overflow JSON object. The others are
@@ -519,10 +518,7 @@ fn decode_selected_json(json: &str, keep: &BTreeSet<&str>) -> Result<BTreeMap<St
         }
     }
 
-    let mut de = serde_json::Deserializer::from_str(json);
-    let out = Selected(keep).deserialize(&mut de)?;
-    de.end()?;
-    Ok(out)
+    crate::flush::parse_json_deep(json.as_bytes(), |de| Selected(keep).deserialize(de))
 }
 
 /// Arrow field name for a declared property (with the `prop_` prefix).

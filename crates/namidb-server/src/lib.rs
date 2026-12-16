@@ -486,6 +486,9 @@ pub(crate) struct BackupHandles {
 impl AppState {
     pub fn new(writer: WriterSession, auth_token: Option<String>, namespace: String) -> Self {
         let snapshot = Arc::new(SnapshotCell::new(writer.owned_snapshot()));
+        // 3.8: what the open found among the replayed rows, for `/v0/health`.
+        let writer_health = WriterHealth::new();
+        writer_health.set_stored_values(writer.stored_value_report().map(|r| r.to_string()));
         let history = writer.manifest_store().clone();
         // A single non-empty token is read-write; `None` or an empty string is
         // open (an empty secret would otherwise be a bypass — `Bearer ` would
@@ -520,7 +523,7 @@ impl AppState {
             memtable_bytes_gauge: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             metrics: Metrics::new(env!("CARGO_PKG_VERSION"), Duration::ZERO),
             authz: Arc::new(authz::NoOpAuthz),
-            writer_health: WriterHealth::new(),
+            writer_health,
             group_commit: None,
             backup: None,
             // One namespace: the process-wide gate already caps it.
@@ -2276,6 +2279,7 @@ pub async fn run_with_memory_limits(
                                             warn!(error = %e, "flush waits for a search segment compaction");
                                         } else {
                                             error!(error = %e, "periodic flush build failed");
+                                            state_for_flush.writer_health.note_flush_failed(&e);
                                         }
                                         if e.is_local_persistence() {
                                             state_for_flush
@@ -2320,6 +2324,12 @@ pub async fn run_with_memory_limits(
                             }
                             retry_after = None;
                             state_for_flush.writer_health.clear_persistence_degraded();
+                            if !matches!(
+                                installed,
+                                Some(namidb_storage::BackgroundFlushInstall::Superseded)
+                            ) {
+                                state_for_flush.writer_health.note_flush_succeeded();
+                            }
                             state_for_flush.snapshot.store(w.owned_snapshot());
                             state_for_flush
                                 .memtable_bytes_gauge
@@ -2334,6 +2344,7 @@ pub async fn run_with_memory_limits(
                                 warn!(error = %e, "flush waits for a search segment compaction");
                             } else {
                                 error!(error = %e, "periodic flush failed");
+                                state_for_flush.writer_health.note_flush_failed(&e);
                             }
                             if e.is_local_persistence() {
                                 state_for_flush
@@ -5241,6 +5252,17 @@ struct HealthResponse {
     /// 3.8 W8: the open-time warm-up (state, phases, bytes, time to ready).
     /// `/v0/health?ready=warm` answers 503 `warming` until it is ready.
     warm: namidb_storage::warm_status::WarmReport,
+    /// 3.8: present while the namespace's flushes fail: how many in a row,
+    /// since when, and the last error. Absent once a flush lands. The rows
+    /// stay readable and durable in the WAL meanwhile; this does not change
+    /// `status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flush: Option<recovery::FlushFailure>,
+    /// 3.8: what the namespace's open found among the rows replayed from
+    /// its WAL that the current write checks refuse (values an earlier
+    /// release acknowledged): which rows and why. They are kept and flushed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stored_values: Option<String>,
 }
 
 /// 3.8 W8: `GET /v0/health` query. `?ready=warm` also waits for the
@@ -5370,6 +5392,8 @@ fn health_response(
         search_builds_in_flight: search_builds_in_flight(),
         namespace_storage_format: StorageFormatStamp::of(manifest),
         warm: warm.report(),
+        flush: writer_health.flush_failure(),
+        stored_values: writer_health.stored_values(),
     };
     let code = if degraded {
         StatusCode::SERVICE_UNAVAILABLE
@@ -9665,6 +9689,7 @@ async fn run_admin_flush(state: AppState) -> Response {
     match w.flush(schema).await {
         Ok(outcome) => {
             state.writer_health.clear_persistence_degraded();
+            state.writer_health.note_flush_succeeded();
             state.snapshot.store(w.owned_snapshot());
             state
                 .memtable_bytes_gauge
@@ -9687,6 +9712,9 @@ async fn run_admin_flush(state: AppState) -> Response {
             Json(response).into_response()
         }
         Err(e) => {
+            if !e.is_search_segment_cap() {
+                state.writer_health.note_flush_failed(&e);
+            }
             recovery::recover_writer_if_needed(
                 &mut w,
                 &state.snapshot,
@@ -10944,6 +10972,7 @@ async fn run_admin_flush_multi(shared: SharedAppState, namespace: String) -> Res
     match w.flush(schema).await {
         Ok(outcome) => {
             ns_state.writer_health.clear_persistence_degraded();
+            ns_state.writer_health.note_flush_succeeded();
             ns_state.snapshot.store(w.owned_snapshot());
             let response = FlushResponse {
                 ssts_written: outcome.ssts_written,
@@ -10958,6 +10987,9 @@ async fn run_admin_flush_multi(shared: SharedAppState, namespace: String) -> Res
             Json(response).into_response()
         }
         Err(e) => {
+            if !e.is_search_segment_cap() {
+                ns_state.writer_health.note_flush_failed(&e);
+            }
             if !ns_state.is_retired() {
                 recovery::recover_writer_if_needed(
                     &mut w,

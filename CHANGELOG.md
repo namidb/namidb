@@ -193,8 +193,8 @@ the entries under Added, Changed and Fixed have the detail.
   1,025-byte key, `range(1, 1000001)`, a list of 900,000 80-character
   strings), then failed every flush of the namespace. The check is the
   measure the flush runs, stopped at the first limit crossed. A store
-  3.7.0 left in that state opens and reads on 3.8.0; deleting the node
-  that holds the value lets the next flush through.
+  3.7.0 left in that state opens, reads and flushes on 3.8.0 (see
+  **Fixed**).
 - A list or map literal that would nest more than 32,768 levels (built
   level by level at run time, such as `reduce(acc = [], i IN range(1, n) |
   [acc])`) is refused with 400 `eval_error`. 3.7.0 aborted the whole
@@ -2185,6 +2185,26 @@ the entries under Added, Changed and Fixed have the detail.
 
 ### Fixed
 
+- **A value an earlier release acknowledged no longer blocks every flush of
+  its namespace (also in 3.7.0).** A node property value nested more than
+  32 levels, a Map key longer than 1,024 bytes, a value of more than
+  1,000,000 elements or more than 64 MiB, or a namespace past 65,536
+  distinct node property names, once acknowledged by 3.7.0, kept every
+  flush of its namespace failing (on 3.7.0 and on 3.8.0 before this fix)
+  and the WAL growing. The node property pages cannot store those, so the
+  flush now writes that node SST without them and marks it in the manifest
+  (`property_pages_refused`, which 3.7.0 ignores): the SST body and the
+  exact records keep every value, and they read back identically after the
+  flush, a restart and a compaction (a node value nested deeper than about
+  62 levels too: the SST body's decoder no longer stops at 128 JSON
+  levels). New writes of such values are still refused at statement time.
+  When a namespace opens, the rows replayed from its WAL that the current
+  checks refuse are logged (a warning naming up to 8 nodes or
+  relationships and the reason) and reported in `/v0/health` as
+  `stored_values`; while a namespace's flushes fail, `/v0/health` also
+  reports `flush` (failures in a row, since when, the last error) until a
+  flush lands.
+
 - **Long patterns could get a small engine OOM-killed (also in 3.7.0).**
   Planning a pattern of 2,048 relationship steps took about 620 MB and was
   not counted by the query memory budget, so a 1 GiB, 2-core engine was
@@ -2486,12 +2506,12 @@ affects 3.7.0 unless it says otherwise.
   restores the 3.7 guard) and recovered part of the difference on IC2 in
   earlier rounds; what is left on IC1 is not explained. This one is
   specific to 3.8.0.
-- **A deep record 3.7.0 acknowledged before the upgrade.** A node property
-  value nested more than 32 levels that 3.7.0 acknowledged but could not
-  flush keeps every flush of its namespace failing under 3.8.0 too, until
-  the node is deleted. 3.8.0 reads such records (also from 62 levels, where
-  3.7.0 failed every read), so `MATCH (n) WHERE ... DETACH DELETE n`
-  removes it and the next flush succeeds; 3.8.0 refuses new ones.
+- **A node SST holding a value an earlier release acknowledged has no
+  property pages.** Such an SST (see **Fixed**) answers its property reads
+  from the SST body, as 3.6 did, until its rows are rewritten to values the
+  pages can store and it is merged again. 3.7.0 opens and reads a store
+  3.8.0 flushed this way; its compaction of that SST fails as every 3.7.0
+  flush of those rows did, until the rows are rewritten or deleted.
 
 ## [3.7.0] - 2026-12-08
 
