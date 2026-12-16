@@ -134,18 +134,15 @@ the entries under Added, Changed and Fixed have the detail.
   (`NAMIDB_NODE_CHARGE=holder` restores 3.7's per-holder charge), so fewer
   413 `query_memory_limit` and 503 `memory_pressure` refusals.
 - Planning counts against the per-query memory budget
-  (`NAMIDB_QUERY_MEMORY_MAX_BYTES`). A pattern keeps its relationships
-  pairwise distinct, so its plan grows with the square of its
-  relationships (n relationships whose types can coincide make
-  n(n-1)/2 pairs, about 320 bytes each). A statement whose pairs would
-  need more than the budget is refused with 413 `query_memory_limit`
-  (Bolt `ResourceLimitExceeded`) before it is planned. On a 1 GiB engine
-  (512 MiB per statement) that is one pattern of more than about 1,830
-  relationships; 3.7.0 answered at most 1,376 steps (above that it
-  overflowed its stack), so no answer it gave there is refused. The bound
-  is never below 320 MiB (one pattern of about 1,448 relationships), so a
-  small budget (no memory ceiling on a host of 1 GiB gives 256 MiB) still
-  plans every pattern 3.7.0 could. With the budget at `0` nothing changes.
+  (`NAMIDB_QUERY_MEMORY_MAX_BYTES`), at 16 KiB per relationship step of
+  the statement's patterns (planning memory is now linear in the steps,
+  see **Fixed**). A statement that would need more is refused with 413
+  `query_memory_limit` (Bolt `ResourceLimitExceeded`) before it is
+  planned. The bound is never below 320 MiB (20,480 steps), ten times the
+  2,048 steps the parser accepts, so on a 512 MiB, 1 GiB or 2 GiB engine
+  (and on any budget) no statement that parses is refused by it: the
+  2,048-step parse limit is the limit. With the budget at `0` there is no
+  bound.
 
 **Cypher and schema**
 
@@ -2181,10 +2178,29 @@ the entries under Added, Changed and Fixed have the detail.
   Planning a pattern of 2,048 relationship steps took about 620 MB and was
   not counted by the query memory budget, so a 1 GiB, 2-core engine was
   killed on the second run; `EXISTS` with 2,048 one-step parts was killed
-  after about eight or nine runs. Such statements are now refused with 413
-  before they are planned (see **Breaking and behaviour changes**): 20
-  runs of each answered 413 in 0.03-0.19 s, and the engine stayed under
-  190 MB. The
+  after about eight or nine runs. Relationship uniqueness (the
+  relationships of one `MATCH` never repeat) was held as one check per
+  pair of relationships: each hop listed every earlier one, and every copy
+  of the plan copied the lists. Each hop now points into one shared chain
+  of the relationships its clause bound so far, so a plan grows by a
+  constant per step; the relationships each hop compares with, and so
+  every answer, are unchanged (checked against the pairwise form on
+  random patterns and graphs). `EXPLAIN` and `PROFILE` output is
+  unchanged (it never listed these relationships); only the plan's
+  internal debug form, as printed in logs and test failures, now
+  abbreviates a hop's list past 32 names to its count. Three analyses
+  that walked the whole pattern once per step are linear too (path-count
+  detection, the late
+  node binding analysis, which now leaves plans of more than 512 chained
+  operators alone, and the per-hop list of names a row keeps, which stops
+  past 256 names). Peak live heap to plan a `MATCH` of 500 / 1,000 /
+  1,500 / 2,000 / 4,000 steps on an empty store went from 10 / 40 / 92 /
+  157 / 626 MB to 1.0 / 2.0 / 3.1 / 4.0 / 6.5 MB, and to run it from 21 /
+  82 / 187 / 333 / 1,344 MB to 0.4 / 0.6 / 0.9 / 1.0 / 1.9 MB (test build,
+  `tests/plan_memory_linear.rs`; 4,000 steps past the parser's limit,
+  built for the measurement). Statements the parser accepts are no
+  longer refused for planning memory (3.8.0 before this fix refused one
+  `MATCH` of 1,833 steps or more on a 1 GiB engine). The
   per-plan analysis cache also kept a copy of every plan it analysed (up
   to 512), so a long statement that the statement cache does not keep
   added a whole plan copy per run: a 1,376-step `MATCH` sent with that
@@ -2197,7 +2213,8 @@ the entries under Added, Changed and Fixed have the detail.
   long parse or plan gives its memory back when it ends: 8 runs each of a
   1,376-step and a 1,800-step `MATCH` with that cache off now stay under
   370 MB and 525 MB resident on 1 GiB, and the largest pattern the budget
-  admits there (1,832 steps) ran 6 times under 515 MB.
+  then admitted there (1,832 steps) ran 6 times under 515 MB (these runs
+  were measured before uniqueness became linear).
 
 - **One `CREATE` with tens of thousands of parts took minutes, and long
   statements could starve the health probe (also in 3.7.0).** Each
@@ -2318,8 +2335,10 @@ the entries under Added, Changed and Fixed have the detail.
   changes**; four chained accesses count as one level of the existing
   2,048-level expression bound), and statements run on 64 MiB stacks
   instead of 16 MiB. Every shape 3.7.0 answered still answers. Planning a
-  long `MATCH` pattern is also quadratic in its steps (4,000 steps took
-  18 s and 2.4 GB), hence the 2,048-step cap. A write statement of nested
+  long `MATCH` pattern was also quadratic in its steps (4,000 steps took
+  18 s and 2.4 GB), hence the 2,048-step cap; it is linear now (see the
+  entry on long patterns), and the cap stays where 3.7.0 stopped. A write
+  statement of nested
   `FOREACH` blocks (or nested writing `CALL` subqueries) also took time
   doubling with each level before it ran (24 levels 0.7 s, 32 levels more
   than a minute); it is now linear.
@@ -2430,16 +2449,14 @@ affects 3.7.0 unless it says otherwise.
   102 and 57). Reads with native filter groups and reads inside a
   transaction past the bound do the same. The early flush ends it;
   `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound.
-- **Long patterns are planned in quadratic time and memory.** A pattern
-  keeps its relationships pairwise distinct with one check per pair, so
-  planning grows with the square of its steps: 1,376 steps plan in about
-  0.8 s and 330 MB, 2,048 steps in about 4 s and 620 MB. 3.8.0 refuses a
-  statement whose pairs would need more than the per-query memory budget
-  (413 `query_memory_limit`, never below 320 MiB, see **Breaking and
-  behaviour changes**) instead of letting it exhaust the process; one
-  uniqueness check over the whole path, linear in memory, is not in 3.8.0.
-  Split such a pattern into several `MATCH` clauses (they are not kept
-  distinct from each other).
+- **A row of a long pattern compares each relationship with every earlier
+  one.** Planning a pattern is linear in its steps (see **Fixed**), but
+  when a hop runs it still checks the relationship it binds against each
+  relationship the clause bound before it, so the work per complete row
+  grows with the square of the steps (memory stays linear). It matters
+  only for patterns of hundreds of steps that match many rows; written
+  patterns are far below that. A pattern still has at most 2,048
+  relationship steps (parse limit).
 - **A periodic orphan sweep under sustained ingest waits for the longest
   compaction step.** It gets the gate between two steps of a compaction
   pass, not within a time bound: behind one Nodes merge it waited 4.4 and
