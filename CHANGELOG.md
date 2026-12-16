@@ -149,16 +149,24 @@ the entries under Added, Changed and Fixed have the detail.
 
 **Cypher and schema**
 
-- A write that would store a node or relationship property value nested
-  more than 32 levels of lists or maps deep is refused with 400
-  `eval_error` before anything is staged, whether the value is a literal,
-  a parameter or computed (`reduce`, a comprehension, `collect`, `SET`,
-  `MERGE`). 3.7.0 acknowledged such a node write and then failed every
-  flush (33 levels and more) and, from about 62 levels, every read of the
-  namespace, also after a restart. A relationship value 33-61 levels deep,
-  which 3.7.0 could store, is refused too. No switch: the property pages
-  of 3.7.0 and 3.8.0 hold at most 32 levels. A record of 62 levels or more
-  that 3.7.0 wrote is readable and deletable again.
+- A write that would store a node property value nested more than 32
+  levels of lists or maps deep is refused with 400 `eval_error` before
+  anything is staged, whether the value is a literal, a parameter or
+  computed (`reduce`, a comprehension, `collect`, `SET`, `MERGE`). 3.7.0
+  acknowledged such a node write and then failed every flush (33 levels
+  and more) and, from about 62 levels, every read of the namespace, also
+  after a restart. No switch: the node property pages of 3.7.0 and 3.8.0
+  hold at most 32 levels. Relationship values keep every depth 3.7.0
+  stored: up to 62 levels (58 for a second or later relationship of one
+  type between the same two nodes). Only a deeper relationship value is
+  refused, with the same 400; 3.7.0 acknowledged those and then failed
+  every read and flush of the namespace (its decoder stops at 128 JSON
+  levels, which is exactly where the two limits come from). Checked against
+  `namidb/namidb-server:3.7.0` in local Docker: relationship values of 33,
+  60, 61 and 62 levels (58 for a second relationship) wrote, read,
+  flushed, compacted and read back after a restart; at 63 levels (59)
+  every read and flush failed. A record that 3.7.0 wrote past these
+  depths is readable, deletable and flushed again (see **Fixed**).
 - A node write that would give a namespace more distinct node property
   names than its property pages hold (65,536,
   `NAMIDB_NODE_PROPERTY_MAX_PROPERTIES`, or 16 MiB of names,

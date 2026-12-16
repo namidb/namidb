@@ -190,8 +190,123 @@ pub fn check_value_depth(name: &str, value: &Value, limit: usize) -> Result<()> 
     Ok(())
 }
 
+/// The deepest JSON nesting a relationship row may have: serde_json's default
+/// recursion limit (128) admits a document nested at most this deep, and 3.7.0
+/// decodes relationship rows with that limit on every read, flush and
+/// compaction.
+pub const EDGE_RECORD_MAX_JSON_NESTING: usize = 127;
+
+/// JSON levels the relationship record wraps around each property value:
+/// `{"properties": {"<name>": <value>}, ...}`.
+const EDGE_RECORD_JSON_WRAP: usize = 2;
+
+/// JSON levels the parallel-row property wraps around a further
+/// relationship's value: `{"$map": {"edges": {"$list": [{"$map":
+/// {"properties": {"$map": {"<name>": <value>}}}}]}}}`.
+const PARALLEL_ENTRY_JSON_WRAP: usize = 8;
+
+/// The deepest nesting of lists and maps a relationship property value may
+/// have, every list or map counting as a level (an empty one too): what 3.7.0
+/// wrote, flushed, compacted, read back and reopened (each level is two JSON
+/// levels of the stored row, [`EDGE_RECORD_MAX_JSON_NESTING`]). A value whose
+/// innermost element is a byte string or an int8 vector has one level less.
+pub const MAX_RELATIONSHIP_VALUE_DEPTH: usize =
+    (EDGE_RECORD_MAX_JSON_NESTING - EDGE_RECORD_JSON_WRAP) / 2;
+
+/// [`MAX_RELATIONSHIP_VALUE_DEPTH`] for the second and later relationships of
+/// one type between the same two nodes, which ride four Value levels down in
+/// the pair's row (what 3.7.0 stored for them).
+pub const MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH: usize =
+    (EDGE_RECORD_MAX_JSON_NESTING - EDGE_RECORD_JSON_WRAP - PARALLEL_ENTRY_JSON_WRAP) / 2;
+
+/// JSON nesting (arrays and objects) of `value` as [`Value`]'s serde form
+/// writes it, counted without recursion and stopped once past `cap`.
+pub fn value_json_nesting(value: &Value, cap: usize) -> usize {
+    fn own(value: &Value) -> usize {
+        match value {
+            Value::Null | Value::Bool(_) | Value::I64(_) | Value::F64(_) | Value::Str(_) => 0,
+            // `[f32, ...]`
+            Value::Vec(_) => 1,
+            // `{"$date": n}`, `{"$datetime": n}`
+            Value::Date(_) | Value::DateTime(_) => 1,
+            // `{"$bytes": [..]}`
+            Value::Bytes(_) => 2,
+            // `{"$i8vec": [scale, [codes]]}`
+            Value::VecI8 { .. } => 3,
+            // `{"$list": [..]}`, `{"$map": {..}}`: the elements add theirs.
+            Value::List(_) | Value::Map(_) => 2,
+        }
+    }
+    let mut deepest = 0usize;
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
+    while let Some((value, above)) = stack.pop() {
+        let here = above + own(value);
+        deepest = deepest.max(here);
+        if deepest > cap {
+            return deepest;
+        }
+        match value {
+            Value::List(items) => stack.extend(items.iter().map(|item| (item, here))),
+            Value::Map(entries) => stack.extend(entries.values().map(|item| (item, here))),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// Refuse a relationship row that 3.7.0 could not decode
+/// ([`Error::ValueTooDeep`], naming the property): any value whose stored
+/// JSON would nest past [`EDGE_RECORD_MAX_JSON_NESTING`]. That is up to
+/// [`MAX_RELATIONSHIP_VALUE_DEPTH`] levels of lists and maps for a
+/// relationship's own values and [`MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH`]
+/// for those of a further relationship between the same nodes, exactly what
+/// 3.7.0 stored and read back; past it 3.7.0 acknowledged the write and then
+/// failed every flush and every read of the namespace.
+pub fn check_edge_record_nesting(properties: &BTreeMap<String, Value>) -> Result<()> {
+    let budget = EDGE_RECORD_MAX_JSON_NESTING - EDGE_RECORD_JSON_WRAP;
+    for (name, value) in properties {
+        if value_json_nesting(value, budget) <= budget {
+            continue;
+        }
+        if name == crate::parallel_edges::PARALLEL_PROPERTY {
+            // Name the further relationship's property that is too deep.
+            let inner = budget - PARALLEL_ENTRY_JSON_WRAP;
+            let entries = match value {
+                Value::Map(row) => match row.get("edges") {
+                    Some(Value::List(entries)) => entries.as_slice(),
+                    _ => &[],
+                },
+                _ => &[],
+            };
+            for entry in entries {
+                if let Value::Map(entry) = entry {
+                    if let Some(Value::Map(own)) = entry.get("properties") {
+                        for (property, value) in own {
+                            if value_json_nesting(value, inner) > inner {
+                                return Err(Error::ValueTooDeep {
+                                    property: property.clone(),
+                                    limit: MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(Error::ValueTooDeep {
+                property: name.clone(),
+                limit: MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH,
+            });
+        }
+        return Err(Error::ValueTooDeep {
+            property: name.clone(),
+            limit: MAX_RELATIONSHIP_VALUE_DEPTH,
+        });
+    }
+    Ok(())
+}
+
 /// Deepest JSON nesting (arrays and objects) of `bytes`, outside strings.
-fn json_nesting(bytes: &[u8]) -> usize {
+pub(crate) fn json_nesting(bytes: &[u8]) -> usize {
     let (mut depth, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
     for &b in bytes {
         if in_string {
@@ -5686,6 +5801,81 @@ mod deep_record_tests {
         }
         // Not JSON at all still fails as before.
         assert!(NodeWriteRecord::decode(b"{\"properties\": [").is_err());
+    }
+
+    /// The relationship check admits exactly the rows a default serde_json
+    /// decoder (3.7.0's, on every read, flush and compaction) reads back:
+    /// 62 levels of lists or maps, one less around a byte string or an int8
+    /// vector, 58 inside a parallel row.
+    #[test]
+    fn the_relationship_check_matches_what_a_default_decoder_reads() {
+        let leaves = [
+            Value::Str("x".into()),
+            Value::I64(7),
+            Value::Date(3),
+            Value::DateTime(5),
+            Value::Vec(vec![1.0, 2.0]),
+            Value::Bytes(vec![1, 2]),
+            Value::VecI8 {
+                codes: vec![1, -1],
+                scale: 0.5,
+            },
+            Value::List(Vec::new()),
+            Value::Map(BTreeMap::new()),
+        ];
+        for leaf in leaves {
+            for levels in 55usize..=64 {
+                for maps in [false, true] {
+                    let mut value = leaf.clone();
+                    for _ in 0..levels {
+                        value = if maps {
+                            Value::Map(BTreeMap::from([("a".to_string(), value)]))
+                        } else {
+                            Value::List(vec![value])
+                        };
+                    }
+                    let record = EdgeWriteRecord {
+                        properties: BTreeMap::from([("p".to_string(), value.clone())]),
+                        schema_version: 1,
+                    };
+                    let bytes = record.encode().unwrap();
+                    assert_eq!(
+                        json_nesting(&bytes),
+                        2 + value_json_nesting(&value, usize::MAX)
+                    );
+                    let decodes = serde_json::from_slice::<EdgeWriteRecord>(&bytes).is_ok();
+                    let admitted = check_edge_record_nesting(&record.properties).is_ok();
+                    assert_eq!(admitted, decodes, "{leaf:?} x{levels} maps={maps}");
+                    if matches!(leaf, Value::Str(_)) {
+                        assert_eq!(admitted, levels <= MAX_RELATIONSHIP_VALUE_DEPTH);
+                    }
+                    // The same value as a further relationship of a pair.
+                    let mut row = crate::parallel_edges::ParallelRow::single(BTreeMap::new());
+                    row.push(BTreeMap::from([("p".to_string(), value)]))
+                        .unwrap();
+                    let record = EdgeWriteRecord {
+                        properties: row.into_properties().unwrap(),
+                        schema_version: 1,
+                    };
+                    let bytes = record.encode().unwrap();
+                    let decodes = serde_json::from_slice::<EdgeWriteRecord>(&bytes).is_ok();
+                    match check_edge_record_nesting(&record.properties) {
+                        Ok(()) => assert!(decodes, "{leaf:?} x{levels} parallel"),
+                        Err(Error::ValueTooDeep { property, limit }) => {
+                            assert!(!decodes, "{leaf:?} x{levels} parallel");
+                            assert_eq!(property, "p");
+                            assert_eq!(limit, MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH);
+                        }
+                        Err(other) => panic!("{other}"),
+                    }
+                    if matches!(leaf, Value::Str(_)) {
+                        assert_eq!(decodes, levels <= MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH);
+                    }
+                }
+            }
+        }
+        assert_eq!(MAX_RELATIONSHIP_VALUE_DEPTH, 62);
+        assert_eq!(MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH, 58);
     }
 
     #[test]

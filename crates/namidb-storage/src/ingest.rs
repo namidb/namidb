@@ -3000,7 +3000,7 @@ impl WriterSession {
         dst: NodeId,
         record: &EdgeWriteRecord,
     ) -> Result<u64> {
-        check_edge_property_depth(&record.properties)?;
+        crate::flush::check_edge_record_nesting(&record.properties)?;
         let payload = record.encode()?;
         self.stage_edge_payload(edge_type, src, dst, payload)
     }
@@ -3094,7 +3094,7 @@ impl WriterSession {
                 // 3.6 review: the whole row is rewritten and the batch keeps
                 // every version, so bound both the row and the batch's
                 // rewritten bytes before staging anything.
-                check_edge_property_depth(&record.properties)?;
+                crate::flush::check_edge_record_nesting(&record.properties)?;
                 let payload = record.encode()?;
                 let row_cap = crate::parallel_edges::max_row_bytes();
                 if creates && payload.len() > row_cap {
