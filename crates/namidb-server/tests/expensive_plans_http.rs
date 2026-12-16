@@ -52,13 +52,14 @@ async fn expensive_plans_leave_livez_answering() {
     let state = namidb_server::AppState::new(writer, None, "plans".into());
     let app = namidb_server::build_router(state);
 
-    // Two distinct 900-step patterns: about 4.5 KB of text each, about
-    // 400,000 relationship pairs to keep distinct each.
-    let statements: Vec<String> = (0..2)
+    // Four distinct 1,600-step patterns: just under 8 KiB of text each (so
+    // the text size alone does not move them), about 1.3 million
+    // relationship pairs to keep distinct each.
+    let statements: Vec<String> = (0..4)
         .map(|i| {
             format!(
                 "MATCH (a:Deep{i}){} RETURN count(*) AS c",
-                "-->()".repeat(900)
+                "-->()".repeat(1_600)
             )
         })
         .collect();
@@ -85,13 +86,14 @@ async fn expensive_plans_leave_livez_answering() {
     for r in running {
         assert_eq!(r.await.unwrap(), StatusCode::OK);
     }
-    assert!(
-        planned_for > Duration::from_millis(500),
-        "the statements must take long enough to measure: {planned_for:?}"
-    );
-    assert!(probes >= 3, "{probes} probes in {planned_for:?}");
+    // Since planning is linear in the steps these plans take a fraction of
+    // what they did (four of them in about 0.1 s on a loaded development
+    // machine, where two 900-step ones took seconds before), so the run is
+    // no longer required to outlast the probe bound; that the cost moves
+    // them off the workers is checked in `plan_cost`'s tests.
+    assert!(probes >= 1, "{probes} probes in {planned_for:?}");
     assert!(
         worst < Duration::from_millis(250),
-        "/v0/livez took {worst:?} while two statements planned for {planned_for:?}"
+        "/v0/livez took {worst:?} while four statements planned for {planned_for:?}"
     );
 }

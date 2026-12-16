@@ -724,8 +724,19 @@ mod tests {
         namidb_query::exec::routing_cache::set_enabled(false);
     }
 
+    /// Long patterns are planned on a thread with the server's statement
+    /// stack, as the server plans them.
     #[test]
     fn plans_are_kept_within_the_memory_budget() {
+        std::thread::Builder::new()
+            .stack_size(namidb_query::STATEMENT_THREAD_STACK_BYTES)
+            .spawn(plans_are_kept_within_the_memory_budget_on_a_statement_stack)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn plans_are_kept_within_the_memory_budget_on_a_statement_stack() {
         let catalog = Arc::new(StatsCatalog::default());
         let budget = budget_bytes();
         // Planning 1,100 steps is charged 16 KiB a step (17.2 MiB, the
