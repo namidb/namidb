@@ -3347,6 +3347,12 @@ impl QueryRegistry {
         }
     }
 
+    /// How many statements were registered so far (the memory guard's idle
+    /// purge treats a change between two of its ticks as activity).
+    pub fn started_total(&self) -> u64 {
+        self.next_id.load(Ordering::Relaxed)
+    }
+
     /// 3.8 W9: how many statements are registered now (the memory guard
     /// purges idle threads only when this is zero).
     pub fn running_count(&self) -> usize {

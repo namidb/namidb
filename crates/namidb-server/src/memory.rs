@@ -81,11 +81,18 @@ const SMALL_PLAN_POOL_FLOOR_MAX_BYTES: usize = 64 << 20;
 const SMALL_PLAN_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(10);
 const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
 const SMALL_PLAN_PURGE_DELAY_MS: i64 = 1_000;
-/// `NAMIDB_MEMORY_PURGE_IDLE_MS` (default 2000; `0` = off): once no
-/// statement has run for this long, every runtime thread hands its free
-/// pages back if the allocator holds at least [`IDLE_PURGE_MIN_BYTES`] (or
-/// 1% of the ceiling) more than is in use. Needs a ceiling and the `in_use`
-/// basis.
+/// `NAMIDB_MEMORY_PURGE_IDLE_MS` (default 2000 under an 8 GiB ceiling, off
+/// above it; `0` = off): once no statement has run or started for this
+/// long, every runtime thread hands its free pages back if the allocator
+/// holds at least [`IDLE_PURGE_MIN_BYTES`] (or 1% of the ceiling) more than
+/// is in use. Needs a ceiling and the `in_use` basis.
+///
+/// The purge costs the next statement: every thread takes fresh pages from
+/// the kernel again (page faults). On an 8 GiB or larger ceiling 3.7 never
+/// purged when idle and the busy-time purges ([`PURGE_RETAINED_ENV`], the
+/// reclaim and probe purges near the ceiling) still return memory, so the
+/// idle purge is a small-plan default only (LDBC SF1 ic6 +2.5%, ic12 +4.7%
+/// against 3.7.0 with it on, paired).
 pub const PURGE_IDLE_ENV: &str = "NAMIDB_MEMORY_PURGE_IDLE_MS";
 const DEFAULT_PURGE_IDLE: Duration = Duration::from_secs(2);
 const IDLE_PURGE_MIN_BYTES: usize = 32 << 20;
@@ -220,9 +227,24 @@ fn duration_ms_env(name: &str, default: Duration) -> Duration {
     }
 }
 
-fn purge_idle() -> Duration {
-    static IDLE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *IDLE.get_or_init(|| duration_ms_env(PURGE_IDLE_ENV, DEFAULT_PURGE_IDLE))
+/// The idle purge delay for a ceiling of `max_bytes`: the variable when
+/// set, else [`DEFAULT_PURGE_IDLE`] on a small plan and off above it.
+fn purge_idle(max_bytes: usize) -> Duration {
+    static IDLE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let set = *IDLE.get_or_init(|| {
+        std::env::var(PURGE_IDLE_ENV)
+            .is_ok()
+            .then(|| duration_ms_env(PURGE_IDLE_ENV, DEFAULT_PURGE_IDLE))
+    });
+    purge_idle_with(set, max_bytes)
+}
+
+fn purge_idle_with(set: Option<Duration>, max_bytes: usize) -> Duration {
+    set.unwrap_or(if small_plan(max_bytes) {
+        DEFAULT_PURGE_IDLE
+    } else {
+        Duration::ZERO
+    })
 }
 
 fn purge_retained_percent() -> usize {
@@ -1893,16 +1915,20 @@ impl MemoryGovernor {
         }
         let rss = self.resident_bytes.load(Ordering::Relaxed);
         let retained = rss.saturating_sub(self.guard_bytes.load(Ordering::Relaxed));
-        let running = match self.query_registry.get() {
-            Some(registry) => registry.running_count(),
-            None => namidb_storage::load::admitted_reads(),
+        let (running, started) = match self.query_registry.get() {
+            Some(registry) => (registry.running_count(), Some(registry.started_total())),
+            None => (namidb_storage::load::admitted_reads(), None),
         };
+        // A statement that started and finished between two ticks is
+        // activity too: short reads almost never run at a tick, and an idle
+        // period that spans them purged under steady traffic.
+        let running = running + usize::from(idle.started_since_last_tick(started));
         idle.next(
             now,
             running,
             retained,
             self.max_bytes,
-            purge_idle(),
+            purge_idle(self.max_bytes),
             purge_retained_percent(),
         )
     }
@@ -2623,9 +2649,21 @@ pub fn purge_thread_work() -> (u64, u64) {
 struct IdlePurge {
     idle_since: Option<Instant>,
     purged_this_idle: bool,
+    /// Statements started by the last tick (the registry's count).
+    seen_started: Option<u64>,
 }
 
 impl IdlePurge {
+    /// Whether a statement started since the previous tick (`started`: the
+    /// registry's count of statements started so far, if known).
+    fn started_since_last_tick(&mut self, started: Option<u64>) -> bool {
+        let Some(started) = started else {
+            return false;
+        };
+        let before = self.seen_started.replace(started);
+        before.is_some_and(|before| before != started)
+    }
+
     /// One watchdog tick: `running` statements, `retained` bytes (resident
     /// minus in use) under a ceiling of `max_bytes`. Idle: once per idle
     /// period, after `idle_after` with nothing running, when at least
@@ -3748,6 +3786,42 @@ mod tests {
             None,
             "idle purge off"
         );
+    }
+
+    /// A statement that starts and ends between two ticks keeps the
+    /// process out of idle, and the idle purge is a small-plan default.
+    #[test]
+    fn short_statements_between_ticks_are_activity_and_idle_purge_is_small_plan_only() {
+        let mut idle = IdlePurge::default();
+        assert!(!idle.started_since_last_tick(None));
+        assert!(!idle.started_since_last_tick(Some(5)), "first tick");
+        assert!(!idle.started_since_last_tick(Some(5)), "nothing new");
+        assert!(idle.started_since_last_tick(Some(6)), "one started");
+        assert!(!idle.started_since_last_tick(Some(6)));
+        let max = 4usize << 30;
+        let idle_after = Duration::from_secs(2);
+        let big = 512usize << 20;
+        let t0 = Instant::now();
+        let mut idle = IdlePurge::default();
+        let mut started = 0u64;
+        // A short statement between every two ticks for 10 s: never idle.
+        for tick in 0..20u64 {
+            started += 1;
+            let now = t0 + Duration::from_millis(500 * tick);
+            let running = usize::from(idle.started_since_last_tick(Some(started)));
+            if tick > 0 {
+                assert_eq!(
+                    idle.next(now, running, big, max, idle_after, 0),
+                    None,
+                    "tick {tick}"
+                );
+            }
+        }
+        assert_eq!(purge_idle_with(None, 4 << 30), DEFAULT_PURGE_IDLE);
+        assert_eq!(purge_idle_with(None, 30 << 30), Duration::ZERO);
+        assert_eq!(purge_idle_with(None, 0), Duration::ZERO);
+        let set = Some(Duration::from_millis(500));
+        assert_eq!(purge_idle_with(set, 30 << 30), Duration::from_millis(500));
     }
 
     #[test]

@@ -125,8 +125,11 @@ the entries under Added, Changed and Fixed have the detail.
   are off for the process (`MIMALLOC_ALLOW_THP=1` keeps them; see
   **Fixed**). On every plan a
   concurrent write's fork reserves at most 1/16 of the ceiling, and the
-  watchdog returns retained memory (`NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`,
-  `NAMIDB_MEMORY_PURGE_IDLE_MS=0`).
+  watchdog returns retained memory (`NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`);
+  under an 8 GiB ceiling it also does so after 2 s with no statement running
+  or started (`NAMIDB_MEMORY_PURGE_IDLE_MS`, off above 8 GiB: the next
+  statement pays the page faults, LDBC SF1 ic6 +2.5% and ic12 +4.7% against
+  3.7.0 with it on).
 - Statements hold each node once in their memory budget
   (`NAMIDB_NODE_CHARGE=holder` restores 3.7's per-holder charge), so fewer
   413 `query_memory_limit` and 503 `memory_pressure` refusals.
