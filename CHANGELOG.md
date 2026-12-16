@@ -119,7 +119,8 @@ the entries under Added, Changed and Fixed have the detail.
   largest running query budget is stopped first. The automatic per-query
   budget stays 50 % of the ceiling, as in 3.7.
 - Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0` turns this off): the
-  allocator purges after 1 s (was 10 s), caches are reclaimed at 85 % (was
+  allocator purges after 1 s (was 10 s; at once at a ceiling of 2 GiB or
+  less), caches are reclaimed at 85 % (was
   90 %), idle runtime threads leave after 10 s (was 60 s), a statement's
   guaranteed share of the query pool is smaller, and transparent huge pages
   are off for the process (`MIMALLOC_ALLOW_THP=1` keeps them; see
@@ -1298,6 +1299,17 @@ the entries under Added, Changed and Fixed have the detail.
   (An earlier 3.8 build made `half` the default after measuring it on real
   embeddings; the release verification measured it less accurate than
   3.7.0 and it is opt-in again; see below.)
+- Vector search: `NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1` (opt-in) makes the
+  member scan of a filtered search (the pass over the index's codes that
+  answers a filter whose members an ANN probe keeps missing) return the
+  exact top-`k` of the filter's members. By default, as in 3.7, it
+  re-ranks the rows whose code estimate, widened by twice its statistical
+  error bound, can still reach the `k`-th best, and that bound now and
+  then misses a true top-`k` member (see **Known limits**). With the
+  setting the bound is the code's worst-case error, and every row inside
+  it is re-ranked with no cap on their count: 2-10 times as many rows
+  read and scored exactly at 16-64 dimensions, 1.1-4.6 times the member
+  scan's latency on synthetic sets. The default stays 3.7's.
 - Vector search: `NAMIDB_VECTOR_EF_NARROWS_PROBE=1` (opt-in) lets an `ef`
   below the default 64 narrow the probe in proportion (`ef: 16` probes a
   quarter of the 128-leaf floor), as the procedure documentation always
@@ -2612,30 +2624,43 @@ the entries under Added, Changed and Fixed have the detail.
   `k = 10` and 36-50 % more at `k = 100` with huge pages off, and loading
   the 200,000 rows took 42-50 s against 39-47 s with them on (3.7.0: 29-41
   s, its index ready 50-75 s after the load against 20-40 s; one run of
-  each 3.8 build took 126-144 s). It is not fully closed: see **Known
-  limits**.
+  each 3.8 build took 126-144 s).
+- **A 1 GiB engine under a sustained vector load still reached its
+  backstop.** With huge pages off, resident memory under the same load
+  (768 dimensions, 100 rows a second, on 2 CPUs) climbed to 841 MiB in 60
+  minutes against the 860 MiB backstop, and 2 queries got a retryable 503.
+  What held it: the memory in use (caches, the vector tail tiers and the
+  work of each base build) plus 180-290 MiB the allocator kept, about half
+  of it memory freed by the writes and not yet returned during the 1 s
+  purge delay of small plans. At a ceiling of 2 GiB or less the
+  allocator now returns freed memory at once (mimalloc purge delay 0, the
+  setting the server already used from 80 % of any ceiling;
+  `MIMALLOC_PURGE_DELAY` still wins, and `NAMIDB_MEMORY_SMALL_PLAN=0` keeps
+  the large-plan 10 s). Same load, 60 minutes: 360,100 rows written,
+  14,529 queries answered, none refused, resident memory at most 765 MiB
+  (10-minute medians 447-644 MiB). The same build with the 1 s delay
+  reached 864 MiB and refused 24 queries and 1 write (retryable 503).
+  Memory freed and used again soon is faulted in again: the process's
+  system CPU time rose 18 % in one pair of runs and 2 % in another (not
+  a speed measurement). Ceilings above 2 GiB keep their delay.
 
 ### Known limits
 
 Found in the release verification and not fixed in 3.8.0; each one also
 affects 3.7.0 unless it says otherwise.
 
-- **A 1 GiB engine under a sustained vector load can still refuse work.**
-  With transparent huge pages off (see **Fixed**), the allocator still
-  keeps memory it no longer uses: in the 15-minute run at 768 dimensions
-  and 100 rows a second it kept up to 670 MiB beyond the memory in use
-  near the end, resident memory reached the guard's backstop (105 % of the
-  ceiling), and 68 query attempts and 3 write attempts got a retryable 503
-  (most in the last three minutes; every one was retried and answered).
-  Two later 15-minute runs of the same load got 2 and 0 retryable
-  refusals, but resident memory still rose through each run, to 825 MiB
-  near the end (the backstop is 860 MiB). What holds that memory is not
-  established, and runs longer than 15 minutes were not measured. A
-  600,000 x 128 base taking 300 rows a second, which killed 3.7.0 and the
-  3.8 build without the change, ran 600 s with it: not killed, 67,166
-  queries answered (p50 / p99 8.89 / 17.14 ms), 180,100 rows written (300
-  a second), no refusals, at most 764 MiB of anonymous memory, and every
-  row in the store before and after a restart. Give such loads 2 GiB for
+- **A 1 GiB engine under a sustained vector load runs close to 75 % of
+  its container.** With freed memory returned at once (see **Fixed**),
+  768 dimensions at 100 rows a second for 60 minutes peaked at 765 MiB
+  resident and refused nothing, but the peaks are memory in use: about
+  315 MiB of caches and vector tail tiers, each base build's work, and
+  120-150 MiB of partly used allocator pages that cannot be returned.
+  Only 60-minute runs on 2 CPUs were measured. A 600,000 x 128 base
+  taking 300 rows a second, which killed 3.7.0 and the 3.8 build without
+  the huge-page change, ran 600 s with it: not killed, 67,166 queries
+  answered (p50 / p99 8.89 / 17.14 ms), 180,100 rows written (300 a
+  second), no refusals, at most 764 MiB of anonymous memory, and every row
+  in the store before and after a restart. Give such loads 2 GiB for
   headroom.
 - **Full-text reads with native filter groups or inside a transaction,
   past 5,000 unflushed documents,** take the exact scan of the label (see
@@ -2670,7 +2695,8 @@ affects 3.7.0 unless it says otherwise.
   are spread over the corpus can miss a true top-`k` member: 21 of 57,600
   searches over 1,800 index builds at 16 dimensions (the widening route was
   exact every time). A bound that cannot fail cost 1.1-4.6 times the member
-  scan's latency at 16-64 dimensions, so it is not in 3.8.0.
+  scan's latency at 16-64 dimensions, so it is not the default:
+  `NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1` turns it on (see **Added**).
 - **LDBC Interactive 1 and 2, and short reads 3-5, are slower than on
   3.7.0.** On one LDBC SF1 store, the final 3.8.0 build paired with two
   3.7.0 servers on the same cores (20 official parameters, warm, 6 passes
