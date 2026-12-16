@@ -99,7 +99,7 @@ A ceiling under 8 GiB is a small plan. Unless `NAMIDB_MEMORY_SMALL_PLAN=0`:
 
 | setting | small plan | otherwise |
 |---|---|---|
-| mimalloc purge delay (`MIMALLOC_PURGE_DELAY` still wins) | 1 s | 10 s |
+| mimalloc purge delay (`MIMALLOC_PURGE_DELAY` still wins) | 0 (at once) at a ceiling of 2 GiB or less, 1 s above | 10 s |
 | a statement's guaranteed share of the shared query pool | min(per-query budget / 8, pool / 16, 64 MiB) | min(per-query budget / 8, pool / 8) |
 | cache reclaim threshold | 85% of the ceiling | 90% |
 | idle runtime thread kept for | 10 s | 60 s |
@@ -112,6 +112,20 @@ above the memory in use and no purge brings it down. On a 1 GiB engine
 taking 100 vector rows a second that held 826-1,002 MiB resident with
 9-121 MiB in use; the guard refused every statement until the kernel
 killed the process.
+
+The purge delay is 0 at a ceiling of 2 GiB or less because what it keeps
+depends on how fast the process frees memory, not on the ceiling. A 1 GiB
+engine taking 768-dimensional vector rows at 100 a second frees 30-60 MB a
+second, and with the 1 s delay the allocator held 50-140 MiB of freed
+memory it had not given back yet. Over 60 minutes resident memory reached
+864 MiB (the backstop is 860 MiB) and 25 statements got a retryable 503;
+with no delay the same build stayed at or under 765 MiB and nothing was
+refused. The cost is page faults: memory freed and used again soon is
+given back and faulted in again (the process's system CPU time rose 18% in
+one pair of runs and 2% in another). It is the delay the server already
+switches to from 80% of any ceiling (`NAMIDB_ALLOCATOR_PRESSURE_RETURN`).
+Above 2 GiB the same amount of freed memory is a small share of the
+ceiling, and long reads keep the 1 s delay that saves them those faults.
 
 For every plan a concurrent write's fork reserves at most 1/16 of the
 ceiling for its projected growth (it reserved up to the whole projection

@@ -659,9 +659,13 @@ fn mimalloc_pressure(prompt: bool) {
 
 /// Apply [`DEFAULT_PURGE_DELAY_MS`] unless the operator set
 /// `MIMALLOC_PURGE_DELAY` (mimalloc reads that itself; `1000` restores the
-/// allocator's own default). 3.8 W9: a small plan (a ceiling under 8 GiB,
+/// allocator's own default). 3.8: a small plan (a ceiling under 8 GiB,
 /// `memory_max_bytes`) keeps mimalloc's one second: there, freed memory
-/// held for ten seconds is a large share of the ceiling.
+/// held for ten seconds is a large share of the ceiling. A ceiling of 2 GiB
+/// or less purges at once (delay 0, what the prompt-return mode sets near
+/// any ceiling): under sustained writes even one second of freed memory
+/// took a 1 GiB engine to its backstop
+/// ([`namidb_server::memory::PROMPT_PURGE_MAX_BYTES`]).
 fn tune_allocator(memory_max_bytes: usize) {
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
         // SAFETY: `mi_option_get` only reads the option (mimalloc parses the

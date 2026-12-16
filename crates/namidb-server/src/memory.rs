@@ -70,7 +70,7 @@ pub const BACKSTOP_PERCENT: usize = 105;
 /// [`SMALL_PLAN_MAX_BYTES`].
 pub const SMALL_PLAN_ENV: &str = "NAMIDB_MEMORY_SMALL_PLAN";
 /// Ceilings under this get the small-plan defaults: allocator purge delay
-/// 1 s, runtime threads kept 10 s when idle, a query-pool admission floor
+/// 1 s (none at or under [`PROMPT_PURGE_MAX_BYTES`]), runtime threads kept 10 s when idle, a query-pool admission floor
 /// of at most 64 MiB, and cache reclaim at 85%. The per-query `auto` budget
 /// stays [`AUTO_QUERY_MEMORY_PERCENT`] (xDefaults-1: 25% on small plans made
 /// every hosted plan answer 413 `query_memory_limit` to statements 3.7.0
@@ -81,6 +81,20 @@ const SMALL_PLAN_POOL_FLOOR_MAX_BYTES: usize = 64 << 20;
 const SMALL_PLAN_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(10);
 const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
 const SMALL_PLAN_PURGE_DELAY_MS: i64 = 1_000;
+/// Small plans with a ceiling of this or less return freed memory at once
+/// (allocator purge delay 0, what the prompt-return mode sets near any
+/// ceiling).
+///
+/// What the delay keeps is set by how fast the process frees memory, not by
+/// its ceiling. A 1 GiB engine taking 768-dimensional vector writes at 100
+/// rows a second frees 30-60 MB a second; with a 1 s delay the allocator
+/// held 50-140 MiB of freed, not yet returned memory on top of what was in
+/// use. Its resident memory reached 864 MiB (the backstop is 860 MiB) and
+/// 25 statements were refused in 60 minutes; with no delay it peaked at
+/// 765 MiB, with none refused. On 4 GiB the same pool is a small share of
+/// the ceiling, and long reads keep the 1 s delay that saves them page
+/// faults.
+pub const PROMPT_PURGE_MAX_BYTES: usize = 2 << 30;
 /// `NAMIDB_MEMORY_PURGE_IDLE_MS` (default 2000 under an 8 GiB ceiling, off
 /// above it; `0` = off): once no statement has run or started for this
 /// long, every runtime thread hands its free pages back if the allocator
@@ -211,9 +225,15 @@ pub fn transparent_huge_pages_off(max_bytes: usize, allow_thp_set: bool) -> bool
 }
 
 /// The allocator purge delay a ceiling of `max_bytes` asks for instead of
-/// the server's default (`None`: the default).
+/// the server's default (`None`: the default): none at or under
+/// [`PROMPT_PURGE_MAX_BYTES`], 1 s on the other small plans.
 pub fn allocator_purge_delay_ms(max_bytes: usize) -> Option<i64> {
-    small_plan(max_bytes).then_some(SMALL_PLAN_PURGE_DELAY_MS)
+    let delay = if max_bytes <= PROMPT_PURGE_MAX_BYTES {
+        0
+    } else {
+        SMALL_PLAN_PURGE_DELAY_MS
+    };
+    small_plan(max_bytes).then_some(delay)
 }
 
 fn duration_ms_env(name: &str, default: Duration) -> Duration {
@@ -3740,6 +3760,27 @@ mod tests {
         assert_eq!(pool_admission_floor(16 << 20, 64 << 20, true), 2 << 20);
         assert_eq!(pool_admission_floor(16 << 20, 64 << 20, false), 2 << 20);
         assert_eq!(pool_admission_floor(64 << 20, 64 << 20, true), 4 << 20);
+    }
+
+    /// A 1 GiB engine under sustained 768-dimensional vector writes kept
+    /// 50-140 MiB of freed memory for the 1 s purge delay and reached 864 MiB
+    /// resident against its 860 MiB backstop; with no delay it stayed under
+    /// 75% of the ceiling. Ceilings of 2 GiB or less return freed memory at
+    /// once; larger small plans keep 1 s and large plans the server's 10 s.
+    #[test]
+    fn small_ceilings_return_freed_memory_at_once() {
+        let mib = 1usize << 20;
+        let gib = 1usize << 30;
+        if !small_plan_enabled() {
+            return;
+        }
+        assert_eq!(allocator_purge_delay_ms(gib), Some(0));
+        assert_eq!(allocator_purge_delay_ms(512 * mib), Some(0));
+        assert_eq!(allocator_purge_delay_ms(2 * gib), Some(0));
+        assert_eq!(allocator_purge_delay_ms(2 * gib + mib), Some(1_000));
+        assert_eq!(allocator_purge_delay_ms(4 * gib), Some(1_000));
+        assert_eq!(allocator_purge_delay_ms(8 * gib), None);
+        assert_eq!(allocator_purge_delay_ms(0), None, "no ceiling");
     }
 
     /// The watchdog's idle purge runs once per idle period after the idle
