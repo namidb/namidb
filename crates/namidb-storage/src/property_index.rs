@@ -420,12 +420,13 @@ pub(crate) struct MemtableClaimantCell {
     /// Per full-text index (by name), the memtable rows whose indexed text
     /// differs from the version the index covers (see [`TextChangedIndex`]).
     text_changed: RwLock<PersistentHashMap<String, Arc<TextChangedIndex>>>,
-    /// 3.8: per full-text index (by name) and manifest version, the
-    /// unflushed documents its reads merge, collected once for every read of
-    /// this committed memtable (see `Snapshot::shared_text_freshness`). Not
-    /// carried: each committed memtable collects its own.
+    /// 3.8: per full-text index (by name), the analysis of the unflushed
+    /// documents its reads merge, built once for every read of this
+    /// committed memtable (see `Snapshot::shared_text_freshness`), and the
+    /// link to the previous memtable's, carried by commits like the
+    /// text-change sets so the next analysis is built from it.
     #[cfg(feature = "text-index")]
-    shared_fresh_text: std::sync::Mutex<HashMap<(String, u64), SharedFreshTextSlot>>,
+    fresh_text: std::sync::Mutex<HashMap<String, Arc<FreshTextLink>>>,
     /// Held while a claimant map of this cell is built, so statements pinned
     /// to the same committed memtable build it once and share it instead of
     /// each decoding every buffered row into a map of its own (16 batched
@@ -451,12 +452,106 @@ pub(crate) struct TextChangedIndex {
     pub(crate) changed: OrdSet<NodeId>,
 }
 
-/// A full-text index's unflushed documents in one committed memtable,
-/// collected by the first read that needs them (see
-/// [`MemtableClaimantCell::shared_fresh_text_slot`]).
+/// 3.8: one committed memtable's analysis of a full-text index's unflushed
+/// documents, built by the first read that needs it, and the way to build it
+/// without analysing every document again: the ids the commit that made
+/// this memtable changed, and the previous memtable's link. A read walks
+/// back to the newest analysis already built and carries it over the ids
+/// changed since (see `SharedFreshText::advance`); once this one is built,
+/// the link back is cut.
 #[cfg(feature = "text-index")]
-pub(crate) type SharedFreshTextSlot =
-    Arc<tokio::sync::OnceCell<Arc<crate::read::search_lsm_read::SharedFreshTextEntry>>>;
+#[derive(Debug)]
+pub(crate) struct FreshTextLink {
+    pub(crate) label: String,
+    pub(crate) properties: BTreeSet<String>,
+    /// Ids whose label membership or indexed text the commit changed.
+    delta: Vec<NodeId>,
+    /// Links back to the analyses this one can be carried from.
+    depth: usize,
+    prev: std::sync::Mutex<Option<Arc<FreshTextLink>>>,
+    pub(crate) slot: tokio::sync::OnceCell<Arc<crate::read::search_lsm_read::SharedFreshText>>,
+}
+
+/// Links a chain of unbuilt analyses may reach; a longer one is not carried
+/// (the next read builds its analysis from the memtable).
+#[cfg(feature = "text-index")]
+const MAX_FRESH_TEXT_LINK_DEPTH: usize = 4096;
+
+#[cfg(feature = "text-index")]
+impl FreshTextLink {
+    fn root(label: &str, properties: &BTreeSet<String>) -> Self {
+        Self {
+            label: label.to_string(),
+            properties: properties.clone(),
+            delta: Vec::new(),
+            depth: 0,
+            prev: std::sync::Mutex::new(None),
+            slot: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn prev(&self) -> Option<Arc<FreshTextLink>> {
+        self.prev
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The newest analysis built on the way back from this link, and the
+    /// ids changed since it, ascending and distinct (this link's included).
+    /// `None` for the analysis when the chain ends without one.
+    pub(crate) fn base_and_pending(
+        &self,
+    ) -> (
+        Option<Arc<crate::read::search_lsm_read::SharedFreshText>>,
+        Vec<NodeId>,
+    ) {
+        let mut pending: BTreeSet<NodeId> = self.delta.iter().copied().collect();
+        let mut next = self.prev();
+        while let Some(link) = next {
+            if let Some(built) = link.slot.get() {
+                return (Some(Arc::clone(built)), pending.into_iter().collect());
+            }
+            pending.extend(link.delta.iter().copied());
+            next = link.prev();
+        }
+        (None, pending.into_iter().collect())
+    }
+
+    /// Forget the way back (this link's analysis is built).
+    pub(crate) fn cut(&self) {
+        let retired = self
+            .prev
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(retired);
+    }
+}
+
+#[cfg(feature = "text-index")]
+impl Drop for FreshTextLink {
+    /// Unlink a long chain one link at a time instead of recursively.
+    fn drop(&mut self) {
+        let mut next = self
+            .prev
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        while let Some(link) = next {
+            match Arc::try_unwrap(link) {
+                Ok(mut link) => {
+                    next = link
+                        .prev
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
 
 /// Labels and `(label, property)` presence pairs a count seed is asked for.
 pub(crate) type CountSeedRequest = (BTreeSet<String>, BTreeSet<(String, String)>);
@@ -593,6 +688,48 @@ impl MemtableClaimantCell {
             }
             carried_tails.insert(pair.clone(), Arc::new(updated));
         }
+        #[cfg(feature = "text-index")]
+        let carried_fresh = {
+            let source_fresh = self
+                .fresh_text
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let mut carried = HashMap::new();
+            for (name, link) in source_fresh {
+                // Carried only with the ids changed for the same label and
+                // properties (the text-change set's rule).
+                let Some(((_, label, properties), changed)) = delta.text_changes.get(&name) else {
+                    continue;
+                };
+                if *label != link.label
+                    || *properties != link.properties
+                    || link.depth >= MAX_FRESH_TEXT_LINK_DEPTH
+                {
+                    continue;
+                }
+                let mut changed = changed.clone();
+                changed.sort_unstable();
+                changed.dedup();
+                let depth = if link.slot.initialized() {
+                    1
+                } else {
+                    link.depth + 1
+                };
+                carried.insert(
+                    name,
+                    Arc::new(FreshTextLink {
+                        label: link.label.clone(),
+                        properties: link.properties.clone(),
+                        delta: changed,
+                        depth,
+                        prev: std::sync::Mutex::new(Some(link)),
+                        slot: tokio::sync::OnceCell::new(),
+                    }),
+                );
+            }
+            carried
+        };
         let mut carried_text = PersistentHashMap::new();
         for (name, tracked) in source_text.iter() {
             // Same rule as the tails: only an index whose changes were
@@ -614,37 +751,35 @@ impl MemtableClaimantCell {
             vector_tails: RwLock::new(carried_tails),
             text_changed: RwLock::new(carried_text),
             #[cfg(feature = "text-index")]
-            shared_fresh_text: std::sync::Mutex::new(HashMap::new()),
+            fresh_text: std::sync::Mutex::new(carried_fresh),
             claimant_build: std::sync::Mutex::new(()),
         })
     }
 
-    /// The slot that holds the unflushed documents full-text index `name`
-    /// merges at `manifest_version`, shared by every read of this memtable
-    /// at that version. Only the newest version of an index is kept; a read
-    /// pinned to an older one gets a slot of its own.
+    /// The link of full-text index `name`'s analysis of this memtable's
+    /// unflushed documents for `label` and `properties`: the carried one, or
+    /// a new one with no way back (its analysis is built from the memtable).
     #[cfg(feature = "text-index")]
-    pub(crate) fn shared_fresh_text_slot(
+    pub(crate) fn fresh_text_link(
         &self,
         name: &str,
-        manifest_version: u64,
-    ) -> SharedFreshTextSlot {
-        let mut slots = self
-            .shared_fresh_text
+        label: &str,
+        properties: &BTreeSet<String>,
+    ) -> Arc<FreshTextLink> {
+        let mut links = self
+            .fresh_text
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slots
-            .keys()
-            .any(|(index, version)| index == name && *version > manifest_version)
-        {
-            return SharedFreshTextSlot::default();
+        match links.get(name) {
+            Some(link) if link.label == label && link.properties == *properties => Arc::clone(link),
+            _ => {
+                let link = Arc::new(FreshTextLink::root(label, properties));
+                let retired = links.insert(name.to_string(), Arc::clone(&link));
+                drop(links);
+                drop(retired);
+                link
+            }
         }
-        slots.retain(|(index, version), _| index != name || *version == manifest_version);
-        Arc::clone(
-            slots
-                .entry((name.to_string(), manifest_version))
-                .or_default(),
-        )
     }
 
     /// The changed rows of full-text index `name` when they were computed
