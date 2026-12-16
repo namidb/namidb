@@ -57,6 +57,12 @@ basis: the caches are cleared, because a purge cannot bring down what it
 does not see (pages that still hold one live block, memory outside the
 counted heap).
 
+The shared analyses of unflushed full-text documents (3.8, see
+`NAMIDB_SEARCH_FRESH_TEXT_SHARED_MAX_BYTES` in the README) are part of the
+memory in use, bounded together by that setting, and the reclaim drops the
+current one with the other memtable caches: the next read past the
+fresh-document bound builds it again.
+
 The 503 body keeps `details.reason: "process_ceiling"` and adds
 `details.basis` (`in_use`, `rss` or `rss_backstop`) and
 `details.rss_bytes`. `details.resident_bytes` is the measure the guard
