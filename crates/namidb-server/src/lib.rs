@@ -3814,16 +3814,22 @@ async fn acquire_read_slots(
         });
     }
     let waited_from = std::time::Instant::now();
-    let point_lane = statement::point_read_lane(plan);
+    // Whether the plan may take the point-read lane is asked only when the
+    // answer matters (a refusal or a long-class permit at stake, or every
+    // read slot taken), as 3.7 did: the check walks the plan's serialized
+    // form, about 10 microseconds per read, which an uncontended short read
+    // must not pay.
+    let mut point_lane_memo = None;
     let mut short = short_reads::Ticket::for_plan(plan, statement_key);
     // 3.8 W7: a read that will have to queue for a slot (no lane to take
     // instead) is refused now when it cannot be admitted in time, or the
     // queue is at its bound, instead of after waiting out the window.
-    let lane_eligible = point_lane.is_some()
-        || (short_reads::short_read_gate().is_some()
-            && short.as_ref().is_some_and(short_reads::Ticket::eligible));
-    if !lane_eligible {
-        if let Some(early) = admission::early_refusal(deadline) {
+    let short_lane_eligible = short_reads::short_read_gate().is_some()
+        && short.as_ref().is_some_and(short_reads::Ticket::eligible);
+    if !short_lane_eligible {
+        if let Some(early) = admission::early_refusal(deadline)
+            .filter(|_| point_lane_of(&mut point_lane_memo, plan).is_none())
+        {
             return Err(match early {
                 admission::EarlyRefusal::ExpectedWait => EXPECTED_WAIT_KNOB,
                 admission::EarlyRefusal::QueueFull | admission::EarlyRefusal::ColdQueueFull => {
@@ -3842,7 +3848,9 @@ async fn acquire_read_slots(
     // the long-read class first, so long statements leave a reserve of read
     // slots to the short ones.
     let long = match (admission::long_gate(), statement_key) {
-        (Some(gate), Some(key)) if point_lane.is_none() && admission::is_long(key) => {
+        (Some(gate), Some(key))
+            if admission::is_long(key) && point_lane_of(&mut point_lane_memo, plan).is_none() =>
+        {
             let sem = gate.semaphore();
             match sem.try_acquire() {
                 Ok(permit) => Some(permit),
@@ -3894,7 +3902,7 @@ async fn acquire_read_slots(
             // Every read slot is taken: a bounded point read takes a slot
             // of the point-read lane instead, now or as soon as either a
             // read slot or a lane slot frees up.
-            Err(_) => match point_lane {
+            Err(_) => match point_lane_of(&mut point_lane_memo, plan) {
                 Some(lane) => match lane.try_acquire() {
                     Ok(permit) => {
                         statement::count_point_read_on_lane();
@@ -3983,6 +3991,14 @@ async fn acquire_read_slots(
         _hold: statement_key.map(admission::HoldTicket::new),
         _drain: Some(refusal::DrainTick::new()),
     })
+}
+
+/// [`statement::point_read_lane`] of `plan`, asked at most once per read.
+fn point_lane_of(
+    memo: &mut Option<Option<&'static tokio::sync::Semaphore>>,
+    plan: &namidb_query::LogicalPlan,
+) -> Option<&'static tokio::sync::Semaphore> {
+    *memo.get_or_insert_with(|| statement::point_read_lane(plan))
 }
 
 /// A read starts waiting for admission: counted as queued, and the moment
