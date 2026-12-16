@@ -737,7 +737,9 @@ impl AppState {
     /// [`AppState::spawn_group_committer`]: it replaces the writer health
     /// handle that the committer clones.
     pub fn with_fence_policy(mut self, policy: recovery::FencePolicy) -> Self {
+        let stored_values = self.writer_health.stored_values();
         self.writer_health = WriterHealth::with_fence_policy(policy);
+        self.writer_health.set_stored_values(stored_values);
         self
     }
 
