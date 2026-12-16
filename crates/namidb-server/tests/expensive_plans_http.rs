@@ -1,7 +1,6 @@
 //! 3.8: a statement that is expensive to plan but short (under 8 KiB of
 //! text) is planned off the request workers, so the liveness probe keeps
-//! answering while it plans. Single-test binary: one runtime worker, as on
-//! a 1-CPU engine.
+//! answering while it plans.
 
 use std::time::{Duration, Instant};
 
@@ -31,8 +30,21 @@ async fn send(app: axum::Router, method: &str, uri: &str, query: Option<String>)
     status
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn short_statements_that_are_expensive_to_plan_leave_the_probes_answering() {
+/// One request worker, as on a 1-CPU engine, with the server's statement
+/// stack (a test build's frames are larger than a release server's, so
+/// four times as much).
+#[test]
+fn short_statements_that_are_expensive_to_plan_leave_the_probes_answering() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_stack_size(4 * namidb_query::STATEMENT_THREAD_STACK_BYTES)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(expensive_plans_leave_livez_answering());
+}
+
+async fn expensive_plans_leave_livez_answering() {
     let (store, paths) = namidb_storage::parse_uri("memory://expensive-plans").unwrap();
     let writer = namidb_storage::WriterSession::open(store, paths)
         .await
@@ -40,10 +52,15 @@ async fn short_statements_that_are_expensive_to_plan_leave_the_probes_answering(
     let state = namidb_server::AppState::new(writer, None, "plans".into());
     let app = namidb_server::build_router(state);
 
-    // Two distinct 700-step patterns: about 3.5 KB of text each, about
-    // 245,000 relationship pairs to keep distinct each.
+    // Two distinct 900-step patterns: about 4.5 KB of text each, about
+    // 400,000 relationship pairs to keep distinct each.
     let statements: Vec<String> = (0..2)
-        .map(|i| format!("MATCH (a:Deep{i}){} RETURN count(*) AS c", "-->()".repeat(700)))
+        .map(|i| {
+            format!(
+                "MATCH (a:Deep{i}){} RETURN count(*) AS c",
+                "-->()".repeat(900)
+            )
+        })
         .collect();
     assert!(statements.iter().all(|s| s.len() < 8 * 1024));
     let started = Instant::now();

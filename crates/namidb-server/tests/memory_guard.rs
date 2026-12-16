@@ -198,7 +198,8 @@ async fn the_guard_admits_retained_memory_and_refuses_at_the_backstop() {
             .with_admission_wait(Duration::ZERO)
             .with_guard_basis(GuardBasis::Rss),
     );
-    let rss_app = namidb_server::build_router(state.clone().with_memory_governor(rss_basis));
+    let rss_app =
+        namidb_server::build_router(state.clone().with_memory_governor(Arc::clone(&rss_basis)));
     assert!(
         rss_now() >= max,
         "still over the ceiling after unmapping the second region"
@@ -210,8 +211,19 @@ async fn the_guard_admits_retained_memory_and_refuses_at_the_backstop() {
     // 3.8: nothing running any more: still over the ceiling, admitted after
     // the reclaim, one at a time.
     drop(running);
+    assert_eq!(
+        state.metrics.queries().running_count(),
+        0,
+        "{:?}",
+        state.metrics.queries().list(None).len()
+    );
     let (status, body) = send(rss_app, "POST", "/v0/cypher", Some(READ)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{body} idle grants {}",
+        rss_basis.idle_grants()
+    );
 
     // Back under the ceiling: admitted on both.
     drop(retained);

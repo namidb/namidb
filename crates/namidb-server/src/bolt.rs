@@ -1733,7 +1733,13 @@ impl ServerBackend {
                     match self
                         .state
                         .statement_cache
-                        .plan_admitted(cypher, &parsed, manifest.version, &catalog, &self.state.memory)
+                        .plan_admitted(
+                            cypher,
+                            &parsed,
+                            manifest.version,
+                            &catalog,
+                            &self.state.memory,
+                        )
                         .await
                     {
                         // A re-planned read is authorized again (see the

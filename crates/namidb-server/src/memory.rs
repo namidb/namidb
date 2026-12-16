@@ -1396,8 +1396,7 @@ impl MemoryGovernor {
             _permit: None,
             reserved: None,
         };
-        if self.max_bytes == 0 || self.planning_capacity == 0 || bytes < PLANNING_GATE_MIN_BYTES
-        {
+        if self.max_bytes == 0 || self.planning_capacity == 0 || bytes < PLANNING_GATE_MIN_BYTES {
             return Ok(none);
         }
         if bytes > self.planning_capacity {
@@ -2383,7 +2382,10 @@ pub struct PlanningTooLarge {
 impl PlanningTooLarge {
     /// The planner's own refusal of a plan over its memory bound (the
     /// documented 413 `query_memory_limit`), with this engine's numbers.
-    pub fn into_lower_error(self, span: namidb_query::parser::SourceSpan) -> namidb_query::LowerError {
+    pub fn into_lower_error(
+        self,
+        span: namidb_query::parser::SourceSpan,
+    ) -> namidb_query::LowerError {
         namidb_query::LowerError {
             kind: namidb_query::LowerErrorKind::PlanMemoryLimit,
             message: format!(
@@ -3572,7 +3574,10 @@ mod tests {
                 assert_eq!(busy.planning_bytes, plan);
                 assert!(busy.pressure.is_none());
                 let refusal = busy.refusal();
-                assert_eq!(refusal.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    refusal.status(),
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                );
                 assert!(refusal.retryable());
             }
             other => panic!("expected a busy refusal, got {other:?}"),
@@ -3615,7 +3620,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(50));
         assert_eq!(governor.planning_refusals(), [1, 1]);
         // Small plans and an engine without a ceiling are not counted.
-        let _free = governor.admit_planning(PLANNING_GATE_MIN_BYTES - 1, far).await.unwrap();
+        let _free = governor
+            .admit_planning(PLANNING_GATE_MIN_BYTES - 1, far)
+            .await
+            .unwrap();
         assert_eq!(governor.planning_bytes().1, 0);
         let open = Arc::new(MemoryGovernor::new(0));
         assert!(open.admit_planning(usize::MAX / 2, far).await.is_ok());
@@ -3643,7 +3651,10 @@ mod tests {
             other => panic!("expected a busy refusal, got {other:?}"),
         }
         assert!(governor
-            .admit_planning(64 << 20, tokio::time::Instant::now() + Duration::from_secs(1))
+            .admit_planning(
+                64 << 20,
+                tokio::time::Instant::now() + Duration::from_secs(1)
+            )
             .await
             .is_ok());
     }
@@ -3665,7 +3676,10 @@ mod tests {
         );
         // Without the registry nobody knows it is idle: refused as before.
         let near = || Some(tokio::time::Instant::now() + Duration::from_millis(50));
-        assert!(governor.reserve_query_headroom_until(1024, near()).await.is_err());
+        assert!(governor
+            .reserve_query_headroom_until(1024, near())
+            .await
+            .is_err());
         let registry = Arc::new(crate::metrics::QueryRegistry::default());
         governor.attach_query_registry(Arc::clone(&registry));
         let _ = governor.sample();
@@ -3677,11 +3691,17 @@ mod tests {
             .reserve_query_headroom_until(1024, near())
             .await
             .expect("idle: admitted after the reclaim");
-        assert!(started.elapsed() < Duration::from_millis(40), "without waiting");
+        assert!(
+            started.elapsed() < Duration::from_millis(40),
+            "without waiting"
+        );
         assert!(first.holds_idle_grant());
         assert_eq!(governor.idle_grants(), 1);
         // A second one waits while the first holds the grant.
-        assert!(governor.reserve_query_headroom_until(1024, near()).await.is_err());
+        assert!(governor
+            .reserve_query_headroom_until(1024, near())
+            .await
+            .is_err());
         // The first one's later checks pass inside its request.
         let mut admission = crate::RequestAdmission::starting_now(Duration::from_millis(50));
         admission.idle_grant = true;
@@ -3703,7 +3723,10 @@ mod tests {
         // A running statement: refused, and the probe reports pressure.
         let running = registry.register(crate::metrics::Protocol::Http, "ns", "RETURN 1");
         assert!(governor.refusing_for_memory());
-        assert!(governor.reserve_query_headroom_until(1024, near()).await.is_err());
+        assert!(governor
+            .reserve_query_headroom_until(1024, near())
+            .await
+            .is_err());
         drop(running);
         assert!(governor
             .reserve_query_headroom_until(1024, near())

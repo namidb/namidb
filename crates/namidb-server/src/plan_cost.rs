@@ -165,7 +165,7 @@ impl PlanCost {
         }
     }
 
-    fn match_clause<'a>(&mut self, m: &'a MatchClause) {
+    fn match_clause(&mut self, m: &MatchClause) {
         let mut scope = Scope::default();
         for part in &m.patterns {
             self.part(part, &mut scope);

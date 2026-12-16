@@ -45,6 +45,7 @@ mod maintenance;
 pub mod memory;
 pub mod metrics;
 pub mod panic_log;
+mod plan_cost; // 3.8
 pub mod prepare_rollback; // xCompat-1
 mod read_body; // 3.6 gate r4 (T03.B)
 pub mod recovery;
@@ -65,7 +66,6 @@ pub mod shared;
 pub mod short_reads;
 mod single_tenant_warm;
 pub mod statement_cache;
-mod plan_cost; // 3.8
 mod statement_overhead;
 #[cfg(test)]
 pub(crate) mod test_process;
@@ -8085,7 +8085,13 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 let catalog = state.catalog_for(manifest);
                 match state
                     .statement_cache
-                    .plan_admitted(&req.query, &parsed, manifest.version, &catalog, &state.memory)
+                    .plan_admitted(
+                        &req.query,
+                        &parsed,
+                        manifest.version,
+                        &catalog,
+                        &state.memory,
+                    )
                     .await
                 {
                     // The plan it runs is the one the authorization hook
@@ -10790,7 +10796,13 @@ async fn run_cypher_multi(
                 let catalog = ns_state.catalog_for(manifest);
                 match ns_state
                     .statement_cache
-                    .plan_admitted(&req.query, &parsed, manifest.version, &catalog, &shared.memory)
+                    .plan_admitted(
+                        &req.query,
+                        &parsed,
+                        manifest.version,
+                        &catalog,
+                        &shared.memory,
+                    )
                     .await
                 {
                     // A re-planned read is authorized again (see
@@ -12321,17 +12333,19 @@ mod tests {
     async fn real_rss_ceiling_rejects_queries_and_recovers() {
         let (store, paths) = namidb_storage::parse_uri("memory://rss-ceiling").unwrap();
         let writer = WriterSession::open(store, paths).await.unwrap();
-        // 4 MiB: under the process's resident set, but over what one small
-        // request asks for (a request larger than the whole ceiling is
-        // refused even when nothing runs).
-        let tiny = Arc::new(memory::MemoryGovernor::new(4 << 20));
+        // 1 MiB of resident set: under the process's, but over what one
+        // small request asks for (a request larger than the whole ceiling
+        // is refused even when nothing runs).
+        let tiny = Arc::new(
+            memory::MemoryGovernor::new(1 << 20).with_guard_basis(memory::GuardBasis::Rss),
+        );
         if tiny.sample().is_none() {
             // Platform without a resident-set source: nothing real to test.
             return;
         }
         assert!(
             tiny.over_limit(),
-            "a 4 MiB ceiling must sit below any real process RSS"
+            "a 1 MiB ceiling must sit below any real process RSS"
         );
         let state = AppState::new(writer, None, "rss-ceiling".into())
             .with_memory_governor(Arc::clone(&tiny));
@@ -13628,11 +13642,11 @@ mod tests {
         let app = build_router(state.clone());
         // 3.8: a statement running, so the guard refuses (with nothing
         // running it would admit one statement at a time).
-        let _running =
-            state
-                .metrics
-                .queries()
-                .register(metrics::Protocol::Http, "memory-test", "MATCH (n) RETURN n");
+        let _running = state.metrics.queries().register(
+            metrics::Protocol::Http,
+            "memory-test",
+            "MATCH (n) RETURN n",
+        );
 
         // Malformed JSON would be a 400 if the handler's Json extractor ran.
         let malformed = app
@@ -17354,7 +17368,9 @@ mod tests {
         ));
         // Under the process's resident set, over what one small request asks
         // for (3.8: such a request alone is refused even when nothing runs).
-        let governor = Arc::new(memory::MemoryGovernor::new(4 << 20));
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 20).with_guard_basis(memory::GuardBasis::Rss),
+        );
         let shared = SharedAppState::new_with_memory(
             Arc::clone(&registry),
             Arc::new(AuthConfig::open()),
@@ -17370,11 +17386,11 @@ mod tests {
             Duration::ZERO,
             "default".to_string(),
         );
-        let running =
-            shared
-                .metrics
-                .queries()
-                .register(metrics::Protocol::Http, "busy", "MATCH (n) RETURN n");
+        let running = shared.metrics.queries().register(
+            metrics::Protocol::Http,
+            "busy",
+            "MATCH (n) RETURN n",
+        );
         let app = build_multi_tenant_router(shared);
 
         let resp = app
