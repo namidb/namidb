@@ -2303,6 +2303,7 @@ pub(crate) fn prepare_node_property_pages_upload_sidecar(
 /// properties from its Parquet body, which holds them exactly.
 ///
 /// [`NodePropertyPagesBuild::Refused`]: crate::sst::nodes::property_pages::NodePropertyPagesBuild::Refused
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn attach_node_property_pages(
     paths: &NamespacePaths,
     level: u32,
