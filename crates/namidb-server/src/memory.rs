@@ -60,7 +60,8 @@ const HARD_RECLAIM_COOLDOWN: Duration = Duration::from_secs(1);
 /// ceiling it makes every thread hand its free pages back, and at
 /// [`BACKSTOP_PERCENT`] of the ceiling it refuses and stops work even when
 /// the memory in use is under it. `rss`: compare the resident set, as
-/// before 3.8 (the allocator wrapper then stops counting).
+/// before 3.8 (the allocator wrapper keeps counting, which is cheaper than
+/// checking the switch at every allocation, but nothing reads the count).
 pub const GUARD_BASIS_ENV: &str = "NAMIDB_MEMORY_GUARD_BASIS";
 /// Resident memory, as a share of the ceiling, at which the `in_use` guard
 /// refuses and stops work whatever the memory in use (memory outside the

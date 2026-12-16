@@ -124,7 +124,7 @@ plan).
 
 | variable | default | meaning |
 |---|---|---|
-| `NAMIDB_MEMORY_GUARD_BASIS` | `in_use` | `in_use`: guard the memory in use, with the 105% RSS backstop. `rss`: the 3.7 guard on RSS alone; the allocator then only forwards and does not count. Any other value stops the start-up. |
+| `NAMIDB_MEMORY_GUARD_BASIS` | `in_use` | `in_use`: guard the memory in use, with the 105% RSS backstop. `rss`: the 3.7 guard on RSS alone; the allocator wrapper keeps counting (an inlined thread-local add per allocation and per free, cheaper than checking the switch there), but nothing reads the count. Any other value stops the start-up. |
 | `NAMIDB_MEMORY_SMALL_PLAN` | on | `0` keeps the large-plan defaults under 8 GiB. |
 | `NAMIDB_MEMORY_PURGE_IDLE_MS` | `2000` under an 8 GiB ceiling, off above | Idle time (no statement running or started) before the once-per-idle-period purge; `0` turns it off. |
 | `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` | `10` | Retained memory (RSS minus in use), as a share of the ceiling, above which the watchdog purges. |
@@ -176,7 +176,7 @@ inlined fast path:
 |---|---|
 | 3.8 before this guard | 2,487 |
 | this guard, counting on (`in_use`) | 2,516 |
-| this guard, wrapper only forwarding (`rss`) | 2,491 |
+| this guard with `rss` (that out-of-line wrapper checked the switch and skipped the count; the inlined one counts with `rss` too) | 2,491 |
 
 The spread between rounds was about 2%, so the cost is below what this
 measures.
