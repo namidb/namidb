@@ -22,6 +22,11 @@ use object_store::ObjectStore;
 
 const NODES: i64 = 22;
 
+/// The tests read a process-wide counter of relationship reads: one at a
+/// time, so a plain `cargo test` run (one process, several threads) does not
+/// count the other test's reads.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn parallel_edges_on() {
     static ON: std::sync::Once = std::sync::Once::new();
     ON.call_once(|| std::env::set_var("NAMIDB_PARALLEL_EDGES", "1"));
@@ -350,6 +355,7 @@ async fn check(w: &WriterSession, model: &Model, rng: &mut Rng) {
 
 #[tokio::test]
 async fn shortest_paths_over_topology_answer_as_before() {
+    let _one = ONE_AT_A_TIME.lock().await;
     for seed in [3u64, 77, 2024, 90_001] {
         let mut w = open(&format!("sp-topo-{seed}")).await;
         let mut model = Model::default();
@@ -378,6 +384,7 @@ async fn shortest_paths_over_topology_answer_as_before() {
 
 #[tokio::test]
 async fn only_the_returned_relationships_are_read_whole() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let mut w = open("sp-topo-chain").await;
     // A chain 0 - 1 - ... - 9 plus a long detour: the path has 9
     // relationships; the search reaches every one of the 20.

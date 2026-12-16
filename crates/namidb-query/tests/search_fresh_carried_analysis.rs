@@ -35,6 +35,11 @@ const LABEL: &str = "Doc";
 const INDEX: &str = "doc_ft";
 const FRESH_BOUND: usize = 40;
 
+/// The tests compare process-wide read counters before and after: one at a
+/// time, so a plain `cargo test` run (one process, several threads) does not
+/// count the other test's reads.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn lower_the_fresh_bound() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -362,6 +367,7 @@ async fn indexed(name: &str, model: &mut Model) -> WriterSession {
 /// commit still answers as of its own commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reads_between_many_commits_match_a_from_scratch_scan() {
+    let _one = ONE_AT_A_TIME.lock().await;
     lower_the_fresh_bound();
     let mut model = Model {
         docs: BTreeMap::new(),
@@ -437,6 +443,7 @@ async fn reads_between_many_commits_match_a_from_scratch_scan() {
 /// bound, taking the exact scan of the whole label).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rewriting_many_flushed_documents_keeps_reads_on_the_index() {
+    let _one = ONE_AT_A_TIME.lock().await;
     lower_the_fresh_bound();
     let mut model = Model {
         docs: BTreeMap::new(),

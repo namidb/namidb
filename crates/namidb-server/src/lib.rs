@@ -13130,6 +13130,14 @@ mod tests {
     /// one of them; the limit derived from the memory limit admits them.
     #[tokio::test]
     async fn chunked_requests_are_admitted_under_a_modest_memory_limit() {
+        // The ceiling is the process's resident memory plus a margin: other
+        // tests of this binary move it while they run.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "chunked_requests_are_admitted_under_a_modest_memory_limit",
+        ) {
+            return;
+        }
         async fn chunked_status(limit: usize, governor: Arc<memory::MemoryGovernor>) -> StatusCode {
             let (store, paths) = namidb_storage::parse_uri("memory://chunked-admission").unwrap();
             let writer = WriterSession::open(store, paths).await.unwrap();

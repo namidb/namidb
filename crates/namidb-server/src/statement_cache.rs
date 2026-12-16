@@ -728,6 +728,14 @@ mod tests {
     /// stack, as the server plans them.
     #[test]
     fn plans_are_kept_within_the_memory_budget() {
+        // Counts every namespace's cached bytes and empties them: other
+        // tests of this binary plan statements too.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "plans_are_kept_within_the_memory_budget",
+        ) {
+            return;
+        }
         std::thread::Builder::new()
             .stack_size(namidb_query::STATEMENT_THREAD_STACK_BYTES)
             .spawn(plans_are_kept_within_the_memory_budget_on_a_statement_stack)
@@ -795,6 +803,14 @@ mod tests {
 
     #[test]
     fn the_maps_stay_within_their_text_budget() {
+        // The process-wide cache budget is shared with every other test of
+        // this binary.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "the_maps_stay_within_their_text_budget",
+        ) {
+            return;
+        }
         let cache = StatementCache::default();
         let catalog = Arc::new(StatsCatalog::default());
         // Distinct statements just under the per-statement limit, as a client
