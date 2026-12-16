@@ -6198,6 +6198,22 @@ mod tests {
                 "binding moves per part {per_part:?} (size {at})"
             );
         }
+        // What binding each part at once (as before) costs on the same
+        // names: the moves per part grow with the pattern (about 531 per
+        // part at 8,192 parts and 6,206 at 32,768).
+        let mut one_by_one = Vec::new();
+        for parts in [8_192usize, 32_768] {
+            let mut row = Row::new();
+            ENTRY_MOVES.with(|moves| moves.set(0));
+            for i in 0..=parts {
+                row.set(format!("__anon{i}"), RuntimeValue::Null);
+            }
+            one_by_one.push(ENTRY_MOVES.with(|moves| moves.get()) as f64 / parts as f64);
+        }
+        assert!(
+            one_by_one[0] > 100.0 && one_by_one[1] > 5.0 * one_by_one[0],
+            "one insert per part: {one_by_one:?} moves per part"
+        );
     }
 
     /// A part of a large pattern that reads a node bound earlier in the
