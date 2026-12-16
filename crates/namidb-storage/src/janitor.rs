@@ -112,6 +112,14 @@ pub struct JanitorReport {
     /// `last_modified` falls within `min_age`. These are the candidates
     /// the operator should re-evaluate on the next sweep.
     pub skipped_too_young: usize,
+    /// Unreferenced `sst/` objects kept because a compaction step was in
+    /// flight beside this pass and they are younger than it
+    /// ([`SweepOptions::in_flight`]): a running step's outputs, not yet
+    /// installed. Not counted in `skipped_too_young`.
+    pub skipped_in_flight: usize,
+    /// Basis versions of compaction steps in flight beside this pass that
+    /// it kept below its horizon ([`SweepOptions::in_flight`]).
+    pub in_flight_versions_kept: usize,
     /// Superseded manifest snapshots (`manifest/v{N}.json` strictly below the
     /// retention horizon) reclaimable this sweep. Like `orphans_found`, this is
     /// the candidate count and is populated in dry-run too; the bodies are
@@ -304,6 +312,7 @@ pub struct JanitorReport {
 ///   `retained` (a manifest version at or above the horizon),
 ///   `window_floor` (a manifest body at or above the window floor),
 ///   `point_pinned`, `advisory` (a pointer at or above `current.json`'s),
+///   `in_flight` (younger than a compaction step running beside the pass),
 ///   `honoured` (an unexpired pin lease), `undecodable`, `live_job`,
 ///   `current` (a memtable snapshot current recovery uses), `unrecognised`;
 /// - reclaim: `orphan` (never referenced by a version this pass loaded),
@@ -468,6 +477,76 @@ pub struct SweepOptions {
     /// body that was not loaded is not reclaimed by this pass (it waits out
     /// `min_age`, as before). Fewer loads only ever delete less.
     pub max_retired_versions: usize,
+    /// The pass runs beside compaction steps of this process that may be
+    /// between reading their inputs and installing their outputs (see
+    /// [`InFlightSteps`]). `None`: the caller excludes every such step for
+    /// the whole pass (it holds the maintenance gate), as before 3.8.
+    pub in_flight: Option<InFlightSteps>,
+}
+
+/// How many step basis versions [`InFlightSteps`] carries. A caller with
+/// more steps in flight lowers [`SweepOptions::retention_horizon`] to the
+/// basis of each one that does not fit, which keeps every version from it
+/// to current (always safe, only slower).
+pub const IN_FLIGHT_VERSIONS_MAX: usize = 8;
+
+/// What a sweep that runs beside compaction steps keeps for them
+/// ([`SweepOptions::in_flight`]).
+///
+/// The invariant (nothing a running or about-to-commit step reads or writes
+/// is deleted):
+///
+/// - **Inputs.** A step reads only objects its basis manifest references.
+///   Every basis version of a step in flight is kept like a point lease, but
+///   in the live set: whatever it references stays, its manifest body stays,
+///   and a basis version whose body is missing aborts the pass (nothing is
+///   deleted). A step that takes its basis after the caller read the steps
+///   takes it at or above the horizon, which the dense live set covers.
+/// - **Outputs.** A step uploads only after it registered, so every
+///   unreferenced `sst/` object younger than [`Self::min_age`] (the age of
+///   the oldest step in flight when the pass fixed its clock, plus a margin
+///   for clock skew) is kept, and is no thinning candidate. A step that
+///   registers after the caller read the steps uploads after the pass's
+///   clock, younger than the margin.
+/// - **Index builds.** `build/` objects are left alone: a running build
+///   writes chunks and checkpoints there from inside a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InFlightSteps {
+    /// Unreferenced `sst/` objects younger than this are kept.
+    pub min_age: std::time::Duration,
+    versions: [u64; IN_FLIGHT_VERSIONS_MAX],
+    len: u8,
+}
+
+impl InFlightSteps {
+    /// No basis version yet; outputs younger than `min_age` are kept.
+    pub fn new(min_age: std::time::Duration) -> Self {
+        Self {
+            min_age,
+            versions: [0; IN_FLIGHT_VERSIONS_MAX],
+            len: 0,
+        }
+    }
+
+    /// Keep the closure of `version`. `false` when the set is full (the
+    /// caller must then keep it another way, see [`IN_FLIGHT_VERSIONS_MAX`]).
+    pub fn keep_version(&mut self, version: u64) -> bool {
+        if self.versions().contains(&version) {
+            return true;
+        }
+        let len = usize::from(self.len);
+        if len == IN_FLIGHT_VERSIONS_MAX {
+            return false;
+        }
+        self.versions[len] = version;
+        self.len += 1;
+        true
+    }
+
+    /// The basis versions kept.
+    pub fn versions(&self) -> &[u64] {
+        &self.versions[..usize::from(self.len)]
+    }
 }
 
 /// Default for [`SweepOptions::pin_recheck_every`].
@@ -559,6 +638,7 @@ impl SweepOptions {
             thin: None,
             deadline: None,
             max_retired_versions: 0,
+            in_flight: None,
         }
     }
 }
@@ -1173,6 +1253,22 @@ pub async fn sweep_orphans_with(
         Err(other) => return Err(Error::ObjectStore(other)),
     };
 
+    // Basis versions of the compaction steps running beside this pass
+    // (`SweepOptions::in_flight`): kept like point leases (body included),
+    // but in the live set, and one that is missing aborts the pass.
+    let step_versions: std::collections::BTreeSet<u64> = opts
+        .in_flight
+        .map(|steps| {
+            steps
+                .versions()
+                .iter()
+                .copied()
+                .filter(|version| *version < current_version)
+                .collect()
+        })
+        .unwrap_or_default();
+    point_versions.extend(step_versions.iter().copied());
+
     // The horizon is the oldest manifest version any live reader is pinned
     // to: the in-process reader horizon (RFC-027) unioned with every
     // unexpired pin lease. Clamp defensively to the current version.
@@ -1271,7 +1367,7 @@ pub async fn sweep_orphans_with(
             // itself). It references nothing we could keep alive, so skip
             // it; a missing version at or above the strict floor is a real
             // inconsistency and still aborts the sweep.
-            None if version < strict_floor => {
+            None if version < strict_floor && !step_versions.contains(&version) => {
                 debug!(
                     version,
                     "pin-retained manifest version already reclaimed; skipping"
@@ -1313,10 +1409,20 @@ pub async fn sweep_orphans_with(
                     }
                     report.live_versions_loaded += 1;
                 }
+                // A compaction step is reading this version: its body must
+                // still be there, or the pass cannot know what it reads.
+                None if step_versions.contains(&version) => {
+                    return Err(Error::invariant(format!(
+                        "manifest version {version} of a compaction step in flight is missing"
+                    )));
+                }
                 None => debug!(
                     version,
                     "point/window-pinned manifest version already reclaimed; skipping"
                 ),
+            }
+            if step_versions.contains(&version) {
+                report.in_flight_versions_kept += 1;
             }
             Ok(())
         },
@@ -1456,7 +1562,11 @@ pub async fn sweep_orphans_with(
     // Thinning runs only inside a restore point window: without one, history
     // outside the live set is not kept at all. Its write-time bound is the
     // window's own (`window_keep_since`), in exact mode too.
-    let thin = opts.thin.filter(|_| window.is_some());
+    // Not beside compaction steps: a running step's outputs are no
+    // candidates, and the marks are left to a pass that excludes steps.
+    let thin = opts
+        .thin
+        .filter(|_| window.is_some() && opts.in_flight.is_none());
     let thin_since = window.map(|w| {
         chrono::Duration::from_std(min_age)
             .ok()
@@ -1497,9 +1607,26 @@ pub async fn sweep_orphans_with(
     enum Verdict {
         Retain,
         TooYoung,
+        InFlight,
         Reclaim { superseded: bool },
     }
-    let classify = |last_modified: chrono::DateTime<Utc>, superseded: bool| {
+    // Rounded up: an object exactly as old as the oldest step is kept.
+    let in_flight_secs = opts.in_flight.map(|steps| {
+        let secs = steps.min_age.as_secs();
+        i64::try_from(secs).unwrap_or(i64::MAX).saturating_add(1)
+    });
+    // `step_output`: an `sst/` object, the only family a compaction step
+    // writes outside `build/`.
+    let classify = |last_modified: chrono::DateTime<Utc>, superseded: bool, step_output: bool| {
+        // A running step's output: never referenced by a version this pass
+        // loaded (an input it reads is in the live set), and written after
+        // the oldest step in flight started.
+        if step_output
+            && !superseded
+            && in_flight_secs.is_some_and(|secs| (now - last_modified).num_seconds() < secs)
+        {
+            return Verdict::InFlight;
+        }
         if window_keep_since.is_some_and(|since| last_modified >= since) {
             return Verdict::Retain;
         }
@@ -1636,7 +1763,11 @@ pub async fn sweep_orphans_with(
             }
             continue;
         }
-        match classify(meta.last_modified, superseded.paths.contains(relative)) {
+        match classify(
+            meta.last_modified,
+            superseded.paths.contains(relative),
+            true,
+        ) {
             Verdict::Retain => {
                 report.restore_window_retained += 1;
                 report.restore_window_bytes = report.restore_window_bytes.saturating_add(meta.size);
@@ -1648,6 +1779,11 @@ pub async fn sweep_orphans_with(
                 report.skipped_too_young += 1;
                 debug!(path = %absolute, "orphan candidate too young, deferring");
                 tally(&mut report, KEEP, "too_young");
+                continue;
+            }
+            Verdict::InFlight => {
+                report.skipped_in_flight += 1;
+                tally(&mut report, KEEP, "in_flight");
                 continue;
             }
             Verdict::Reclaim { superseded } => {
@@ -1760,14 +1896,14 @@ pub async fn sweep_orphans_with(
             report.tally("wal", KEEP, "live", meta.size);
             continue;
         }
-        match classify(meta.last_modified, superseded.wal.contains(&seq)) {
+        match classify(meta.last_modified, superseded.wal.contains(&seq), false) {
             Verdict::Retain => {
                 report.restore_window_retained += 1;
                 report.restore_window_bytes = report.restore_window_bytes.saturating_add(meta.size);
                 report.tally("wal", KEEP, "restore_window", meta.size);
                 continue;
             }
-            Verdict::TooYoung => {
+            Verdict::TooYoung | Verdict::InFlight => {
                 report.skipped_too_young += 1;
                 debug!(path = %meta.location, "dead WAL segment too young, deferring");
                 report.tally("wal", KEEP, "too_young", meta.size);
@@ -1886,18 +2022,21 @@ pub async fn sweep_orphans_with(
         return Ok(report);
     }
 
-    if sweep_build_jobs(
-        store.as_ref(),
-        paths,
-        &current.manifest,
-        &build_leases,
-        now,
-        min_age_secs,
-        delete,
-        &mut report,
-        &mut recheck,
-    )
-    .await?
+    // Beside compaction steps, `build/` is left alone: a running build
+    // writes its chunks and checkpoints from inside a step.
+    if opts.in_flight.is_none()
+        && sweep_build_jobs(
+            store.as_ref(),
+            paths,
+            &current.manifest,
+            &build_leases,
+            now,
+            min_age_secs,
+            delete,
+            &mut report,
+            &mut recheck,
+        )
+        .await?
     {
         return Ok(report);
     }
@@ -3325,6 +3464,8 @@ mod tests {
     struct AgedStore {
         inner: Arc<dyn ObjectStore>,
         age: chrono::Duration,
+        /// Age only objects whose path contains this; `None` ages all.
+        only: Option<&'static str>,
     }
 
     impl std::fmt::Display for AgedStore {
@@ -3367,11 +3508,14 @@ mod tests {
         {
             use futures::StreamExt;
             let age = self.age;
+            let only = self.only;
             self.inner
                 .list(prefix)
                 .map(move |meta| {
                     meta.map(|mut meta| {
-                        meta.last_modified -= age;
+                        if only.is_none_or(|part| meta.location.as_ref().contains(part)) {
+                            meta.last_modified -= age;
+                        }
                         meta
                     })
                 })
@@ -3419,6 +3563,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(AgedStore {
             inner: make_store(),
             age: chrono::Duration::hours(2),
+            only: None,
         });
         let paths = make_paths("janitor-superseded");
         let ms = ManifestStore::new(store.clone(), paths.clone());
@@ -3553,6 +3698,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(AgedStore {
             inner: make_store(),
             age: chrono::Duration::hours(2),
+            only: None,
         });
         let paths = make_paths("janitor-exact-window");
         let ms = ManifestStore::new(store.clone(), paths.clone());
@@ -3830,6 +3976,169 @@ mod tests {
                 })
                 .boxed()
         }
+    }
+
+    /// A sweep beside compaction steps ([`SweepOptions::in_flight`]) keeps
+    /// what they read and write: the closure of every step's basis version
+    /// (below the horizon, otherwise superseded) and its manifest body, every
+    /// `sst/` object younger than the oldest step (an upload not installed
+    /// yet), and every `build/` object. A true orphan older than the steps
+    /// still goes. Once no step is in flight, the next sweep reclaims what
+    /// they kept. A basis version whose body is missing aborts the pass
+    /// before anything is deleted.
+    #[tokio::test]
+    async fn a_sweep_beside_compaction_steps_keeps_what_they_read_and_write() {
+        let store: Arc<dyn ObjectStore> = Arc::new(AgedStore {
+            inner: make_store(),
+            age: chrono::Duration::hours(2),
+            only: Some("planted-"),
+        });
+        let paths = make_paths("janitor-beside-steps");
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let abs = |rel: &str| {
+            object_store::path::Path::from(format!("{}/{}", paths.namespace_prefix().as_ref(), rel))
+        };
+
+        // Two L0 bodies, the basis a step read; then a compaction merges
+        // them away, so nothing at or above the horizon references them.
+        let (mut session, _) = session_with_commits(&store, &paths, &["A", "B"]).await;
+        session.flush(person_schema()).await.unwrap();
+        session
+            .upsert_node("Person", sorted_node_id(3), &node_record("C"))
+            .unwrap();
+        session.commit_batch().await.unwrap();
+        session.flush(person_schema()).await.unwrap();
+        let basis = ms.load_current().await.unwrap().manifest;
+        let inputs: Vec<String> = basis
+            .ssts
+            .iter()
+            .flat_map(descriptor_object_paths)
+            .collect();
+        assert!(inputs.len() >= 2);
+        session.compact_l0(&person_schema()).await.unwrap();
+        let current = ms.load_current().await.unwrap().manifest;
+        assert!(inputs
+            .iter()
+            .all(|rel| !manifest_object_paths(&current).contains(rel)));
+
+        // A step's upload, not installed yet; a true orphan (two hours old);
+        // a resumable build's chunk.
+        let output = paths.sst_object(1, "step-output.parquet");
+        let orphan = paths.sst_object(0, "planted-orphan.parquet");
+        let chunk = paths.build_chunk("planted-job", "chunk-0");
+        for path in [&output, &orphan, &chunk] {
+            store
+                .put(path, PutPayload::from(Bytes::from_static(b"body")))
+                .await
+                .unwrap();
+        }
+
+        // The tightest guards: anything unprotected is reclaimable now.
+        let opts = SweepOptions {
+            superseded_min_age: Duration::ZERO,
+            ..SweepOptions::new(u64::MAX, Duration::ZERO, 4, true)
+        };
+        let unprotected = sweep_orphans_with(
+            &ms,
+            SweepOptions {
+                delete: false,
+                ..opts
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            unprotected.superseded_reclaimed >= inputs.len()
+                && unprotected.orphans_found >= inputs.len() + 2
+                && unprotected.build_objects_reclaimed >= 1,
+            "without the steps every one of them is reclaimable: {unprotected:?}"
+        );
+
+        // Beside one step whose basis is the pre-compaction version and
+        // which started ten minutes ago.
+        let mut steps = InFlightSteps::new(Duration::from_secs(600));
+        assert!(steps.keep_version(basis.version));
+        assert!(steps.keep_version(basis.version), "the same version twice");
+        assert_eq!(steps.versions(), &[basis.version]);
+        let beside = sweep_orphans_with(
+            &ms,
+            SweepOptions {
+                in_flight: Some(steps),
+                ..opts
+            },
+        )
+        .await
+        .unwrap();
+        for rel in &inputs {
+            assert!(
+                store.head(&abs(rel)).await.is_ok(),
+                "{rel}, read by a step in flight, was deleted: {beside:?}"
+            );
+        }
+        assert!(store
+            .head(&paths.manifest_version(basis.version))
+            .await
+            .is_ok());
+        assert!(
+            store.head(&output).await.is_ok(),
+            "a step's upload was deleted"
+        );
+        assert!(
+            store.head(&chunk).await.is_ok(),
+            "a build object was deleted"
+        );
+        assert!(
+            store.head(&orphan).await.is_err(),
+            "a true orphan older than every step must go: {beside:?}"
+        );
+        assert_eq!(beside.in_flight_versions_kept, 1, "{beside:?}");
+        assert!(beside.skipped_in_flight >= 1, "{beside:?}");
+        assert!(beside
+            .classes
+            .iter()
+            .any(|class| class.reason == "in_flight" && class.objects >= 1));
+
+        // A basis version whose body is gone: the pass cannot know what the
+        // step reads, so it deletes nothing.
+        let orphan2 = paths.sst_object(0, "planted-orphan-2.parquet");
+        store
+            .put(&orphan2, PutPayload::from(Bytes::from_static(b"body")))
+            .await
+            .unwrap();
+        let mut gone = None;
+        for version in (0..basis.version).rev() {
+            if store.head(&paths.manifest_version(version)).await.is_err() {
+                gone = Some(version);
+                break;
+            }
+        }
+        let gone = gone.expect("an older body was reclaimed");
+        let mut missing = InFlightSteps::new(Duration::from_secs(600));
+        missing.keep_version(gone);
+        let refused = sweep_orphans_with(
+            &ms,
+            SweepOptions {
+                in_flight: Some(missing),
+                ..opts
+            },
+        )
+        .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(store.head(&orphan2).await.is_ok());
+
+        // The steps have ended: what they kept goes.
+        let after = sweep_orphans_with(&ms, opts).await.unwrap();
+        for rel in &inputs {
+            assert!(
+                store.head(&abs(rel)).await.is_err(),
+                "{rel} must be reclaimed once no step reads it: {after:?}"
+            );
+        }
+        for path in [&output, &chunk, &orphan2] {
+            assert!(store.head(path).await.is_err(), "{path}: {after:?}");
+        }
+        let rows = session.snapshot().scan_label("Person").await.unwrap();
+        assert_eq!(rows.len(), 3);
     }
 
     /// Plant `n` unreferenced SST objects (orphans of failed uploads).

@@ -881,6 +881,7 @@ mod tests {
             thin: None,
             deadline: None,
             max_retired_versions: 0,
+            in_flight: None,
         }
     }
 

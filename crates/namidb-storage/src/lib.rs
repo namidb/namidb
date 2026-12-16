@@ -205,9 +205,9 @@ pub use ingest::flush_rows_in_flight_bytes;
 pub use ingest::ForkOutcome;
 pub use janitor::{
     descriptor_mandatory_paths, descriptor_object_paths, manifest_object_paths, sweep_orphans,
-    sweep_orphans_with, JanitorReport, SweepClass, SweepOptions, ThinMark, ThinOptions,
-    DEFAULT_MAX_THIN_DELETES, DEFAULT_PIN_RECHECK_EVERY, DEFAULT_SUPERSEDED_MIN_AGE,
-    DEFAULT_THIN_GRACE, MIN_THIN_GRACE, THIN_MARK_RULE,
+    sweep_orphans_with, InFlightSteps, JanitorReport, SweepClass, SweepOptions, ThinMark,
+    ThinOptions, DEFAULT_MAX_THIN_DELETES, DEFAULT_PIN_RECHECK_EVERY, DEFAULT_SUPERSEDED_MIN_AGE,
+    DEFAULT_THIN_GRACE, IN_FLIGHT_VERSIONS_MAX, MIN_THIN_GRACE, THIN_MARK_RULE,
 };
 pub use local::LocalFileObjectStore;
 pub use manifest::{
