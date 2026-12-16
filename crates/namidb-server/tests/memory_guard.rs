@@ -170,7 +170,14 @@ async fn the_guard_admits_retained_memory_and_refuses_at_the_backstop() {
         "{metrics}"
     );
 
-    // Resident at 110%: the backstop refuses, whatever is in use.
+    // Resident at 110%: the backstop refuses, whatever is in use, while a
+    // statement runs (3.8: with nothing running the guard admits one
+    // statement at a time after its reclaim; checked below).
+    let running = state.metrics.queries().register(
+        namidb_server::metrics::Protocol::Http,
+        "w9",
+        "MATCH (n) RETURN n",
+    );
     let more = raise_rss_to(max + max / 10);
     let (status, body) = send(app.clone(), "POST", "/v0/cypher", Some(READ)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
@@ -196,9 +203,15 @@ async fn the_guard_admits_retained_memory_and_refuses_at_the_backstop() {
         rss_now() >= max,
         "still over the ceiling after unmapping the second region"
     );
-    let (status, body) = send(rss_app, "POST", "/v0/cypher", Some(READ)).await;
+    let (status, body) = send(rss_app.clone(), "POST", "/v0/cypher", Some(READ)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(body.contains("\"basis\":\"rss\""), "{body}");
+
+    // 3.8: nothing running any more: still over the ceiling, admitted after
+    // the reclaim, one at a time.
+    drop(running);
+    let (status, body) = send(rss_app, "POST", "/v0/cypher", Some(READ)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     // Back under the ceiling: admitted on both.
     drop(retained);

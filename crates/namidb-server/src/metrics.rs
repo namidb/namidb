@@ -3976,6 +3976,80 @@ fn render_w9_memory_guard(out: &mut String, memory: &crate::memory::MemoryGovern
     );
     let _ = writeln!(out, "# TYPE namidb_memory_purge_sweep_tasks_total counter");
     let _ = writeln!(out, "namidb_memory_purge_sweep_tasks_total {sweeps}");
+    render_planning_memory(out, memory);
+}
+
+/// 3.8: the memory kept by the statement caches and taken by planning,
+/// and the guard's admissions over the ceiling while idle.
+fn render_planning_memory(out: &mut String, memory: &crate::memory::MemoryGovernor) {
+    use std::fmt::Write as _;
+    let gauges = [
+        (
+            "namidb_statement_cache_bytes",
+            "Bytes the parse and plan caches of every namespace keep (measured as each entry \
+             is built), bounded by NAMIDB_STATEMENT_CACHE_MAX_BYTES.",
+            crate::statement_cache::cached_bytes() as u64,
+        ),
+        (
+            "namidb_statement_cache_budget_bytes",
+            "The statement caches' budget: a sixteenth of NAMIDB_MEMORY_MAX_BYTES between 4 \
+             and 64 MiB, or NAMIDB_STATEMENT_CACHE_MAX_BYTES.",
+            crate::statement_cache::budget_bytes() as u64,
+        ),
+        (
+            "namidb_planning_reserved_bytes",
+            "Estimated planning memory of the statements being planned now.",
+            memory.planning_bytes().1 as u64,
+        ),
+        (
+            "namidb_planning_capacity_bytes",
+            "What statements being planned may take at once (zero: no limit).",
+            memory.planning_bytes().0 as u64,
+        ),
+    ];
+    for (name, help, value) in gauges {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        let _ = writeln!(out, "{name} {value}");
+    }
+    let [busy, too_large] = memory.planning_refusals();
+    let counters = [
+        (
+            "namidb_statement_cache_not_kept_total",
+            "Parses and plans not kept because they were too large for the budget.",
+            crate::statement_cache::entries_not_kept(),
+        ),
+        (
+            "namidb_statement_cache_clears_total",
+            "Times the memory guard's reclaim emptied the statement caches.",
+            crate::statement_cache::clears(),
+        ),
+        (
+            "namidb_memory_idle_admissions_total",
+            "Statements admitted over the memory ceiling, one at a time, because no statement \
+             was running after a reclaim.",
+            memory.idle_grants(),
+        ),
+    ];
+    for (name, help, value) in counters {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP namidb_planning_refusals_total Statements the planning admission refused: \
+         busy (retryable 503, no room within the admission window) or too_large (413)."
+    );
+    let _ = writeln!(out, "# TYPE namidb_planning_refusals_total counter");
+    let _ = writeln!(
+        out,
+        "namidb_planning_refusals_total{{reason=\"busy\"}} {busy}"
+    );
+    let _ = writeln!(
+        out,
+        "namidb_planning_refusals_total{{reason=\"too_large\"}} {too_large}"
+    );
 }
 
 /// 3.7: the sampled resident memory split into what the cache tiers charge

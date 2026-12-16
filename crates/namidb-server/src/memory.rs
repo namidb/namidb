@@ -657,6 +657,19 @@ pub struct MemoryGovernor {
     /// 3.8 W9: admission refusals and running stops by [`PressureBasis`].
     refusals_by_basis: [AtomicU64; 3],
     stops_by_basis: [AtomicU64; 3],
+    /// 3.8: the memory statements being planned may take at once, in
+    /// [`PLANNING_UNIT_BYTES`] permits ([`Self::admit_planning`]).
+    planning_gate: Arc<tokio::sync::Semaphore>,
+    /// 3.8: what `planning_gate` holds in all, in bytes.
+    planning_capacity: usize,
+    /// 3.8: planning bytes admitted and not yet released.
+    planning_reserved: Arc<AtomicUsize>,
+    /// 3.8: statements refused by the planning admission (busy, too large).
+    planning_refusals: [AtomicU64; 2],
+    /// 3.8: one statement at a time is admitted over the ceiling while no
+    /// statement is running ([`Self::reserve_query_headroom_until`]).
+    idle_grant: Arc<tokio::sync::Semaphore>,
+    idle_grants: AtomicU64,
 }
 
 /// Default for [`MemoryGovernor`]'s admission sample reuse window, and the
@@ -684,6 +697,18 @@ fn sample_reuse_from_env() -> Duration {
 pub struct MemoryHeadroomReservation {
     governor: Arc<MemoryGovernor>,
     bytes: usize,
+    /// 3.8: held when this request was admitted over the ceiling because
+    /// nothing was running ([`MemoryGovernor::reserve_query_headroom_until`]).
+    idle_grant: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl MemoryHeadroomReservation {
+    /// 3.8: whether this request was admitted over the ceiling while the
+    /// process was idle: its later memory checks let it through
+    /// ([`crate::RequestAdmission::holds_idle_grant`]).
+    pub fn holds_idle_grant(&self) -> bool {
+        self.idle_grant.is_some()
+    }
 }
 
 impl Drop for MemoryHeadroomReservation {
@@ -736,6 +761,12 @@ impl MemoryGovernor {
             over_since_millis: AtomicU64::new(0),
             refusals_by_basis: Default::default(),
             stops_by_basis: Default::default(),
+            planning_gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            planning_capacity: 0,
+            planning_reserved: Arc::new(AtomicUsize::new(0)),
+            planning_refusals: Default::default(),
+            idle_grant: Arc::new(tokio::sync::Semaphore::new(1)),
+            idle_grants: AtomicU64::new(0),
         }
         .with_query_memory_max_bytes(percent(max_bytes, auto_query_memory_percent(max_bytes)))
     }
@@ -828,6 +859,24 @@ impl MemoryGovernor {
             });
         }
         None
+    }
+
+    /// 3.8: [`Self::guard_pressure`] for an admission check after the
+    /// first one: a request that holds the idle grant passes.
+    fn admission_pressure(&self, guard: usize, headroom: usize) -> Option<MemoryPressure> {
+        if idle_grant_in_scope() {
+            return None;
+        }
+        self.guard_pressure(guard, headroom)
+    }
+
+    /// 3.8: whether the guard would refuse a statement now and something is
+    /// running whose end can give memory back. With nothing running the
+    /// guard reclaims (the watchdog, every tick) and then admits one
+    /// statement at a time, so the readiness probe does not report the
+    /// engine unavailable for memory then.
+    pub fn refusing_for_memory(&self) -> bool {
+        self.over_limit() && !self.idle_now()
     }
 
     /// 3.8 W9: the basis a refusal at the ceiling itself reports.
@@ -949,6 +998,10 @@ impl MemoryGovernor {
             self.query_memory_max_bytes = per_query_bytes;
             self.query_memory_pool = None;
         }
+        self.planning_capacity = planning_capacity_for(self.max_bytes, pool_bytes);
+        self.planning_gate = Arc::new(tokio::sync::Semaphore::new(planning_units(
+            self.planning_capacity,
+        )));
         self
     }
 
@@ -1025,7 +1078,7 @@ impl MemoryGovernor {
                 Some(initial) => self.reclaim_off_worker(initial).await,
                 None => 0,
             };
-            let pressure = self.guard_pressure(resident, 0);
+            let pressure = self.admission_pressure(resident, 0);
             if pressure.is_none() && (!wait_for_pool || self.query_pool_has_room()) {
                 return Ok(());
             }
@@ -1058,7 +1111,7 @@ impl MemoryGovernor {
             return Ok(());
         }
         let resident = self.observe_admission_resident().unwrap_or(0);
-        if let Some(pressure) = self.guard_pressure(resident, 0) {
+        if let Some(pressure) = self.admission_pressure(resident, 0) {
             return Err(pressure);
         }
         if !self.admission_wait.is_zero() && !self.query_pool_has_room() {
@@ -1246,13 +1299,157 @@ impl MemoryGovernor {
                 return Ok(());
             };
             let resident = self.reclaim_off_worker(initial).await;
-            let Some(pressure) = self.guard_pressure(resident, 0) else {
+            let Some(pressure) = self.admission_pressure(resident, 0) else {
                 return Ok(());
             };
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 self.note_rejection(&pressure);
                 return Err(pressure);
+            }
+            tokio::time::sleep_until(deadline.min(now + ADMISSION_POLL)).await;
+        }
+    }
+
+    /// 3.8: the idle grant, when no statement is running (none registered,
+    /// none being planned) and no other request holds it.
+    fn try_idle_grant(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if !self.idle_now() || self.planning_reserved.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        let grant = Arc::clone(&self.idle_grant).try_acquire_owned().ok()?;
+        // Checked again with the grant held: a statement that registered
+        // in between keeps the process busy.
+        if !self.idle_now() {
+            return None;
+        }
+        self.idle_grants.fetch_add(1, Ordering::Relaxed);
+        if self.should_log_rejection() {
+            tracing::warn!(
+                guard_bytes = self.guard_bytes.load(Ordering::Relaxed),
+                resident_bytes = self.resident_bytes.load(Ordering::Relaxed),
+                max_bytes = self.max_bytes,
+                "memory pressure with no statement running after a reclaim: admitting one \
+                 statement at a time"
+            );
+        }
+        Some(grant)
+    }
+
+    /// 3.8: the refusal of a request that holds the idle grant but would
+    /// open a namespace that is not open (recovering a cold writer over the
+    /// ceiling only adds memory); counted as a refused admission.
+    pub(crate) fn refuse_cold_open(&self) -> MemoryPressure {
+        let pressure = MemoryPressure {
+            resident_bytes: self.guard_bytes.load(Ordering::Relaxed),
+            requested_headroom_bytes: 0,
+            max_bytes: self.max_bytes,
+            rss_bytes: self.resident_bytes.load(Ordering::Relaxed),
+            basis: self.ceiling_basis(),
+        };
+        self.note_rejection(&pressure);
+        pressure
+    }
+
+    /// 3.8: statements admitted over the ceiling because nothing was
+    /// running (process total).
+    pub fn idle_grants(&self) -> u64 {
+        self.idle_grants.load(Ordering::Relaxed)
+    }
+
+    /// 3.8: what statements being planned may take at once (zero: no
+    /// limit), and what they hold now.
+    pub fn planning_bytes(&self) -> (usize, usize) {
+        (
+            self.planning_capacity,
+            self.planning_reserved.load(Ordering::Relaxed),
+        )
+    }
+
+    /// 3.8: planning admissions refused as `[busy, too_large]`.
+    pub fn planning_refusals(&self) -> [u64; 2] {
+        [
+            self.planning_refusals[0].load(Ordering::Relaxed),
+            self.planning_refusals[1].load(Ordering::Relaxed),
+        ]
+    }
+
+    /// 3.8: admit the planning of a statement estimated to take `bytes` at
+    /// its peak ([`crate::plan_cost::PlanCost::planning_bytes`]).
+    ///
+    /// Planning cannot be stopped half way the way execution is (its memory
+    /// is not charged to the query budget as it grows), so it is admitted up
+    /// front: what every statement being planned may take together is
+    /// bounded ([`planning_capacity_for`]), and a planning starts only when
+    /// the memory in use plus its estimate stays under the ceiling. It waits
+    /// in line (first come, first served) until `deadline` at most, capped
+    /// by this governor's admission wait, then is refused with a retryable
+    /// 503; a statement whose planning alone is past the bound is refused at
+    /// once (413). Small plans (under [`PLANNING_GATE_MIN_BYTES`]) and a
+    /// governor without a ceiling are not counted.
+    pub async fn admit_planning(
+        self: &Arc<Self>,
+        bytes: usize,
+        deadline: tokio::time::Instant,
+    ) -> Result<PlanningPermit, PlanningRefusal> {
+        let none = PlanningPermit {
+            _permit: None,
+            reserved: None,
+        };
+        if self.max_bytes == 0 || self.planning_capacity == 0 || bytes < PLANNING_GATE_MIN_BYTES
+        {
+            return Ok(none);
+        }
+        if bytes > self.planning_capacity {
+            self.planning_refusals[1].fetch_add(1, Ordering::Relaxed);
+            return Err(PlanningRefusal::TooLarge(PlanningTooLarge {
+                needed_bytes: bytes,
+                capacity_bytes: self.planning_capacity,
+            }));
+        }
+        let units = u32::try_from(planning_units(bytes)).unwrap_or(u32::MAX);
+        let deadline = self.effective_deadline(Some(deadline));
+        let mut pressure = None;
+        loop {
+            let permit = match tokio::time::timeout_at(
+                deadline,
+                Arc::clone(&self.planning_gate).acquire_many_owned(units),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => Some(permit),
+                // Never closed; a timeout ends the wait below.
+                Ok(Err(_)) | Err(_) => None,
+            };
+            if let Some(permit) = permit {
+                let guard = match self.observe_admission_resident() {
+                    Some(initial) => self.reclaim_off_worker(initial).await,
+                    None => 0,
+                };
+                pressure = self.admission_pressure(guard, bytes);
+                if pressure.is_none() {
+                    self.planning_reserved.fetch_add(bytes, Ordering::AcqRel);
+                    return Ok(PlanningPermit {
+                        _permit: Some(permit),
+                        reserved: Some((Arc::clone(&self.planning_reserved), bytes)),
+                    });
+                }
+                // The memory in use leaves no room: let the others in line
+                // go first and look again shortly.
+                drop(permit);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                self.planning_refusals[0].fetch_add(1, Ordering::Relaxed);
+                if let Some(pressure) = &pressure {
+                    self.note_rejection(pressure);
+                }
+                return Err(PlanningRefusal::Busy(PlanningBusy {
+                    needed_bytes: bytes,
+                    capacity_bytes: self.planning_capacity,
+                    planning_bytes: self.planning_reserved.load(Ordering::Relaxed),
+                    pressure,
+                }));
             }
             tokio::time::sleep_until(deadline.min(now + ADMISSION_POLL)).await;
         }
@@ -1436,14 +1633,19 @@ impl MemoryGovernor {
             return Ok(MemoryHeadroomReservation {
                 governor: Arc::clone(self),
                 bytes: 0,
+                idle_grant: None,
             });
         }
+        // 3.8: only a request with an admission deadline (a new HTTP request,
+        // an auto-commit Bolt RUN) carries the idle grant to its later checks.
+        let may_take_idle_grant = deadline.is_some();
         let deadline = self.effective_deadline(deadline);
         loop {
             let Some(initial) = self.observe_admission_resident() else {
                 return Ok(MemoryHeadroomReservation {
                     governor: Arc::clone(self),
                     bytes: 0,
+                    idle_grant: None,
                 });
             };
             let resident = self.reclaim_off_worker(initial).await;
@@ -1452,10 +1654,29 @@ impl MemoryGovernor {
             // it at once instead of holding it in line until the deadline.
             let hopeless = additional_bytes >= self.max_bytes;
             let last_try = hopeless || now >= deadline;
-            match self.try_reserve_observed_quiet(resident, additional_bytes, last_try) {
+            match self.try_reserve_observed_quiet(resident, additional_bytes, false) {
                 Ok(reservation) => return Ok(reservation),
-                Err(pressure) if last_try => return Err(pressure),
-                Err(_) => tokio::time::sleep_until(deadline.min(now + ADMISSION_POLL)).await,
+                Err(pressure) => {
+                    // 3.8: nothing is running, so nothing will give memory
+                    // back by finishing, and the reclaim above already ran:
+                    // waiting only turns the engine away for good (it
+                    // refused every statement and its readiness probe for
+                    // as long as it idled). Admit one request at a time.
+                    if may_take_idle_grant && !hopeless {
+                        if let Some(grant) = self.try_idle_grant() {
+                            return Ok(MemoryHeadroomReservation {
+                                governor: Arc::clone(self),
+                                bytes: 0,
+                                idle_grant: Some(grant),
+                            });
+                        }
+                    }
+                    if last_try {
+                        self.note_rejection(&pressure);
+                        return Err(pressure);
+                    }
+                    tokio::time::sleep_until(deadline.min(now + ADMISSION_POLL)).await;
+                }
             }
         }
     }
@@ -1510,6 +1731,7 @@ impl MemoryGovernor {
                     return Ok(MemoryHeadroomReservation {
                         governor: Arc::clone(self),
                         bytes: additional_bytes,
+                        idle_grant: None,
                     });
                 }
                 Err(_) => continue,
@@ -1794,6 +2016,9 @@ impl MemoryGovernor {
                 RECLAIM_SHED.fetch_add(1, Ordering::Relaxed);
             } else {
                 namidb_storage::clear_shared_caches();
+                // 3.8: the parses and plans kept for reuse are rebuilt on
+                // use too.
+                crate::statement_cache::clear_all();
                 global_purge(PurgeTrigger::Reclaim, self.idle_now());
                 RECLAIM_CLEARED.fetch_add(1, Ordering::Relaxed);
                 if let Some(after) = self.sample_guard() {
@@ -2084,6 +2309,144 @@ impl Drop for ReclaimJobPermit {
 
 fn percent(value: usize, percentage: usize) -> usize {
     ((value as u128 * percentage as u128) / 100).min(usize::MAX as u128) as usize
+}
+
+/// 3.8: the planning admission counts memory in units of this many bytes.
+pub const PLANNING_UNIT_BYTES: usize = 1024 * 1024;
+
+/// 3.8: statements whose planning is estimated below this are not counted
+/// by the planning admission (a short read plans in kilobytes).
+pub const PLANNING_GATE_MIN_BYTES: usize = PLANNING_UNIT_BYTES;
+
+/// 3.8: the most of the memory ceiling that statements being planned may
+/// take at once.
+pub const PLANNING_MAX_PERCENT: usize = 80;
+
+fn planning_units(bytes: usize) -> usize {
+    bytes.div_ceil(PLANNING_UNIT_BYTES)
+}
+
+/// 3.8: what statements being planned may take at once under a memory
+/// ceiling of `max_bytes` whose query pool is `pool_bytes`: the pool, or the
+/// planner's own floor ([`namidb_query::PLAN_MEMORY_FLOOR_BYTES`], which
+/// lets one 1,448-step pattern plan whatever the query budget) when that is
+/// larger, but never more than [`PLANNING_MAX_PERCENT`] of the ceiling. Zero
+/// (no limit) without a ceiling.
+///
+/// Before, every statement could take the floor (320 MiB) on its own, so on
+/// an engine with a 410 MiB ceiling in a 512 MiB container two concurrent
+/// 1,300-step patterns got the process killed by the kernel.
+fn planning_capacity_for(max_bytes: usize, pool_bytes: usize) -> usize {
+    if max_bytes == 0 {
+        return 0;
+    }
+    let floor = usize::try_from(namidb_query::PLAN_MEMORY_FLOOR_BYTES).unwrap_or(usize::MAX);
+    pool_bytes
+        .max(floor)
+        .min(percent(max_bytes, PLANNING_MAX_PERCENT))
+}
+
+/// 3.8: a statement's planning admission ([`MemoryGovernor::admit_planning`]),
+/// held while it is planned.
+#[derive(Debug)]
+pub struct PlanningPermit {
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    reserved: Option<(Arc<AtomicUsize>, usize)>,
+}
+
+impl Drop for PlanningPermit {
+    fn drop(&mut self) {
+        if let Some((reserved, bytes)) = self.reserved.take() {
+            reserved.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// 3.8: why the planning admission refused a statement.
+#[derive(Debug)]
+pub enum PlanningRefusal {
+    /// Its planning alone needs more than statements being planned may take
+    /// at once on this engine: deterministic, a 413.
+    TooLarge(PlanningTooLarge),
+    /// Other statements being planned (or the memory in use) leave no room
+    /// for it within its admission window: retryable, a 503.
+    Busy(PlanningBusy),
+}
+
+/// 3.8: [`PlanningRefusal::TooLarge`].
+#[derive(Debug, Clone, Copy)]
+pub struct PlanningTooLarge {
+    pub needed_bytes: usize,
+    pub capacity_bytes: usize,
+}
+
+impl PlanningTooLarge {
+    /// The planner's own refusal of a plan over its memory bound (the
+    /// documented 413 `query_memory_limit`), with this engine's numbers.
+    pub fn into_lower_error(self, span: namidb_query::parser::SourceSpan) -> namidb_query::LowerError {
+        namidb_query::LowerError {
+            kind: namidb_query::LowerErrorKind::PlanMemoryLimit,
+            message: format!(
+                "planning this statement needs about {} bytes, more than the {} bytes \
+                 statements may take for planning on this engine ({}% of \
+                 NAMIDB_MEMORY_MAX_BYTES at most): its patterns keep about {} pairs of \
+                 relationships distinct (about {} bytes each); split the pattern into \
+                 several MATCH clauses or give the engine more memory",
+                self.needed_bytes,
+                self.capacity_bytes,
+                PLANNING_MAX_PERCENT,
+                self.needed_bytes as u64 / namidb_query::PLAN_BYTES_PER_UNIQUE_PAIR,
+                namidb_query::PLAN_BYTES_PER_UNIQUE_PAIR
+            ),
+            span,
+        }
+    }
+}
+
+/// 3.8: [`PlanningRefusal::Busy`].
+#[derive(Debug, Clone, Copy)]
+pub struct PlanningBusy {
+    pub needed_bytes: usize,
+    pub capacity_bytes: usize,
+    pub planning_bytes: usize,
+    /// The guard's verdict when it was what refused.
+    pub pressure: Option<MemoryPressure>,
+}
+
+impl PlanningBusy {
+    /// The retryable `memory_pressure` refusal (`details.reason`
+    /// `planning`), with a `Retry-After`.
+    pub(crate) fn refusal(&self) -> crate::refusal::Refusal {
+        let why = match self.pressure {
+            Some(p) => format!(
+                "memory in use {} bytes (resident {}) plus the {} bytes its planning needs \
+                 would reach the configured maximum {} bytes",
+                p.resident_bytes, p.rss_bytes, self.needed_bytes, p.max_bytes
+            ),
+            None => format!(
+                "statements being planned hold {} of the {} bytes planning may take at once \
+                 and this one needs about {} more",
+                self.planning_bytes, self.capacity_bytes, self.needed_bytes
+            ),
+        };
+        crate::refusal::Refusal::new(
+            "memory_pressure",
+            format!(
+                "process memory pressure: {why}; no room freed up within the admission \
+                 window, retry"
+            ),
+        )
+        .detail("reason", "planning")
+        .detail("planning_needed_bytes", self.needed_bytes as u64)
+        .detail("planning_held_bytes", self.planning_bytes as u64)
+        .detail("planning_capacity_bytes", self.capacity_bytes as u64)
+        .retry_after(crate::refusal::memory_retry_after())
+    }
+}
+
+/// 3.8: whether the current task serves a request that holds the idle grant.
+fn idle_grant_in_scope() -> bool {
+    crate::RequestAdmission::current_holds_idle_grant()
 }
 
 /// Unreserved pool bytes a statement needs to be admitted: an eighth of
@@ -3146,6 +3509,207 @@ mod tests {
         let _second = tokio::time::timeout(Duration::from_secs(1), governor.admin_flush_permit())
             .await
             .expect("finishing the detached trim must release the gate");
+    }
+
+    fn fixed_rss_100_mib() -> Option<usize> {
+        Some(100 << 20)
+    }
+
+    fn fixed_in_use_10_mib() -> Option<usize> {
+        Some(10 << 20)
+    }
+
+    /// 3.8: what statements being planned may take together scales with the
+    /// ceiling: the query pool, or the planner's floor when that is larger,
+    /// never more than 80% of the ceiling. On the 410 MiB engine that two
+    /// concurrent 1,300-step patterns got killed (the floor of 320 MiB each
+    /// for 640 MiB in a 512 MiB container), together they get 320 MiB.
+    #[test]
+    fn planning_capacity_fits_under_the_ceiling() {
+        let floor = namidb_query::PLAN_MEMORY_FLOOR_BYTES as usize;
+        let small = 429_496_728usize;
+        let pool = percent(small, QUERY_MEMORY_POOL_PERCENT);
+        assert_eq!(planning_capacity_for(small, pool), floor);
+        assert!(floor <= percent(small, PLANNING_MAX_PERCENT));
+        let pro = 1_717_986_916usize;
+        assert_eq!(
+            planning_capacity_for(pro, percent(pro, QUERY_MEMORY_POOL_PERCENT)),
+            percent(pro, QUERY_MEMORY_POOL_PERCENT)
+        );
+        let tiny = 256usize << 20;
+        assert_eq!(
+            planning_capacity_for(tiny, percent(tiny, QUERY_MEMORY_POOL_PERCENT)),
+            percent(tiny, PLANNING_MAX_PERCENT)
+        );
+        assert_eq!(planning_capacity_for(0, 0), 0);
+        let governor = MemoryGovernor::new(small);
+        assert_eq!(governor.planning_bytes(), (floor, 0));
+    }
+
+    /// 3.8: two plans that do not fit together are planned one after the
+    /// other; one that never fits is refused at once (413); one that waits
+    /// past its deadline is refused retryably (503).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_plans_are_admitted_within_the_planning_capacity() {
+        let max = 429_496_728usize;
+        let governor = Arc::new(
+            MemoryGovernor::new(max)
+                .with_samplers(fixed_rss_100_mib, fixed_in_use_10_mib)
+                .with_admission_wait(Duration::from_secs(5)),
+        );
+        let (capacity, _) = governor.planning_bytes();
+        // Two 1,300-step patterns: about 270 MB each.
+        let plan = 844_350usize * namidb_query::PLAN_BYTES_PER_UNIQUE_PAIR as usize;
+        assert!(plan < capacity && 2 * plan > capacity);
+        let far = tokio::time::Instant::now() + Duration::from_secs(5);
+        let first = governor.admit_planning(plan, far).await.unwrap();
+        assert_eq!(governor.planning_bytes().1, plan);
+        // The second waits for the first ...
+        let near = tokio::time::Instant::now() + Duration::from_millis(80);
+        let started = Instant::now();
+        match governor.admit_planning(plan, near).await {
+            Err(PlanningRefusal::Busy(busy)) => {
+                assert_eq!(busy.planning_bytes, plan);
+                assert!(busy.pressure.is_none());
+                let refusal = busy.refusal();
+                assert_eq!(refusal.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                assert!(refusal.retryable());
+            }
+            other => panic!("expected a busy refusal, got {other:?}"),
+        }
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        // ... and is admitted as soon as the first ends.
+        let waiter = {
+            let governor = Arc::clone(&governor);
+            tokio::spawn(async move { governor.admit_planning(plan, far).await.map(|_| ()) })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(governor.planning_bytes().1, 0);
+        // Two 1,000-step patterns (about 160 MB each) plan together.
+        let small_plan = 499_500usize * namidb_query::PLAN_BYTES_PER_UNIQUE_PAIR as usize;
+        let a = governor.admit_planning(small_plan, far).await.unwrap();
+        let b = tokio::time::timeout(
+            Duration::from_millis(500),
+            governor.admit_planning(small_plan, far),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop((a, b));
+        // Past the capacity: a 413 at once.
+        let started = Instant::now();
+        match governor.admit_planning(capacity + 1, far).await {
+            Err(PlanningRefusal::TooLarge(too)) => {
+                let e = too.into_lower_error(namidb_query::parser::SourceSpan::new(0, 0));
+                assert_eq!(e.kind, namidb_query::LowerErrorKind::PlanMemoryLimit);
+            }
+            other => panic!("expected too large, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(governor.planning_refusals(), [1, 1]);
+        // Small plans and an engine without a ceiling are not counted.
+        let _free = governor.admit_planning(PLANNING_GATE_MIN_BYTES - 1, far).await.unwrap();
+        assert_eq!(governor.planning_bytes().1, 0);
+        let open = Arc::new(MemoryGovernor::new(0));
+        assert!(open.admit_planning(usize::MAX / 2, far).await.is_ok());
+    }
+
+    /// 3.8: a plan whose estimate does not fit under the ceiling with the
+    /// memory in use waits for memory, then is refused retryably, naming
+    /// the guard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn planning_waits_for_the_memory_in_use() {
+        fn in_use_300_mib() -> Option<usize> {
+            Some(300 << 20)
+        }
+        let governor = Arc::new(
+            MemoryGovernor::new(429_496_728)
+                .with_samplers(in_use_300_mib, in_use_300_mib)
+                .with_admission_wait(Duration::from_secs(5)),
+        );
+        let near = tokio::time::Instant::now() + Duration::from_millis(60);
+        match governor.admit_planning(200 << 20, near).await {
+            Err(PlanningRefusal::Busy(busy)) => {
+                let pressure = busy.pressure.expect("the guard refused");
+                assert_eq!(pressure.requested_headroom_bytes, 200 << 20);
+            }
+            other => panic!("expected a busy refusal, got {other:?}"),
+        }
+        assert!(governor
+            .admit_planning(64 << 20, tokio::time::Instant::now() + Duration::from_secs(1))
+            .await
+            .is_ok());
+    }
+
+    /// 3.8: over the ceiling with no statement running, waiting cannot help
+    /// (nothing will end and give memory back): after the reclaim, one
+    /// request at a time is admitted, and its later checks pass. While a
+    /// statement runs, the guard refuses as before, and the readiness probe
+    /// reports pressure only then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_engine_over_its_ceiling_admits_one_request_at_a_time() {
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(
+            MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .with_admission_wait(Duration::from_millis(200)),
+        );
+        // Without the registry nobody knows it is idle: refused as before.
+        let near = || Some(tokio::time::Instant::now() + Duration::from_millis(50));
+        assert!(governor.reserve_query_headroom_until(1024, near()).await.is_err());
+        let registry = Arc::new(crate::metrics::QueryRegistry::default());
+        governor.attach_query_registry(Arc::clone(&registry));
+        let _ = governor.sample();
+        assert!(governor.over_limit());
+        assert!(!governor.refusing_for_memory(), "idle: the probe answers");
+
+        let started = Instant::now();
+        let first = governor
+            .reserve_query_headroom_until(1024, near())
+            .await
+            .expect("idle: admitted after the reclaim");
+        assert!(started.elapsed() < Duration::from_millis(40), "without waiting");
+        assert!(first.holds_idle_grant());
+        assert_eq!(governor.idle_grants(), 1);
+        // A second one waits while the first holds the grant.
+        assert!(governor.reserve_query_headroom_until(1024, near()).await.is_err());
+        // The first one's later checks pass inside its request.
+        let mut admission = crate::RequestAdmission::starting_now(Duration::from_millis(50));
+        admission.idle_grant = true;
+        let later = admission
+            .scope(async {
+                (
+                    governor
+                        .await_query_headroom(tokio::time::Instant::now())
+                        .await,
+                    governor.admit_query_until(near()).await,
+                    governor.headroom_after_slot_wait(),
+                )
+            })
+            .await;
+        assert!(later.0.is_ok() && later.1.is_ok() && later.2.is_ok());
+        // Outside it they do not.
+        assert!(governor.admit_query().await.is_err());
+        drop(first);
+        // A running statement: refused, and the probe reports pressure.
+        let running = registry.register(crate::metrics::Protocol::Http, "ns", "RETURN 1");
+        assert!(governor.refusing_for_memory());
+        assert!(governor.reserve_query_headroom_until(1024, near()).await.is_err());
+        drop(running);
+        assert!(governor
+            .reserve_query_headroom_until(1024, near())
+            .await
+            .unwrap()
+            .holds_idle_grant());
     }
 
     /// A refusal has to name the statements holding the memory. Without the
