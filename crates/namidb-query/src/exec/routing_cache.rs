@@ -235,14 +235,14 @@ mod tests {
         )
     }
 
-    /// A statement whose plan's `Debug` form is over 1 MiB: 1,000 steps
-    /// with 1,000-byte variable names (a plan's size is linear in its
-    /// steps; it was quadratic when each hop listed every earlier
-    /// relationship, and 600 plain steps were enough).
+    /// A statement whose plan's `Debug` form is over 1 MiB: 500 steps with
+    /// 2,500-byte variable names (a plan's size is linear in its steps; it
+    /// was quadratic when each hop listed every earlier relationship, and
+    /// 600 plain steps were enough).
     fn large_statement() -> String {
-        let pad = "x".repeat(1000);
+        let pad = "x".repeat(2500);
         let mut q = format!("MATCH (a0{pad}:Deep)");
-        for i in 1..=1000 {
+        for i in 1..=500 {
             q.push_str(&format!("-->(a{i}{pad})"));
         }
         q.push_str(" RETURN count(*) AS c");

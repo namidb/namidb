@@ -1,13 +1,21 @@
-//! Planning memory counts against the query memory budget: a pattern keeps
-//! its relationships pairwise distinct, so its plan grows with the square of
-//! its relationships (a 2,048-step MATCH planned in about 600 MiB and could
-//! get a 1 GiB engine OOM-killed). With a budget set, lowering refuses a
-//! statement whose uniqueness pairs would need more than the budget, before
-//! the plan is built; below it, and with no budget, the plan is unchanged.
+//! Planning memory counts against the query memory budget. Relationship
+//! uniqueness used to hold one check per pair of relationships, so a plan
+//! grew with the square of its steps (a 2,048-step MATCH planned in about
+//! 600 MiB and could get a 1 GiB engine OOM-killed), and 3.8.0's first
+//! bound refused one MATCH of more than about 1,830 steps on a 1 GiB
+//! engine. Uniqueness is now linear in the steps (one shared chain per
+//! clause), and so is the bound: a statement is refused while it is lowered
+//! only when its steps times `PLAN_BYTES_PER_STEP` pass the budget (never
+//! below `PLAN_MEMORY_FLOOR_BYTES`). Every statement the parser accepts
+//! (at most `MAX_PATTERN_STEPS` steps) is below that, on any budget.
 //!
 //! One test: the budget is process-wide.
 
-use namidb_query::{lower, parse, set_plan_memory_limit, LowerErrorKind};
+use namidb_query::parser::{Clause, Query};
+use namidb_query::{
+    lower, parse, set_plan_memory_limit, LowerErrorKind, MAX_PATTERN_STEPS, PLAN_BYTES_PER_STEP,
+    PLAN_MEMORY_FLOOR_BYTES,
+};
 
 fn match_hops(steps: usize) -> String {
     let mut q = String::from("MATCH (a0:Deep)");
@@ -26,25 +34,37 @@ fn exists_parts(parts: usize) -> String {
     )
 }
 
+/// A MATCH of `steps` anonymous steps, built past the parser's step cap by
+/// repeating the parsed steps (only lowering can be asked to plan it).
+fn beyond_the_parser(steps: usize) -> Query {
+    let mut query = parse("MATCH (a:Deep)-->() RETURN count(*) AS c").unwrap();
+    let Clause::Match(m) = &mut query.head.clauses[0] else {
+        panic!("first clause is the MATCH");
+    };
+    let step = m.patterns[0].element.chain[0].clone();
+    m.patterns[0].element.chain = vec![step; steps];
+    query
+}
+
+/// Lowering runs on a thread with a large stack: the plan of a long
+/// pattern is as deep as the pattern is long, and the patterns built past
+/// the parser here are ten times deeper than any statement it accepts.
+fn on_statement_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024 * 1024)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
 #[test]
-fn a_plan_past_the_query_memory_budget_is_refused_while_lowering() {
-    let budget = 512 * 1024 * 1024; // a 1 GiB engine's per-query budget
+fn the_planning_bound_is_linear_in_the_steps() {
+    // A 1 GiB engine's per-query budget (512 MiB): every statement the
+    // parser accepts plans, including the 2,048-step MATCH and 2,048-part
+    // EXISTS the pairwise form refused, typed hops and many clauses.
+    let budget = 512 * 1024 * 1024;
     set_plan_memory_limit(budget);
-    for query in [match_hops(2048), exists_parts(2048)] {
-        let parsed = parse(&query).expect("parses");
-        let Err(err) = lower(&parsed) else {
-            panic!("not refused: {}", &query[..60]);
-        };
-        assert_eq!(err.kind, LowerErrorKind::PlanMemoryLimit, "{err}");
-        assert!(
-            err.message.contains("NAMIDB_QUERY_MEMORY_MAX_BYTES"),
-            "{err}"
-        );
-    }
-    // 3.7.0's largest answered chain (1,376 steps), separate MATCH clauses
-    // (never constrained against each other), and typed hops whose types
-    // cannot coincide all plan as before; the count starts again per
-    // statement.
     let mut typed = String::from("MATCH (a0)");
     for i in 1..=2048 {
         typed.push_str(&format!("-[:T{i}]->(a{i})"));
@@ -54,20 +74,47 @@ fn a_plan_past_the_query_memory_budget_is_refused_while_lowering() {
         .map(|i| format!("MATCH (a{})-->(a{i}) ", i - 1))
         .collect::<String>()
         + "RETURN count(*) AS c";
-    for query in [match_hops(1376), match_hops(1376), typed, clauses] {
+    for query in [
+        match_hops(MAX_PATTERN_STEPS),
+        match_hops(1833),
+        exists_parts(MAX_PATTERN_STEPS),
+        typed,
+        clauses,
+    ] {
         let parsed = parse(&query).expect("parses");
-        if let Err(e) = lower(&parsed) {
+        if let Err(e) = on_statement_stack(move || lower(&parsed)) {
             panic!("{e}");
         }
     }
-    // A small budget (no memory ceiling on a 1 GiB host: 256 MiB) still
-    // plans every chain 3.7.0 could (the floor), and refuses 2,048 steps.
-    set_plan_memory_limit(256 * 1024 * 1024);
-    assert!(lower(&parse(&match_hops(1376)).unwrap()).is_ok());
-    assert!(lower(&parse(&match_hops(2048)).unwrap()).is_err());
+    // The bound in steps: budget / bytes per step, never below the floor.
+    let limit = |budget: u64| budget.max(PLAN_MEMORY_FLOOR_BYTES) / PLAN_BYTES_PER_STEP;
+    let floor_steps = (PLAN_MEMORY_FLOOR_BYTES / PLAN_BYTES_PER_STEP) as usize;
+    assert!(floor_steps >= 4 * MAX_PATTERN_STEPS, "{floor_steps}");
+    // Past it, lowering refuses with PlanMemoryLimit (a statement the
+    // parser could not produce; the bound guards the planner itself). The
+    // 512 MiB engine's budget (256 MiB) is raised to the floor.
+    for engine_budget in [256u64 << 20, 512 << 20] {
+        set_plan_memory_limit(engine_budget as usize);
+        let steps = limit(engine_budget) as usize;
+        let at = beyond_the_parser(steps);
+        let past = beyond_the_parser(steps + 1);
+        let (ok, refused) = on_statement_stack(move || (lower(&at).map(|_| ()), lower(&past)));
+        if let Err(e) = ok {
+            panic!("{steps} steps: {e}");
+        }
+        let err = refused.expect_err("one step past the bound is refused");
+        assert_eq!(err.kind, LowerErrorKind::PlanMemoryLimit, "{err}");
+        assert!(
+            err.message.contains("NAMIDB_QUERY_MEMORY_MAX_BYTES"),
+            "{err}"
+        );
+    }
+    // Any budget below the floor plans every parseable statement.
     set_plan_memory_limit(1);
-    assert!(lower(&parse(&match_hops(1376)).unwrap()).is_ok());
-    // No budget: as before.
+    let parsed = parse(&match_hops(MAX_PATTERN_STEPS)).unwrap();
+    assert!(on_statement_stack(move || lower(&parsed).is_ok()));
+    // No budget: no bound.
     set_plan_memory_limit(0);
-    assert!(lower(&parse(&match_hops(2048)).unwrap()).is_ok());
+    let past = beyond_the_parser(limit(0) as usize + 1);
+    assert!(on_statement_stack(move || lower(&past).is_ok()));
 }
