@@ -331,9 +331,10 @@ struct SnapshotByteCache<K, V> {
 /// correlated batch over 11 sidecars made 45k inserts into a full memo of
 /// ~10k entries, each a full scan (about 4 s of CPU per statement).
 /// `NAMIDB_SNAPSHOT_CACHE_BATCH_EVICT=0` restores the per-victim scan.
-/// Collections of a memtable's unflushed full-text documents shared by its
-/// reads (`Snapshot::shared_text_freshness`) that may run at once; a read
-/// that finds none free collects its own, as before 3.8.
+/// Analyses of a whole memtable's unflushed full-text documents shared by
+/// its reads (`Snapshot::shared_text_freshness`) that may be built at once;
+/// a read that finds none free collects its own, as before 3.8. An analysis
+/// carried from the previous memtable's needs none.
 #[cfg(feature = "text-index")]
 fn shared_fresh_text_builds() -> &'static tokio::sync::Semaphore {
     static BUILDS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
@@ -15127,11 +15128,13 @@ impl<'mt> Snapshot<'mt> {
         properties.dedup();
         // 3.8: a committed memtable that may hold more documents than one
         // read merges is collected once, by the first read, for all of them.
+        // A read merges the index's versions of the rows it shadows as well
+        // as their new versions, so half the bound of rows can pass it.
         let limit = crate::search_freshness::fresh_text_max_docs();
         if limit > 0
             && filter_properties.is_empty()
             && self.overlay.is_none()
-            && self.memtable.len() > limit
+            && self.memtable.len() > limit / 2
         {
             if let Some(fresh) = self
                 .shared_text_freshness(index_name, label, analyzer, properties.clone(), limit)
@@ -15264,12 +15267,17 @@ impl<'mt> Snapshot<'mt> {
         fresh
     }
 
-    /// [`Self::text_freshness`] of a committed memtable, collected once per
-    /// memtable and manifest version and shared by its reads: past `limit`
-    /// documents, tokenized once into a [`search_lsm_read::SharedFreshText`]
-    /// instead of sending every read to the exact scan. `None` leaves the
-    /// read to the per-read collection (no memtable cell, another memtable,
-    /// or two such collections already running).
+    /// [`Self::text_freshness`] of a committed memtable, analysed once per
+    /// memtable and shared by its reads: tokenized into a
+    /// [`search_lsm_read::SharedFreshText`] instead of sending every read
+    /// past `limit` documents to the exact scan (3.8). The analysis is
+    /// carried from commit to commit: the first read of a new committed
+    /// memtable builds its analysis from the newest one already built, over
+    /// the ids the commits since changed, so a read never re-analyses every
+    /// unflushed document because a commit landed. `None` leaves the read to
+    /// the per-read collection (no memtable cell, an analysis of another
+    /// memtable, a full analysis needed while two are already being built,
+    /// or one past its memory bound).
     #[cfg(feature = "text-index")]
     async fn shared_text_freshness(
         &self,
@@ -15282,90 +15290,185 @@ impl<'mt> Snapshot<'mt> {
         let Some(cell) = self.memtable_claimant_cell.as_ref() else {
             return Ok(None);
         };
-        let slot = cell.shared_fresh_text_slot(index_name, self.manifest.manifest.version);
-        let entry = slot
+        let spec: BTreeSet<String> = properties.iter().cloned().collect();
+        let link = cell.fresh_text_link(index_name, label, &spec);
+        let built = link
+            .slot
             .get_or_try_init(|| async {
-                // Bounded: each collection holds a memtable's worth of
-                // decoded rows while it runs.
-                let Ok(_permit) = shared_fresh_text_builds().try_acquire() else {
-                    return Err(None);
-                };
-                self.build_shared_text_freshness(index_name, label, analyzer, properties, limit)
+                self.build_shared_text_freshness(&link, index_name, label, analyzer, &properties)
                     .await
+                    .map_err(Some)?
                     .map(Arc::new)
-                    .map_err(Some)
+                    .ok_or(None)
             })
             .await;
-        let entry = match entry {
-            Ok(entry) => entry,
+        let shared = match built {
+            Ok(shared) => Arc::clone(shared),
             Err(None) => return Ok(None),
             Err(Some(error)) => return Err(error),
         };
-        if !entry.memtable.same_rows(self.memtable)
-            || entry.label != label
-            || entry.analyzer != analyzer
-        {
+        if !shared.matches(label, analyzer, &properties) || !shared.describes(self.memtable) {
             return Ok(None);
         }
-        if entry.fresh.shared.is_some() {
+        if shared.len() > limit {
             // Still served from the memtable: keep asking for the flush that
             // folds these documents into the index (the read is merged, not
             // an overflow: it is counted as merged when it is served).
             crate::search_freshness::request_flush(self.paths.namespace().as_str());
         }
-        Ok(Some(entry.fresh.clone()))
+        Ok(Some(search_lsm_read::TextFreshness {
+            label: label.to_string(),
+            properties,
+            rewritten: shared.len(),
+            shared: Some(shared),
+            ..Default::default()
+        }))
     }
 
+    /// Build `link`'s analysis: carried from the newest analysis built
+    /// before it, or from the whole memtable when there is none.
     #[cfg(feature = "text-index")]
     async fn build_shared_text_freshness(
         &self,
+        link: &crate::property_index::FreshTextLink,
         index_name: &str,
         label: &str,
         analyzer: crate::text::TextAnalyzer,
-        properties: Vec<String>,
-        limit: usize,
-    ) -> Result<search_lsm_read::SharedFreshTextEntry> {
-        let (mut fresh, carrying) = self
-            .text_fresh_rows(index_name, label, properties, &[])
-            .await?;
-        if carrying.len() <= limit {
-            fresh = Self::fresh_text_documents(fresh, carrying, &[]);
-        } else {
-            let started = std::time::Instant::now();
-            fresh.rewritten = carrying.len();
-            let mut documents = Vec::with_capacity(carrying.len());
-            for (id, record) in carrying {
-                fresh.shadowed.push(*id.0.as_bytes());
-                let fields = fresh
-                    .properties
-                    .iter()
-                    .filter_map(|property| match record.properties.get(property) {
-                        Some(Value::Str(text)) => Some(text.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                if !fields.is_empty() {
-                    documents.push((id, fields));
-                }
-            }
-            let shared = search_lsm_read::SharedFreshText::build(analyzer, documents)?;
-            tracing::info!(
-                namespace = self.paths.namespace().as_str(),
-                index = index_name,
-                fresh_documents = shared.len(),
-                resident_bytes = shared.resident_bytes(),
-                build_ms = started.elapsed().as_millis() as u64,
-                "full-text reads merge more unflushed documents than one read collects: \
-                 tokenized once for every read of this memtable; early flush requested"
-            );
-            fresh.shared = Some(Arc::new(shared));
+        properties: &[String],
+    ) -> Result<Option<search_lsm_read::SharedFreshText>> {
+        // A read of the previous memtable that is building its analysis now
+        // is waited for (not repeated): this one is then carried from it.
+        if let Some(prev) = link.prev() {
+            let _ = prev
+                .slot
+                .get_or_try_init(|| async { Err::<Arc<search_lsm_read::SharedFreshText>, ()>(()) })
+                .await;
         }
-        Ok(search_lsm_read::SharedFreshTextEntry {
-            memtable: self.memtable.clone(),
-            label: label.to_string(),
+        let (base, pending) = link.base_and_pending();
+        if let Some(base) = base.filter(|base| base.matches(label, analyzer, properties)) {
+            let started = std::time::Instant::now();
+            if let Some(changes) = self.fresh_text_changes(label, properties, &pending)? {
+                let carried = base.advance(self.memtable.clone(), changes)?;
+                match &carried {
+                    Some(carried) => {
+                        link.cut();
+                        crate::route_telemetry::record_text_fresh_analysis(true);
+                        tracing::debug!(
+                            namespace = self.paths.namespace().as_str(),
+                            index = index_name,
+                            changed = pending.len(),
+                            fresh_documents = carried.len(),
+                            parts = carried.part_count(),
+                            build_us = started.elapsed().as_micros() as u64,
+                            "full-text analysis of unflushed documents carried over a commit"
+                        );
+                    }
+                    None => crate::search_freshness::note_shared_over_bound(
+                        self.paths.namespace().as_str(),
+                        index_name,
+                    ),
+                }
+                return Ok(carried);
+            }
+        }
+        // Bounded: each collection holds a memtable's worth of decoded rows
+        // while it runs.
+        let Ok(_permit) = shared_fresh_text_builds().try_acquire() else {
+            return Ok(None);
+        };
+        let started = std::time::Instant::now();
+        let (fresh, carrying) = self
+            .text_fresh_rows(index_name, label, properties.to_vec(), &[])
+            .await?;
+        let mut shadowed = fresh
+            .shadowed
+            .iter()
+            .map(|id| NodeId(uuid::Uuid::from_bytes(*id)))
+            .collect::<Vec<_>>();
+        let mut documents = Vec::with_capacity(carrying.len());
+        for (id, record) in carrying {
+            shadowed.push(id);
+            let fields = properties
+                .iter()
+                .filter_map(|property| match record.properties.get(property) {
+                    Some(Value::Str(text)) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !fields.is_empty() {
+                documents.push((id, fields));
+            }
+        }
+        shadowed.sort_unstable();
+        let shared = search_lsm_read::SharedFreshText::build(
             analyzer,
-            fresh,
-        })
+            label,
+            properties,
+            self.memtable.clone(),
+            shadowed,
+            documents,
+        )?;
+        match &shared {
+            Some(shared) => {
+                link.cut();
+                crate::route_telemetry::record_text_fresh_analysis(false);
+                tracing::info!(
+                    namespace = self.paths.namespace().as_str(),
+                    index = index_name,
+                    fresh_documents = shared.len(),
+                    shadowed = shared.shadowed_len(),
+                    resident_bytes = shared.resident_bytes(),
+                    build_ms = started.elapsed().as_millis() as u64,
+                    "full-text reads merge unflushed documents from one analysis of this \
+                     memtable, carried over later commits"
+                );
+            }
+            None => crate::search_freshness::note_shared_over_bound(
+                self.paths.namespace().as_str(),
+                index_name,
+            ),
+        }
+        Ok(shared)
+    }
+
+    /// What the commits since an analysis did to each of `ids` (ascending):
+    /// its indexed string values when it now carries `label` and holds some,
+    /// `None` otherwise. `None` overall when an id is not in this snapshot's
+    /// memtable (the analysis then is built from the memtable instead).
+    #[cfg(feature = "text-index")]
+    fn fresh_text_changes(
+        &self,
+        label: &str,
+        properties: &[String],
+        ids: &[NodeId],
+    ) -> Result<Option<Vec<search_lsm_read::FreshTextChange>>> {
+        let dict = &self.manifest.manifest.label_dict;
+        let mut changes = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(entry) = self.memtable.get(&MemKey::Node { id: *id }) else {
+                return Ok(None);
+            };
+            let fields = match &entry.op {
+                MemOp::Tombstone => None,
+                MemOp::Upsert(payload) => {
+                    let record = NodeWriteRecord::decode(payload)?;
+                    if record_carries_label(&record, label, dict) {
+                        let fields = properties
+                            .iter()
+                            .filter_map(|property| match record.properties.get(property) {
+                                Some(Value::Str(text)) => Some(text.clone()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        (!fields.is_empty()).then_some(fields)
+                    } else {
+                        None
+                    }
+                }
+            };
+            changes.push((*id, fields));
+        }
+        Ok(Some(changes))
     }
 
     /// The indexed text of the persisted (flushed) version of each id, the
@@ -15462,8 +15565,9 @@ impl<'mt> Snapshot<'mt> {
             search_lsm_read::ActiveSearch::NotActive => {}
         }
         // A legacy (pre-Search-LSM) index merges nothing: a rewritten
-        // document of the label leaves only the exact scan.
-        if fresh.rewritten > 0 {
+        // document of the label leaves only the exact scan, and so does a
+        // shared analysis (its shadowed ids are not listed here).
+        if fresh.rewritten > 0 || fresh.shared.is_some() {
             return Ok(None);
         }
         let dirty = fresh.shadowed;

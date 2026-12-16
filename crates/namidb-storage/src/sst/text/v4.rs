@@ -667,6 +667,14 @@ impl PostingCursor {
         self.prefetched.push_back((block, bytes));
     }
 
+    /// Queue `blocks` (ascending, all before the queued ones) in front.
+    fn prepend_prefetched(&mut self, blocks: Vec<(usize, Bytes)>) {
+        for (block, bytes) in blocks.into_iter().rev() {
+            self.prefetched_bytes = self.prefetched_bytes.saturating_add(bytes.len());
+            self.prefetched.push_front((block, bytes));
+        }
+    }
+
     fn clear_prefetched(&mut self) {
         self.prefetched = VecDeque::new();
         self.prefetched_bytes = 0;
@@ -4352,6 +4360,8 @@ impl TextV4Reader {
         // the misses are still coalesced into a few large reads, all in one
         // store round.
         let mut reads = Vec::<(usize, usize, Range<u64>)>::new();
+        // Jobs whose window read fills a gap in front of their queue.
+        let mut gap_fills = Vec::<usize>::new();
         let mut previous = None;
         for &cursor_index in cursor_indices {
             if previous.is_some_and(|previous| previous >= cursor_index) {
@@ -4380,6 +4390,20 @@ impl TextV4Reader {
             if hit.is_some() {
                 prefetched = None;
             } else if prefetched.is_none() {
+                // 3.8: a block can be missing from a queue that holds later
+                // ones (the first round skipped it while the decoded-block
+                // cache held it, and the cache dropped it since). The window
+                // read then stops at the first block still queued and goes in
+                // front of it: a cursor never queues more than one window.
+                // Appending a whole window behind the queue (3.8.0-rc) left
+                // the block missing again at each such gap, and every gap
+                // queued another window the search had not reserved.
+                let queued_from = cursor.prefetched.front().map(|(index, _)| *index);
+                #[cfg(test)]
+                let queued_from = queued_from.filter(|_| !test_knobs::get().reread_queued);
+                if queued_from.is_some() {
+                    gap_fills.push(jobs.len());
+                }
                 let start = reference.wire.offset;
                 let mut end = reference.wire.range()?.end;
                 reads.push((jobs.len(), block, reference.wire.range()?));
@@ -4389,6 +4413,7 @@ impl TextV4Reader {
                     if next_range.start != end
                         || next_range.end - start > cursor.readahead_bytes
                         || last - block + 1 >= MAX_READAHEAD_BLOCKS
+                        || queued_from.is_some_and(|queued| last + 1 >= queued)
                     {
                         break;
                     }
@@ -4453,6 +4478,7 @@ impl TextV4Reader {
             }
             cursors[cursor].push_prefetched(block, bytes);
         }
+        let mut gap_blocks = Vec::<(usize, Vec<(usize, Bytes)>)>::new();
         for ((job, block, range), bytes) in reads.into_iter().zip(fetched) {
             if bytes.len() as u64 != range.end - range.start {
                 return Err(Error::invariant(
@@ -4461,9 +4487,17 @@ impl TextV4Reader {
             }
             if compressed_blocks[job].is_none() {
                 compressed_blocks[job] = Some(bytes);
+            } else if gap_fills.binary_search(&job).is_ok() {
+                match gap_blocks.last_mut() {
+                    Some((known, blocks)) if *known == job => blocks.push((block, bytes)),
+                    _ => gap_blocks.push((job, vec![(block, bytes)])),
+                }
             } else {
                 cursors[jobs[job].0].push_prefetched(block, bytes);
             }
+        }
+        for (job, blocks) in gap_blocks {
+            cursors[jobs[job].0].prepend_prefetched(blocks);
         }
         let compressed_blocks = compressed_blocks
             .into_iter()
@@ -5245,6 +5279,9 @@ mod test_knobs {
         pub(super) bulk_scorer: Option<bool>,
         /// Caps the read-ahead a block-max search is granted (3.8 S5).
         pub(super) readahead_grant: Option<usize>,
+        /// The 3.8.0-rc cursor load: a block missing from the read-ahead
+        /// queue re-reads a whole window behind the blocks still queued.
+        pub(super) reread_queued: bool,
     }
 
     thread_local! {
@@ -5258,6 +5295,7 @@ mod test_knobs {
                 walk_limit: None,
                 bulk_scorer: None,
                 readahead_grant: None,
+                reread_queued: false,
             })
         };
     }
@@ -9782,6 +9820,163 @@ mod tests {
             words.into_iter().collect::<Vec<_>>().join(" ")
         }
 
+        /// Long documents over a few common words: long posting lists in
+        /// many short blocks.
+        fn heavy_corpus(documents: u64) -> Vec<TextV4Mutation> {
+            (1..=documents)
+                .map(|doc| {
+                    let len = 1_500 + mix(doc) % 1_000;
+                    let text = (0..len)
+                        .map(|position| {
+                            let seed = doc * 10_000 + position;
+                            if mix(seed ^ 0x55) % 100 < 60 {
+                                format!("c{}", mix(seed ^ 0x77) % 4)
+                            } else {
+                                format!("w{}", mix(seed ^ 0x99) % 200)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    TextV4Mutation {
+                        node_id: node(doc),
+                        lsn: doc,
+                        before: None,
+                        after: Some(payload(&text, doc % 3 != 0, "laboral")),
+                    }
+                })
+                .collect()
+        }
+
+        /// Every scorer, k and read-ahead grant over `reader`, in a fixed
+        /// order (each search leaves the decoded-block cache as the next one
+        /// finds it): the hits of each search, or the error it failed with.
+        async fn model_sequence(
+            reader: &TextV4Reader,
+            reread_queued: bool,
+        ) -> Vec<(String, std::result::Result<Vec<(u64, u64)>, String>)> {
+            let mut out = Vec::new();
+            for text in ["c0", "c1 c2", "c0 c3 w5", "c2 w7 w9 c1", "\"c0 c1\""] {
+                let query = parse_query(text);
+                let global = base_global_stats(reader, &query).await;
+                for bulk in [Some(true), Some(false)] {
+                    for k in [1usize, 1_000, 10, 1, 1_000] {
+                        for grant in [None, Some(0usize), Some(64 << 10)] {
+                            let knobs = test_knobs::Knobs {
+                                bulk_scorer: bulk,
+                                readahead_grant: grant,
+                                reread_queued,
+                                ..Default::default()
+                            };
+                            let result = block_max(reader, &query, &global, k, knobs)
+                                .await
+                                .map(|result| {
+                                    result
+                                        .hits
+                                        .iter()
+                                        .map(|hit| (hit.lsn, hit.score.to_bits()))
+                                        .collect()
+                                })
+                                .map_err(|error| error.to_string());
+                            out.push((
+                                format!("{text:?} bulk={bulk:?} k={k} grant={grant:?}"),
+                                result,
+                            ));
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        /// 3.8: a block-max search never models more working memory than it
+        /// reserved, also when the decoded-block cache drops a block its
+        /// first posting round skipped (the cache held it then) before the
+        /// cursor reaches it. The 3.8.0-rc load re-read a whole read-ahead
+        /// window behind the blocks still queued at every such gap, so the
+        /// cursor held a window per gap: this is how a 1-3 word search over
+        /// a cache under churn modeled 19.6 MB against 2.4 MB reserved (in
+        /// builds without debug assertions it only logged it). Here the
+        /// cache holds about one short block per shard: the 3.8.0-rc load
+        /// (`reread_queued`) passes its reservation, the load now does not,
+        /// and both return the same hits and score bits.
+        #[tokio::test]
+        async fn cache_gaps_in_the_read_ahead_stay_within_the_reservation() {
+            if !crate::test_process::run_in_own_process(
+                module_path!(),
+                "cache_gaps_in_the_read_ahead_stay_within_the_reservation",
+            ) {
+                return;
+            }
+            let artifact = build_base_v4(
+                &base_state(),
+                base_context(0x38_5C),
+                heavy_corpus(1_200),
+                TextV4BuildOptions {
+                    postings_per_block: 32,
+                    ..TextV4BuildOptions::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let source = RoundSource::new(artifact.body.clone(), None);
+            let reader = TextV4Reader::open(
+                source.clone(),
+                artifact.body.len() as u64,
+                &base_state(),
+                &artifact.output.segment,
+            )
+            .await
+            .unwrap();
+            let exceeded = |runs: &[(String, std::result::Result<Vec<(u64, u64)>, String>)]| {
+                runs.iter()
+                    .filter_map(|(case, result)| match result {
+                        Err(error) if error.contains("above its") => {
+                            Some(format!("{case}: {error}"))
+                        }
+                        Err(error) => panic!("{case}: {error}"),
+                        Ok(_) => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // Without the cache: no gaps, the reference answers.
+            set_text_block_cache_for_tests(Some(0));
+            let reference = model_sequence(&reader, false).await;
+            assert!(
+                exceeded(&reference).is_empty(),
+                "{:?}",
+                exceeded(&reference)
+            );
+
+            set_text_block_cache_for_tests(Some(24 << 10));
+            let fixed = model_sequence(&reader, false).await;
+            let fixed_exceeded = exceeded(&fixed);
+            clear_text_block_cache();
+            let before = model_sequence(&reader, true).await;
+            let before_exceeded = exceeded(&before);
+            set_text_block_cache_for_tests(None);
+            println!(
+                "searches {}, over the reservation: 3.8.0-rc load {}, now {}",
+                fixed.len(),
+                before_exceeded.len(),
+                fixed_exceeded.len()
+            );
+            for line in before_exceeded.iter().take(5) {
+                println!("3.8.0-rc load: {line}");
+            }
+            assert!(fixed_exceeded.is_empty(), "{fixed_exceeded:#?}");
+            assert!(
+                !before_exceeded.is_empty(),
+                "the 3.8.0-rc load no longer passes its reservation here: the test lost its case"
+            );
+            for ((case, reference), (_, fixed)) in reference.iter().zip(&fixed) {
+                assert_eq!(
+                    fixed.as_ref().unwrap(),
+                    reference.as_ref().unwrap(),
+                    "{case}"
+                );
+            }
+        }
+
         /// 3.8 bulk MaxScore: the window scorer returns the hits and scores
         /// of 3.7's document-at-a-time MaxScore and of the exhaustive
         /// scorer bit for bit, for 2 to 121 terms, k from 1 to 100, with and
@@ -10567,6 +10762,7 @@ mod tests {
                 walk_limit: None,
                 bulk_scorer: None,
                 readahead_grant: None,
+                reread_queued: false,
             };
             // Unbounded it takes many 5 ms rounds.
             source.take();

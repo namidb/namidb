@@ -2400,21 +2400,42 @@ impl TextFreshness {
             || self
                 .shared
                 .as_ref()
-                .is_some_and(|shared| !shared.docs.is_empty())
+                .is_some_and(|shared| shared.live_docs > 0)
+    }
+
+    /// Whether some unflushed id shadows the index's version of it.
+    fn has_shadowed(&self) -> bool {
+        !self.shadowed.is_empty()
+            || self
+                .shared
+                .as_ref()
+                .is_some_and(|shared| !shared.shadowed.is_empty())
+    }
+
+    /// The shadowed ids, as a set to look hits up in.
+    fn shadowed_lookup(&self) -> ShadowedLookup<'_> {
+        match &self.shared {
+            Some(shared) => ShadowedLookup::Shared(shared),
+            None => ShadowedLookup::Listed(self.shadowed.iter().copied().collect()),
+        }
     }
 }
 
-/// The unflushed documents a full-text index's reads merge, collected from
-/// one committed memtable at one manifest version (3.8).
+/// [`TextFreshness::shadowed_lookup`].
 #[cfg(feature = "text-index")]
-#[derive(Debug)]
-pub(crate) struct SharedFreshTextEntry {
-    /// The memtable it was collected from: a read of another one (a cell
-    /// that outlived its memtable) must not use it.
-    pub(crate) memtable: crate::memtable::MemtableSnapshot,
-    pub(crate) label: String,
-    pub(crate) analyzer: crate::text::TextAnalyzer,
-    pub(crate) fresh: TextFreshness,
+enum ShadowedLookup<'a> {
+    Listed(BTreeSet<[u8; 16]>),
+    Shared(&'a SharedFreshText),
+}
+
+#[cfg(feature = "text-index")]
+impl ShadowedLookup<'_> {
+    fn contains(&self, id: &NodeId) -> bool {
+        match self {
+            Self::Listed(ids) => ids.contains(id.0.as_bytes()),
+            Self::Shared(shared) => shared.is_shadowed(id),
+        }
+    }
 }
 
 /// 3.8: the unflushed documents of one full-text index in one committed
@@ -2426,138 +2447,189 @@ pub(crate) struct SharedFreshTextEntry {
 /// are kept as term numbers in order, so a phrase is checked on the
 /// documents that carry its rarest word, and the terms are kept sorted, so a
 /// prefix expands over them as the exact scan expands it over the corpus.
+///
+/// The analysis is carried from commit to commit (see
+/// [`crate::property_index::FreshTextLink`]): the next committed memtable's
+/// analysis is this one with the documents its commits changed superseded
+/// (their ordinals masked) and their new versions appended as one more
+/// part, so a read never re-analyses every unflushed document because a
+/// commit landed. Parts of similar size are merged (by term number, without
+/// tokenizing again), which keeps their count logarithmic. Every part's
+/// memory is charged to [`crate::search_freshness::fresh_text_shared_bytes`]
+/// and bounded by [`crate::search_freshness::fresh_text_shared_max_bytes`].
 #[cfg(feature = "text-index")]
 #[derive(Debug)]
 pub(crate) struct SharedFreshText {
-    /// Each document's id and length in tokens, by ordinal.
-    docs: Vec<(NodeId, u64)>,
+    analyzer: crate::text::TextAnalyzer,
+    label: String,
+    /// The indexed properties, canonical (sorted, deduplicated).
+    properties: Vec<String>,
+    /// The memtable whose node rows this analysis describes.
+    memtable: crate::memtable::MemtableSnapshot,
+    /// Another memtable found to hold the very same node rows (a commit that
+    /// wrote only relationships keeps the claimant cell, not the memtable).
+    same_nodes: std::sync::Mutex<Option<crate::memtable::MemtableSnapshot>>,
+    parts: Vec<FreshTextPart>,
+    /// Live documents over every part, and their length in tokens.
+    live_docs: usize,
     total_len: u64,
-    /// Per term, sorted: its number and the ordinals of the documents that
-    /// carry it, ascending, with its frequency in each.
-    postings: BTreeMap<String, SharedFreshTerm>,
-    /// Every document's tokens as term numbers, in token order, document
-    /// after document; `token_starts[ordinal]..token_starts[ordinal + 1]`.
-    tokens: Vec<u32>,
-    token_starts: Vec<usize>,
-    /// The shadowed ids the index holds live, resolved once per manifest
-    /// version (the text generation they were probed against).
-    shadowed_docs: std::sync::Mutex<Option<(u64, ShadowedTextDocs)>>,
+    /// Every unflushed id whose persisted version the index must not serve:
+    /// deletes, relabels, rewrites and new documents.
+    shadowed: imbl::OrdSet<NodeId>,
+    /// The same ids in the order they were added (append-only while the
+    /// memtable lives), so the index-side resolution of the shadowed ids
+    /// (`ShadowedCorpus`) picks up where the previous analysis left it.
+    shadow_log: imbl::Vector<NodeId>,
+    /// The shadowed ids the active index generation holds live, with the
+    /// statistics of the versions it holds; resolved by the first read of a
+    /// generation and seeded from the analysis this one was carried from.
+    negative: Arc<ShadowedCell>,
+}
+
+/// Where a [`SharedFreshText`] keeps its [`ShadowedCorpus`], and the cell of
+/// the analysis it was carried from (whose `shadow_log` is a prefix of its
+/// own), to seed it from; the link is cut once it is resolved.
+#[cfg(feature = "text-index")]
+#[derive(Debug, Default)]
+struct ShadowedCell {
+    corpus: tokio::sync::Mutex<Option<Arc<ShadowedCorpus>>>,
+    from: std::sync::Mutex<Option<Arc<ShadowedCell>>>,
 }
 
 #[cfg(feature = "text-index")]
-#[derive(Debug)]
-struct SharedFreshTerm {
-    number: u32,
-    docs: Vec<(u32, u32)>,
+impl ShadowedCell {
+    fn carried_from(&self) -> Option<Arc<ShadowedCell>> {
+        self.from
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 #[cfg(feature = "text-index")]
-impl SharedFreshText {
-    /// Tokenize `documents` (id and indexed string values, in the index's
-    /// property order) exactly as the per-read merge does.
-    pub(crate) fn build(
-        analyzer: crate::text::TextAnalyzer,
-        documents: impl IntoIterator<Item = (NodeId, Vec<String>)>,
-    ) -> Result<Self> {
-        let mut docs = Vec::new();
-        let mut total_len = 0u64;
-        let mut numbers: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-        let mut lists: Vec<Vec<(u32, u32)>> = Vec::new();
-        let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-        let mut tokens = Vec::new();
-        let mut token_starts = vec![0usize];
-        for (id, fields) in documents {
-            crate::cancel::check()?;
-            let ordinal = u32::try_from(docs.len()).map_err(|_| {
-                Error::Invariant("more unflushed full-text documents than a merge addresses".into())
-            })?;
-            let mut len = 0u64;
-            for field in &fields {
-                let emitted = crate::text::try_visit_tokens_with(analyzer, field, |token| {
-                    let number = match numbers.get(token) {
-                        Some(number) => *number,
-                        None => {
-                            let number = u32::try_from(lists.len()).map_err(|_| {
-                                Error::Invariant(
-                                    "more unflushed full-text terms than a merge addresses".into(),
-                                )
-                            })?;
-                            numbers.insert(token.to_owned(), number);
-                            lists.push(Vec::new());
-                            number
-                        }
-                    };
-                    tokens.push(number);
-                    let count = counts.entry(number).or_insert(0);
-                    *count = count.saturating_add(1);
-                    Ok::<(), Error>(())
-                })?;
-                len = len.saturating_add(emitted as u64);
+impl Drop for ShadowedCell {
+    /// Unlink a long chain one cell at a time instead of recursively.
+    fn drop(&mut self) {
+        let mut next = self
+            .from
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        while let Some(cell) = next {
+            match Arc::try_unwrap(cell) {
+                Ok(mut cell) => {
+                    next = cell
+                        .from
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                }
+                Err(_) => break,
             }
-            for (number, tf) in counts.drain() {
-                lists[number as usize].push((ordinal, tf));
-            }
-            token_starts.push(tokens.len());
-            total_len = total_len.saturating_add(len);
-            docs.push((id, len));
         }
-        let postings = numbers
-            .into_iter()
-            .map(|(term, number)| {
-                let docs = std::mem::take(&mut lists[number as usize]);
-                (term, SharedFreshTerm { number, docs })
-            })
-            .collect();
-        Ok(Self {
-            docs,
-            total_len,
-            postings,
-            tokens,
-            token_starts,
-            shadowed_docs: std::sync::Mutex::new(None),
+    }
+}
+
+/// One part of a [`SharedFreshText`]: an immutable segment shared by every
+/// analysis carried from the one that made it, and the ordinals of it that
+/// a later commit superseded.
+#[cfg(feature = "text-index")]
+#[derive(Debug, Clone)]
+struct FreshTextPart {
+    segment: Arc<FreshTextSegment>,
+    /// Bit per ordinal: set when superseded. `None`: none is.
+    dead: Option<Arc<Vec<u64>>>,
+    live: usize,
+}
+
+#[cfg(feature = "text-index")]
+impl FreshTextPart {
+    fn new(segment: FreshTextSegment) -> Self {
+        let live = segment.docs.len();
+        Self {
+            segment: Arc::new(segment),
+            dead: None,
+            live,
+        }
+    }
+
+    #[inline]
+    fn is_live(&self, ordinal: u32) -> bool {
+        self.dead
+            .as_ref()
+            .is_none_or(|dead| dead[(ordinal / 64) as usize] & (1u64 << (ordinal % 64)) == 0)
+    }
+
+    /// The ordinal of `id` when this part holds it live.
+    fn live_ordinal(&self, id: &NodeId) -> Option<u32> {
+        let ordinal = self
+            .segment
+            .docs
+            .binary_search_by(|(doc, _)| doc.cmp(id))
+            .ok()? as u32;
+        self.is_live(ordinal).then_some(ordinal)
+    }
+
+    fn kill(&mut self, ordinal: u32) {
+        let words = self.segment.docs.len().div_ceil(64);
+        let dead = Arc::make_mut(self.dead.get_or_insert_with(|| Arc::new(vec![0u64; words])));
+        dead[(ordinal / 64) as usize] |= 1u64 << (ordinal % 64);
+        self.live -= 1;
+    }
+
+    fn dead_count(&self) -> usize {
+        self.segment.docs.len() - self.live
+    }
+
+    /// Whether some live document carries `term`.
+    fn has_term(&self, term: &str) -> bool {
+        self.segment.postings.get(term).is_some_and(|list| {
+            self.dead.is_none() || list.docs.iter().any(|(ordinal, _)| self.is_live(*ordinal))
         })
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.docs.len()
+    /// Live documents that carry `term`.
+    fn df(&self, term: &str) -> u64 {
+        self.segment.postings.get(term).map_or(0, |list| {
+            if self.dead.is_none() {
+                list.docs.len() as u64
+            } else {
+                list.docs
+                    .iter()
+                    .filter(|(ordinal, _)| self.is_live(*ordinal))
+                    .count() as u64
+            }
+        })
     }
 
-    /// Approximate resident bytes (logged with the build).
-    pub(crate) fn resident_bytes(&self) -> usize {
-        let postings = self
+    /// The first `limit` terms carrying `prefix` that a live document holds,
+    /// sorted.
+    fn prefix_terms<'a>(&'a self, prefix: &str, limit: usize) -> Vec<&'a str> {
+        self.segment
             .postings
-            .iter()
-            .map(|(term, list)| term.capacity() + 64 + list.docs.capacity() * 8)
-            .sum::<usize>();
-        postings
-            + self.docs.capacity() * std::mem::size_of::<(NodeId, u64)>()
-            + self.tokens.capacity() * 4
-            + self.token_starts.capacity() * std::mem::size_of::<usize>()
-    }
-
-    /// The terms of these documents that start with `prefix`, sorted (the
-    /// vocabulary the exact scan expands a prefix over).
-    fn prefix_terms<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.postings
             .range::<str, _>((
                 std::ops::Bound::Included(prefix),
                 std::ops::Bound::Unbounded,
             ))
-            .take_while(move |(term, _)| term.starts_with(prefix))
+            .take_while(|(term, _)| term.starts_with(prefix))
+            .filter(|(term, _)| self.has_term(term))
             .map(|(term, _)| term.as_str())
+            .take(limit)
+            .collect()
     }
 
-    /// The ordinals, ascending, of the documents that contain every phrase
-    /// at adjacent token positions ([`crate::text::contains_phrase`] on
-    /// their tokens); `None` when no phrase restricts them. Only the
+    /// The live ordinals, ascending, of the documents that contain every
+    /// phrase at adjacent token positions ([`crate::text::contains_phrase`]
+    /// on their tokens); `None` when no phrase restricts them. Only the
     /// documents carrying each phrase's rarest word are looked at.
     fn phrase_ordinals(&self, phrases: &[Vec<String>]) -> Option<Vec<u32>> {
+        let segment = &self.segment;
         let mut allowed: Option<Vec<u32>> = None;
         for phrase in phrases.iter().filter(|phrase| !phrase.is_empty()) {
             let mut numbers = Vec::with_capacity(phrase.len());
             let mut rarest: Option<&SharedFreshTerm> = None;
             for token in phrase {
-                let Some(term) = self.postings.get(token) else {
+                let Some(term) = segment.postings.get(token) else {
                     return Some(Vec::new());
                 };
                 numbers.push(term.number);
@@ -2572,14 +2644,15 @@ impl SharedFreshText {
                 .docs
                 .iter()
                 .map(|(ordinal, _)| *ordinal)
+                .filter(|ordinal| self.is_live(*ordinal))
                 .filter(|ordinal| {
                     allowed
                         .as_ref()
                         .is_none_or(|allowed| allowed.binary_search(ordinal).is_ok())
                 })
                 .filter(|ordinal| {
-                    let ordinal = *ordinal as usize;
-                    self.tokens[self.token_starts[ordinal]..self.token_starts[ordinal + 1]]
+                    segment
+                        .doc_tokens(*ordinal)
                         .windows(numbers.len())
                         .any(|window| window == numbers.as_slice())
                 })
@@ -2588,29 +2661,615 @@ impl SharedFreshText {
         }
         allowed
     }
+}
 
-    fn cached_shadowed(&self, manifest_version: u64) -> Option<ShadowedTextDocs> {
-        let cached = self.shadowed_docs.lock().ok()?;
-        cached
-            .as_ref()
-            .filter(|(version, _)| *version == manifest_version)
-            .map(|(_, docs)| docs.clone())
+/// Unflushed documents tokenized once, in [`NodeId`] order (3.8).
+#[cfg(feature = "text-index")]
+#[derive(Debug)]
+struct FreshTextSegment {
+    /// Each document's id and length in tokens, by ordinal, ids ascending.
+    docs: Vec<(NodeId, u64)>,
+    /// Per term, sorted: its number and the ordinals of the documents that
+    /// carry it, ascending, with its frequency in each.
+    postings: BTreeMap<String, SharedFreshTerm>,
+    /// Every document's tokens as term numbers, in token order, document
+    /// after document; `token_starts[ordinal]..token_starts[ordinal + 1]`.
+    tokens: Vec<u32>,
+    token_starts: Vec<usize>,
+    _charge: crate::search_freshness::FreshTextCharge,
+}
+
+#[cfg(feature = "text-index")]
+#[derive(Debug)]
+struct SharedFreshTerm {
+    number: u32,
+    docs: Vec<(u32, u32)>,
+}
+
+/// A segment's columns before they are charged.
+#[cfg(feature = "text-index")]
+struct SegmentColumns {
+    docs: Vec<(NodeId, u64)>,
+    postings: BTreeMap<String, SharedFreshTerm>,
+    tokens: Vec<u32>,
+    token_starts: Vec<usize>,
+}
+
+#[cfg(feature = "text-index")]
+impl SegmentColumns {
+    fn resident_bytes(&self) -> usize {
+        let postings = self
+            .postings
+            .iter()
+            .map(|(term, list)| term.capacity() + 64 + list.docs.capacity() * 8)
+            .sum::<usize>();
+        postings
+            + self.docs.capacity() * std::mem::size_of::<(NodeId, u64)>()
+            + self.tokens.capacity() * 4
+            + self.token_starts.capacity() * std::mem::size_of::<usize>()
     }
 
-    fn cache_shadowed(&self, manifest_version: u64, docs: &ShadowedTextDocs) {
-        if let Ok(mut cached) = self.shadowed_docs.lock() {
-            *cached = Some((manifest_version, docs.clone()));
+    /// Charge the columns; `None` past the bound.
+    fn charge(self) -> Option<FreshTextSegment> {
+        let charge = crate::search_freshness::FreshTextCharge::try_new(self.resident_bytes())?;
+        Some(FreshTextSegment {
+            docs: self.docs,
+            postings: self.postings,
+            tokens: self.tokens,
+            token_starts: self.token_starts,
+            _charge: charge,
+        })
+    }
+}
+
+/// Builds segment columns from documents in id order: a term number per
+/// distinct term, and each document's postings from its token numbers.
+#[cfg(feature = "text-index")]
+#[derive(Default)]
+struct SegmentBuilder {
+    docs: Vec<(NodeId, u64)>,
+    numbers: std::collections::HashMap<String, u32>,
+    lists: Vec<Vec<(u32, u32)>>,
+    counts: std::collections::HashMap<u32, u32>,
+    tokens: Vec<u32>,
+    token_starts: Vec<usize>,
+}
+
+#[cfg(feature = "text-index")]
+impl SegmentBuilder {
+    fn new() -> Self {
+        Self {
+            token_starts: vec![0],
+            ..Self::default()
+        }
+    }
+
+    fn number(&mut self, token: &str) -> Result<u32> {
+        if let Some(number) = self.numbers.get(token) {
+            return Ok(*number);
+        }
+        let number = u32::try_from(self.lists.len()).map_err(|_| {
+            Error::Invariant("more unflushed full-text terms than a merge addresses".into())
+        })?;
+        self.numbers.insert(token.to_owned(), number);
+        self.lists.push(Vec::new());
+        Ok(number)
+    }
+
+    fn push_token(&mut self, number: u32) {
+        self.tokens.push(number);
+        let count = self.counts.entry(number).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    /// Close the document whose tokens were pushed since the last call.
+    fn finish_doc(&mut self, id: NodeId, len: u64) -> Result<()> {
+        if self.docs.last().is_some_and(|(last, _)| *last >= id) {
+            return Err(Error::Invariant(
+                "unflushed full-text documents out of id order".into(),
+            ));
+        }
+        let ordinal = u32::try_from(self.docs.len()).map_err(|_| {
+            Error::Invariant("more unflushed full-text documents than a merge addresses".into())
+        })?;
+        for (number, tf) in self.counts.drain() {
+            self.lists[number as usize].push((ordinal, tf));
+        }
+        self.token_starts.push(self.tokens.len());
+        self.docs.push((id, len));
+        Ok(())
+    }
+
+    fn finish(mut self) -> SegmentColumns {
+        let postings = self
+            .numbers
+            .into_iter()
+            .map(|(term, number)| {
+                let mut docs = std::mem::take(&mut self.lists[number as usize]);
+                docs.shrink_to_fit();
+                (term, SharedFreshTerm { number, docs })
+            })
+            .collect();
+        self.tokens.shrink_to_fit();
+        self.docs.shrink_to_fit();
+        self.token_starts.shrink_to_fit();
+        SegmentColumns {
+            docs: self.docs,
+            postings,
+            tokens: self.tokens,
+            token_starts: self.token_starts,
         }
     }
 }
 
-/// The shadowed ids the index holds live, with the indexed text of the
-/// persisted version it holds for each.
+#[cfg(feature = "text-index")]
+impl FreshTextSegment {
+    fn doc_tokens(&self, ordinal: u32) -> &[u32] {
+        let ordinal = ordinal as usize;
+        &self.tokens[self.token_starts[ordinal]..self.token_starts[ordinal + 1]]
+    }
+
+    /// Tokenize `documents` (id ascending, and the indexed string values in
+    /// the index's property order) exactly as the per-read merge does.
+    fn tokenize(
+        analyzer: crate::text::TextAnalyzer,
+        documents: impl IntoIterator<Item = (NodeId, Vec<String>)>,
+    ) -> Result<SegmentColumns> {
+        let mut builder = SegmentBuilder::new();
+        for (id, fields) in documents {
+            crate::cancel::check()?;
+            let mut len = 0u64;
+            for field in &fields {
+                let emitted = crate::text::try_visit_tokens_with(analyzer, field, |token| {
+                    let number = builder.number(token)?;
+                    builder.push_token(number);
+                    Ok::<(), Error>(())
+                })?;
+                len = len.saturating_add(emitted as u64);
+            }
+            builder.finish_doc(id, len)?;
+        }
+        Ok(builder.finish())
+    }
+
+    /// The live documents of `parts`, merged in id order, from their term
+    /// numbers (nothing is tokenized again).
+    fn merge(parts: &[&FreshTextPart]) -> Result<SegmentColumns> {
+        let mut builder = SegmentBuilder::new();
+        // Per part: its term numbers' names, and their numbers in the merge.
+        let names = parts
+            .iter()
+            .map(|part| {
+                let mut names = vec![""; part.segment.postings.len()];
+                for (term, list) in &part.segment.postings {
+                    if let Some(slot) = names.get_mut(list.number as usize) {
+                        *slot = term.as_str();
+                    }
+                }
+                names
+            })
+            .collect::<Vec<_>>();
+        let mut remap = parts
+            .iter()
+            .map(|part| vec![u32::MAX; part.segment.postings.len()])
+            .collect::<Vec<_>>();
+        let mut cursors = vec![0u32; parts.len()];
+        loop {
+            crate::cancel::check()?;
+            // The smallest next live id over the parts.
+            let mut next: Option<(usize, u32)> = None;
+            for (index, part) in parts.iter().enumerate() {
+                let mut ordinal = cursors[index];
+                while (ordinal as usize) < part.segment.docs.len() && !part.is_live(ordinal) {
+                    ordinal += 1;
+                }
+                cursors[index] = ordinal;
+                let Some((id, _)) = part.segment.docs.get(ordinal as usize) else {
+                    continue;
+                };
+                if next.is_none_or(|(best, best_ordinal)| {
+                    *id < parts[best].segment.docs[best_ordinal as usize].0
+                }) {
+                    next = Some((index, ordinal));
+                }
+            }
+            let Some((index, ordinal)) = next else {
+                break;
+            };
+            cursors[index] = ordinal + 1;
+            let segment = &parts[index].segment;
+            let (id, len) = segment.docs[ordinal as usize];
+            for &number in segment.doc_tokens(ordinal) {
+                let mapped = &mut remap[index][number as usize];
+                if *mapped == u32::MAX {
+                    *mapped = builder.number(names[index][number as usize])?;
+                }
+                let mapped = *mapped;
+                builder.push_token(mapped);
+            }
+            builder.finish_doc(id, len)?;
+        }
+        Ok(builder.finish())
+    }
+
+    fn resident_bytes(&self) -> usize {
+        let postings = self
+            .postings
+            .iter()
+            .map(|(term, list)| term.capacity() + 64 + list.docs.capacity() * 8)
+            .sum::<usize>();
+        postings
+            + self.docs.capacity() * std::mem::size_of::<(NodeId, u64)>()
+            + self.tokens.capacity() * 4
+            + self.token_starts.capacity() * std::mem::size_of::<usize>()
+    }
+}
+
+/// Parts at most an analysis keeps: past it every part is merged into one.
+#[cfg(feature = "text-index")]
+const MAX_FRESH_TEXT_PARTS: usize = 24;
+
+/// A part whose superseded documents outnumber its live ones (and at least
+/// this many) is rewritten without them.
+#[cfg(feature = "text-index")]
+const FRESH_TEXT_PART_REWRITE_DEAD: usize = 256;
+
+/// One commit's change to an indexed document, as a carried analysis sees
+/// it: the id, and its indexed string values when it now carries the label
+/// and some (`None`: deleted, relabeled, or no indexed text left).
+#[cfg(feature = "text-index")]
+pub(crate) type FreshTextChange = (NodeId, Option<Vec<String>>);
+
+#[cfg(feature = "text-index")]
+impl SharedFreshText {
+    /// The analysis of one committed memtable from scratch: `shadowed` are
+    /// the ids the index must not serve, `documents` the ones scored from
+    /// their own values (ids ascending; each also in `shadowed`). `None`
+    /// when it does not fit the memory bound.
+    pub(crate) fn build(
+        analyzer: crate::text::TextAnalyzer,
+        label: &str,
+        properties: &[String],
+        memtable: crate::memtable::MemtableSnapshot,
+        shadowed: impl IntoIterator<Item = NodeId>,
+        documents: Vec<(NodeId, Vec<String>)>,
+    ) -> Result<Option<Self>> {
+        if !crate::search_freshness::fresh_text_fits(estimate_text_bytes(&documents)) {
+            return Ok(None);
+        }
+        let mut parts = Vec::new();
+        let columns = FreshTextSegment::tokenize(analyzer, documents)?;
+        let total_len = columns.docs.iter().map(|(_, len)| *len).sum();
+        if !columns.docs.is_empty() {
+            let Some(segment) = columns.charge() else {
+                return Ok(None);
+            };
+            parts.push(FreshTextPart::new(segment));
+        }
+        let mut shadow_log = imbl::Vector::new();
+        let mut shadowed_set = imbl::OrdSet::new();
+        for id in shadowed {
+            if shadowed_set.insert(id).is_none() {
+                shadow_log.push_back(id);
+            }
+        }
+        Ok(Some(Self::assemble(
+            analyzer,
+            label,
+            properties,
+            memtable,
+            parts,
+            total_len,
+            shadowed_set,
+            shadow_log,
+            Arc::default(),
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        analyzer: crate::text::TextAnalyzer,
+        label: &str,
+        properties: &[String],
+        memtable: crate::memtable::MemtableSnapshot,
+        parts: Vec<FreshTextPart>,
+        total_len: u64,
+        shadowed: imbl::OrdSet<NodeId>,
+        shadow_log: imbl::Vector<NodeId>,
+        negative: Arc<ShadowedCell>,
+    ) -> Self {
+        let live_docs = parts.iter().map(|part| part.live).sum();
+        Self {
+            analyzer,
+            label: label.to_string(),
+            properties: properties.to_vec(),
+            memtable,
+            same_nodes: std::sync::Mutex::new(None),
+            parts,
+            live_docs,
+            total_len,
+            shadowed,
+            shadow_log,
+            negative,
+        }
+    }
+
+    /// This analysis carried over `changes` (ids ascending, every id whose
+    /// label membership or indexed text a later commit changed), for the
+    /// committed memtable `memtable`: their earlier versions superseded,
+    /// their new ones appended as one part. `None` when that does not fit the
+    /// memory bound (the caller builds nothing then).
+    pub(crate) fn advance(
+        &self,
+        memtable: crate::memtable::MemtableSnapshot,
+        changes: Vec<FreshTextChange>,
+    ) -> Result<Option<Self>> {
+        let mut parts = self.parts.clone();
+        let mut shadowed = self.shadowed.clone();
+        let mut shadow_log = self.shadow_log.clone();
+        let mut total_len = self.total_len;
+        let mut documents = Vec::new();
+        for (id, fields) in changes {
+            for part in parts.iter_mut() {
+                if let Some(ordinal) = part.live_ordinal(&id) {
+                    total_len -= part.segment.docs[ordinal as usize].1;
+                    part.kill(ordinal);
+                    break;
+                }
+            }
+            if shadowed.insert(id).is_none() {
+                shadow_log.push_back(id);
+            }
+            if let Some(fields) = fields {
+                documents.push((id, fields));
+            }
+        }
+        if !crate::search_freshness::fresh_text_fits(estimate_text_bytes(&documents)) {
+            return Ok(None);
+        }
+        let columns = FreshTextSegment::tokenize(self.analyzer, documents)?;
+        total_len += columns.docs.iter().map(|(_, len)| *len).sum::<u64>();
+        if !columns.docs.is_empty() {
+            let Some(segment) = columns.charge() else {
+                return Ok(None);
+            };
+            parts.push(FreshTextPart::new(segment));
+        }
+        if !Self::compact_parts(&mut parts)? {
+            return Ok(None);
+        }
+        let negative = Arc::new(ShadowedCell {
+            corpus: tokio::sync::Mutex::new(None),
+            from: std::sync::Mutex::new(Some(Arc::clone(&self.negative))),
+        });
+        Ok(Some(Self::assemble(
+            self.analyzer,
+            &self.label,
+            &self.properties,
+            memtable,
+            parts,
+            total_len,
+            shadowed,
+            shadow_log,
+            negative,
+        )))
+    }
+
+    /// Merge parts of similar size (the newest into the one before while it
+    /// is at least as large), rewrite parts mostly superseded, and merge
+    /// everything past [`MAX_FRESH_TEXT_PARTS`]. `false` when a merge that
+    /// must happen does not fit the memory bound.
+    fn compact_parts(parts: &mut Vec<FreshTextPart>) -> Result<bool> {
+        parts.retain(|part| part.live > 0);
+        let merged = |inputs: &[FreshTextPart]| -> Result<Option<FreshTextPart>> {
+            let refs = inputs.iter().collect::<Vec<_>>();
+            let columns = FreshTextSegment::merge(&refs)?;
+            Ok(columns.charge().map(FreshTextPart::new))
+        };
+        while parts.len() >= 2 && parts[parts.len() - 1].live >= parts[parts.len() - 2].live {
+            let tail = parts.split_off(parts.len() - 2);
+            match merged(&tail)? {
+                Some(part) => parts.push(part),
+                None => {
+                    parts.extend(tail);
+                    break;
+                }
+            }
+        }
+        for index in 0..parts.len() {
+            let part = &parts[index];
+            if part.dead_count() >= FRESH_TEXT_PART_REWRITE_DEAD && part.dead_count() > part.live {
+                if let Some(rewritten) = merged(std::slice::from_ref(part))? {
+                    parts[index] = rewritten;
+                }
+            }
+        }
+        if parts.len() > MAX_FRESH_TEXT_PARTS {
+            let all = std::mem::take(parts);
+            match merged(&all)? {
+                Some(part) => parts.push(part),
+                None => return Ok(false),
+            }
+        }
+        parts.retain(|part| part.live > 0);
+        Ok(true)
+    }
+
+    /// Whether this analysis describes the node rows of `memtable`.
+    pub(crate) fn describes(&self, memtable: &crate::memtable::MemtableSnapshot) -> bool {
+        if self.memtable.same_rows(memtable) {
+            return true;
+        }
+        let mut same = self
+            .same_nodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if same.as_ref().is_some_and(|known| known.same_rows(memtable)) {
+            return true;
+        }
+        if self.memtable.same_node_rows(memtable) {
+            *same = Some(memtable.clone());
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn matches(
+        &self,
+        label: &str,
+        analyzer: crate::text::TextAnalyzer,
+        properties: &[String],
+    ) -> bool {
+        self.label == label && self.analyzer == analyzer && self.properties == properties
+    }
+
+    /// Live documents scored from their own values.
+    pub(crate) fn len(&self) -> usize {
+        self.live_docs
+    }
+
+    pub(crate) fn shadowed_len(&self) -> usize {
+        self.shadowed.len()
+    }
+
+    /// Bytes of the segments this analysis holds (shared ones included).
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.parts
+            .iter()
+            .map(|part| {
+                part.segment.resident_bytes() + part.dead.as_ref().map_or(0, |dead| dead.len() * 8)
+            })
+            .sum()
+    }
+
+    pub(crate) fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    fn is_shadowed(&self, id: &NodeId) -> bool {
+        self.shadowed.contains(id)
+    }
+
+    fn has_term(&self, term: &str) -> bool {
+        self.parts.iter().any(|part| part.has_term(term))
+    }
+
+    fn df(&self, term: &str) -> u64 {
+        self.parts.iter().map(|part| part.df(term)).sum()
+    }
+
+    /// The first `limit` live terms carrying `prefix`, sorted (the
+    /// vocabulary the exact scan expands a prefix over).
+    fn prefix_terms(&self, prefix: &str, limit: usize) -> Vec<&str> {
+        let mut terms = self
+            .parts
+            .iter()
+            .flat_map(|part| part.prefix_terms(prefix, limit))
+            .collect::<Vec<_>>();
+        terms.sort_unstable();
+        terms.dedup();
+        terms.truncate(limit);
+        terms
+    }
+}
+
+/// A rough upper bound of what tokenizing `documents` keeps.
+#[cfg(feature = "text-index")]
+fn estimate_text_bytes(documents: &[(NodeId, Vec<String>)]) -> usize {
+    documents
+        .iter()
+        .map(|(_, fields)| 64 + fields.iter().map(String::len).sum::<usize>() * 2)
+        .sum()
+}
+
+/// Identifies the index generation the shadowed ids were resolved against.
+#[cfg(feature = "text-index")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextGenerationKey {
+    generation_id: Uuid,
+    next_event_seq: u64,
+    segments: Vec<Uuid>,
+}
+
+#[cfg(feature = "text-index")]
+impl TextGenerationKey {
+    fn of(generation: &OpenedTextGeneration) -> Self {
+        Self {
+            generation_id: generation.state.generation_id,
+            next_event_seq: generation.state.next_event_seq,
+            segments: generation
+                .state
+                .segments
+                .iter()
+                .map(|segment| segment.sst_id)
+                .collect(),
+        }
+    }
+}
+
+/// 3.8: the shadowed ids of a [`SharedFreshText`] that the index holds live,
+/// as statistics of the versions it holds (their count, length and the
+/// documents per term), so a read removes them from the corpus statistics
+/// without tokenizing them again. Extended, not rebuilt, as later commits
+/// shadow more ids, while the generation stays the same.
+#[cfg(feature = "text-index")]
+#[derive(Debug)]
+pub(crate) struct ShadowedCorpus {
+    key: TextGenerationKey,
+    /// How many ids of the analysis's `shadow_log` were resolved.
+    resolved: usize,
+    live: usize,
+    total_len: u64,
+    parts: Vec<Arc<ShadowedPart>>,
+}
+
+#[cfg(feature = "text-index")]
+#[derive(Debug)]
+struct ShadowedPart {
+    df: std::collections::HashMap<String, u32>,
+    _charge: crate::search_freshness::FreshTextCharge,
+}
+
+#[cfg(feature = "text-index")]
+impl ShadowedCorpus {
+    fn df(&self, term: &str) -> u64 {
+        self.parts
+            .iter()
+            .map(|part| u64::from(part.df.get(term).copied().unwrap_or(0)))
+            .sum()
+    }
+}
+
+#[cfg(feature = "text-index")]
+fn shadowed_part_bytes(df: &std::collections::HashMap<String, u32>) -> usize {
+    df.keys().map(|term| term.capacity() + 48).sum::<usize>() + 64
+}
+
+/// The shadowed ids the index holds live: listed with the indexed text of
+/// the persisted version it holds for each (a read of its own), or as the
+/// statistics of those versions (a shared analysis's).
 #[cfg(feature = "text-index")]
 #[derive(Debug, Clone)]
 struct ShadowedTextDocs {
     live: Vec<[u8; 16]>,
     persisted: Vec<Vec<String>>,
+    corpus: Option<Arc<ShadowedCorpus>>,
+}
+
+#[cfg(feature = "text-index")]
+impl ShadowedTextDocs {
+    fn empty() -> Self {
+        Self {
+            live: Vec::new(),
+            persisted: Vec::new(),
+            corpus: None,
+        }
+    }
+
+    /// Shadowed documents the index holds live.
+    fn live_len(&self) -> usize {
+        self.live.len() + self.corpus.as_ref().map_or(0, |corpus| corpus.live)
+    }
 }
 
 /// Which of `node_ids` the generation holds live.
@@ -2675,25 +3334,162 @@ async fn shadowed_text_docs(
     index_name: &str,
     fresh: &TextFreshness,
 ) -> Result<Option<ShadowedTextDocs>> {
-    if fresh.shadowed.is_empty() {
-        return Ok(Some(ShadowedTextDocs {
-            live: Vec::new(),
-            persisted: Vec::new(),
-        }));
-    }
     // 3.8: the shadowed ids of a shared analysis are the same for every read
-    // of its memtable; resolve them once per text generation.
-    let manifest_version = snapshot.manifest().manifest.version;
+    // of its memtable; they are resolved once per index generation, and only
+    // the ids later commits added are resolved for the next memtable.
     if let Some(shared) = &fresh.shared {
-        if let Some(docs) = shared.cached_shadowed(manifest_version) {
-            return Ok(Some(docs));
+        return Ok(
+            shared_shadowed_corpus(snapshot, generation, index_name, shared)
+                .await?
+                .map(|corpus| ShadowedTextDocs {
+                    corpus: Some(corpus),
+                    ..ShadowedTextDocs::empty()
+                }),
+        );
+    }
+    if fresh.shadowed.is_empty() {
+        return Ok(Some(ShadowedTextDocs::empty()));
+    }
+    resolve_shadowed_text_docs(snapshot, generation, index_name, fresh).await
+}
+
+/// The [`ShadowedCorpus`] of `shared` for `generation`: the seed carried
+/// from the previous analysis when it was resolved against the same
+/// generation, extended with the ids shadowed since; from scratch otherwise.
+#[cfg(feature = "text-index")]
+async fn shared_shadowed_corpus(
+    snapshot: &Snapshot<'_>,
+    generation: &OpenedTextGeneration,
+    index_name: &str,
+    shared: &SharedFreshText,
+) -> Result<Option<Arc<ShadowedCorpus>>> {
+    let key = TextGenerationKey::of(generation);
+    let mut slot = shared.negative.corpus.lock().await;
+    let mut seed = slot.clone().filter(|seed| seed.key == key);
+    if seed
+        .as_ref()
+        .is_some_and(|seed| seed.resolved == shared.shadow_log.len())
+    {
+        return Ok(seed);
+    }
+    if seed.is_none() {
+        // The nearest analysis this one was carried from that resolved its
+        // ids against the same generation: its ids are the first ones of
+        // this analysis's log (waiting for one being resolved right now).
+        let mut from = shared.negative.carried_from();
+        while let Some(cell) = from {
+            let resolved = cell.corpus.lock().await.clone();
+            if let Some(resolved) = resolved {
+                seed = Some(resolved)
+                    .filter(|seed| seed.key == key && seed.resolved <= shared.shadow_log.len());
+                break;
+            }
+            from = cell.carried_from();
         }
     }
-    let resolved = resolve_shadowed_text_docs(snapshot, generation, index_name, fresh).await?;
-    if let (Some(shared), Some(docs)) = (&fresh.shared, &resolved) {
-        shared.cache_shadowed(manifest_version, docs);
+    let start = seed.as_ref().map_or(0, |seed| seed.resolved);
+    let mut live = seed.as_ref().map_or(0, |seed| seed.live);
+    let mut total_len = seed.as_ref().map_or(0, |seed| seed.total_len);
+    let mut parts = seed
+        .as_ref()
+        .map_or_else(Vec::new, |seed| seed.parts.clone());
+    let ids = shared
+        .shadow_log
+        .iter()
+        .skip(start)
+        .map(|id| *id.0.as_bytes())
+        .collect::<Vec<_>>();
+    let Some(live_ids) = live_text_ids(generation, &ids).await? else {
+        return Ok(None);
+    };
+    if !live_ids.is_empty() {
+        let node_ids = live_ids
+            .iter()
+            .map(|id| NodeId(Uuid::from_bytes(*id)))
+            .collect::<Vec<_>>();
+        let persisted = snapshot
+            .persisted_text_fields(&shared.label, &shared.properties, &node_ids)
+            .await?;
+        let mut df: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for document in persisted {
+            crate::cancel::check()?;
+            // The index covers exactly the persisted corpus: a document it
+            // holds live without a persisted searchable version means the
+            // two diverge.
+            let Some(fields) = document else {
+                tracing::warn!(
+                    index = index_name,
+                    "full-text index holds a document the persisted corpus does not; exact scan"
+                );
+                return Ok(None);
+            };
+            seen.clear();
+            for field in &fields {
+                let emitted = crate::text::try_visit_tokens_with(shared.analyzer, field, |token| {
+                    if !seen.contains(token) {
+                        seen.insert(token.to_owned());
+                    }
+                    Ok::<(), std::convert::Infallible>(())
+                });
+                let emitted = match emitted {
+                    Ok(emitted) => emitted,
+                    Err(never) => match never {},
+                };
+                total_len = total_len.saturating_add(emitted as u64);
+            }
+            for term in seen.drain() {
+                let count = df.entry(term).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+            live += 1;
+        }
+        let Some(charge) =
+            crate::search_freshness::FreshTextCharge::try_new(shadowed_part_bytes(&df))
+        else {
+            return Ok(None);
+        };
+        parts.push(Arc::new(ShadowedPart {
+            df,
+            _charge: charge,
+        }));
+        if parts.len() > MAX_FRESH_TEXT_PARTS {
+            let mut merged: std::collections::HashMap<String, u32> =
+                std::collections::HashMap::new();
+            for part in &parts {
+                for (term, count) in &part.df {
+                    let total = merged.entry(term.clone()).or_insert(0);
+                    *total = total.saturating_add(*count);
+                }
+            }
+            let Some(charge) =
+                crate::search_freshness::FreshTextCharge::try_new(shadowed_part_bytes(&merged))
+            else {
+                return Ok(None);
+            };
+            parts = vec![Arc::new(ShadowedPart {
+                df: merged,
+                _charge: charge,
+            })];
+        }
     }
-    Ok(resolved)
+    let corpus = Arc::new(ShadowedCorpus {
+        key,
+        resolved: shared.shadow_log.len(),
+        live,
+        total_len,
+        parts,
+    });
+    *slot = Some(Arc::clone(&corpus));
+    drop(slot);
+    let retired = shared
+        .negative
+        .from
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    drop(retired);
+    Ok(Some(corpus))
 }
 
 #[cfg(feature = "text-index")]
@@ -2714,7 +3510,7 @@ async fn resolve_shadowed_text_docs(
     if live.is_empty() {
         return Ok(Some(ShadowedTextDocs {
             live,
-            persisted: Vec::new(),
+            ..ShadowedTextDocs::empty()
         }));
     }
     let ids = live
@@ -2740,6 +3536,7 @@ async fn resolve_shadowed_text_docs(
     Ok(Some(ShadowedTextDocs {
         live,
         persisted: fields,
+        corpus: None,
     }))
 }
 
@@ -2865,6 +3662,7 @@ impl FreshTextMerge {
             .iter()
             .map(|fields| analyse(fields))
             .collect::<Vec<_>>();
+        let shadowed_corpus = shadowed.corpus.as_deref();
         let current_docs = fresh
             .current
             .iter()
@@ -2890,7 +3688,7 @@ impl FreshTextMerge {
                         || fresh
                             .shared
                             .as_ref()
-                            .is_some_and(|shared| shared.postings.contains_key(term))
+                            .is_some_and(|shared| shared.has_term(term))
                 };
                 let mut candidates = BTreeSet::new();
                 for term in &index.selected {
@@ -2899,7 +3697,8 @@ impl FreshTextMerge {
                     let gone = shadowed_docs
                         .iter()
                         .filter(|analysis| analysis.tf[position] > 0)
-                        .count() as u64;
+                        .count() as u64
+                        + shadowed_corpus.map_or(0, |corpus| corpus.df(term));
                     if df.checked_sub(gone)? > 0 || fresh_has(term) {
                         candidates.insert(term.clone());
                     }
@@ -2928,9 +3727,9 @@ impl FreshTextMerge {
                 if let Some(shared) = &fresh.shared {
                     fresh_terms.extend(
                         shared
-                            .prefix_terms(prefix)
-                            .filter(|term| within(term))
-                            .take(crate::text::PREFIX_EXPANSION_LIMIT),
+                            .prefix_terms(prefix, crate::text::PREFIX_EXPANSION_LIMIT)
+                            .into_iter()
+                            .filter(|term| within(term)),
                     );
                 }
                 candidates.extend(
@@ -2992,13 +3791,18 @@ impl FreshTextMerge {
                 }
             }
         }
+        if let Some(corpus) = shadowed_corpus {
+            document_count = document_count.checked_sub(u64::try_from(corpus.live).ok()?)?;
+            total_document_len = total_document_len.checked_sub(corpus.total_len)?;
+            for (df, term) in document_frequency.iter_mut().zip(&scored) {
+                *df = df.checked_sub(corpus.df(term))?;
+            }
+        }
         if let Some(shared) = &fresh.shared {
-            document_count = document_count.checked_add(u64::try_from(shared.docs.len()).ok()?)?;
+            document_count = document_count.checked_add(u64::try_from(shared.live_docs).ok()?)?;
             total_document_len = total_document_len.checked_add(shared.total_len)?;
             for (df, term) in document_frequency.iter_mut().zip(&scored) {
-                if let Some(list) = shared.postings.get(term) {
-                    *df = df.checked_add(u64::try_from(list.docs.len()).ok()?)?;
-                }
+                *df = df.checked_add(shared.df(term))?;
             }
         }
         let mut current = Vec::with_capacity(current_docs.len());
@@ -3070,35 +3874,49 @@ impl FreshTextMerge {
                 return hits;
             }
             // A phrase gates candidacy (3.8: checked on the shared tokens).
-            let allowed = shared.phrase_ordinals(&self.expanded.phrases);
-            // Per document, the terms add up in the scored order, as below.
-            let mut scores = vec![0.0f64; shared.docs.len()];
-            let mut touched = Vec::new();
-            for (idf, term) in idfs.iter().zip(&self.scored) {
-                let Some(list) = shared.postings.get(term) else {
+            for part in &shared.parts {
+                let segment = &part.segment;
+                if !self
+                    .scored
+                    .iter()
+                    .any(|term| segment.postings.contains_key(term))
+                {
                     continue;
-                };
-                for &(ordinal, tf) in &list.docs {
-                    if allowed
-                        .as_ref()
-                        .is_some_and(|allowed| allowed.binary_search(&ordinal).is_err())
-                    {
-                        continue;
-                    }
-                    let ordinal = ordinal as usize;
-                    let len = shared.docs[ordinal].1 as usize;
-                    if scores[ordinal] == 0.0 {
-                        touched.push(ordinal);
-                    }
-                    scores[ordinal] += crate::text::bm25_term_score(*idf, tf, len, avg_len);
                 }
-            }
-            touched.sort_unstable();
-            touched.dedup();
-            for ordinal in touched {
-                let score = scores[ordinal];
-                if score > 0.0 && score.is_finite() {
-                    hits.push((shared.docs[ordinal].0, score));
+                let allowed = part.phrase_ordinals(&self.expanded.phrases);
+                if allowed.as_ref().is_some_and(Vec::is_empty) {
+                    continue;
+                }
+                // Per document, the terms add up in the scored order, as below.
+                let mut scores = vec![0.0f64; segment.docs.len()];
+                let mut touched = Vec::new();
+                for (idf, term) in idfs.iter().zip(&self.scored) {
+                    let Some(list) = segment.postings.get(term) else {
+                        continue;
+                    };
+                    for &(ordinal, tf) in &list.docs {
+                        if !part.is_live(ordinal)
+                            || allowed
+                                .as_ref()
+                                .is_some_and(|allowed| allowed.binary_search(&ordinal).is_err())
+                        {
+                            continue;
+                        }
+                        let ordinal = ordinal as usize;
+                        let len = segment.docs[ordinal].1 as usize;
+                        if scores[ordinal] == 0.0 {
+                            touched.push(ordinal);
+                        }
+                        scores[ordinal] += crate::text::bm25_term_score(*idf, tf, len, avg_len);
+                    }
+                }
+                touched.sort_unstable();
+                touched.dedup();
+                for ordinal in touched {
+                    let score = scores[ordinal];
+                    if score > 0.0 && score.is_finite() {
+                        hits.push((segment.docs[ordinal].0, score));
+                    }
                 }
             }
         }
@@ -3168,7 +3986,7 @@ pub(super) async fn text_query_stats(
     let Some(global) = global_text_stats(&generation, &expanded).await? else {
         return Ok(ActiveSearch::Unavailable);
     };
-    if shadowed.live.is_empty() && !fresh.has_current() {
+    if shadowed.live_len() == 0 && !fresh.has_current() {
         return Ok(ActiveSearch::Ready((expanded, global)));
     }
     match FreshTextMerge::new(query, &expanded, &global, &prefixes, &shadowed, fresh) {
@@ -3349,7 +4167,7 @@ async fn text_search_in_share(
     // reads) are independent: overlap them. Each outcome is still examined
     // in the serial order below, so the result and the error that surfaces
     // are the serial ones; only work the serial order would skip may run.
-    let overlap = !fresh.shadowed.is_empty()
+    let overlap = fresh.has_shadowed()
         && !query.is_empty()
         && k != Some(0)
         && crate::cold_path::text_segment_search_concurrent();
@@ -3400,7 +4218,7 @@ async fn text_search_in_share(
     }) {
         return Ok(ActiveSearch::Unavailable);
     }
-    let merging = !shadowed.live.is_empty() || fresh.has_current();
+    let merging = shadowed.live_len() > 0 || fresh.has_current();
     if query.is_empty() || k == Some(0) || (!merging && generation.document_count == 0) {
         return Ok(ActiveSearch::Ready(Vec::new()));
     }
@@ -3479,7 +4297,7 @@ async fn text_search_in_share(
     unbounded_union_within_cap(expanded, &merge.global, k, &canonical_groups)?;
     // Every shadowed document the index holds may rank inside the top-k it
     // returns; fetch past them so dropping them leaves k exact hits.
-    let fetch = k.map(|k| k.saturating_add(shadowed.live.len()));
+    let fetch = k.map(|k| k.saturating_add(shadowed.live_len()));
     let score_stage = SearchStage::start("score");
     let mut hits = if generation.document_count == 0 {
         Vec::new()
@@ -3500,8 +4318,8 @@ async fn text_search_in_share(
         }
     };
     drop(score_stage);
-    let shadowed_ids = fresh.shadowed.iter().copied().collect::<BTreeSet<_>>();
-    hits.retain(|(id, _)| !shadowed_ids.contains(id.0.as_bytes()));
+    let shadowed_ids = fresh.shadowed_lookup();
+    hits.retain(|(id, _)| !shadowed_ids.contains(id));
     let current = merge.score_current(fresh, &canonical_groups);
     match members {
         // Unflushed documents of a member search: only members rank.
@@ -3536,7 +4354,7 @@ async fn text_search_in_share(
     crate::route_telemetry::record_text_fresh_merged();
     tracing::debug!(
         index = index_name,
-        shadowed = shadowed.live.len(),
+        shadowed = shadowed.live_len(),
         fresh = fresh.current.len() + fresh.shared.as_ref().map_or(0, |shared| shared.len()),
         returned = hits.len(),
         "Search-LSM text query merged unflushed documents"
@@ -6395,5 +7213,284 @@ mod text_open_tests {
         let after = crate::warm::stats();
         assert_eq!(generation.segments.len(), 4);
         assert!(after.text_reader_hits >= before.text_reader_hits + 4);
+    }
+}
+
+/// 3.8: the analysis of unflushed full-text documents carried from commit
+/// to commit equals the one built from scratch for the same documents.
+#[cfg(all(test, feature = "text-index"))]
+mod fresh_text_carry_tests {
+    use super::*;
+
+    use std::collections::BTreeSet;
+
+    impl SharedFreshText {
+        /// `(id, tf)` of every live document that carries `term`.
+        fn live_postings(&self, term: &str) -> BTreeSet<(NodeId, u32)> {
+            let mut out = BTreeSet::new();
+            for part in &self.parts {
+                if let Some(list) = part.segment.postings.get(term) {
+                    for (ordinal, tf) in &list.docs {
+                        if part.is_live(*ordinal) {
+                            out.insert((part.segment.docs[*ordinal as usize].0, *tf));
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        /// Every live document's id and length.
+        fn live_lengths(&self) -> BTreeMap<NodeId, u64> {
+            let mut out = BTreeMap::new();
+            for part in &self.parts {
+                for (ordinal, (id, len)) in part.segment.docs.iter().enumerate() {
+                    if part.is_live(ordinal as u32) {
+                        assert!(out.insert(*id, *len).is_none(), "{id} live twice");
+                    }
+                }
+            }
+            out
+        }
+
+        fn phrase_ids(&self, phrases: &[Vec<String>]) -> BTreeSet<NodeId> {
+            let mut out = BTreeSet::new();
+            for part in &self.parts {
+                if let Some(ordinals) = part.phrase_ordinals(phrases) {
+                    out.extend(
+                        ordinals
+                            .into_iter()
+                            .map(|ordinal| part.segment.docs[ordinal as usize].0),
+                    );
+                }
+            }
+            out
+        }
+    }
+
+    fn id(value: u64) -> NodeId {
+        NodeId(Uuid::from_u128(u128::from(value) + 1))
+    }
+
+    struct Draw(u64);
+
+    impl Draw {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn text(&mut self) -> String {
+            let words = 3 + self.next() % 12;
+            (0..words)
+                .map(|_| match self.next() % 10 {
+                    0 => "graph".to_string(),
+                    1 => "engine".to_string(),
+                    2 => format!("zq{}", self.next() % 40),
+                    _ => format!("w{}", self.next() % 60),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    }
+
+    fn assert_same(carried: &SharedFreshText, scratch: &SharedFreshText, context: &str) {
+        assert_eq!(carried.live_lengths(), scratch.live_lengths(), "{context}");
+        assert_eq!(carried.len(), scratch.len(), "{context}");
+        assert_eq!(carried.total_len, scratch.total_len, "{context}");
+        assert_eq!(carried.shadowed, scratch.shadowed, "{context}");
+        let mut vocabulary = BTreeSet::new();
+        for analysis in [carried, scratch] {
+            for part in &analysis.parts {
+                vocabulary.extend(part.segment.postings.keys().cloned());
+            }
+        }
+        for term in &vocabulary {
+            assert_eq!(
+                carried.live_postings(term),
+                scratch.live_postings(term),
+                "{context}: {term}"
+            );
+            assert_eq!(carried.df(term), scratch.df(term), "{context}: {term}");
+            assert_eq!(
+                carried.has_term(term),
+                scratch.has_term(term),
+                "{context}: {term}"
+            );
+        }
+        for prefix in ["zq", "zq1", "w", "w5", "g", "x"] {
+            for limit in [1, 5, 64] {
+                assert_eq!(
+                    carried.prefix_terms(prefix, limit),
+                    scratch.prefix_terms(prefix, limit),
+                    "{context}: {prefix}* limit {limit}"
+                );
+            }
+        }
+        for phrase in [
+            vec!["graph", "engine"],
+            vec!["engine", "graph"],
+            vec!["w1", "w2"],
+            vec!["zq3", "graph"],
+        ] {
+            let phrases = vec![phrase.iter().map(|word| word.to_string()).collect()];
+            assert_eq!(
+                carried.phrase_ids(&phrases),
+                scratch.phrase_ids(&phrases),
+                "{context}: {phrase:?}"
+            );
+        }
+    }
+
+    /// Many commits of inserts, rewrites, deletes and texts emptied, each
+    /// carried over: after every one, the carried analysis has the live
+    /// documents, lengths, postings, document frequencies, prefix
+    /// vocabulary and phrase matches of a from-scratch build, while its
+    /// parts stay few (merged as they grow).
+    #[test]
+    fn a_carried_analysis_equals_one_built_from_scratch() {
+        let analyzer = crate::text::TextAnalyzer::default();
+        let properties = vec!["body".to_string()];
+        let memtable = crate::memtable::MemtableSnapshot::empty();
+        let mut draw = Draw(3);
+        // The model: every id ever shadowed, and the live documents.
+        let mut shadowed = BTreeSet::new();
+        let mut live: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
+        for value in 0..50 {
+            let key = id(value);
+            shadowed.insert(key);
+            live.insert(key, vec![draw.text()]);
+        }
+        let mut carried = SharedFreshText::build(
+            analyzer,
+            "Doc",
+            &properties,
+            memtable.clone(),
+            shadowed.iter().copied(),
+            live.iter().map(|(id, f)| (*id, f.clone())).collect(),
+        )
+        .unwrap()
+        .unwrap();
+        let mut next = 50u64;
+        let mut most_parts = 0;
+        // Ids changed by commits no analysis was carried over yet.
+        let mut pending: BTreeSet<NodeId> = BTreeSet::new();
+        for commit in 0..300 {
+            let mut changes: BTreeMap<NodeId, Option<Vec<String>>> = BTreeMap::new();
+            // Inserts.
+            for _ in 0..(draw.next() % 6) {
+                let key = id(next);
+                next += 1;
+                changes.insert(key, Some(vec![draw.text()]));
+            }
+            // Rewrites, deletes, emptied texts and returns of earlier ids.
+            for _ in 0..(draw.next() % 5) {
+                let key = id(draw.next() % next);
+                let change = match draw.next() % 4 {
+                    0 | 1 => Some(vec![draw.text()]),
+                    2 => None,
+                    _ => Some(vec![draw.text(), draw.text()]),
+                };
+                changes.insert(key, change);
+            }
+            for (key, change) in changes {
+                shadowed.insert(key);
+                pending.insert(key);
+                match change {
+                    Some(fields) => {
+                        live.insert(key, fields);
+                    }
+                    None => {
+                        live.remove(&key);
+                    }
+                }
+            }
+            if commit % 7 == 6 {
+                // A commit no read saw: the next one carries two.
+                continue;
+            }
+            let carry = std::mem::take(&mut pending)
+                .into_iter()
+                .map(|key| (key, live.get(&key).cloned()))
+                .collect();
+            carried = carried.advance(memtable.clone(), carry).unwrap().unwrap();
+            most_parts = most_parts.max(carried.part_count());
+            let scratch = SharedFreshText::build(
+                analyzer,
+                "Doc",
+                &properties,
+                memtable.clone(),
+                shadowed.iter().copied(),
+                live.iter().map(|(id, f)| (*id, f.clone())).collect(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_same(&carried, &scratch, &format!("commit {commit}"));
+        }
+        assert!(most_parts <= 16, "{most_parts} parts");
+    }
+
+    /// The analyses are charged while they live, and one that would pass
+    /// the bound is not built.
+    #[test]
+    fn shared_analyses_are_charged_and_bounded() {
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "shared_analyses_are_charged_and_bounded",
+        ) {
+            return;
+        }
+        let analyzer = crate::text::TextAnalyzer::default();
+        let properties = vec!["body".to_string()];
+        let memtable = crate::memtable::MemtableSnapshot::empty();
+        let documents = (0..200)
+            .map(|value| {
+                (
+                    id(value),
+                    vec![format!("graph engine w{value} zq{}", value % 9)],
+                )
+            })
+            .collect::<Vec<_>>();
+        let held = crate::search_freshness::fresh_text_shared_bytes();
+        let built = SharedFreshText::build(
+            analyzer,
+            "Doc",
+            &properties,
+            memtable.clone(),
+            documents.iter().map(|(id, _)| *id),
+            documents.clone(),
+        )
+        .unwrap()
+        .unwrap();
+        let charged = crate::search_freshness::fresh_text_shared_bytes() - held;
+        assert!(charged >= built.resident_bytes(), "{charged}");
+        let carried = built
+            .advance(
+                memtable.clone(),
+                vec![(id(3), None), (id(500), Some(vec!["fresh graph".into()]))],
+            )
+            .unwrap()
+            .unwrap();
+        drop(built);
+        assert!(crate::search_freshness::fresh_text_shared_bytes() > held);
+        drop(carried);
+        assert_eq!(crate::search_freshness::fresh_text_shared_bytes(), held);
+
+        crate::search_freshness::set_fresh_text_shared_max_bytes_for_tests(Some(held + 1_024));
+        let refused = SharedFreshText::build(
+            analyzer,
+            "Doc",
+            &properties,
+            memtable,
+            documents.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            documents,
+        )
+        .unwrap();
+        assert!(refused.is_none());
+        assert_eq!(crate::search_freshness::fresh_text_shared_bytes(), held);
+        crate::search_freshness::set_fresh_text_shared_max_bytes_for_tests(None);
     }
 }

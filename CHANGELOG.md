@@ -2529,10 +2529,27 @@ the entries under Added, Changed and Fixed have the detail.
   word, and a prefix expands over the flushed and unflushed words exactly
   as the exact scan expands it. Below the bound too, a prefix that an
   unflushed document carries no longer sends the read to the exact scan.
-  A read with native filter groups, a read inside a transaction, and a
-  read while a bulk load is still committing (each committed memtable gets
-  its own analysis) still take the exact scan past the bound; see **Known
-  limits**. Measured with 800,000 indexed NQ passages plus 40,000
+  The analysis is carried from commit to commit: the first read after a
+  commit builds the new memtable's analysis from the previous one, masking
+  the earlier versions of the documents the commits changed and appending
+  their new versions as one more part (parts of similar size are merged,
+  so there are few), so reads while a bulk load is still committing
+  neither analyse every unflushed document again after each commit nor
+  fall back to the exact scan because a commit landed. The index's
+  versions of the documents the commits rewrote or deleted are looked up
+  once per analysis, not by every read (before, such a document counted
+  twice against the bound, and past it every read took the exact scan
+  until the next flush). The analyses are held in memory together up to
+  `NAMIDB_SEARCH_FRESH_TEXT_SHARED_MAX_BYTES` (an eighth of
+  `NAMIDB_MEMORY_MAX_BYTES`, or 1 GiB without it); one that would pass it
+  is not built, and its reads take the exact scan past the bound as 3.7.0
+  did. `/metrics` counts the analyses by kind
+  (`namidb_search_text_fresh_analyses_total{kind="full"|"carried"}`) and
+  shows the bytes they hold (`namidb_search_text_fresh_analysis_bytes`). A
+  read with native filter groups and a read inside a transaction still
+  take the exact scan past the bound; see **Known limits**. The figures
+  below were measured before the analysis was carried. Measured with
+  800,000 indexed NQ passages plus 40,000
   unflushed ones, 12 CPUs and 64 connections for 120 s, straight after the
   load: 0 errors and 128,937 answers (the first in the first second), where
   the same build before the change had 135 errors and 70,173 answers (12 in
@@ -2562,7 +2579,16 @@ the entries under Added, Changed and Fixed have the detail.
   assertions still fail it. In two runs of that scenario after this
   change no request failed (23,749 and 24,745 answers), no search fell
   back to the exact scan, and peak resident memory was 13.8 GB and 13.2
-  GB.
+  GB. The gap itself (reproduced with a small decoded-block cache) came
+  from the read-ahead of a search's posting lists: its first round skips
+  the blocks the decoded-block cache holds, and when the cache dropped
+  such a block (other searches filling it) before the search reached it,
+  the search read a whole read-ahead window again and queued it behind the
+  blocks it still held, so the same block was missing again further on and
+  each such gap queued one more window it had not reserved (logged up to
+  19.6 MB against 2.4 MB reserved). The read now fills only the gap, in
+  front of the queued blocks, so a list holds at most the one window its
+  search reserved; hits and scores are unchanged.
 - **A 1 GiB engine was killed by a small vector write load (3.7.0 stalled
   or was killed too).** Where the kernel's transparent huge page mode is
   `always`, the allocator's heap was backed by 2 MiB pages, and memory it
@@ -2611,15 +2637,16 @@ affects 3.7.0 unless it says otherwise.
   a second), no refusals, at most 764 MiB of anonymous memory, and every
   row in the store before and after a restart. Give such loads 2 GiB for
   headroom.
-- **Full-text reads while a bulk load is still committing, past 5,000
-  unflushed documents,** take the exact scan of the label (see **Fixed**):
-  each commit starts a new memtable, and its reads build their own shared
-  analysis of it, at most two at a time. With 800,000 NQ passages indexed,
-  plain queries at 64 connections while a 600,000-document load was still
-  committing had 178 errors (503 `overloaded`) and 5,358 answers (3.7.0:
-  102 and 57). Reads with native filter groups and reads inside a
-  transaction past the bound do the same. The early flush ends it;
-  `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound.
+- **Full-text reads with native filter groups or inside a transaction,
+  past 5,000 unflushed documents,** take the exact scan of the label (see
+  **Fixed**): the shared analysis of the unflushed documents does not
+  carry their filter values or a transaction's staged rows. The early
+  flush ends it; `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound. Plain
+  reads while a bulk load is still committing are carried from commit to
+  commit since this release (in an earlier 3.8 build, plain queries at 64
+  connections against 800,000 indexed passages while a 600,000-document
+  load was still committing had 178 errors, 503 `overloaded`, and 3.7.0
+  had 102).
 - **A row of a long pattern compares each relationship with every earlier
   one.** Planning a pattern is linear in its steps (see **Fixed**), but
   when a hop runs it still checks the relationship it binds against each

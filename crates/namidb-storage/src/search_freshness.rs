@@ -6,14 +6,19 @@
 //! `search.bm25` into an `O(corpus)` scan. That merge costs `O(fresh
 //! documents)` per query; past [`fresh_text_max_docs`] the reads of a
 //! committed memtable share one analysis of its documents instead (3.8;
-//! before, each read took the exact flat scan), built by the first read,
-//! and ask the namespace's flush loop for an early flush, which folds the
-//! documents into the index and restores the native route. A read that
-//! cannot use the shared analysis (a transaction overlay, native filter
-//! groups, two analyses already being built) still takes the exact flat
-//! scan past the bound, counts it and logs it once per snapshot.
+//! before, each read took the exact flat scan), built by the first read and
+//! carried from one committed memtable to the next over the ids each commit
+//! changed (so reads during a bulk load do not re-analyse every unflushed
+//! document after each commit), and ask the namespace's flush loop for an
+//! early flush, which folds the documents into the index and restores the
+//! native route. The analyses are bounded together by
+//! [`fresh_text_shared_max_bytes`]. A read that cannot use a shared analysis
+//! (a transaction overlay, native filter groups, two analyses of whole
+//! memtables already being built, the memory bound) still takes the exact
+//! flat scan past the bound, counts it and logs it once per snapshot.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Default fresh-document bound of one full-text read.
@@ -30,6 +35,123 @@ pub fn fresh_text_max_docs() -> usize {
             .and_then(|value| value.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_FRESH_TEXT_MAX_DOCS)
     })
+}
+
+/// `NAMIDB_SEARCH_FRESH_TEXT_SHARED_MAX_BYTES`: the most memory the shared
+/// analyses of unflushed full-text documents (see
+/// [`fresh_text_max_docs`]) may hold together in the process. Default: an
+/// eighth of the process memory ceiling (`NAMIDB_MEMORY_MAX_BYTES`), or
+/// 1 GiB without one. An analysis that would pass it is not built: its reads
+/// take the exact scan past the bound, as before 3.8.
+pub const FRESH_TEXT_SHARED_MAX_BYTES_ENV: &str = "NAMIDB_SEARCH_FRESH_TEXT_SHARED_MAX_BYTES";
+const DEFAULT_FRESH_TEXT_SHARED_MAX_BYTES: usize = 1 << 30;
+const FRESH_TEXT_SHARED_CEILING_DIVISOR: usize = 8;
+
+static FRESH_TEXT_SHARED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The bound of [`FRESH_TEXT_SHARED_MAX_BYTES_ENV`].
+pub fn fresh_text_shared_max_bytes() -> usize {
+    static CONFIGURED: OnceLock<Option<usize>> = OnceLock::new();
+    #[cfg(test)]
+    if let Some(bytes) = test_shared_max_bytes() {
+        return bytes;
+    }
+    let configured = *CONFIGURED.get_or_init(|| {
+        std::env::var(FRESH_TEXT_SHARED_MAX_BYTES_ENV)
+            .ok()
+            .and_then(|value| value.trim().replace('_', "").parse::<usize>().ok())
+    });
+    configured.unwrap_or_else(|| match crate::cache_budget::memory_ceiling_bytes() {
+        0 => DEFAULT_FRESH_TEXT_SHARED_MAX_BYTES,
+        ceiling => ceiling / FRESH_TEXT_SHARED_CEILING_DIVISOR,
+    })
+}
+
+#[cfg(test)]
+static TEST_SHARED_MAX_BYTES: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[cfg(test)]
+fn test_shared_max_bytes() -> Option<usize> {
+    match TEST_SHARED_MAX_BYTES.load(Ordering::Relaxed) {
+        usize::MAX => None,
+        bytes => Some(bytes),
+    }
+}
+
+/// Tests: override the bound (`None` restores the configured one).
+#[cfg(test)]
+pub(crate) fn set_fresh_text_shared_max_bytes_for_tests(bytes: Option<usize>) {
+    TEST_SHARED_MAX_BYTES.store(bytes.unwrap_or(usize::MAX), Ordering::Relaxed);
+}
+
+/// Bytes the shared analyses of unflushed full-text documents hold now.
+pub fn fresh_text_shared_bytes() -> usize {
+    FRESH_TEXT_SHARED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Whether `bytes` more would still fit the bound (a check before work that
+/// is then charged with [`FreshTextCharge`]).
+pub(crate) fn fresh_text_fits(bytes: usize) -> bool {
+    fresh_text_shared_bytes().saturating_add(bytes) <= fresh_text_shared_max_bytes()
+}
+
+/// Memory held by a part of a shared analysis, counted in
+/// [`fresh_text_shared_bytes`] until it is dropped.
+#[derive(Debug)]
+pub(crate) struct FreshTextCharge(usize);
+
+impl FreshTextCharge {
+    /// Charge `bytes`; `None` when they would pass the bound.
+    pub(crate) fn try_new(bytes: usize) -> Option<Self> {
+        let max = fresh_text_shared_max_bytes();
+        let mut current = FRESH_TEXT_SHARED_BYTES.load(Ordering::Relaxed);
+        loop {
+            let next = current.checked_add(bytes).filter(|next| *next <= max)?;
+            match FRESH_TEXT_SHARED_BYTES.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(bytes)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for FreshTextCharge {
+    fn drop(&mut self) {
+        FRESH_TEXT_SHARED_BYTES.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
+/// An analysis was not built because it would pass
+/// [`fresh_text_shared_max_bytes`]: logged once per minute, an early flush
+/// requested (the reads take the exact scan past the bound meanwhile).
+#[cfg(feature = "text-index")]
+pub(crate) fn note_shared_over_bound(namespace: &str, index: &str) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let first = {
+        let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let due = last.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60));
+        if due {
+            *last = Some(std::time::Instant::now());
+        }
+        due
+    };
+    if first {
+        tracing::warn!(
+            namespace,
+            index,
+            held_bytes = fresh_text_shared_bytes(),
+            max_bytes = fresh_text_shared_max_bytes(),
+            setting = FRESH_TEXT_SHARED_MAX_BYTES_ENV,
+            "full-text analysis of unflushed documents would pass its memory bound; \
+             reads past the fresh-document bound take the exact scan until the flush"
+        );
+    }
+    request_flush(namespace);
 }
 
 fn flush_notify() -> &'static tokio::sync::Notify {

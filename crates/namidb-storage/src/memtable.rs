@@ -505,6 +505,14 @@ impl MemtableSnapshot {
             .range((Bound::Included(start), Bound::Included(end)))
     }
 
+    /// Whether `other` holds the very same node rows (same ids, same
+    /// versions): true across commits that wrote only relationships. Shared
+    /// subtrees are skipped, so this costs about the rows that differ.
+    #[cfg(feature = "text-index")]
+    pub(crate) fn same_node_rows(&self, other: &Self) -> bool {
+        self.node_changes_to(other).next().is_none()
+    }
+
     /// Every node row that differs between `self` and `newer`, as
     /// `(id, entry here, entry in newer)` (`None` = absent). Subtrees the two
     /// snapshots share are skipped, so two snapshots a few commits apart

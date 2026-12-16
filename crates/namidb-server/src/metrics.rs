@@ -1503,6 +1503,38 @@ impl Metrics {
             "namidb_search_text_fresh_total{{outcome=\"overflow\"}} {}",
             routes.text_fresh_overflow
         );
+        let _ = writeln!(
+            out,
+            "# HELP namidb_search_text_fresh_analyses_total Shared analyses of a committed \
+             memtable's unflushed full-text documents: built from the whole memtable, or \
+             carried from the previous memtable's over the documents its commits changed."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE namidb_search_text_fresh_analyses_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "namidb_search_text_fresh_analyses_total{{kind=\"full\"}} {}",
+            routes.text_fresh_analysis_full
+        );
+        let _ = writeln!(
+            out,
+            "namidb_search_text_fresh_analyses_total{{kind=\"carried\"}} {}",
+            routes.text_fresh_analysis_carried
+        );
+        let _ = writeln!(
+            out,
+            "# HELP namidb_search_text_fresh_analysis_bytes Memory the shared analyses of \
+             unflushed full-text documents hold (bounded by \
+             NAMIDB_SEARCH_FRESH_TEXT_SHARED_MAX_BYTES)."
+        );
+        let _ = writeln!(out, "# TYPE namidb_search_text_fresh_analysis_bytes gauge");
+        let _ = writeln!(
+            out,
+            "namidb_search_text_fresh_analysis_bytes {}",
+            namidb_storage::search_freshness::fresh_text_shared_bytes()
+        );
         let (reused, carried, patched, recomputed) = namidb_query::filter_membership_paths();
         let _ = writeln!(
             out,
