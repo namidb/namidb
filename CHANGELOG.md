@@ -2413,7 +2413,7 @@ the entries under Added, Changed and Fixed have the detail.
   many names it reads). Peak live heap to plan a `MATCH` of 500 / 1,000 /
   1,500 / 2,000 / 4,000 steps on an empty store went from 10 / 40 / 92 /
   157 / 626 MB to 1.0 / 2.0 / 3.1 / 4.0 / 6.5 MB, and to run it from 21 /
-  82 / 187 / 333 / 1,344 MB to 0.4 / 0.6 / 0.9 / 1.0 / 1.9 MB (test build,
+  82 / 187 / 333 / 1,344 MB to 0.7 / 1.0 / 1.4 / 1.7 / 3.0 MB (test build,
   `tests/plan_memory_linear.rs`; 4,000 steps past the parser's limit,
   built for the measurement). Statements the parser accepts are no
   longer refused for planning memory (3.8.0 before this fix refused one
