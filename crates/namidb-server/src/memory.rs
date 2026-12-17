@@ -95,8 +95,9 @@ const SMALL_PLAN_PURGE_DELAY_MS: i64 = 1_000;
 /// 757-776 MiB in four runs, with none refused. The price is page faults:
 /// with delay 0, k=100 vector reads took 4-15% longer (and as much more
 /// CPU per query) than with 1 s on a 1 GiB container, and 10-21% longer on
-/// a 2 GiB one. A 2 GiB container (ceiling 1.6 GiB) therefore keeps the
-/// 1 s delay: there the same 50-140 MiB is a small share of the ceiling.
+/// a 2 GiB one. A 2 GiB container (ceiling 1.6-1.8 GiB) therefore keeps
+/// the 1 s delay: there the same 50-140 MiB is a small share of the
+/// ceiling.
 pub const PROMPT_PURGE_MAX_BYTES: usize = 1 << 30;
 /// `NAMIDB_MEMORY_PURGE_IDLE_MS` (default 2000 under an 8 GiB ceiling, off
 /// at 8 GiB and above or with [`SMALL_PLAN_ENV`] `=0`; `0` = off): once no

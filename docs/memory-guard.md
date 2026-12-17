@@ -192,9 +192,9 @@ control) took
 container, with 4-15% more CPU per query (`k` = 10: 2-7%); on a 2 GiB
 container it took 10-21% longer, and the same write load there with
 the 1 s delay peaked at 1,071 MiB resident (52% of the container) and
-refused nothing in one 60-minute run. The 1 GiB default is still faster than
-3.7.0 there (3.7.0 took 27-32% longer at `k` = 10 and 1-9% longer at
-`k` = 100). It is the delay the server already switches to from 80% of any
+refused nothing in one 60-minute run. On a 1 GiB container the default
+is still faster than 3.7.0 (3.7.0 took 27-32% longer at `k` = 10 and
+1-9% longer at `k` = 100). It is the delay the server already switches to from 80% of any
 ceiling (`NAMIDB_ALLOCATOR_PRESSURE_RETURN`). Above 1 GiB (a 2 GiB
 container's ceiling is 1.6 GiB) the same amount of freed memory is a
 small share of the ceiling, and reads keep the 1 s delay that saves them
