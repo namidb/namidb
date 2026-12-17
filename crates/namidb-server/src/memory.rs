@@ -82,9 +82,9 @@ const SMALL_PLAN_POOL_FLOOR_MAX_BYTES: usize = 64 << 20;
 const SMALL_PLAN_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(10);
 const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
 const SMALL_PLAN_PURGE_DELAY_MS: i64 = 1_000;
-/// Small plans with a ceiling of this or less return freed memory at once
-/// (allocator purge delay 0, what the prompt-return mode sets near any
-/// ceiling).
+/// Small plans with a ceiling of this or less (a 1 GiB container) return
+/// freed memory at once (allocator purge delay 0, what the prompt-return
+/// mode sets near any ceiling).
 ///
 /// What the delay keeps is set by how fast the process frees memory, not by
 /// its ceiling. A 1 GiB engine taking 768-dimensional vector writes at 100
@@ -92,10 +92,13 @@ const SMALL_PLAN_PURGE_DELAY_MS: i64 = 1_000;
 /// held 50-140 MiB of freed, not yet returned memory on top of what was in
 /// use. Its resident memory reached 864 MiB (the backstop is 860 MiB) and
 /// 25 statements were refused in 60 minutes; with no delay it peaked at
-/// 765 MiB, with none refused. On 4 GiB the same pool is a small share of
-/// the ceiling, and long reads keep the 1 s delay that saves them page
-/// faults.
-pub const PROMPT_PURGE_MAX_BYTES: usize = 2 << 30;
+/// 757-776 MiB in four runs, with none refused. The price is page faults:
+/// with delay 0, k=100 vector reads took 4-15% longer (and as much more
+/// CPU per query) than with 1 s on a 1 GiB container, and 10-21% longer on
+/// a 2 GiB one. A 2 GiB container (ceiling 1.6-1.8 GiB) therefore keeps
+/// the 1 s delay: there the same 50-140 MiB is a small share of the
+/// ceiling.
+pub const PROMPT_PURGE_MAX_BYTES: usize = 1 << 30;
 /// `NAMIDB_MEMORY_PURGE_IDLE_MS` (default 2000 under an 8 GiB ceiling, off
 /// at 8 GiB and above or with [`SMALL_PLAN_ENV`] `=0`; `0` = off): once no
 /// statement has run or started for this
@@ -4656,9 +4659,12 @@ mod tests {
 
     /// A 1 GiB engine under sustained 768-dimensional vector writes kept
     /// 50-140 MiB of freed memory for the 1 s purge delay and reached 864 MiB
-    /// resident against its 860 MiB backstop; with no delay it stayed under
-    /// 75% of the ceiling. Ceilings of 2 GiB or less return freed memory at
-    /// once; larger small plans keep 1 s and large plans the server's 10 s.
+    /// resident against its 860 MiB backstop; with no delay it peaked near
+    /// 75% of the ceiling. Ceilings of 1 GiB or less return freed memory at
+    /// once. A 2 GiB container (ceiling 1.6 GiB) keeps the 1 s delay: there
+    /// delay 0 made k=100 vector reads 10-21% slower and the same freed
+    /// memory is a small share of the ceiling. Larger small plans keep 1 s
+    /// and large plans the server's 10 s.
     #[test]
     fn small_ceilings_return_freed_memory_at_once() {
         let mib = 1usize << 20;
@@ -4667,9 +4673,19 @@ mod tests {
             return;
         }
         assert_eq!(allocator_purge_delay_ms(gib), Some(0));
+        assert_eq!(
+            allocator_purge_delay_ms(858_993_459),
+            Some(0),
+            "1 GiB container"
+        );
         assert_eq!(allocator_purge_delay_ms(512 * mib), Some(0));
-        assert_eq!(allocator_purge_delay_ms(2 * gib), Some(0));
-        assert_eq!(allocator_purge_delay_ms(2 * gib + mib), Some(1_000));
+        assert_eq!(allocator_purge_delay_ms(gib + mib), Some(1_000));
+        assert_eq!(
+            allocator_purge_delay_ms(1_717_986_918),
+            Some(1_000),
+            "2 GiB container"
+        );
+        assert_eq!(allocator_purge_delay_ms(2 * gib), Some(1_000));
         assert_eq!(allocator_purge_delay_ms(4 * gib), Some(1_000));
         assert_eq!(allocator_purge_delay_ms(8 * gib), None);
         assert_eq!(allocator_purge_delay_ms(0), None, "no ceiling");

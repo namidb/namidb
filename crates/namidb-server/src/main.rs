@@ -661,7 +661,7 @@ fn mimalloc_pressure(prompt: bool) {
 /// `MIMALLOC_PURGE_DELAY` (mimalloc reads that itself; `1000` restores the
 /// allocator's own default). 3.8: a small plan (a ceiling under 8 GiB,
 /// `memory_max_bytes`) keeps mimalloc's one second: there, freed memory
-/// held for ten seconds is a large share of the ceiling. A ceiling of 2 GiB
+/// held for ten seconds is a large share of the ceiling. A ceiling of 1 GiB
 /// or less purges at once (delay 0, what the prompt-return mode sets near
 /// any ceiling): under sustained writes even one second of freed memory
 /// took a 1 GiB engine to its backstop
