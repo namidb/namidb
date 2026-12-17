@@ -948,12 +948,14 @@ fn main() -> anyhow::Result<()> {
         query_memory_max_bytes,
     ));
     // The drains have run by now. Dropping the runtime instead waits without
-    // bound for its threads, and one can never finish: a read still running
-    // when shutdown starts asks the object-range cache for a miss, the cache
-    // spawns the fetch while it holds that shard's lock, the closed runtime
-    // drops the new task on the spot, and the drop takes the same lock. The
-    // process then left only when the supervisor's grace ran out and SIGKILL
-    // came. Bound the wait; work still running is abandoned exactly as a
+    // bound for its threads, and up to 3.8.0 one could never finish: a read
+    // still running when shutdown started asked the object-range cache for a
+    // miss, the cache spawned the fetch while it held that shard's lock, the
+    // closed runtime dropped the new task on the spot, and the drop took the
+    // same lock. The process then left only when the supervisor's grace ran
+    // out and SIGKILL came. The vendored cache (crates/vendor/foyer-memory)
+    // now releases the lock before it spawns; the bound stays for any other
+    // task that does not end. Work still running is abandoned exactly as a
     // crash would leave it, which recovery already handles.
     let stopping = std::time::Instant::now();
     rt.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
