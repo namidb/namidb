@@ -3005,17 +3005,26 @@ affects 3.7.0 unless it says otherwise.
   per-statement metrics, the read admission's lanes, the error-contract
   and memory-admission layers of the HTTP stack) and correspondingly
   less kernel time; whether it shows as latency depends on how busy the
-  cores are. IC6 took 1.4% to 1.8% longer than 3.7.0 in three rounds of
-  three (beyond the 3.7.0 copies' spread in one), and 0.1% less to 0.8%
-  longer with `NAMIDB_NODE_CHARGE=holder`; run alone, IC6 executed about
-  3.6% more instructions than 3.7.0 (about 2.5% with `holder`), with the
-  same cache misses. IC14 took 0.7% to 1.2% longer, with `holder` too
-  (0.9% to 1.4%), while using no more CPU per read than 3.7.0. A fourth
-  complex round on a heavily loaded host (the 3.7.0 copies 2.3% apart on
-  IC6) had IC6 1.9% and IC14 2.4% longer. IC13
-  (under half a millisecond) moved by -2.3% to +2.5%, inside the 3.7.0
-  copies' spread (1.0-4.6%). The causes of these remainders are not
-  found; they were larger before the last round of fixes. A store that 3.7.0 left with an L0 backlog is
+  cores are. In four rounds of IC6 and IC14 only (IC13 too in three;
+  10-12 passes), IC6 took 1.4% to 1.8% longer than 3.7.0 (beyond the 3.7.0 copies'
+  spread in two) and 0.1% less to 0.8% longer with
+  `NAMIDB_NODE_CHARGE=holder` (inside that spread in three), so in such
+  rounds the node ledger costs IC6 about one point; 3.7's range-cache
+  eviction (`NAMIDB_RANGE_CACHE_EVICTION=lru`) did not change it. Run
+  alone, IC6 executed about 3.6% more instructions than 3.7.0 (about 2.5%
+  with `holder`), with the same cache misses; the ledger's own work per
+  node (its charge, its credit) is under 0.3% of IC6's CPU in a profile.
+  In a round of all fourteen complex reads in turn (as the release
+  build's rounds above ran them) IC6 was 1.8% faster than 3.7.0, so which
+  of the two is faster on IC6 depends on what the server ran before it.
+  IC14 took 0.2% to 1.9% longer in those five rounds (beyond the 3.7.0
+  copies' spread in three), with `holder` -0.2% to +1.4%, while using no
+  more CPU per read than 3.7.0. IC13 (under half a millisecond) moved by
+  -2.3% to +2.5%, inside the 3.7.0 copies' spread (1.0-4.6%). A round on
+  a heavily loaded host (the 3.7.0 copies 2.3% apart on IC6) had IC6
+  1.9%, IC14 2.4% and IC13 5-8% longer. The causes of these remainders
+  are not found; they were larger before the last round of fixes. A store
+  that 3.7.0 left with an L0 backlog is
   compacted at open by 3.7.0 and by 3.8.0 alike, into the same SSTs (byte
   for byte but for file ids and timestamps); a server that opens a store
   an earlier process compacted (an upgrade of a store 3.7.0 already
