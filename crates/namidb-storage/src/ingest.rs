@@ -5031,7 +5031,7 @@ impl WriterSession {
     /// Record what a walk over the replayed rows found (see
     /// [`Self::settle_replay_scan`]); the name count check follows.
     fn apply_replay_scan(&mut self, scan: ReplayedRowsScan) {
-        let ReplayedRowsScan { names, report } = scan;
+        let ReplayedRowsScan { names, report, .. } = scan;
         self.node_keys.extend_known(&names);
         if report.is_empty() {
             self.stored_value_report = None;
