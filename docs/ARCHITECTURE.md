@@ -452,7 +452,9 @@ batch reads anyway (`NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED=1` reads it). A candi
 it under the label and the memtable has no entry for it; a missing,
 unreadable or legacy sidecar keeps every candidate, so the answer is the
 exact one in every case and the prefilter only saves reads
-(`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns it off). The remaining candidates
+(`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns it off). A lookup with a single
+candidate skips the prefilter and confirms that record, as 3.7 did: for a
+point lookup whose candidate carries the label it could only add work. The remaining candidates
 of one lookup are confirmed in one batched record read
 (`NAMIDB_EQUALITY_CONFIRM_BATCH`, `0` = one batch; 3.7 read 256 at a time,
 one batch after the other), and a write statement whose two endpoint

@@ -762,7 +762,11 @@ the entries under Added, Changed and Fixed have the detail.
   (`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns this off). A lookup never waits
   for a label sidecar read to do so: an SST whose label ids are not in memory
   yet keeps its candidates and has the label loaded in the background, so
-  the next lookups are filtered without any read.
+  the next lookups are filtered without any read. A lookup with a single
+  candidate skips the filter and confirms that record, as 3.7 did: for the
+  usual point lookup (the candidate carries the label) the filter could
+  only cost time, about 3,000 instructions per lookup, 1% of a one-key
+  read (counted on IS1 and IS4 of LDBC SF1).
   `NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED=1` reads the sidecar before the
   confirm instead. Measured with a
   10 ms delay per GET on a cold store (a 400-pair
@@ -3188,8 +3192,7 @@ affects 3.7.0 unless it says otherwise.
   passes; beyond the 3.7.0 copies' spread for IS1, IS3, IS5 and IS6 in two
   of them, IS4 in one). An independent check with each server on cores of
   its own found the same: IS1, IS3 and IS5 1.2% to 3.1% longer (IS3 2.4%
-  to 2.9% on average per copy), and 3.8.0 used about 1-2% more CPU per
-  short read than 3.7.0 in eight of ten balanced rounds. Rounds with an
+  to 2.9% on average per copy). Rounds with an
   unbalanced mix of builds on shared cores (seven servers, five of one
   build) showed 3.8.0 faster or slower depending on which build had run
   the request before, so they are not counted. A profile of IS1 and IS3 (each build alone)
@@ -3222,9 +3225,9 @@ affects 3.7.0 unless it says otherwise.
   1.9%, IC14 2.4% and IC13 5-8% longer. Two final rounds of the release
   build (two copies of each, 150 short and 7 complex passes) had IS3 1.6%
   and 2.9% longer, IS1 and IS4 0.6-1.5%, IC14 1.3% and 0.8%, IC13 3.7%
-  and 0.8% (inside the 3.7.0 copies' spread), IC6 1.6% and 3.4% faster,
-  and used about 6% more CPU per short read. The causes of these remainders are
-  not found; they were larger before the last round of fixes. A store that
+  and 0.8% (inside the 3.7.0 copies' spread), IC6 1.6% and 3.4% faster.
+  (The CPU per request these rounds reported came from a script that
+  credited each server's CPU to another build; see the counts below.) A store that
   3.7.0 left with an L0 backlog is
   compacted at open by 3.7.0 and by 3.8.0 alike, into the same SSTs (byte
   for byte but for file ids and timestamps); a server that opens a store
@@ -3233,6 +3236,33 @@ affects 3.7.0 unless it says otherwise.
   slower than one that compacted the store itself in one round of four
   and level in the others; the cause is not established. 3.8.0 on a store
   3.7.0 compacted was level with 3.7.0 on IC1 (-0.4% and 0.0%).
+  Counted per read (instructions of the request threads, `perf stat` per
+  thread, each build alone on the store as an upgrade leaves it, its
+  background work after the warm-up finished first; release builds of the
+  same toolchain), 3.8.0 executes fewer instructions than 3.7.0 on every
+  short read: 1.04 M against 1.25 M over IS1-IS7 in turn, 871 k against
+  879 k on IS3, 259 k against 271 k on IS1 and IS4, and 256 k with the
+  single-candidate change of the label prefilter (see **Changed**). With
+  that change, in three paired rounds of IS1-IS7 (400 passes; two copies
+  each of 3.7.0, of the build without the change and of the build with
+  it, orders rotated) the build with it was beyond the 3.7.0 copies'
+  spread on no short read, the build without it on six kinds in one round
+  and two in another. In three rounds of two copies of 3.7.0 and two of
+  the build with it, it was beyond that spread on IS1 (+0.9%) and IS3
+  (+1.4%) in one round (the 3.7.0 copies 0.2% and 0.5% apart), faster
+  than 3.7.0 on every short read in another, and inside the spread in the
+  third, where IS3 still took 3.4% longer on average (the copies 2.5%
+  apart). IC13 stayed inside the 3.7.0 copies' spread in three rounds of
+  three. IC14 did not: it took 1.4% to 1.7% longer than
+  3.7.0 (beyond the spread in two rounds of three) and executes about 2%
+  more instructions (290.5 M against 285.7 M per read; the same with
+  every 3.8 switch that touches it: the late proof of path chains, late
+  binding, the computed-filter pushdown, `NAMIDB_NODE_CHARGE=holder`; and
+  the same, 291.3 M, in a build without the allocation count behind the
+  memory guard's measure of memory in use). A profile puts the difference
+  in the per-row memory estimates of the rows the path chain hands on
+  (the node ledger) and in the expression temporaries of the weight
+  computations; its cause is not removed in 3.8.0.
 - **A node SST holding a value an earlier release acknowledged has no
   property pages.** Such an SST (see **Fixed**) answers its property reads
   from the SST body, as 3.6 did, until its rows are rewritten to values the
