@@ -4923,8 +4923,7 @@ impl WriterSession {
             };
             match key {
                 // The names alone, without decoding the values, for a JSON row
-                // that cannot hold a value the pages refuse (most of them):
-                // decoding every replayed row doubled a large replay's open.
+                // that cannot hold a value the pages refuse (most of them).
                 MemKey::Node { .. }
                     if !may_hold_unstorable_value(payload)
                         && json_node_property_names(payload, |name| {
