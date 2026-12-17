@@ -6550,6 +6550,57 @@ mod tests {
         assert_eq!(fast.len(), 6);
     }
 
+    /// A relationship value nested deeper than 3.7.0 could read back (64
+    /// levels and more), which 3.7.0 acknowledged without any depth check,
+    /// is kept by a 3.8 flush and reads back identically afterwards, as the
+    /// 3.8.0 notes say ("readable, deletable and flushed again"). The row is
+    /// staged as 3.7.0 staged it (no depth check). Depths 63..=66 and 100.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deep_relationship_value_an_earlier_release_acknowledged_flushes() {
+        for levels in [63usize, 64, 66, 100] {
+            let store = make_store();
+            let paths = make_paths(&format!("deep-relationship-ack-{levels}"));
+            let mut writer = WriterSession::open(store, paths).await.unwrap();
+            let (a, b) = (sorted_node_id(1), sorted_node_id(2));
+            writer.upsert_node("A", a, &node_record("a", None)).unwrap();
+            writer.upsert_node("A", b, &node_record("b", None)).unwrap();
+            let mut value = Value::Str("x".into());
+            for _ in 0..levels {
+                value = Value::List(vec![value]);
+            }
+            let record = crate::flush::EdgeWriteRecord {
+                properties: BTreeMap::from([("v".to_string(), value.clone())]),
+                schema_version: 1,
+            };
+            assert!(crate::flush::check_edge_record_nesting(&record.properties).is_err());
+            writer
+                .stage_edge_payload("R", a, b, record.encode().unwrap())
+                .unwrap();
+            writer.commit_batch().await.unwrap();
+            let before = writer.snapshot().out_edges("R", a).await.unwrap();
+            assert_eq!(before.edges.len(), 1, "{levels}: read before the flush");
+            // The storage layer keeps a value past the decode cut as its stored text below
+            // 32 levels (reads expand it): compare the JSON text, which must be identical.
+            let text = serde_json::to_string(&value).unwrap();
+            let got = |v: Option<&Value>| v.map(|v| serde_json::to_string(v).unwrap());
+            assert_eq!(
+                got(before.edges[0].properties.get("v")),
+                Some(text.clone()),
+                "{levels}"
+            );
+            writer
+                .flush(Schema::empty())
+                .await
+                .unwrap_or_else(|e| panic!("{levels} levels: the flush failed: {e}"));
+            let after = writer.snapshot().out_edges("R", a).await.unwrap();
+            assert_eq!(after.edges.len(), 1, "{levels}: read after the flush");
+            assert!(
+                got(after.edges[0].properties.get("v")) == Some(text.clone()),
+                "{levels}: value differs after the flush"
+            );
+        }
+    }
+
     fn make_store() -> Arc<dyn ObjectStore> {
         Arc::new(InMemory::new())
     }

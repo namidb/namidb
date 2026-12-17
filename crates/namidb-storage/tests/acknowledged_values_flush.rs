@@ -433,3 +433,71 @@ async fn values_acknowledged_at_any_depth_open_read_flush_compact_update_and_del
         assert!(snapshot.out_edges("R", a).await.unwrap().edges.is_empty());
     }
 }
+
+/// A node value nested far past what the property pages hold (20,000 levels
+/// of lists; 3.7.0 acknowledged values up to 32,767 levels deep over HTTP and
+/// then kept serving every other namespace) must not abort the process when
+/// a reader decodes it on an ordinary runtime worker (2 MiB stack), as the
+/// server's readers and its node-count seed runtime do. Whether the read
+/// answers the value or an error, the process has to survive it, and the
+/// namespace has to stay openable and flushable.
+#[test]
+fn a_very_deep_node_value_does_not_abort_its_readers() {
+    // The test body itself builds and drops the deep value: a large stack.
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(|| {
+            let main = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            // Workers with the default stack, as a server's runtime has.
+            let workers = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            main.block_on(async {
+                let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let ns = paths("very-deep-node-value");
+                let mut writer = WriterSession::open(store.clone(), ns.clone())
+                    .await
+                    .unwrap();
+                let id = NodeId::new();
+                writer
+                    .upsert_node_unchecked_for_tests(
+                        ["Old".to_string()],
+                        id,
+                        &record(lists_around(20_000, Value::I64(7))),
+                    )
+                    .unwrap();
+                writer.commit_batch().await.unwrap();
+                drop(writer);
+
+                let writer = WriterSession::open(store.clone(), ns.clone())
+                    .await
+                    .unwrap();
+                let snapshot = writer.owned_snapshot();
+                let read = workers
+                    .spawn(async move {
+                        // Decoded and dropped on the worker.
+                        snapshot
+                            .borrow()
+                            .lookup_node_by_id(id)
+                            .await
+                            .map(|node| node.is_some())
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .expect("the reader task survived");
+                eprintln!("read on a runtime worker: {read:?}");
+                drop(writer);
+                let mut writer = WriterSession::open(store, ns).await.unwrap();
+                let flushed = writer.flush(Schema::empty()).await;
+                eprintln!("flush: {:?}", flushed.as_ref().map(|_| ()));
+            });
+        })
+        .unwrap()
+        .join()
+        .expect("the test thread survived");
+}

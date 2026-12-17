@@ -105,7 +105,7 @@ fn updates_of_other_properties_carry_values_an_earlier_release_acknowledged() {
 }
 
 async fn updates_carry_values() {
-    for levels in [100usize, 3_000] {
+    for levels in [40usize, 100, 3_000] {
         let name = format!("acknowledged-updates-{levels}");
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let (_discard, paths) = namidb_storage::parse_uri(&format!("memory://{name}")).unwrap();

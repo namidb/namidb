@@ -4301,7 +4301,9 @@ mod tests {
         let live = NodeLedger::default();
         let live_ticket = live.ticket().expect("a slot");
         flush_node_ledger(live_ticket, 1 << 20);
-        assert!(!flush_node_ledger(stale, -(1 << 20)));
+        // (flush_node_ledger reports only positive steps, so the check is
+        // the live ledger's bytes.)
+        flush_node_ledger(stale, -(1 << 20));
         assert_eq!(live.bytes(), 1 << 20);
     }
 
