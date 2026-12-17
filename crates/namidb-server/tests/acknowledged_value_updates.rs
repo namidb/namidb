@@ -84,8 +84,23 @@ async fn check_reads(app: &axum::Router, levels: usize, stage: &str) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn updates_of_other_properties_carry_values_an_earlier_release_acknowledged() {
+/// Run on a runtime configured as the server's (`main.rs`): statements are
+/// parsed, planned and evaluated on threads with
+/// [`namidb_query::STATEMENT_THREAD_STACK_BYTES`] of stack. A value read back
+/// is expanded into the tree it was written as, and converting, answering and
+/// dropping that tree walks it once per level on those threads.
+#[test]
+fn updates_of_other_properties_carry_values_an_earlier_release_acknowledged() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(namidb_query::STATEMENT_THREAD_STACK_BYTES)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(updates_carry_values())
+}
+
+async fn updates_carry_values() {
     for levels in [100usize, 3_000] {
         let name = format!("acknowledged-updates-{levels}");
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

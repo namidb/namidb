@@ -324,14 +324,8 @@ pub fn write_checks_refuse(name: &str, value: &Value, relationship: bool) -> boo
     if matches!(value, Value::Stored(_)) {
         return false;
     }
-    let mut stack = vec![value];
-    while let Some(value) = stack.pop() {
-        match value {
-            Value::Stored(_) => return true,
-            Value::List(items) => stack.extend(items),
-            Value::Map(entries) => stack.extend(entries.values()),
-            _ => {}
-        }
+    if holds_stored(value) {
+        return true;
     }
     if relationship {
         let budget = EDGE_RECORD_MAX_JSON_NESTING - EDGE_RECORD_JSON_WRAP;
@@ -353,6 +347,21 @@ pub fn write_checks_refuse(name: &str, value: &Value, relationship: bool) -> boo
     }
     let single = BTreeMap::from([(name.to_string(), value.clone())]);
     crate::sst::nodes::property_pages::check_node_property_values(&single).is_err()
+}
+
+/// Whether `value` is or holds a [`Value::Stored`]: a value decoded from a
+/// stored record nested past the decode cut. Iterative.
+pub fn holds_stored(value: &Value) -> bool {
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Stored(_) => return true,
+            Value::List(items) => stack.extend(items),
+            Value::Map(entries) => stack.extend(entries.values()),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// `value` (an existing property an update rewrites unchanged) as a
@@ -5895,37 +5904,53 @@ mod deep_record_tests {
 
     /// A record holding a value past serde_json's default recursion limit
     /// (written by 3.7.0, which did not refuse it) decodes again, so the
-    /// namespace stays readable and the node deletable.
+    /// namespace stays readable and the node deletable: a value within the
+    /// limit decodes into the same tree as before, a deeper one into a tree
+    /// cut at [`STORED_VALUE_CUT_LEVELS`] whose rest is its stored text, and
+    /// either encodes back to exactly the stored bytes.
     #[test]
     fn records_nested_past_the_json_recursion_limit_decode() {
-        for depth in [61usize, 62, 64, 200] {
-            let node = NodeWriteRecord {
-                properties: BTreeMap::from([("p".to_string(), nested(depth))]),
-                schema_version: 1,
-                labels: vec![3],
-            };
-            let bytes = node.encode().unwrap();
-            assert_eq!(
-                NodeWriteRecord::decode(&bytes).unwrap(),
-                node,
-                "depth {depth}"
-            );
-            let edge = EdgeWriteRecord {
-                properties: node.properties.clone(),
-                schema_version: 1,
-            };
-            let bytes = edge.encode().unwrap();
-            assert_eq!(
-                EdgeWriteRecord::decode(&bytes).unwrap().properties,
-                edge.properties
-            );
-            // Drop the deep values on a large stack, as decode built them.
-            std::thread::Builder::new()
+        for depth in [61usize, 62, 64, 200, 20_000] {
+            // Built and dropped on a large stack: the test makes a full tree.
+            let (bytes, edge_bytes, plain) = std::thread::Builder::new()
                 .stack_size(256 * 1024 * 1024)
-                .spawn(move || drop((node, edge)))
+                .spawn(move || {
+                    let node = NodeWriteRecord {
+                        properties: BTreeMap::from([("p".to_string(), nested(depth))]),
+                        schema_version: 1,
+                        labels: vec![3],
+                    };
+                    let edge = EdgeWriteRecord {
+                        properties: node.properties.clone(),
+                        schema_version: 1,
+                    };
+                    let bytes = node.encode().unwrap().to_vec();
+                    let edge_bytes = edge.encode().unwrap().to_vec();
+                    let plain = (depth <= 61).then_some((node, edge));
+                    (bytes, edge_bytes, plain)
+                })
                 .unwrap()
                 .join()
                 .unwrap();
+            let node = NodeWriteRecord::decode(&bytes).unwrap();
+            let edge = EdgeWriteRecord::decode(&edge_bytes).unwrap();
+            assert_eq!(node.encode().unwrap().as_ref(), &bytes[..], "depth {depth}");
+            assert_eq!(
+                edge.encode().unwrap().as_ref(),
+                &edge_bytes[..],
+                "depth {depth}"
+            );
+            assert_eq!(node.labels, vec![3]);
+            match plain {
+                Some((plain_node, plain_edge)) => {
+                    assert_eq!(node, plain_node, "depth {depth}");
+                    assert_eq!(edge.properties, plain_edge.properties, "depth {depth}");
+                }
+                None => {
+                    let cut = value_json_nesting(&node.properties["p"], usize::MAX);
+                    assert!(cut <= 2 * STORED_VALUE_CUT_LEVELS, "depth {depth}: {cut}");
+                }
+            }
         }
         // Not JSON at all still fails as before.
         assert!(NodeWriteRecord::decode(b"{\"properties\": [").is_err());

@@ -795,7 +795,8 @@ pub fn check_node_property_values(properties: &BTreeMap<String, Value>) -> Resul
     for (name, value) in properties {
         // `Value::Stored` is a value an earlier release acknowledged, carried
         // unchanged by an update of the node's other properties or labels
-        // (see `crate::flush::check_value_depth`).
+        // (see `crate::flush::check_value_depth`); it never comes from a
+        // statement.
         if matches!(
             value,
             Value::Stored(_)
@@ -806,6 +807,11 @@ pub fn check_node_property_values(properties: &BTreeMap<String, Value>) -> Resul
                 | Value::Date(_)
                 | Value::DateTime(_)
         ) {
+            continue;
+        }
+        // A value decoded from a stored record nested past the decode cut
+        // holds one below its top: acknowledged too, and carried as is.
+        if crate::flush::holds_stored(value) {
             continue;
         }
         let mut elements = 0u64;
