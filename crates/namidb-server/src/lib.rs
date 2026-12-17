@@ -13923,6 +13923,113 @@ mod tests {
         );
     }
 
+    /// The slow-body case of the idle grant with bodies the read-ahead
+    /// allowance does not cover: `slow_requests` requests (with
+    /// `content_length`, or chunked when `None`) send nothing of their body,
+    /// then a quick `RETURN 1` and the health probe are asked.
+    async fn idle_grant_with_slow_requests(
+        label: &str,
+        slow_requests: usize,
+        content_length: Option<&str>,
+    ) -> (StatusCode, String, StatusCode, u64) {
+        let (store, paths) = namidb_storage::parse_uri(&format!("memory://{label}")).unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over));
+        let state =
+            AppState::new(writer, None, label.into()).with_memory_governor(Arc::clone(&governor));
+        let app = build_router(state.clone());
+        let mut slow = Vec::new();
+        for _ in 0..slow_requests {
+            let app = app.clone();
+            let content_length = content_length.map(str::to_owned);
+            slow.push(tokio::spawn(async move {
+                let mut builder = Request::builder()
+                    .method("POST")
+                    .uri("/v0/cypher")
+                    .header("content-type", "application/json");
+                if let Some(length) = content_length {
+                    builder = builder.header("content-length", length);
+                }
+                app.oneshot(
+                    builder
+                        .body(Body::from_stream(futures::stream::pending::<
+                            Result<bytes::Bytes, std::io::Error>,
+                        >()))
+                        .unwrap(),
+                )
+                .await
+            }));
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let quick = post_cypher(&app, None, "RETURN 1 AS one").await;
+        let quick_status = quick.status();
+        let quick_body = to_bytes(quick.into_body(), 4096).await.unwrap();
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v0/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        for task in slow {
+            task.abort();
+        }
+        (
+            quick_status,
+            String::from_utf8_lossy(&quick_body).into_owned(),
+            health.status(),
+            governor.idle_grants(),
+        )
+    }
+
+    /// A chunked request (no Content-Length) is sized at the body limit
+    /// (16 MiB by default), over the 4 MiB read-ahead allowance: it must not
+    /// take the idle grant before its body, or one slow chunked client
+    /// would hold every other statement off while health says 200.
+    #[tokio::test]
+    async fn a_slow_chunked_request_does_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-chunked", 1, None).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// The read-ahead allowance is shared (4 MiB in all): two slow clients
+    /// of 2,000,000 bytes each spend most of it; the third must wait for
+    /// room instead of taking the idle grant before its body.
+    #[tokio::test]
+    async fn three_slow_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-three", 3, Some("2000000")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Control: two slow clients fit the allowance; RETURN 1 is answered.
+    #[tokio::test]
+    async fn two_slow_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-two", 2, Some("2000000")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
     /// Idle admission (3.8) with a body that does arrive: read first, then
     /// admitted on the grant, and answered.
     #[tokio::test]

@@ -2359,7 +2359,11 @@ the entries under Added, Changed and Fixed have the detail.
   readiness probe reports memory pressure only while something is running.
   An HTTP request takes that one admission only once its body has arrived,
   so a client slow to send its body does not hold every other statement
-  off (with the probe saying ready meanwhile). Idle admission relies on the
+  off (with the probe saying ready meanwhile). Bodies read ahead this way
+  share 4 MiB, counted by declared size (a chunked body counts at the body
+  limit); a request whose body does not fit waits for room and is refused
+  at the end of its admission wait, as 3.7.0 refused every statement over
+  its ceiling. Idle admission relies on the
   per-query budget to stop a statement that grows: with
   `NAMIDB_QUERY_MEMORY_MAX_BYTES=0` there is none, and an engine over its
   ceiling refuses as 3.7.0 did.

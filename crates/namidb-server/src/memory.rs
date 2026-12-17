@@ -786,8 +786,9 @@ enum IdleGrantUse {
     /// Take it now.
     Take,
     /// An HTTP request whose body has not been read: read it first (up to
-    /// the given bytes), then take the grant; take it now when the
-    /// read-ahead allowance is spent.
+    /// the given bytes), then take the grant; when the read-ahead allowance
+    /// has no room for it, wait for room and refuse at the deadline (never
+    /// the grant before the body).
     AfterBody(usize),
 }
 
@@ -1774,8 +1775,9 @@ impl MemoryGovernor {
     /// [`Self::reserve_query_headroom_until`]. A client slow to send its body
     /// so no longer holds every other statement off while the engine is over
     /// its ceiling with nothing running. When the read-ahead allowance of
-    /// all requests ([`IDLE_PREREAD_MAX_BYTES`]) is spent the grant is taken
-    /// at once, as before.
+    /// all requests ([`IDLE_PREREAD_MAX_BYTES`]) has no room for `body_bytes`
+    /// the request waits for room until `deadline` and is then refused; it
+    /// never takes the grant before its body.
     pub async fn reserve_query_headroom_before_body(
         self: &Arc<Self>,
         additional_bytes: usize,
@@ -1820,13 +1822,18 @@ impl MemoryGovernor {
                     // as long as it idled). Admit one request at a time.
                     if idle != IdleGrantUse::Never && !hopeless {
                         if let IdleGrantUse::AfterBody(body_bytes) = idle {
+                            // A request whose body has not arrived never takes
+                            // the grant: when the shared read-ahead allowance
+                            // has no room for its body (a chunked body counts
+                            // at the body limit) it waits for room and is
+                            // refused at its deadline, as every statement over
+                            // the ceiling was before idle admission.
                             if let Some(preread) = self.try_idle_preread(body_bytes) {
                                 let mut reservation = MemoryHeadroomReservation::unreserved(self);
                                 reservation.idle_preread = Some(preread);
                                 return Ok(reservation);
                             }
-                        }
-                        if let Some(grant) = self.try_idle_grant() {
+                        } else if let Some(grant) = self.try_idle_grant() {
                             let mut reservation = MemoryHeadroomReservation::unreserved(self);
                             reservation.idle_grant = Some(grant);
                             return Ok(reservation);
@@ -4013,7 +4020,7 @@ mod tests {
 
     /// 3.8: an HTTP request whose body is unread gets a read-ahead allowance
     /// instead of the idle grant; the grant stays free for a request whose
-    /// statement is ready, and a spent allowance falls back to the grant.
+    /// statement is ready, and a spent allowance refuses without the grant.
     #[tokio::test]
     async fn a_request_reads_its_body_before_it_takes_the_idle_grant() {
         fn over() -> Option<usize> {
@@ -4042,8 +4049,8 @@ mod tests {
             .expect("the grant is free");
         assert!(ready.holds_idle_grant());
         drop(ready);
-        // Allowances add up to IDLE_PREREAD_MAX_BYTES; past it the grant is
-        // taken before the body, as before.
+        // Allowances add up to IDLE_PREREAD_MAX_BYTES; past it a request
+        // waits for room and is refused at its deadline without the grant.
         let mut more = Vec::new();
         for _ in 1..(IDLE_PREREAD_MAX_BYTES >> 20) {
             let mut next = governor
@@ -4052,13 +4059,33 @@ mod tests {
                 .unwrap();
             more.push(next.take_idle_preread().expect("room left"));
         }
-        let spent = governor
-            .reserve_query_headroom_before_body(1024, 1 << 20, near)
-            .await
-            .unwrap();
-        assert!(spent.holds_idle_grant(), "allowance spent: the grant");
-        drop(spent);
+        let grants_before = governor.idle_grants();
+        assert!(
+            governor
+                .reserve_query_headroom_before_body(1024, 1 << 20, near)
+                .await
+                .is_err(),
+            "allowance spent: refused, not the grant before the body"
+        );
+        // A body larger than the whole allowance (a chunked body counts at
+        // the body limit) is refused the same way.
         drop(more);
+        assert!(governor
+            .reserve_query_headroom_before_body(
+                1024,
+                IDLE_PREREAD_MAX_BYTES + 1,
+                tokio::time::Instant::now() + Duration::from_millis(50),
+            )
+            .await
+            .is_err());
+        assert_eq!(governor.idle_grants(), grants_before, "no grant taken");
+        // The grant is still free for a request that is ready.
+        let ready = governor
+            .reserve_query_headroom_until(1024, Some(tokio::time::Instant::now()))
+            .await
+            .expect("the grant is still free");
+        assert!(ready.holds_idle_grant());
+        drop(ready);
         drop(preread);
         assert_eq!(governor.idle_preread_bytes.load(Ordering::Relaxed), 0);
     }
