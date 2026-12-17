@@ -2764,7 +2764,11 @@ struct SegmentBuilder {
     docs: Vec<(NodeId, u64)>,
     numbers: std::collections::HashMap<String, u32>,
     lists: Vec<Vec<(u32, u32)>>,
-    counts: std::collections::HashMap<u32, u32>,
+    /// The open document's frequency of each term number (dense: a merge
+    /// pushes every token of every document it rewrites, and hashing each
+    /// one cost most of a carry's merge), and the numbers it holds.
+    counts: Vec<u32>,
+    counted: Vec<u32>,
     tokens: Vec<u32>,
     token_starts: Vec<usize>,
 }
@@ -2787,12 +2791,16 @@ impl SegmentBuilder {
         })?;
         self.numbers.insert(token.to_owned(), number);
         self.lists.push(Vec::new());
+        self.counts.push(0);
         Ok(number)
     }
 
     fn push_token(&mut self, number: u32) {
         self.tokens.push(number);
-        let count = self.counts.entry(number).or_insert(0);
+        let count = &mut self.counts[number as usize];
+        if *count == 0 {
+            self.counted.push(number);
+        }
         *count = count.saturating_add(1);
     }
 
@@ -2806,7 +2814,8 @@ impl SegmentBuilder {
         let ordinal = u32::try_from(self.docs.len()).map_err(|_| {
             Error::Invariant("more unflushed full-text documents than a merge addresses".into())
         })?;
-        for (number, tf) in self.counts.drain() {
+        for number in self.counted.drain(..) {
+            let tf = std::mem::take(&mut self.counts[number as usize]);
             self.lists[number as usize].push((ordinal, tf));
         }
         self.token_starts.push(self.tokens.len());
@@ -2952,7 +2961,7 @@ const MAX_FRESH_TEXT_CARRIED_PARTS: usize = 64;
 /// A part holding at least this many live documents is not merged with the
 /// newer parts after it (see `SharedFreshText::compact_parts`).
 #[cfg(feature = "text-index")]
-const FRESH_TEXT_PART_MERGE_MAX_DOCS: usize = 32_768;
+const FRESH_TEXT_PART_MERGE_MAX_DOCS: usize = 16_384;
 
 /// A part whose superseded documents outnumber its live ones (and at least
 /// this many) is rewritten without them.
@@ -4172,11 +4181,10 @@ impl FreshTextMerge {
         let bound = |term: usize| idfs[term] * (crate::text::K1 + 1.0);
         // What the terms from `order[i]` on can add to one document, inflated.
         let mut remaining = vec![0.0f64; order.len() + 1];
-        for i in (0..order.len()).rev() {
-            remaining[i] = remaining[i + 1] + bound(order[i]);
-        }
-        for value in &mut remaining {
-            *value *= HIGH;
+        let mut sum = 0.0f64;
+        for (slot, &term) in remaining.iter_mut().zip(&order).rev() {
+            sum += bound(term);
+            *slot = sum * HIGH;
         }
         struct PartState<'a> {
             part: &'a FreshTextPart,
@@ -7840,7 +7848,7 @@ mod fresh_text_carry_tests {
         let mut draw = Draw(11);
         let pool = (0..40).map(|_| draw.text()).collect::<Vec<_>>();
         let mut text = |draw: &mut Draw| {
-            if draw.next() % 3 == 0 {
+            if draw.next().is_multiple_of(3) {
                 pool[(draw.next() % 40) as usize].clone()
             } else {
                 format!("{} common filler", draw.text())
@@ -7877,7 +7885,7 @@ mod fresh_text_carry_tests {
                 if carry.iter().any(|(c, _)| *c == key) {
                     continue;
                 }
-                if draw.next() % 3 == 0 {
+                if draw.next().is_multiple_of(3) {
                     live.remove(&key);
                     carry.push((key, None));
                 } else {
