@@ -2330,8 +2330,8 @@ the entries under Added, Changed and Fixed have the detail.
   ic11.
 - **CPU-bound statements at least as fast as 3.7.0.** The memory guard's
   count of live heap bytes now costs a thread-local add, a compare and a
-  store inlined at each allocation and free (it was an extra call per
-  allocation, which made statements that allocate per row 9-22% slower than
+  store inside the allocator entry each allocation and free already calls
+  (it was an extra call per allocation, which made statements that allocate per row 9-22% slower than
   3.7.0 in earlier 3.8 builds). The evaluator also allocates less per row:
   a function call no longer builds its lowercased name on the heap, string
   `+` allocates its result once, `UNWIND` and projections bind by the
