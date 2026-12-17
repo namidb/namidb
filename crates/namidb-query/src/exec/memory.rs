@@ -1657,8 +1657,10 @@ fn trim_allocator_rate_limited() -> bool {
 /// shared counter only when it reaches [`NODE_LEDGER_FLUSH_BYTES`] either
 /// way, when the thread moves on to another statement's ledger, and when
 /// the thread exits. A node therefore costs a thread-local add for its
-/// charge and one for its credit, and a compare-and-swap on its own
-/// `charged` word the first time it is sized. The first 3.8 version kept an
+/// charge and one for its credit, and a plain load and store of its own
+/// `charged` word the first time it is sized (no read-modify-write; see
+/// [`charge_node`] for the one race that may charge a shared node twice).
+/// The first 3.8 version kept an
 /// `Arc` of the ledger in every node and added every charge and credit to
 /// the shared counter: four atomic read-modify-writes on one shared cache
 /// line per node, which kept node-heavy reads (LDBC SF1 IC12) about 2%
@@ -1892,15 +1894,21 @@ fn acquire_ledger_slot() -> Option<NodeLedgerTicket> {
 }
 
 /// End the ledger of `ticket`: move its slot to the next generation (so
-/// late charges and credits for it are dropped) at zero bytes, and free it.
+/// late charges and credits for it are dropped) at zero bytes, and free it,
+/// unless that generation wraps to 0: the slot is then retired for good.
 fn release_ledger_slot(ticket: NodeLedgerTicket) {
     let Some(slot) = ledger_slot(ticket.index()) else {
         return;
     };
-    slot.0.store(
-        ledger_word(ticket.generation().wrapping_add(1), 0),
-        Ordering::Release,
-    );
+    let next = ticket.generation().wrapping_add(1) & LEDGER_GENERATION_MASK;
+    slot.0.store(ledger_word(next, 0), Ordering::Release);
+    if next == 0 {
+        // The generation would wrap: a ticket of an ended statement could
+        // then be the ticket of the slot's next one, and its late charges
+        // and credits would land there. Retire the slot (one in 2^24
+        // releases; the table holds about a million).
+        return;
+    }
     LEDGER_FREE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2080,19 +2088,22 @@ pub(crate) fn copy_node_ledger(original: Option<NodeLedgerTicket>) -> Option<Nod
 /// at its next check or cooperative probe, as for rows storage reports.
 #[inline]
 pub(crate) fn charge_node(ticket: NodeLedgerTicket, charged: &AtomicUsize, bytes: usize) {
-    // A node sized again unchanged costs this load only. The exchange hands
-    // each change to one caller when two threads size a shared node at
-    // once.
-    let mut old = charged.load(Ordering::Relaxed);
-    loop {
-        if old == bytes {
-            return;
-        }
-        match charged.compare_exchange_weak(old, bytes, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(actual) => old = actual,
-        }
+    // A node sized again unchanged costs this load only. A plain load and
+    // store, not a read-modify-write: the compare-and-swap this replaced
+    // cost about 5 ns per node built and sized (1% of a node-heavy read),
+    // which kept the default rule slower than `NAMIDB_NODE_CHARGE=holder`.
+    // Its only loss: two threads sizing the same shared node at the same
+    // moment may both charge it. That over-counts the statement's ledger by
+    // the node's bytes until the statement ends (the node credits its
+    // charge once when it drops); it never under-counts, and stays below
+    // the per-holder rule, which charges every holder the whole node. A
+    // node changes in place only through a unique reference, so racing
+    // callers always size the same bytes.
+    let old = charged.load(Ordering::Relaxed);
+    if old == bytes {
+        return;
     }
+    charged.store(bytes, Ordering::Relaxed);
     let delta = isize::try_from(bytes)
         .unwrap_or(isize::MAX)
         .saturating_sub(isize::try_from(old).unwrap_or(isize::MAX));
@@ -3516,6 +3527,47 @@ mod tests {
         .await;
     }
 
+    /// Threads sizing one shared node at the same moment never under-count
+    /// it: the ledger holds at least the node's bytes while it lives, at
+    /// most one charge per thread (the race of the plain load and store in
+    /// `charge_node`), and never goes negative after the node drops.
+    #[test]
+    fn a_shared_node_sized_by_threads_at_once_is_never_under_counted() {
+        const THREADS: usize = 8;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+        let node = runtime.block_on(with_query_memory(Some(Arc::clone(&budget)), async {
+            big_node(2_000)
+        }));
+        let bytes = node_heap(&node);
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (node, barrier) = (Arc::clone(&node), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let _ = estimate_value_bytes(&RuntimeValue::Node(node));
+                    // The thread's delta reaches the ledger when it exits.
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let held = budget.node_bytes();
+        assert!(held >= bytes, "under-counted: {held} < {bytes}");
+        assert!(
+            held <= THREADS * bytes,
+            "more than one charge per thread: {held}"
+        );
+        assert_eq!(node.heap.charged_bytes(), bytes);
+        drop(node);
+        let left = budget.node_bytes();
+        assert_eq!(left, held - bytes, "the node credits its one charge");
+    }
+
     /// The ledger counts on every check: a statement's node values alone can
     /// exceed its budget, and a node built outside any statement is charged
     /// to every holder (no ledger).
@@ -3821,5 +3873,407 @@ mod tests {
         meter.add(usize::MAX).unwrap();
         settle(0, &vec![int_row(1)], OutputKind::Additive).unwrap();
         restore(Some(0));
+    }
+
+    // ─── node ledger under threads, cancellation and panics ───
+
+    type LedgerStatement = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Returns `Pending` once (and asks to be polled again), so the
+    /// statement's next step runs on whichever thread picks it up next.
+    struct YieldOnce(bool);
+
+    impl Future for YieldOnce {
+        type Output = ();
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            if self.0 {
+                std::task::Poll::Ready(())
+            } else {
+                self.0 = true;
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        }
+    }
+
+    /// What happens to a statement on the small executor below.
+    #[derive(Clone, Copy)]
+    enum Ending {
+        /// Runs to its end.
+        Completes,
+        /// Dropped half-way, between two polls (a cancelled request, a
+        /// stream its client stopped pulling).
+        DroppedAfter(usize),
+        /// Panics in a poll; the executor catches it and drops the
+        /// statement.
+        Panics,
+    }
+
+    /// A tiny work-stealing executor: `threads` OS threads take statements
+    /// from one queue and poll each once before putting it back, so every
+    /// statement moves between threads at every step (as a tokio task can
+    /// at every await). `between` runs on a worker between two polls,
+    /// outside any statement. Returns when every statement ended and every
+    /// worker thread has exited (their thread-local deltas flushed).
+    fn run_ledger_statements(
+        threads: usize,
+        statements: Vec<(Ending, LedgerStatement)>,
+        between: Arc<dyn Fn(usize) + Send + Sync>,
+        ended: Arc<AtomicUsize>,
+    ) -> (usize, usize, usize) {
+        let total = statements.len();
+        let queue = Arc::new(Mutex::new(
+            statements
+                .into_iter()
+                .map(|(ending, statement)| (ending, 0usize, statement))
+                .collect::<std::collections::VecDeque<_>>(),
+        ));
+        let tally = Arc::new(Mutex::new((0usize, 0usize, 0usize)));
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                let (queue, tally, between, ended) = (
+                    Arc::clone(&queue),
+                    Arc::clone(&tally),
+                    Arc::clone(&between),
+                    Arc::clone(&ended),
+                );
+                std::thread::spawn(move || {
+                    let mut turn = 0usize;
+                    loop {
+                        let next = queue.lock().unwrap().pop_front();
+                        let Some((ending, polls, mut statement)) = next else {
+                            if ended.load(Ordering::SeqCst) >= total {
+                                break;
+                            }
+                            // Another thread is polling the last ones.
+                            std::thread::yield_now();
+                            continue;
+                        };
+                        turn += 1;
+                        between(t * 1_000_003 + turn);
+                        if let Ending::DroppedAfter(n) = ending {
+                            if polls >= n {
+                                drop(statement);
+                                tally.lock().unwrap().1 += 1;
+                                ended.fetch_add(1, Ordering::SeqCst);
+                                continue;
+                            }
+                        }
+                        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            statement.as_mut().poll(&mut cx)
+                        }));
+                        match polled {
+                            Ok(std::task::Poll::Ready(())) => {
+                                drop(statement);
+                                tally.lock().unwrap().0 += 1;
+                                ended.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Ok(std::task::Poll::Pending) => {
+                                queue
+                                    .lock()
+                                    .unwrap()
+                                    .push_back((ending, polls + 1, statement))
+                            }
+                            Err(_) => {
+                                drop(statement);
+                                tally.lock().unwrap().2 += 1;
+                                ended.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let tally = *tally.lock().unwrap();
+        tally
+    }
+
+    /// A node of `i`'s size class: mostly small, every 97th above the
+    /// flush threshold (it reaches the shared counter on its own).
+    fn ledger_test_node(i: usize) -> Arc<NodeValue> {
+        if i.is_multiple_of(97) {
+            big_node(NODE_LEDGER_FLUSH_BYTES + 6_000)
+        } else if i.is_multiple_of(7) {
+            big_node(3_000 + i % 1_000)
+        } else {
+            small_node(i as i64)
+        }
+    }
+
+    /// The ledger of a statement that runs beside thousands of others stays
+    /// exact: 2,400 statements move between 8 threads at every step, a
+    /// third complete, a third are dropped half-way, a third panic, their
+    /// slots are reused, and nodes of theirs outlive them (dropped later,
+    /// from other threads, some after being copied outside any statement).
+    /// Four long statements keep their ledgers through all of it: once the
+    /// threads have exited, each reads exactly what its live nodes charged,
+    /// and zero once those are dropped; the shared pool is whole again.
+    #[test]
+    fn long_statements_keep_exact_ledgers_beside_cancelled_and_panicking_ones() {
+        const THREADS: usize = 8;
+        const OTHERS: usize = 2_400;
+        let pool = Arc::new(QueryMemoryPool::new(64 << 30));
+        let graveyard: Arc<Mutex<Vec<Arc<NodeValue>>>> = Arc::new(Mutex::new(Vec::new()));
+        let ended = Arc::new(AtomicUsize::new(0));
+        let mut statements: Vec<(Ending, LedgerStatement)> = Vec::new();
+        let mut long = Vec::new();
+        for l in 0..4usize {
+            let budget = Arc::new(QueryMemoryBudget::new(usize::MAX).with_pool(Arc::clone(&pool)));
+            let held: Arc<Mutex<Vec<Arc<NodeValue>>>> = Arc::new(Mutex::new(Vec::new()));
+            long.push((Arc::clone(&budget), Arc::clone(&held)));
+            let (graveyard, ended) = (Arc::clone(&graveyard), Arc::clone(&ended));
+            statements.push((
+                Ending::Completes,
+                Box::pin(with_query_memory(Some(budget), async move {
+                    let mut step = l;
+                    while ended.load(Ordering::SeqCst) < OTHERS {
+                        step += 1;
+                        let node = ledger_test_node(step);
+                        let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&node)));
+                        if step.is_multiple_of(5) {
+                            graveyard.lock().unwrap().push(Arc::clone(&node));
+                        }
+                        if step.is_multiple_of(11) {
+                            // A copy made in the statement charges it too.
+                            let copy = Arc::new((*node).clone());
+                            let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&copy)));
+                            held.lock().unwrap().push(copy);
+                        }
+                        let gone = {
+                            let mut held = held.lock().unwrap();
+                            held.push(node);
+                            step.is_multiple_of(3).then(|| {
+                                let at = step % held.len();
+                                held.swap_remove(at)
+                            })
+                        };
+                        drop(gone);
+                        YieldOnce(false).await;
+                    }
+                })),
+            ));
+        }
+        for s in 0..OTHERS {
+            let ending = match s % 3 {
+                0 => Ending::Completes,
+                1 => Ending::DroppedAfter(5 + s % 23),
+                _ => Ending::Panics,
+            };
+            let budget = Arc::new(QueryMemoryBudget::new(usize::MAX).with_pool(Arc::clone(&pool)));
+            let graveyard = Arc::clone(&graveyard);
+            statements.push((
+                ending,
+                Box::pin(with_query_memory(Some(budget), async move {
+                    let mut held = Vec::new();
+                    for step in 0..(10 + s % 31) {
+                        let node = ledger_test_node(s * 131 + step);
+                        let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&node)));
+                        if step.is_multiple_of(4) {
+                            graveyard.lock().unwrap().push(Arc::clone(&node));
+                        }
+                        held.push(node);
+                        if step.is_multiple_of(3) {
+                            held.swap_remove(0);
+                        }
+                        if matches!(ending, Ending::Panics) && step == 3 + s % 7 {
+                            panic!("planned panic in statement {s}");
+                        }
+                        YieldOnce(false).await;
+                    }
+                })),
+            ));
+        }
+        // Interleave the long statements with the others.
+        statements.swap(1, 40);
+        statements.swap(2, 80);
+        statements.swap(3, 120);
+        let between: Arc<dyn Fn(usize) + Send + Sync> = {
+            let graveyard = Arc::clone(&graveyard);
+            Arc::new(move |turn: usize| {
+                if !turn.is_multiple_of(13) {
+                    return;
+                }
+                let dead: Vec<_> = std::mem::take(&mut *graveyard.lock().unwrap());
+                for (i, node) in dead.into_iter().enumerate() {
+                    if i.is_multiple_of(9) {
+                        // A copy made outside any statement charges the
+                        // original's ledger, and dropping it credits it.
+                        let copy = Arc::new((*node).clone());
+                        let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&copy)));
+                    }
+                }
+            })
+        };
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let (completed, dropped, panicked) = run_ledger_statements(
+            THREADS,
+            statements,
+            Arc::clone(&between),
+            Arc::clone(&ended),
+        );
+        std::panic::set_hook(previous_hook);
+        assert_eq!(panicked, OTHERS / 3);
+        assert!(dropped > OTHERS / 6, "{dropped} dropped half-way");
+        assert_eq!(completed + dropped, 4 + 2 * OTHERS / 3);
+        // What is left in the graveyard goes now, on this thread.
+        graveyard.lock().unwrap().clear();
+        flush_thread_node_charges();
+        let mut reserved_by_long = 0;
+        for (budget, held) in &long {
+            let held = held.lock().unwrap();
+            let truth: usize = held.iter().map(|node| node.heap.charged_bytes()).sum();
+            let recomputed: usize = held.iter().map(|node| node_heap(node)).sum();
+            assert_eq!(truth, recomputed, "every live node charged its size");
+            assert!(truth > 0);
+            assert_eq!(
+                budget.node_bytes(),
+                truth,
+                "a long statement's ledger is what its live nodes charged"
+            );
+            reserved_by_long += budget.pool_held.load(Ordering::SeqCst);
+        }
+        assert_eq!(
+            pool.reserved_bytes(),
+            reserved_by_long,
+            "every ended statement returned its reservation"
+        );
+        for (budget, held) in &long {
+            held.lock().unwrap().clear();
+            flush_thread_node_charges();
+            assert_eq!(budget.node_bytes(), 0, "every credit landed once");
+        }
+        drop(long);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    /// The budget still stops a statement whose small nodes are charged on
+    /// many threads: what the other threads have not flushed yet is bounded
+    /// by one flush threshold each.
+    #[test]
+    fn node_charges_spread_over_threads_still_trip_the_budget() {
+        const THREADS: usize = 8;
+        const LIMIT: usize = 4 << 20;
+        let budget = Arc::new(QueryMemoryBudget::new(LIMIT));
+        let held: Arc<Mutex<Vec<Arc<NodeValue>>>> = Arc::new(Mutex::new(Vec::new()));
+        let statement: LedgerStatement = {
+            let (budget, held) = (Arc::clone(&budget), Arc::clone(&held));
+            Box::pin(with_query_memory(Some(Arc::clone(&budget)), async move {
+                for _ in 0..20_000 {
+                    let node = big_node(4_000);
+                    let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&node)));
+                    held.lock().unwrap().push(node);
+                    if budget.exceeded().is_some() {
+                        return;
+                    }
+                    YieldOnce(false).await;
+                }
+            }))
+        };
+        // The one statement visits the threads in turn: a single-entry
+        // queue keeps it moving from thread to thread.
+        let (completed, _, _) = run_ledger_statements(
+            THREADS,
+            vec![(Ending::Completes, statement)],
+            Arc::new(|_| std::thread::yield_now()),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        assert_eq!(completed, 1);
+        let exceeded = budget.exceeded().expect("refused");
+        assert_eq!(exceeded.scope, QueryMemoryScope::Query);
+        let held_bytes: usize = held.lock().unwrap().iter().map(|n| node_heap(n)).sum();
+        assert!(
+            held_bytes > LIMIT,
+            "refused only past the limit: {held_bytes}"
+        );
+        assert!(
+            held_bytes <= LIMIT + METER_FLUSH_BYTES + THREADS * NODE_LEDGER_FLUSH_BYTES,
+            "refused within one check step and one threshold per thread: {held_bytes}"
+        );
+        held.lock().unwrap().clear();
+        flush_thread_node_charges();
+        assert_eq!(budget.node_bytes(), 0);
+    }
+
+    /// The 24-bit generation of a ledger slot would wrap after 2^24
+    /// statements on one slot (with one statement at a time, 2^24
+    /// statements): a ticket of the first one would then be the ticket of
+    /// the live one again, and a credit of a node that outlived its
+    /// statement (or an idle thread's old delta) would land on an unrelated
+    /// statement. A slot is retired instead when its generation would wrap,
+    /// so no live statement ever holds an older statement's ticket.
+    #[test]
+    fn a_credit_older_than_the_generation_space_is_still_dropped() {
+        let ledger = NodeLedger::default();
+        let stale = ledger.ticket().expect("a slot");
+        drop(ledger);
+        // One statement at a time, a full generation space and then some.
+        let total = (1u64 << LEDGER_GENERATION_BITS) + 2;
+        let mut moved_on = false;
+        for uses in 1..=total {
+            let candidate = NodeLedger::default();
+            let ticket = candidate.ticket().expect("a slot");
+            assert!(
+                ticket != stale,
+                "slot {} back at generation {} after {uses} statements",
+                stale.index(),
+                stale.generation()
+            );
+            moved_on |= ticket.index() != stale.index();
+        }
+        assert!(moved_on, "the slot was never retired");
+        // A late credit of the first statement lands on no live ledger.
+        let live = NodeLedger::default();
+        let live_ticket = live.ticket().expect("a slot");
+        flush_node_ledger(live_ticket, 1 << 20);
+        assert!(!flush_node_ledger(stale, -(1 << 20)));
+        assert_eq!(live.bytes(), 1 << 20);
+    }
+
+    /// The same limit without the 2^24 statements: a slot one release away
+    /// from wrapping is retired, never handed to a later statement at the
+    /// generation an ended statement of it held.
+    #[test]
+    fn a_slot_at_the_last_generation_is_retired() {
+        let first = NodeLedger::default();
+        let index = first.ticket().expect("a slot").index();
+        drop(first);
+        // The slot as 2^24 - 1 releases leave it.
+        ledger_slot(index)
+            .expect("a published slot")
+            .0
+            .store(ledger_word(LEDGER_GENERATION_MASK, 0), Ordering::Release);
+        let mut held = Vec::new();
+        let last = loop {
+            let ledger = NodeLedger::default();
+            if ledger.ticket().expect("a slot").index() == index {
+                break ledger;
+            }
+            held.push(ledger);
+            assert!(held.len() < 1 << 16, "the slot never came back");
+        };
+        assert_eq!(
+            last.ticket().expect("a slot").generation(),
+            LEDGER_GENERATION_MASK
+        );
+        drop(last);
+        drop(held);
+        // A ticket of an ended statement of that slot at generation 0: its
+        // late charge may reach the retired slot, which no statement reads.
+        let stale = NodeLedgerTicket::new(index, 0);
+        let later: Vec<NodeLedger> = (0..4096).map(|_| NodeLedger::default()).collect();
+        for ledger in &later {
+            let ticket = ledger.ticket().expect("a slot");
+            assert_ne!(ticket.index(), index, "a retired slot was handed out again");
+        }
+        flush_node_ledger(stale, 1 << 20);
+        assert!(later.iter().all(|ledger| ledger.bytes() == 0));
     }
 }
