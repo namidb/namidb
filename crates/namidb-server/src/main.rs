@@ -921,8 +921,7 @@ fn main() -> anyhow::Result<()> {
         // there too. The default ten-second keep-alive let a bursty workload
         // tear threads down and respawn them, and tokio spawns a thread while
         // holding the pool's queue lock; keep idle threads around longer.
-        // 3.8: 10 s on a small plan, where an idle thread's heap is a
-        // large share of the ceiling.
+        // 60 s on every plan (NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS).
         .thread_keep_alive(namidb_server::memory::runtime_thread_keep_alive(
             memory_max_bytes,
         ))

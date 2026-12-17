@@ -72,8 +72,9 @@ pub const BACKSTOP_PERCENT: usize = 105;
 pub const SMALL_PLAN_ENV: &str = "NAMIDB_MEMORY_SMALL_PLAN";
 /// Ceilings under this get the small-plan defaults: the allocator returns
 /// freed memory at once while the memory in use is a large share of the
-/// ceiling ([`PROMPT_IN_USE_ENV`]), runtime threads kept 10 s when idle, a
-/// query-pool admission floor of at most 64 MiB, and cache reclaim at 85%.
+/// ceiling ([`PROMPT_IN_USE_ENV`]), a query-pool admission floor of at most
+/// 64 MiB, and cache reclaim at 85%. Idle runtime threads are kept 60 s on
+/// every plan, as in 3.7.0 ([`THREAD_KEEP_ALIVE_ENV`]).
 /// The per-query `auto` budget stays [`AUTO_QUERY_MEMORY_PERCENT`] (25% on
 /// small plans made every hosted plan answer 413 `query_memory_limit` to
 /// statements 3.7.0 answered, with no measurement showing what it
@@ -81,7 +82,6 @@ pub const SMALL_PLAN_ENV: &str = "NAMIDB_MEMORY_SMALL_PLAN";
 pub const SMALL_PLAN_MAX_BYTES: usize = 8 << 30;
 const SMALL_PLAN_RECLAIM_PERCENT: usize = 85;
 const SMALL_PLAN_POOL_FLOOR_MAX_BYTES: usize = 64 << 20;
-const SMALL_PLAN_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(10);
 const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
 /// `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT` (default 30 under an 8 GiB
 /// ceiling, off at 8 GiB and above or with [`SMALL_PLAN_ENV`] `=0`; `0` =
@@ -227,22 +227,24 @@ pub fn auto_query_memory_percent(_max_bytes: usize) -> usize {
     AUTO_QUERY_MEMORY_PERCENT
 }
 
-/// `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`: how long an idle blocking-pool
-/// thread is kept (default 10 s under an 8 GiB ceiling, 60 s otherwise).
+/// `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS` (default 60000, as in 3.7.0): how
+/// long an idle blocking-pool thread is kept.
+///
+/// The 3.8 release candidates kept idle threads 10 s under an 8 GiB
+/// ceiling, so that an exiting thread would give its heap back sooner. A
+/// read load then kept starting threads whose heaps took fresh pages from
+/// the kernel: a blob-scanning read every 5 s among point reads took 8-15%
+/// longer than with 60 s on a 921 MiB and a 1.6 GiB engine, with a quarter
+/// more page faults. Idle threads' free pages still go back after 2 s
+/// without statements (the idle purge sweep) and, near the ceiling, at
+/// the end of the next statement they run.
 pub const THREAD_KEEP_ALIVE_ENV: &str = "NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS";
 
-/// How long an idle runtime thread is kept: an exiting thread gives its
-/// heap back, so small plans let idle threads go sooner.
-/// [`THREAD_KEEP_ALIVE_ENV`] decides when set.
-pub fn runtime_thread_keep_alive(max_bytes: usize) -> Duration {
-    let default = if small_plan(max_bytes) {
-        SMALL_PLAN_THREAD_KEEP_ALIVE
-    } else {
-        THREAD_KEEP_ALIVE
-    };
+/// How long an idle runtime thread is kept ([`THREAD_KEEP_ALIVE_ENV`]).
+pub fn runtime_thread_keep_alive(_max_bytes: usize) -> Duration {
     match std::env::var(THREAD_KEEP_ALIVE_ENV) {
-        Ok(_) => duration_ms_env(THREAD_KEEP_ALIVE_ENV, default),
-        Err(_) => default,
+        Ok(_) => duration_ms_env(THREAD_KEEP_ALIVE_ENV, THREAD_KEEP_ALIVE),
+        Err(_) => THREAD_KEEP_ALIVE,
     }
 }
 
@@ -4761,7 +4763,6 @@ mod tests {
             // The 3.7 per-query budget on every plan.
             assert_eq!(auto_query_memory_percent(6 * gib), 50);
             assert_eq!(auto_query_memory_percent(64 * gib), 50);
-            assert_eq!(runtime_thread_keep_alive(6 * gib), Duration::from_secs(10));
             assert_eq!(runtime_thread_keep_alive(64 * gib), Duration::from_secs(60));
             assert_eq!(prompt_in_use_percent_with(None, 6 * gib), 30);
             assert_eq!(prompt_in_use_percent_with(None, 64 * gib), 0);
@@ -4937,6 +4938,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Idle runtime threads are kept 60 s on a small plan too, as in 3.7.0:
+    /// with 10 s a read load on a 921 MiB or 1.6 GiB engine kept starting
+    /// threads whose heaps faulted fresh pages in.
+    #[test]
+    fn small_plans_keep_idle_runtime_threads_as_long_as_3_7_0() {
+        if std::env::var_os("NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS").is_some() {
+            return;
+        }
+        assert_eq!(
+            runtime_thread_keep_alive(921 << 20),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            runtime_thread_keep_alive(1_717_986_918),
+            Duration::from_secs(60)
+        );
+        assert_eq!(runtime_thread_keep_alive(0), Duration::from_secs(60));
     }
 
     /// The busy retained purge runs only in prompt-return mode: far from the
