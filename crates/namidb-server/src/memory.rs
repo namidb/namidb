@@ -75,9 +75,8 @@ pub const SMALL_PLAN_ENV: &str = "NAMIDB_MEMORY_SMALL_PLAN";
 /// ceiling ([`PROMPT_IN_USE_ENV`]), runtime threads kept 10 s when idle, a
 /// query-pool admission floor of at most 64 MiB, and cache reclaim at 85%.
 /// The per-query `auto` budget stays [`AUTO_QUERY_MEMORY_PERCENT`] (25% on
-/// small plans made every hosted plan answer 413 `query_memory_limit` to
-/// statements 3.7.0 answered, with no measurement showing what it
-/// prevented).
+/// small engines made them answer 413 `query_memory_limit` to statements
+/// 3.7.0 answered, with no measurement showing what it prevented).
 pub const SMALL_PLAN_MAX_BYTES: usize = 8 << 30;
 const SMALL_PLAN_RECLAIM_PERCENT: usize = 85;
 const SMALL_PLAN_POOL_FLOOR_MAX_BYTES: usize = 64 << 20;

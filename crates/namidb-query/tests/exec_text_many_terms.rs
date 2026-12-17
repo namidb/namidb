@@ -32,8 +32,8 @@ use namidb_storage::{NamespacePaths, NodeWriteRecord, Snapshot, WriterSession};
 use object_store::memory::InMemory;
 use object_store::ObjectStore;
 
-const LABEL: &str = "Fragmento";
-const INDEX: &str = "frag_text";
+const LABEL: &str = "Passage";
+const INDEX: &str = "passage_text";
 const DOCS: u64 = 1_200;
 const COMMON: u64 = 40;
 const VOCABULARY: u64 = 500;
@@ -42,7 +42,7 @@ fn schema() -> Schema {
     SchemaBuilder::new()
         .label(LabelDef {
             name: LABEL.into(),
-            properties: vec![PropertyDef::new("texto", DataType::Utf8, true).unwrap()],
+            properties: vec![PropertyDef::new("body", DataType::Utf8, true).unwrap()],
         })
         .unwrap()
         .build()
@@ -80,7 +80,7 @@ fn record(doc: u64) -> NodeWriteRecord {
 
 fn record_with(body: String) -> NodeWriteRecord {
     let mut properties = BTreeMap::new();
-    properties.insert("texto".into(), CoreValue::Str(body));
+    properties.insert("body".into(), CoreValue::Str(body));
     NodeWriteRecord {
         properties,
         schema_version: 1,
@@ -128,7 +128,7 @@ async fn writer_of(
     if layout != Layout::Flat {
         writer
             .register_text_index(
-                TextIndexDescriptor::new(INDEX.into(), LABEL.into(), vec!["texto".into()]),
+                TextIndexDescriptor::new(INDEX.into(), LABEL.into(), vec!["body".into()]),
                 false,
             )
             .await
@@ -166,7 +166,7 @@ async fn search(
     k: usize,
 ) -> Result<Vec<(NodeId, u64)>, ExecError> {
     let cypher = format!(
-        "CALL search.bm25({{label: '{LABEL}', text_properties: ['texto'], query: $q, k: {k}}}) \
+        "CALL search.bm25({{label: '{LABEL}', text_properties: ['body'], query: $q, k: {k}}}) \
          YIELD node, score RETURN node, score"
     );
     let mut params = Params::new();

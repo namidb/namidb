@@ -77,7 +77,7 @@ const CACHE_TIER_NAMES: [&str; CACHE_TIER_COUNT] = [
 /// Fitted purely in proportion to the legacy requests, a small maximum left
 /// these tiers below what one working set of SST headers, filters and
 /// decoded indexes needs, and every statement re-read them from the store
-/// (graph reads at a 32 GiB plan made 3.3 store GETs per query with 9,390
+/// (graph reads on a 32 GiB engine made 3.3 store GETs per query with 9,390
 /// bloom misses to 346 hits). Together the floors take under a third of the
 /// budget, so the other tiers keep the rest in proportion.
 fn tier_floors(max_bytes: usize) -> [usize; CACHE_TIER_COUNT] {
