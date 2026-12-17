@@ -10,7 +10,9 @@
 //! is what [`crate::memory`] now guards (`NAMIDB_MEMORY_GUARD_BASIS`).
 //!
 //! Cost on the hot path: one thread-local add, one compare and one store per
-//! allocation and per free, inlined at the call site (no call of its own);
+//! allocation and per free, inlined at the call site (no call of its own),
+//! counted before the call for blocks up to [`PRECOUNT_MAX_BYTES`] so that
+//! the wrapper ends in a tail call and keeps no frame;
 //! everything else (a thread's first count, a flush) is out of line. A
 //! thread's running delta goes to one of [`SHARDS`] cache-line padded
 //! process counters only when it passes [`FLUSH_BYTES`] either way, so
@@ -41,6 +43,19 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 pub const SHARDS: usize = 64;
 /// A thread flushes its delta once it reaches this many bytes either way.
 pub const FLUSH_BYTES: isize = 16 * 1024;
+
+/// An allocation (or a reallocation between sizes) of at most this many
+/// bytes is counted before the inner allocator is called, so the wrapper
+/// ends in a tail call and needs no stack frame of its own; a larger one is
+/// counted after, and only when it succeeded (out of line). The price: a
+/// small allocation the inner allocator refuses (the process is out of
+/// memory) stays counted, at most this many bytes per refusal; with the
+/// default ceilings a refused small allocation aborts the process anyway.
+/// Counting every allocation after the call kept a frame (save, restore and
+/// the size kept across the call) on every allocation, about 4 % of the
+/// instructions of a bulk CREATE, which made it measurably slower than
+/// 3.7.0.
+pub const PRECOUNT_MAX_BYTES: usize = 64 * 1024;
 
 /// One process counter on its own cache line (128 bytes covers the
 /// adjacent-line prefetch of current x86 and arm64 cores).
@@ -329,22 +344,26 @@ impl<A> CountingAlloc<A> {
 unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forwarded as received (see the impl comment).
-        let ptr = unsafe { self.inner.alloc(layout) };
-        if !ptr.is_null() {
-            note(layout.size() as isize);
+        if layout.size() > PRECOUNT_MAX_BYTES {
+            // SAFETY: forwarded as received.
+            return unsafe { alloc_large(&self.inner, layout, false) };
         }
-        ptr
+        // Counted first, so the allocation is the last call (see
+        // [`PRECOUNT_MAX_BYTES`]).
+        note(layout.size() as isize);
+        // SAFETY: forwarded as received (see the impl comment).
+        unsafe { self.inner.alloc(layout) }
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forwarded as received.
-        let ptr = unsafe { self.inner.alloc_zeroed(layout) };
-        if !ptr.is_null() {
-            note(layout.size() as isize);
+        if layout.size() > PRECOUNT_MAX_BYTES {
+            // SAFETY: forwarded as received.
+            return unsafe { alloc_large(&self.inner, layout, true) };
         }
-        ptr
+        note(layout.size() as isize);
+        // SAFETY: forwarded as received.
+        unsafe { self.inner.alloc_zeroed(layout) }
     }
 
     #[inline]
@@ -358,13 +377,57 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: forwarded as received.
-        let new = unsafe { self.inner.realloc(ptr, layout, new_size) };
-        if !new.is_null() {
-            note((new_size as isize).wrapping_sub(layout.size() as isize));
+        if layout.size() > PRECOUNT_MAX_BYTES || new_size > PRECOUNT_MAX_BYTES {
+            // SAFETY: forwarded as received.
+            return unsafe { realloc_large(&self.inner, ptr, layout, new_size) };
         }
-        new
+        // Both sizes are small: counted first (a refused reallocation keeps
+        // the block at its old size and leaves the difference counted).
+        note((new_size as isize).wrapping_sub(layout.size() as isize));
+        // SAFETY: forwarded as received.
+        unsafe { self.inner.realloc(ptr, layout, new_size) }
     }
+}
+
+/// [`CountingAlloc::alloc`] (or `alloc_zeroed`) of more than
+/// [`PRECOUNT_MAX_BYTES`]: counted after the call, when it succeeded.
+///
+/// # Safety
+/// As [`GlobalAlloc::alloc`].
+#[inline(never)]
+unsafe fn alloc_large<A: GlobalAlloc>(inner: &A, layout: Layout, zeroed: bool) -> *mut u8 {
+    // SAFETY: forwarded as received.
+    let ptr = unsafe {
+        if zeroed {
+            inner.alloc_zeroed(layout)
+        } else {
+            inner.alloc(layout)
+        }
+    };
+    if !ptr.is_null() {
+        note(layout.size() as isize);
+    }
+    ptr
+}
+
+/// [`CountingAlloc::realloc`] from or to more than [`PRECOUNT_MAX_BYTES`]:
+/// counted after the call, when it succeeded.
+///
+/// # Safety
+/// As [`GlobalAlloc::realloc`].
+#[inline(never)]
+unsafe fn realloc_large<A: GlobalAlloc>(
+    inner: &A,
+    ptr: *mut u8,
+    layout: Layout,
+    new_size: usize,
+) -> *mut u8 {
+    // SAFETY: forwarded as received.
+    let new = unsafe { inner.realloc(ptr, layout, new_size) };
+    if !new.is_null() {
+        note((new_size as isize).wrapping_sub(layout.size() as isize));
+    }
+    new
 }
 
 #[cfg(test)]
@@ -469,6 +532,86 @@ mod tests {
                 COUNTING.dealloc(p, kept);
             }
             assert_eq!(thread_counted_bytes(), before);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// An allocator that refuses everything.
+    struct Refusing;
+    // SAFETY: never hands out memory; `dealloc` is never reached.
+    unsafe impl GlobalAlloc for Refusing {
+        unsafe fn alloc(&self, _layout: Layout) -> *mut u8 {
+            std::ptr::null_mut()
+        }
+        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
+            unreachable!("nothing was allocated")
+        }
+    }
+
+    /// A refused allocation above [`PRECOUNT_MAX_BYTES`] is not counted; a
+    /// refused small one stays counted (it was counted before the call),
+    /// at most [`PRECOUNT_MAX_BYTES`] per refusal.
+    #[test]
+    fn a_refused_allocation_counts_at_most_the_precount_bound() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static REFUSING: CountingAlloc<Refusing> = CountingAlloc::new(Refusing);
+        std::thread::spawn(|| {
+            churn(1, 64, true);
+            let before = thread_counted_bytes();
+            let large = Layout::from_size_align(PRECOUNT_MAX_BYTES + 1, 8).unwrap();
+            // SAFETY: a non-zero layout; the allocator refuses it.
+            unsafe {
+                assert!(REFUSING.alloc(large).is_null());
+                assert!(REFUSING.alloc_zeroed(large).is_null());
+            }
+            assert_eq!(thread_counted_bytes(), before, "large refusals: nothing");
+            let small = Layout::from_size_align(PRECOUNT_MAX_BYTES, 8).unwrap();
+            // SAFETY: as above.
+            unsafe {
+                assert!(REFUSING.alloc(small).is_null());
+            }
+            assert_eq!(
+                thread_counted_bytes() - before,
+                PRECOUNT_MAX_BYTES as isize,
+                "a small refusal stays counted, within the bound"
+            );
+            // Put the thread's count back for the other tests.
+            note(-(PRECOUNT_MAX_BYTES as isize));
+            flush_thread();
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Small and large blocks, and reallocations across the
+    /// [`PRECOUNT_MAX_BYTES`] boundary, count exactly what they hold.
+    #[test]
+    fn precounted_and_postcounted_sizes_count_alike() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::spawn(|| {
+            churn(1, 64, true);
+            let before = thread_counted_bytes();
+            for (from, to) in [
+                (100, 200),
+                (PRECOUNT_MAX_BYTES, PRECOUNT_MAX_BYTES + 1),
+                (PRECOUNT_MAX_BYTES + 1, 16),
+                (4 << 20, 8 << 20),
+            ] {
+                let layout = Layout::from_size_align(from, 16).unwrap();
+                // SAFETY: non-zero layouts; every block is freed with the
+                // size it holds.
+                unsafe {
+                    let p = COUNTING.alloc(layout);
+                    assert!(!p.is_null());
+                    assert_eq!(thread_counted_bytes() - before, from as isize);
+                    let q = COUNTING.realloc(p, layout, to);
+                    assert!(!q.is_null());
+                    assert_eq!(thread_counted_bytes() - before, to as isize);
+                    COUNTING.dealloc(q, Layout::from_size_align(to, 16).unwrap());
+                }
+                assert_eq!(thread_counted_bytes(), before);
+            }
         })
         .join()
         .unwrap();
