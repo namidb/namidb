@@ -15452,33 +15452,30 @@ impl<'mt> Snapshot<'mt> {
                 ));
             }
         }
-        if let Some(latest) = cell
-            .fresh_latest()
-            .get(index_name)
-            .filter(|latest| latest.matches(label, analyzer, properties))
-        {
-            let started = std::time::Instant::now();
-            if let Some((changes, released)) =
-                self.fresh_text_differences(&latest, label, properties)?
-            {
-                let fewest = fewest_carried_docs(&latest, &changes, released.len());
-                let (changed, forgotten) = (changes.len(), released.len());
-                let carried = latest.advance_releasing(self.memtable.clone(), changes, released)?;
-                return Ok(self.carried_text_analysis(
-                    cell, link, index_name, version, carried, fewest, changed, forgotten, started,
-                ));
-            }
+        if let Some(carried) = self.carry_latest_text_analysis(
+            cell, link, index_name, label, analyzer, properties, version,
+        )? {
+            return Ok(carried);
         }
         // Bounded: each collection holds a memtable's worth of decoded rows
         // while it runs. A read that finds none free waits for one (an
         // analysis of the whole memtable is seconds at most; the exact scan
-        // of the whole label it took before is far longer).
+        // of the whole label it took before is far longer), and then carries
+        // the analysis a build finished meanwhile when there is one.
         let _permit = match shared_fresh_text_builds().try_acquire() {
             Ok(permit) => permit,
-            Err(_) => match shared_fresh_text_builds().acquire().await {
-                Ok(permit) => permit,
-                Err(_) => return Ok(None),
-            },
+            Err(_) => {
+                let permit = match shared_fresh_text_builds().acquire().await {
+                    Ok(permit) => permit,
+                    Err(_) => return Ok(None),
+                };
+                if let Some(carried) = self.carry_latest_text_analysis(
+                    cell, link, index_name, label, analyzer, properties, version,
+                )? {
+                    return Ok(carried);
+                }
+                permit
+            }
         };
         let started = std::time::Instant::now();
         let (fresh, carrying) = self
@@ -15540,6 +15537,41 @@ impl<'mt> Snapshot<'mt> {
                 Ok(None)
             }
         }
+    }
+
+    /// `link`'s analysis carried from the newest one this writer built for
+    /// the index, over the rows the two memtables differ in; `None` when
+    /// there is none to carry (`Some(None)`: refused by the memory bound).
+    #[cfg(feature = "text-index")]
+    #[allow(clippy::too_many_arguments)]
+    fn carry_latest_text_analysis(
+        &self,
+        cell: &crate::property_index::MemtableClaimantCell,
+        link: &crate::property_index::FreshTextLink,
+        index_name: &str,
+        label: &str,
+        analyzer: crate::text::TextAnalyzer,
+        properties: &[String],
+        version: u64,
+    ) -> Result<Option<Option<Arc<search_lsm_read::SharedFreshText>>>> {
+        let Some(latest) = cell
+            .fresh_latest()
+            .get(index_name)
+            .filter(|latest| latest.matches(label, analyzer, properties))
+        else {
+            return Ok(None);
+        };
+        let started = std::time::Instant::now();
+        let Some((changes, released)) = self.fresh_text_differences(&latest, label, properties)?
+        else {
+            return Ok(None);
+        };
+        let fewest = fewest_carried_docs(&latest, &changes, released.len());
+        let (changed, forgotten) = (changes.len(), released.len());
+        let carried = latest.advance_releasing(self.memtable.clone(), changes, released)?;
+        Ok(Some(self.carried_text_analysis(
+            cell, link, index_name, version, carried, fewest, changed, forgotten, started,
+        )))
     }
 
     /// Install a carried analysis (`None`: refused by the memory bound).
