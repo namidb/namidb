@@ -3465,6 +3465,14 @@ mod tests {
             assert!(estimate_row_vec_bytes_per_holder(&copies) >= 10 * node_bytes);
             assert_eq!(walks(), 10);
 
+            // A row holding one keeps counting it after another binding
+            // is removed.
+            let mut trimmed = held[0].clone();
+            trimmed.bindings.remove("i");
+            assert!(trimmed.bindings.cached_heap().is_some(), "kept current");
+            assert!(estimate_row_vec_bytes_per_holder(&vec![trimmed]) >= node_bytes);
+            assert_eq!(walks(), 1);
+
             // A node bound into a remembered plain row is counted too.
             let mut row = plain[1].clone();
             row.bindings
@@ -3689,7 +3697,7 @@ mod tests {
             .build()
             .unwrap();
         let mut under = Vec::new();
-        for round in 0..300 {
+        for round in 0..3000 {
             let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
             let mut node = runtime.block_on(with_query_memory(Some(Arc::clone(&budget)), async {
                 big_node(200_000)
@@ -4389,14 +4397,10 @@ mod tests {
             moved_on |= ticket.index() != stale.index();
         }
         assert!(moved_on, "the slot was never retired");
-        // A late credit of the first statement lands on no live ledger.
-        let live = NodeLedger::default();
-        let live_ticket = live.ticket().expect("a slot");
-        flush_node_ledger(live_ticket, 1 << 20);
-        // (flush_node_ledger reports only positive steps, so the check is
-        // the live ledger's bytes.)
-        flush_node_ledger(stale, -(1 << 20));
-        assert_eq!(live.bytes(), 1 << 20);
+        // That a late credit of the first statement reaches no live ledger
+        // is carried by the `ticket != stale` check above (the slot was
+        // retired, so a late credit lands on the retired slot only) and by
+        // a_late_credit_never_reaches_the_slots_next_statement.
     }
 
     /// The same limit without the 2^24 statements: a slot one release away
