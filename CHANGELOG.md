@@ -1220,9 +1220,12 @@ the entries under Added, Changed and Fixed have the detail.
   load, and a sweep waited 4.4 minutes behind one merge in a later run), so
   the sweep no longer waits for it: when the gate has not come within 5 s
   (counted inside `NAMIDB_SWEEP_IDLE_WAIT`), the sweep runs beside the
-  steps in flight without the gate. It then starts at most
-  `NAMIDB_SWEEP_IDLE_WAIT` (30 s by default) after it is due, whatever
-  step runs, and the worker's next step does not wait for it. Beside
+  steps in flight without the gate. It then normally starts within
+  `NAMIDB_SWEEP_IDLE_WAIT` (30 s by default) of being due, whatever step
+  runs, and the worker's next step does not wait for it; a process starved
+  of CPU starts it later (in a replica soak during machine-wide stalls,
+  waits of 37-69 s were seen, and the build before waited up to 157 s in
+  the same stall). Beside
   steps, nothing a running or about-to-commit step reads or writes is
   deleted: every step is registered from before it takes its basis to
   after it installed or discarded its uploads; the sweep keeps everything
@@ -1231,7 +1234,13 @@ the entries under Added, Changed and Fixed have the detail.
   deletes anything; it keeps every unreferenced SST object younger than
   the oldest step in flight plus 15 minutes (a margin for clock skew, as
   for a full-text re-analysis), so an upload not yet installed stays
-  whatever `--sweep-min-age` says; and it leaves `build/` and restore
+  whatever `--sweep-min-age` says. A step's age is the larger of its age
+  on the monotonic clock and on the wall clock the sweep judges object
+  ages by, so a forward wall-clock step (or a suspend) on a local-disk
+  store, which makes uploads look older, makes the step look older too
+  (the same for a full-text re-analysis); before, with a
+  `--sweep-min-age` set below the jump plus 15 minutes, such a jump could
+  expose an upload of a running step. It leaves `build/` and restore
   point thinning to a sweep that holds the gate. A true orphan older than
   that is still removed. Tests hold a long merge before it reads its
   inputs (with its inputs merged away by another compaction meanwhile),
