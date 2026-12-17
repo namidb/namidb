@@ -91,13 +91,17 @@ async fn check_reads(app: &axum::Router, levels: usize, stage: &str) {
 /// dropping that tree walks it once per level on those threads.
 #[test]
 fn updates_of_other_properties_carry_values_an_earlier_release_acknowledged() {
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(namidb_query::STATEMENT_THREAD_STACK_BYTES)
         .enable_all()
         .build()
+        .unwrap();
+    // `block_on` would poll the test body on the test harness's own thread
+    // (2 MiB); spawned, it runs on a worker sized like the server's.
+    runtime
+        .block_on(runtime.spawn(updates_carry_values()))
         .unwrap()
-        .block_on(updates_carry_values())
 }
 
 async fn updates_carry_values() {
