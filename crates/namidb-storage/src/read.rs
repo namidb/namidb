@@ -15436,19 +15436,29 @@ impl<'mt> Snapshot<'mt> {
         let (base, pending) = link.base_and_pending();
         if let Some(base) = base.filter(|base| base.matches(label, analyzer, properties)) {
             let started = std::time::Instant::now();
-            if let Some(changes) = self.fresh_text_changes(label, properties, &pending)? {
+            let changes = match &pending {
+                Some(pending) => self.fresh_text_changes(label, properties, pending)?,
+                None => None,
+            };
+            if let Some(changes) = changes {
                 let fewest = fewest_carried_docs(&base, &changes, 0);
+                let changed = changes.len();
                 let carried = base.advance(self.memtable.clone(), changes)?;
                 return Ok(self.carried_text_analysis(
-                    cell,
-                    link,
-                    index_name,
-                    version,
-                    carried,
-                    fewest,
-                    pending.len(),
-                    0,
-                    started,
+                    cell, link, index_name, version, carried, fewest, changed, 0, started,
+                ));
+            }
+            // A commit on the way did not record the ids it changed (or a
+            // row left the memtable): carry the chain's analysis over the
+            // rows the two memtables differ in.
+            if let Some((changes, released)) =
+                self.fresh_text_differences(&base, label, properties)?
+            {
+                let fewest = fewest_carried_docs(&base, &changes, released.len());
+                let (changed, forgotten) = (changes.len(), released.len());
+                let carried = base.advance_releasing(self.memtable.clone(), changes, released)?;
+                return Ok(self.carried_text_analysis(
+                    cell, link, index_name, version, carried, fewest, changed, forgotten, started,
                 ));
             }
         }

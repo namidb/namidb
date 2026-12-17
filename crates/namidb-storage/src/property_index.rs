@@ -473,8 +473,11 @@ pub(crate) struct TextChangedIndex {
 pub(crate) struct FreshTextLink {
     pub(crate) label: String,
     pub(crate) properties: BTreeSet<String>,
-    /// Ids whose label membership or indexed text the commit changed.
-    delta: Vec<NodeId>,
+    /// Ids whose label membership or indexed text the commit changed;
+    /// `None` when the commit did not compute them (no text-change set was
+    /// tracked when it was prepared): an analysis carried over this link is
+    /// then carried over the rows the two memtables differ in.
+    delta: Option<Vec<NodeId>>,
     /// Links back to the analyses this one can be carried from.
     depth: usize,
     prev: std::sync::Mutex<Option<Arc<FreshTextLink>>>,
@@ -554,7 +557,7 @@ impl FreshTextLink {
         Self {
             label: label.to_string(),
             properties: properties.clone(),
-            delta: Vec::new(),
+            delta: Some(Vec::new()),
             depth: 0,
             prev: std::sync::Mutex::new(None),
             slot: tokio::sync::OnceCell::new(),
@@ -585,24 +588,34 @@ impl FreshTextLink {
     }
 
     /// The newest analysis built on the way back from this link, and the
-    /// ids changed since it, ascending and distinct (this link's included).
+    /// ids changed since it, ascending and distinct (this link's included):
+    /// `None` for the ids when a commit on the way did not compute them.
     /// `None` for the analysis when the chain ends without one.
     pub(crate) fn base_and_pending(
         &self,
     ) -> (
         Option<Arc<crate::read::search_lsm_read::SharedFreshText>>,
-        Vec<NodeId>,
+        Option<Vec<NodeId>>,
     ) {
-        let mut pending: BTreeSet<NodeId> = self.delta.iter().copied().collect();
+        let mut pending: Option<BTreeSet<NodeId>> = self
+            .delta
+            .as_ref()
+            .map(|delta| delta.iter().copied().collect());
         let mut next = self.prev();
         while let Some(link) = next {
             if let Some(built) = link.slot.get() {
-                return (Some(Arc::clone(built)), pending.into_iter().collect());
+                return (
+                    Some(Arc::clone(built)),
+                    pending.map(|pending| pending.into_iter().collect()),
+                );
             }
-            pending.extend(link.delta.iter().copied());
+            match (&mut pending, &link.delta) {
+                (Some(pending), Some(delta)) => pending.extend(delta.iter().copied()),
+                _ => pending = None,
+            }
             next = link.prev();
         }
-        (None, pending.into_iter().collect())
+        (None, pending.map(|pending| pending.into_iter().collect()))
     }
 
     /// Forget the way back (this link's analysis is built).
@@ -724,7 +737,7 @@ impl MemtableClaimantCell {
             .map(|text| text.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
         if source.is_empty() && source_tails.is_empty() && source_text.is_empty() {
-            return Arc::new(self.successor());
+            return Arc::new(self.successor_after_commit(Some(delta)));
         }
 
         let mut carried = PersistentHashMap::new();
@@ -776,48 +789,7 @@ impl MemtableClaimantCell {
             carried_tails.insert(pair.clone(), Arc::new(updated));
         }
         #[cfg(feature = "text-index")]
-        let carried_fresh = {
-            let source_fresh = self
-                .fresh_text
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let mut carried = HashMap::new();
-            for (name, link) in source_fresh {
-                // Carried only with the ids changed for the same label and
-                // properties (the text-change set's rule).
-                let Some(((_, label, properties), changed)) = delta.text_changes.get(&name) else {
-                    continue;
-                };
-                if *label != link.label
-                    || *properties != link.properties
-                    || link.depth >= MAX_FRESH_TEXT_LINK_DEPTH
-                {
-                    continue;
-                }
-                let mut changed = changed.clone();
-                changed.sort_unstable();
-                changed.dedup();
-                let depth = if link.slot.initialized() {
-                    1
-                } else {
-                    link.depth + 1
-                };
-                carried.insert(
-                    name,
-                    Arc::new(FreshTextLink {
-                        label: link.label.clone(),
-                        properties: link.properties.clone(),
-                        delta: changed,
-                        depth,
-                        prev: std::sync::Mutex::new(Some(link)),
-                        slot: tokio::sync::OnceCell::new(),
-                        refused: std::sync::atomic::AtomicUsize::new(0),
-                    }),
-                );
-            }
-            carried
-        };
+        let carried_fresh = self.carry_fresh_links(Some(delta));
         let mut carried_text = PersistentHashMap::new();
         for (name, tracked) in source_text.iter() {
             // Same rule as the tails: only an index whose changes were
@@ -844,6 +816,71 @@ impl MemtableClaimantCell {
             fresh_latest: Arc::clone(&self.fresh_latest),
             claimant_build: std::sync::Mutex::new(()),
         })
+    }
+
+    /// The links of this cell's full-text analyses for the next committed
+    /// memtable: with the ids the commit changed when `delta` computed them
+    /// for the same label and properties, otherwise with none recorded (an
+    /// analysis is then carried over the rows the memtables differ in).
+    #[cfg(feature = "text-index")]
+    fn carry_fresh_links(
+        &self,
+        delta: Option<&MemtableClaimantDelta>,
+    ) -> HashMap<String, Arc<FreshTextLink>> {
+        let source_fresh = self
+            .fresh_text
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut carried = HashMap::new();
+        for (name, link) in source_fresh {
+            if link.depth >= MAX_FRESH_TEXT_LINK_DEPTH {
+                continue;
+            }
+            let changed = delta
+                .and_then(|delta| delta.text_changes.get(&name))
+                .filter(|((_, label, properties), _)| {
+                    *label == link.label && *properties == link.properties
+                })
+                .map(|(_, changed)| {
+                    let mut changed = changed.clone();
+                    changed.sort_unstable();
+                    changed.dedup();
+                    changed
+                });
+            let depth = if link.slot.initialized() {
+                1
+            } else {
+                link.depth + 1
+            };
+            carried.insert(
+                name,
+                Arc::new(FreshTextLink {
+                    label: link.label.clone(),
+                    properties: link.properties.clone(),
+                    delta: changed,
+                    depth,
+                    prev: std::sync::Mutex::new(Some(link)),
+                    slot: tokio::sync::OnceCell::new(),
+                    refused: std::sync::atomic::AtomicUsize::new(0),
+                }),
+            );
+        }
+        carried
+    }
+
+    /// The cell of the next committed memtable when the commit carried no
+    /// claimant maps: the newest full-text analyses and the links to this
+    /// memtable's analyses (with the ids the commit changed when `delta`
+    /// computed them), nothing else.
+    fn successor_after_commit(&self, delta: Option<&MemtableClaimantDelta>) -> Self {
+        #[cfg(not(feature = "text-index"))]
+        let _ = delta;
+        Self {
+            #[cfg(feature = "text-index")]
+            fresh_text: std::sync::Mutex::new(self.carry_fresh_links(delta)),
+            ..self.successor()
+        }
     }
 
     /// An empty cell for the next committed memtable of the same writer:
@@ -2387,7 +2424,12 @@ impl PropertyIndexCache {
                     );
                     self.current_memtable_claimant_cell().carry(delta)
                 })
-                .unwrap_or_else(|| Arc::new(self.current_memtable_claimant_cell().successor()));
+                .unwrap_or_else(|| {
+                    Arc::new(
+                        self.current_memtable_claimant_cell()
+                            .successor_after_commit(None),
+                    )
+                });
             let new_generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
             let retired_indices = std::mem::take(
                 &mut *self
