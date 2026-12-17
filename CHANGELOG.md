@@ -2954,9 +2954,13 @@ the entries under Added, Changed and Fixed have the detail.
   on a test machine with the store above (each build its own copy, one
   server at a time on the same 4 cores, order rotating, a second copy of
   3.7.0 and of this build as controls): process start to listening
-  1.02-1.04 s in all eight rounds of this build and its copy, against
-  1.39-1.91 s for 3.7.0 and its copy; start to a healthy `/v0/health`
-  1.03-1.06 s against 1.41-1.94 s. Every open counted 2,000,000 nodes.
+  1.01-1.04 s in all sixteen rounds of two runs of this build and its
+  copy, against 1.39-1.92 s for 3.7.0 and its copy; start to a healthy
+  `/v0/health` 1.03-1.07 s against 1.41-1.94 s. Every open counted
+  2,000,000 nodes. A write sent the moment the server listens waits for
+  the walk (0.23-0.24 s of its 0.26 s in two such runs); writes killed
+  with `kill -9` right after they were acknowledged were all there,
+  once, when 3.7.0 and this build reopened the store.
 
 - **Bulk updates, updates by an unindexed match and reads of wide list
   values were 8-13 % slower than 3.7.0 (3.8.0 release candidates
