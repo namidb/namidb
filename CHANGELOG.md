@@ -2725,29 +2725,36 @@ affects 3.7.0 unless it says otherwise.
   exact every time). A bound that cannot fail cost 1.1-4.6 times the member
   scan's latency at 16-64 dimensions, so it is not the default:
   `NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1` turns it on (see **Added**).
-- **LDBC Interactive 1 and 2, and short reads 3-5, are slower than on
-  3.7.0.** On one LDBC SF1 store, the final 3.8.0 build paired with two
-  3.7.0 servers on the same cores (20 official parameters, warm, 6 passes
-  per round, three rounds in different orders), IC1 took 1.7-4.8% and
-  IC2 2.5-3.3% longer than 3.7.0 (the second 3.7.0 server, as a control,
-  moved -2.6% to +0.2% and -0.8% to -0.3%), IC6 0.2-3.3% longer and IC12
-  -1.5% to +0.9%; an earlier 3.8 build was 3-10% slower on IC1 and IC2
-  over eight rounds. IC4, IC5, IC7, IC10 and IC11 are 30% to 3.4 times
-  faster. Of the short reads (under a millisecond), IS3, IS4 and IS5 took
-  4-6% longer than on 3.7.0 in two 10-pass rounds (7-16 microseconds per
-  request), IS2, IS6 and IS7 2-4% less, and IS1 was level on average
-  (passes from -19% to +26%). Part of what is left on IC2 is the memory
-  guard's count of the memory in use (a wrapper around every allocation
-  and free): `NAMIDB_MEMORY_GUARD_BASIS=rss` (the 3.7 guard), which in
-  those earlier builds also turned the count off, recovered part of the
-  difference on IC2 in earlier rounds (the released wrapper counts with
-  either basis); what is left on IC1 is not explained. This one is
-  specific to 3.8.0. In the last paired rounds IC12 was still 2.2-2.9%
-  and IC6 1.1% slower, which the per-node cost of charging nodes once
-  explained (`NAMIDB_NODE_CHARGE=holder` made IC12 2% faster than 3.7.0);
-  that cost was removed afterwards (see **Node values are charged once
-  to the per-query memory budget** under **Changed**), and the paired run
-  that measures the result has not been made yet.
+- **Short reads, Interactive 14, and Interactive 6 run on its own are
+  1-3% slower than on 3.7.0.** Measured on one LDBC SF1 store loaded by
+  3.7.0, every server on its own copy that it compacts when it opens (as
+  an upgrade does), the final 3.8.0 build paired with two copies of a
+  3.7.0 build of the same toolchain on the same cores (20 official
+  parameters, warm; short reads 150 passes per round, complex reads 7;
+  rounds in rotated orders, on a shared 96-core host at load 50-100). Of
+  the short reads (under half a millisecond), IS1, IS3, IS4, IS5 and IS7
+  took about 2% longer on average over four rounds (-0.5% to +3.2% per
+  round, usually more than the two 3.7.0 copies differed, 0.5-2.8%), IS2
+  1.5% less and IS6 the same; on a
+  quieter host the same comparison stayed within the 3.7.0 copies'
+  spread (IS3 +0.8-1.3% on average), and each server alone used about
+  15% less CPU per short read than 3.7.0 and answered faster. Of the
+  complex reads, IC14 took 1.3-1.5% longer (3.7.0 copies within 0.8%),
+  IC8 and IC13 moved within the 3.7.0 copies' spread (4-5% for IC13),
+  IC1 -4.3% and +0.4%, IC2 -1%, IC6 -2.3% and 0.0%, and IC3, IC4, IC5,
+  IC7, IC9, IC10, IC11 and IC12 were 4% to 3.8 times faster. Run on its
+  own (IC6 and IC12 only, 12 passes), IC6 took 2.2-2.5% longer than on
+  3.7.0, the same with `NAMIDB_NODE_CHARGE=holder`, so it is not the
+  per-node charge (which now costs within 1% of `holder`, see **Node
+  values are charged once to the per-query memory budget** under
+  **Changed**); its cause is not found. A store that 3.7.0 left with an
+  L0 backlog is compacted at open by 3.7.0 and by 3.8.0 alike, into the
+  same SSTs (byte for byte but for file ids and timestamps); a server
+  that opens a store an earlier process compacted (an upgrade of a store
+  3.7.0 already compacted, or a restart) served IC1 up to 8% slower than
+  one that compacted the store itself during the first passes, with the
+  3.7.0 binary on 3.7.0's own compacted store as with 3.8.0's, and level
+  in another round: that is warm state, not the layout.
 - **A node SST holding a value an earlier release acknowledged has no
   property pages.** Such an SST (see **Fixed**) answers its property reads
   from the SST body, as 3.6 did, until its rows are rewritten to values the
