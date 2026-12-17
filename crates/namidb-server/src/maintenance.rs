@@ -134,7 +134,36 @@ pub(crate) struct CompactionScheduler {
 struct StepsInFlight {
     next_id: u64,
     /// Start (registration) and basis version, by step id.
-    steps: std::collections::BTreeMap<u64, (Instant, Option<u64>)>,
+    steps: std::collections::BTreeMap<u64, (StartedAt, Option<u64>)>,
+}
+
+/// When something that uploads objects a sweep must keep started (a
+/// compaction step, a text re-analysis), on both clocks: the monotonic one,
+/// which a host wall-clock step does not move, and the wall clock, which
+/// object ages on a local-disk store follow (their `last_modified` is the
+/// host's time). Its age ([`Self::age`]) is the larger of the two, so a
+/// forward wall-clock step, or a suspend, that makes an upload look older
+/// makes the step look older too, and a backward step changes nothing.
+#[derive(Debug, Clone, Copy)]
+struct StartedAt {
+    monotonic: Instant,
+    wall: chrono::DateTime<chrono::Utc>,
+}
+
+impl StartedAt {
+    fn now() -> Self {
+        Self {
+            monotonic: Instant::now(),
+            wall: chrono::Utc::now(),
+        }
+    }
+
+    /// The age to protect uploads by, judged at `now` (the clock the sweep
+    /// judges object ages against).
+    fn age(&self, now: chrono::DateTime<chrono::Utc>) -> Duration {
+        let wall = (now - self.wall).to_std().unwrap_or(Duration::ZERO);
+        self.monotonic.elapsed().max(wall)
+    }
 }
 
 /// One compaction step registered in
@@ -366,7 +395,7 @@ struct TextReanalysisSlot {
     index: Option<String>,
     /// Segments of that index the new base replaces.
     prefix: usize,
-    started: Instant,
+    started: StartedAt,
 }
 
 /// What [`CompactionScheduler::periodic_sweep_guard`] got (3.8 W11).
@@ -791,7 +820,7 @@ impl CompactionScheduler {
             .expect("steps in flight poisoned");
         let id = steps.next_id;
         steps.next_id += 1;
-        steps.steps.insert(id, (Instant::now(), None));
+        steps.steps.insert(id, (StartedAt::now(), None));
         StepInFlight {
             scheduler: self,
             id,
@@ -819,9 +848,17 @@ impl CompactionScheduler {
             .steps_in_flight
             .lock()
             .expect("steps in flight poisoned");
-        let oldest = steps.steps.values().map(|(started, _)| *started).min();
+        // Ages are judged against the clock the sweep fixed: on a local-disk
+        // store a forward host clock step since the step started makes its
+        // uploads look that much older, and its wall-clock age with them.
+        let now = options.now.unwrap_or_else(chrono::Utc::now);
+        let oldest = steps
+            .steps
+            .values()
+            .map(|(started, _)| started.age(now))
+            .max();
         let mut in_flight = namidb_storage::InFlightSteps::new(
-            oldest.map_or(Duration::ZERO, |started| started.elapsed()) + STEP_SWEEP_MARGIN,
+            oldest.unwrap_or(Duration::ZERO) + STEP_SWEEP_MARGIN,
         );
         for basis in steps.steps.values().filter_map(|(_, basis)| *basis) {
             if !in_flight.keep_version(basis) {
@@ -1125,7 +1162,7 @@ impl CompactionScheduler {
             {
                 options.min_age = options
                     .min_age
-                    .max(slot.started.elapsed() + TEXT_REANALYSIS_SWEEP_MARGIN);
+                    .max(slot.started.age(chrono::Utc::now()) + TEXT_REANALYSIS_SWEEP_MARGIN);
             }
             options
         }
@@ -1709,7 +1746,12 @@ pub(crate) async fn run_sweep(
     namespace: &str,
     metrics: &Metrics,
 ) -> namidb_storage::Result<JanitorReport> {
+    let started = Instant::now();
     let report = namidb_storage::sweep_orphans_with(manifest_store, options).await?;
+    // The sweep's own duration (its wait for a guard is logged before it),
+    // and whether it ran beside compaction steps or with the gate held.
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let beside_steps = options.in_flight.is_some();
     if options.delete {
         metrics.observe_thin(&report);
     }
@@ -1744,7 +1786,9 @@ pub(crate) async fn run_sweep(
             live_versions_loaded = report.live_versions_loaded,
             wal_segments = report.wal_segments_reclaimed,
             manifest_snapshots = report.manifest_snapshots_reclaimed,
-            "orphan sweep between compaction passes stopped at its budget; the next tick resumes it"
+            beside_steps,
+            elapsed_ms,
+            "orphan sweep on a busy store stopped at its budget; the next tick resumes it"
         );
         return Ok(report);
     }
@@ -1781,6 +1825,8 @@ pub(crate) async fn run_sweep(
             live_bytes = report.live_bytes(),
             exact_window = report.exact_window,
             dry_run = !options.delete,
+            beside_steps,
+            elapsed_ms,
             "orphan sweep"
         );
     } else {
@@ -2867,7 +2913,7 @@ pub(crate) fn maybe_start_text_reanalysis(
         *slot = Some(TextReanalysisSlot {
             index: None,
             prefix: 0,
-            started: Instant::now(),
+            started: StartedAt::now(),
         });
     }
     let lease = TextReanalysisLease(Arc::clone(scheduler));
@@ -6585,6 +6631,17 @@ mod tests {
         assert_rows_readable(&state, &ids).await;
     }
 
+    /// The age of a step that started before a forward wall-clock step is at
+    /// least that step; a backward one leaves the monotonic age.
+    #[test]
+    fn a_step_age_counts_a_forward_wall_clock_step() {
+        let started = StartedAt::now();
+        let ahead = started.age(chrono::Utc::now() + chrono::Duration::hours(2));
+        assert!(ahead >= Duration::from_secs(2 * 3600), "{ahead:?}");
+        let behind = started.age(chrono::Utc::now() - chrono::Duration::hours(2));
+        assert!(behind < Duration::from_secs(60), "{behind:?}");
+    }
+
     /// The sweep starts within its idle wait (30 s by default) of being
     /// due, whatever step runs: here the worker never goes idle and one step
     /// holds the gate for an hour. It waits for idle, then at most
@@ -6816,7 +6873,7 @@ mod tests {
         *scheduler.text_reanalysis.lock().unwrap() = Some(TextReanalysisSlot {
             index: Some("pending_ft".into()),
             prefix: 1,
-            started: Instant::now(),
+            started: StartedAt::now(),
         });
         assert_eq!(state(&pending, true), Some("MIGRATING"));
         assert_eq!(state(&legacy, true), None);
