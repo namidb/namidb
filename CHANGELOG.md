@@ -121,7 +121,8 @@ the entries under Added, Changed and Fixed have the detail.
 - Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0` turns this off): the
   allocator purges after 1 s (was 10 s; at once at a ceiling of 1 GiB or
   less, which costs 4-15 % on `k` = 100 vector reads there; see
-  **Fixed**), caches are reclaimed at 85 % (was
+  **Fixed**; reads that reuse much freed memory pay for it, see **Known
+  limits**), caches are reclaimed at 85 % (was
   90 %), idle runtime threads leave after 10 s (was 60 s), a statement's
   guaranteed share of the query pool is smaller, and transparent huge pages
   are off for the process (`MIMALLOC_ALLOW_THP=1` keeps them; see
@@ -169,7 +170,10 @@ the entries under Added, Changed and Fixed have the detail.
 - Over the memory ceiling with no statement running, the guard admits one
   statement at a time after its reclaim, and the readiness probe reports
   memory pressure only while a statement is running (both refused for as
-  long as the memory stayed high before).
+  long as the memory stayed high before). An HTTP request is admitted this
+  way only once its body has arrived; bodies read ahead share 4 MiB, and a
+  chunked body or one declared over 4 MiB that is longer than 1 MiB is
+  refused with 503 `memory_pressure`, as before.
 
 **Cypher and schema**
 
