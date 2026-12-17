@@ -2086,19 +2086,22 @@ pub(crate) fn copy_node_ledger(original: Option<NodeLedgerTicket>) -> Option<Nod
 /// at its next check or cooperative probe, as for rows storage reports.
 #[inline]
 pub(crate) fn charge_node(ticket: NodeLedgerTicket, charged: &AtomicUsize, bytes: usize) {
-    // A node sized again unchanged costs this load only. The exchange hands
-    // each change to one caller when two threads size a shared node at
-    // once.
-    let mut old = charged.load(Ordering::Relaxed);
-    loop {
-        if old == bytes {
-            return;
-        }
-        match charged.compare_exchange_weak(old, bytes, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(actual) => old = actual,
-        }
+    // A node sized again unchanged costs this load only. A plain load and
+    // store, not a read-modify-write: the compare-and-swap this replaced
+    // cost about 5 ns per node built and sized (1% of a node-heavy read),
+    // which kept the default rule slower than `NAMIDB_NODE_CHARGE=holder`.
+    // Its only loss: two threads sizing the same shared node at the same
+    // moment may both charge it. That over-counts the statement's ledger by
+    // the node's bytes until the statement ends (the node credits its
+    // charge once when it drops); it never under-counts, and stays below
+    // the per-holder rule, which charges every holder the whole node. A
+    // node changes in place only through a unique reference, so racing
+    // callers always size the same bytes.
+    let old = charged.load(Ordering::Relaxed);
+    if old == bytes {
+        return;
     }
+    charged.store(bytes, Ordering::Relaxed);
     let delta = isize::try_from(bytes)
         .unwrap_or(isize::MAX)
         .saturating_sub(isize::try_from(old).unwrap_or(isize::MAX));
@@ -3510,6 +3513,47 @@ mod tests {
             assert_eq!(budget.node_bytes(), 0);
         })
         .await;
+    }
+
+    /// Threads sizing one shared node at the same moment never under-count
+    /// it: the ledger holds at least the node's bytes while it lives, at
+    /// most one charge per thread (the race of the plain load and store in
+    /// `charge_node`), and never goes negative after the node drops.
+    #[test]
+    fn a_shared_node_sized_by_threads_at_once_is_never_under_counted() {
+        const THREADS: usize = 8;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+        let node = runtime.block_on(with_query_memory(Some(Arc::clone(&budget)), async {
+            big_node(2_000)
+        }));
+        let bytes = node_heap(&node);
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (node, barrier) = (Arc::clone(&node), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let _ = estimate_value_bytes(&RuntimeValue::Node(node));
+                    // The thread's delta reaches the ledger when it exits.
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let held = budget.node_bytes();
+        assert!(held >= bytes, "under-counted: {held} < {bytes}");
+        assert!(
+            held <= THREADS * bytes,
+            "more than one charge per thread: {held}"
+        );
+        assert_eq!(node.heap.charged_bytes(), bytes);
+        drop(node);
+        let left = budget.node_bytes();
+        assert_eq!(left, held - bytes, "the node credits its one charge");
     }
 
     /// The ledger counts on every check: a statement's node values alone can
