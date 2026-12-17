@@ -79,7 +79,7 @@ mod payload_bytes {
         impl<'de> Visitor<'de> for Payload {
             type Value = Vec<u8>;
 
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a row payload (bytes)")
             }
 
