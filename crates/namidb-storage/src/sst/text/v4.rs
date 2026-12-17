@@ -10584,7 +10584,7 @@ mod tests {
                 format!("\"c3 {rare}\""),
                 format!("\"{rare} c3\""),
                 format!("\"c0 c1\" w5 {rare}"),
-                format!("\"c0 c1\" \"w0 c2\" w9"),
+                "\"c0 c1\" \"w0 c2\" w9".to_string(),
                 format!("c4 \"{rare}\""),
             ];
             for text in &texts {
