@@ -7847,7 +7847,7 @@ mod fresh_text_carry_tests {
         let memtable = crate::memtable::MemtableSnapshot::empty();
         let mut draw = Draw(11);
         let pool = (0..40).map(|_| draw.text()).collect::<Vec<_>>();
-        let mut text = |draw: &mut Draw| {
+        let text = |draw: &mut Draw| {
             if draw.next().is_multiple_of(3) {
                 pool[(draw.next() % 40) as usize].clone()
             } else {
