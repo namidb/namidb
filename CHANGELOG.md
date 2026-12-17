@@ -3073,7 +3073,13 @@ affects 3.7.0 unless it says otherwise.
   s), against 473 of 56,787 plain reads (slowest 4.6 s) before the
   change; phrase reads on 5 CPUs at 64 connections took over 2 s also
   after every unflushed document had been flushed, so those are the
-  index's own phrase cost at that load, not the unflushed documents.
+  index's own phrase cost at that load, not the unflushed documents. An
+  independent repeat on 5 CPUs had 9, 68 and 3 reads over 2 s. The largest
+  cost left in a plain read there was a count of every unflushed node row,
+  made to choose how hits are loaded although below 4,096 hits the count
+  cannot change the choice; it is no longer made then. With that change
+  (one run each, not paired) plain reads had none over 2 s (77,362 reads,
+  slowest 1.94 s) and phrase reads 67 (slowest 2.3 s).
 - **A row of a long pattern compares each relationship with every earlier
   one.** Planning a pattern is linear in its steps (see **Fixed**), but
   when a hop runs it still checks the relationship it binds against each
