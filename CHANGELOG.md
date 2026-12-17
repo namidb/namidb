@@ -2403,8 +2403,8 @@ the entries under Added, Changed and Fixed have the detail.
   10,000 levels and the open at 20,000, failed the relationship flushes and
   refused the updates). 3.7.0 opened each store this build had written,
   flushed new writes and answered the deep rows' reads, and a compaction
-  over them, with the same 500 it answered before the upgrade (at 60
-  parallel levels its compaction succeeded); this build then opened that
+  that merged them, with the same 500 it answered before the upgrade; this
+  build then opened that
   copy again, read, flushed and compacted it. Values past the other page
   limits, as 3.7.0 wrote them (a list of 50,000,000 elements, a 1 GiB
   string, a Map key of 10,000,000 bytes), read back byte for byte equal to
