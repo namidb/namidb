@@ -2504,6 +2504,7 @@ fn py_any_to_value(v: &Bound<'_, PyAny>) -> PyResult<Value> {
 }
 
 fn value_to_py(py: Python<'_>, v: &Value) -> PyResult<Py<PyAny>> {
+    let _level = PyNestingLevel::enter()?;
     use pyo3::types::{PyBytes, PyFloat, PyString};
     use pyo3::IntoPy;
     Ok(match v {
@@ -2675,7 +2676,45 @@ fn py_any_to_runtime_value(v: &Bound<'_, PyAny>) -> PyResult<RuntimeValue> {
     )))
 }
 
+/// Deepest list/map nesting converted to Python objects. The conversion
+/// recurses once per level on the caller's (Python) thread, whose stack is
+/// not ours to size; a value nested deeper (only a release before 3.8 could
+/// store one, and its own reads refused it past about 62 levels) is an
+/// error, never a stack overflow. The server reads such values back.
+const PY_VALUE_MAX_NESTING: usize = 2_000;
+
+std::thread_local! {
+    static PY_VALUE_NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of [`PY_VALUE_MAX_NESTING`], released when dropped.
+struct PyNestingLevel;
+
+impl PyNestingLevel {
+    fn enter() -> PyResult<Self> {
+        let depth = PY_VALUE_NESTING.with(|depth| {
+            depth.set(depth.get() + 1);
+            depth.get()
+        });
+        let level = PyNestingLevel;
+        if depth > PY_VALUE_MAX_NESTING {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "a value nested more than {PY_VALUE_MAX_NESTING} levels deep cannot be \
+                 converted to Python objects; read it through the server"
+            )));
+        }
+        Ok(level)
+    }
+}
+
+impl Drop for PyNestingLevel {
+    fn drop(&mut self) {
+        PY_VALUE_NESTING.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 fn runtime_value_to_py(py: Python<'_>, v: &RuntimeValue) -> PyResult<Py<PyAny>> {
+    let _level = PyNestingLevel::enter()?;
     use pyo3::types::{PyBytes, PyFloat, PyString};
     use pyo3::IntoPy;
     Ok(match v {
