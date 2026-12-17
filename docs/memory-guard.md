@@ -216,8 +216,8 @@ and 6-10% longer at `k` = 100) and slower in the tail: 3.7.0's `k` = 100
 p99 was 20-24% lower (about 240 ms against 310 ms); the 1 s delay removes
 about a third of that gap. A blob-scanning read of a few hundred rows
 was also measured about twice as slow as on 3.7.0 at a ceiling of 1 GiB
-or less, and 30-40% slower at 1.6-6.4 GiB (small-plan rules; with
-`MIMALLOC_PURGE_DELAY=1000` it was about 35% slower at 0.9-1.6 GiB). It is the delay the server already switches to from 80% of any
+or less, and 30-45% slower at 1.6-6.4 GiB (small-plan rules; with
+`MIMALLOC_PURGE_DELAY=1000` it was 30-45% slower at 0.9-1.6 GiB). It is the delay the server already switches to from 80% of any
 ceiling (`NAMIDB_ALLOCATOR_PRESSURE_RETURN`). Above 1 GiB (a 2 GiB
 container's ceiling is 1.6-1.8 GiB) the same amount of freed memory is a
 small share of the ceiling, and reads keep the 1 s delay that saves them

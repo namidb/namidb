@@ -2869,8 +2869,8 @@ affects 3.7.0 unless it says otherwise.
   sooner, and memory freed and used again is faulted in again. A read that
   gathers a few hundred rows of 4 KB values over an unindexed filter took
   about twice as long as on 3.7.0 at a ceiling of 1 GiB or less (median
-  148-159 ms against 65-82 ms, five runs), and 30-40 % longer at 1.6 to
-  6.4 GiB; with `MIMALLOC_PURGE_DELAY=1000` about 35 % longer at 0.9 to
+  146-159 ms against 65-82 ms, six runs), and 30-45 % longer at 1.6 to
+  6.4 GiB; with `MIMALLOC_PURGE_DELAY=1000` 30-45 % longer at 0.9 to
   1.6 GiB, and with `NAMIDB_MEMORY_SMALL_PLAN=0` level with 3.7.0 at
   6.4 GiB but still about 35 % longer at 0.9 GiB. At 9 GiB it was level.
   At a 1 GiB container the `k` = 100 vector search p99 was 20-24 % higher
