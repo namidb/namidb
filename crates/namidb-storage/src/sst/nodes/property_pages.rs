@@ -4365,6 +4365,17 @@ mod tests {
         }
         deep.extend_from_slice(&int(1));
         let long_name = vec![b'n'; 1025];
+        // A string one byte past the value ceiling, and a list one element
+        // past the element ceiling (each refused by the page checks).
+        let config = unstorable_check_config();
+        let mut too_long = vec![4];
+        too_long.extend_from_slice(&(config.max_value_bytes as u32).to_le_bytes());
+        too_long.resize(5 + config.max_value_bytes, b's');
+        let mut too_many = vec![10];
+        too_many.extend_from_slice(&(config.max_value_elements as u32).to_le_bytes());
+        for _ in 0..config.max_value_elements {
+            too_many.push(0);
+        }
         let plain = cell_of(&[(b"a", int(1))]);
         assert!(walk(&plain).0);
         for (case, cell) in [
@@ -4379,6 +4390,8 @@ mod tests {
             ("trailing byte", [plain.as_slice(), &[0]].concat()),
             ("not a map", int(1)),
             ("name not UTF-8", cell_of(&[(&[0xff], int(1))])),
+            ("value past the byte limit", cell_of(&[(b"a", too_long)])),
+            ("value past the element limit", cell_of(&[(b"a", too_many)])),
         ] {
             assert!(!walk(&cell).0, "{case}");
         }

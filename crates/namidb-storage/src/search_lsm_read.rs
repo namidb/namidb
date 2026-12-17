@@ -7975,6 +7975,107 @@ mod fresh_text_carry_tests {
         );
     }
 
+    /// The pruned top-k stays exact where one term's contribution comes
+    /// close to its bound `idf * (K1 + 1)`: short documents repeating a word
+    /// (term frequency up to 12, lengths 1 to 12) beside long documents that
+    /// carry it once, random queries of one to four terms, many k.
+    #[test]
+    fn pruned_top_k_is_exact_near_the_per_term_bound() {
+        let analyzer = crate::text::TextAnalyzer::default();
+        let properties = vec!["body".to_string()];
+        let memtable = crate::memtable::MemtableSnapshot::empty();
+        let mut draw = Draw(97);
+        let mut live: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
+        for value in 0..2_000u64 {
+            let text = match draw.next() % 4 {
+                0 => {
+                    let word = format!("v{}", draw.next() % 30);
+                    let times = 1 + draw.next() % 12;
+                    vec![word; times as usize].join(" ")
+                }
+                1 => {
+                    let filler = 20 + draw.next() % 40;
+                    let mut words = (0..filler)
+                        .map(|_| format!("f{}", draw.next() % 500))
+                        .collect::<Vec<_>>();
+                    words.push(format!("v{}", draw.next() % 30));
+                    words.join(" ")
+                }
+                _ => {
+                    let words = 1 + draw.next() % 10;
+                    (0..words)
+                        .map(|_| format!("v{}", (draw.next() % 30) * (draw.next() % 30) / 30))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+            };
+            live.insert(id(value), vec![text]);
+        }
+        let shared = SharedFreshText::build(
+            analyzer,
+            "Doc",
+            &properties,
+            memtable.clone(),
+            live.keys().copied(),
+            live.iter().map(|(id, f)| (*id, f.clone())).collect(),
+        )
+        .unwrap()
+        .unwrap();
+        let shared = Arc::new(shared);
+        let fresh = TextFreshness {
+            shared: Some(Arc::clone(&shared)),
+            ..Default::default()
+        };
+        let rank = |mut hits: Vec<(NodeId, f64)>, k: usize| {
+            hits.sort_by(|l, r| r.1.total_cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
+            hits.truncate(k);
+            hits.into_iter()
+                .map(|(id, score)| (id, score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        for round in 0..300 {
+            let n = 1 + draw.next() % 4;
+            let terms = (0..n)
+                .map(|_| format!("v{}", draw.next() % 30))
+                .collect::<Vec<_>>();
+            let expanded = crate::text::TextQuery {
+                analyzer,
+                terms,
+                phrases: Vec::new(),
+                prefixes: Vec::new(),
+            };
+            let scored = expanded
+                .base_terms()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let document_frequency = scored
+                .iter()
+                .map(|term| (term.clone(), shared.df(term)))
+                .collect();
+            let merge = FreshTextMerge {
+                expanded,
+                global: crate::sst::text::v4::TextV4GlobalStats {
+                    document_count: shared.live_docs as u64,
+                    total_document_len: shared.total_len,
+                    document_frequency,
+                },
+                scored,
+                current: Vec::new(),
+            };
+            let all = merge.score_current(&fresh, &[], None);
+            for k in [1, 2, 3, 5, 10, 50] {
+                let top = merge.top_shared(&shared, &idfs_of(&merge), avg_of(&merge), k);
+                assert_eq!(
+                    rank(top, k),
+                    rank(all.clone(), k),
+                    "round {round} terms {:?} k={k}",
+                    merge.scored
+                );
+            }
+        }
+    }
+
     fn idfs_of(merge: &FreshTextMerge) -> Vec<f64> {
         let n_docs = merge.global.document_count as usize;
         merge
