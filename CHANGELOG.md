@@ -1985,7 +1985,22 @@ the entries under Added, Changed and Fixed have the detail.
   misses less than 64 KiB per other thread that charged it (a statement
   runs on its worker and the threads of its parallel legs, which flush
   when they end); refusals still trip within one check step
-  (`METER_FLUSH_BYTES`, 256 KiB) plus that.
+  (`METER_FLUSH_BYTES`, 256 KiB) plus that. A node brings its own charge
+  up to its size with a plain load and store instead of a
+  compare-and-swap, which cost about 5 ns per node built and sized: in a
+  release microbenchmark (50,000 nodes built, sized and dropped per round,
+  one core of the build host, three runs, the second of two alternations
+  in each) the default rule went from 6.6-8.0 ns per node over `holder`
+  (about 1.2-1.4%) to -0.4 to 2.7 ns. Two threads sizing the same shared
+  node at the same moment may now both charge it: the statement's ledger
+  is then over-counted by that node until the statement ends, never
+  under-counted, and still below the per-holder rule. A ledger slot is identified
+  by a 24-bit generation that moves on with every statement that uses
+  the slot, so a late credit of an ended statement is dropped; a slot
+  whose generation would wrap (after 16,777,216 statements on it, under
+  five hours at 1,000 statements a second one at a time) is retired
+  instead of reused, so such a credit can never land on a later
+  statement (a test drives 2^24 + 2 statements through one slot).
 
 - **`size()` of a pattern comprehension or of `COLLECT { }` counts the
   matches instead of building the list.** `size([(l)-[:T]->(a) | a.num])`

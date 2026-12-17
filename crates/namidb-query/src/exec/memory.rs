@@ -1657,8 +1657,10 @@ fn trim_allocator_rate_limited() -> bool {
 /// shared counter only when it reaches [`NODE_LEDGER_FLUSH_BYTES`] either
 /// way, when the thread moves on to another statement's ledger, and when
 /// the thread exits. A node therefore costs a thread-local add for its
-/// charge and one for its credit, and a compare-and-swap on its own
-/// `charged` word the first time it is sized. The first 3.8 version kept an
+/// charge and one for its credit, and a plain load and store of its own
+/// `charged` word the first time it is sized (no read-modify-write; see
+/// [`charge_node`] for the one race that may charge a shared node twice).
+/// The first 3.8 version kept an
 /// `Arc` of the ledger in every node and added every charge and credit to
 /// the shared counter: four atomic read-modify-writes on one shared cache
 /// line per node, which kept node-heavy reads (LDBC SF1 IC12) about 2%
