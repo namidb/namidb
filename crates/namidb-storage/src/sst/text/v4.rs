@@ -10767,7 +10767,9 @@ mod tests {
             };
             // Unbounded it takes many 5 ms rounds.
             source.take();
+            let unbounded = std::time::Instant::now();
             block_max(&reader, &query, &global, 10, slow).await.unwrap();
+            let full = unbounded.elapsed();
             let (rounds, _) = source.take();
             assert!(rounds >= 60, "{rounds} rounds");
             let started = std::time::Instant::now();
@@ -10779,13 +10781,18 @@ mod tests {
             .await;
             let elapsed = started.elapsed();
             assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+            // Within 200 ms of the deadline, or, on a machine so loaded that
+            // the unbounded search itself took longer, before half of it.
             assert!(
-                elapsed < std::time::Duration::from_millis(60 + 200),
-                "stopped after {elapsed:?}"
+                elapsed < std::time::Duration::from_millis(60 + 200).max(full / 2),
+                "stopped after {elapsed:?} (unbounded {full:?})"
             );
+            // Counted, whatever the clock: each round waits at least 5 ms,
+            // so at most a dozen fit before a 60 ms deadline; a scorer that
+            // did not check it would run all of them.
             let (after, _) = source.take();
             assert!(
-                after < rounds,
+                after * 2 <= rounds,
                 "{after} of {rounds} rounds before the deadline"
             );
         }

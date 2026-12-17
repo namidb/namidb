@@ -168,7 +168,10 @@ async fn one_background_build_answers_every_statement_and_every_value() {
     //    deadline far shorter than the (slowed) column pass: all time out,
     //    the pass runs once, keeps going after them, and its partition then
     //    answers every one of the 64 values without another read.
-    set_filter_membership_builds_for_tests(Some(true), None, 1_500);
+    // The pass is slowed by 5 s, so "the statements did not wait for it" is
+    // read from the pass's own counters (it had not finished when they all
+    // returned) rather than from a wall-clock bound a loaded machine crosses.
+    set_filter_membership_builds_for_tests(Some(true), None, 5_000);
     let before = filter_membership_builds();
     let recomputed_before = recomputed();
     let started = Instant::now();
@@ -179,8 +182,15 @@ async fn one_background_build_answers_every_statement_and_every_value() {
         })
         .collect::<Vec<_>>();
     let results = futures::future::join_all(statements).await;
+    let returned = filter_membership_builds();
+    assert_eq!(
+        (returned.partitions_built, returned.completed),
+        (before.partitions_built, before.completed),
+        "the statements waited for the column pass ({:?}): {returned:?}",
+        started.elapsed()
+    );
     assert!(
-        started.elapsed() < Duration::from_millis(1_200),
+        started.elapsed() < Duration::from_millis(4_500),
         "the statements waited past their deadline: {:?}",
         started.elapsed()
     );
