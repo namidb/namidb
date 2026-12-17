@@ -2088,22 +2088,40 @@ pub(crate) fn copy_node_ledger(original: Option<NodeLedgerTicket>) -> Option<Nod
 /// at its next check or cooperative probe, as for rows storage reports.
 #[inline]
 pub(crate) fn charge_node(ticket: NodeLedgerTicket, charged: &AtomicUsize, bytes: usize) {
-    // A node sized again unchanged costs this load only. A plain load and
-    // store, not a read-modify-write: the compare-and-swap this replaced
-    // cost about 5 ns per node built and sized (1% of a node-heavy read),
-    // which kept the default rule slower than `NAMIDB_NODE_CHARGE=holder`.
-    // Its only loss: two threads sizing the same shared node at the same
-    // moment may both charge it. That over-counts the statement's ledger by
-    // the node's bytes until the statement ends (the node credits its
-    // charge once when it drops); it never under-counts, and stays below
-    // the per-holder rule, which charges every holder the whole node. A
-    // node changes in place only through a unique reference, so racing
-    // callers always size the same bytes.
+    // A node sized again unchanged costs this load only. The first sizing
+    // (every node built) is a plain load and store, not a read-modify-write:
+    // a compare-and-swap there cost about 5 ns per node (1% of a node-heavy
+    // read), which kept the default rule slower than
+    // `NAMIDB_NODE_CHARGE=holder`. Its only loss: two threads sizing the
+    // same new shared node at the same moment may both charge it. That
+    // over-counts the statement's ledger by the node's bytes until the
+    // statement ends (the node credits its charge once when it drops), and
+    // stays below the per-holder rule, which charges every holder the whole
+    // node. A node sized again after an in-place change (rare) takes the
+    // compare-and-swap below, so a shrink is credited once, not once per
+    // racing thread.
     let old = charged.load(Ordering::Relaxed);
     if old == bytes {
         return;
     }
-    charged.store(bytes, Ordering::Relaxed);
+    let old = if old == 0 {
+        // The first sizing (every node built, the hot path): a plain store.
+        charged.store(bytes, Ordering::Relaxed);
+        0
+    } else {
+        // A node sized again after an in-place change (rare): racing callers
+        // read the same old charge, and a plain store would let each of them
+        // credit a shrink, under-counting the ledger. The exchange hands
+        // the change to one caller.
+        let mut old = old;
+        loop {
+            match charged.compare_exchange_weak(old, bytes, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break old,
+                Err(actual) if actual == bytes => return,
+                Err(actual) => old = actual,
+            }
+        }
+    };
     let delta = isize::try_from(bytes)
         .unwrap_or(isize::MAX)
         .saturating_sub(isize::try_from(old).unwrap_or(isize::MAX));
@@ -3568,6 +3586,56 @@ mod tests {
         assert_eq!(left, held - bytes, "the node credits its one charge");
     }
 
+    /// A node changed in place to a smaller value and then sized by threads
+    /// at once is never under-counted either: once the threads are done the
+    /// ledger holds at least the node's new size (each racing thread that
+    /// read the old charge would otherwise credit the shrink again).
+    #[test]
+    fn a_shrunk_shared_node_sized_by_threads_at_once_is_never_under_counted() {
+        const THREADS: usize = 8;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut under = Vec::new();
+        for round in 0..300 {
+            let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+            let mut node = runtime.block_on(with_query_memory(Some(Arc::clone(&budget)), async {
+                big_node(200_000)
+            }));
+            let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&node)));
+            flush_thread_node_charges();
+            // Changed in place through its only reference, to a small value.
+            *Arc::get_mut(&mut node)
+                .expect("the only reference")
+                .properties_mut()
+                .get_mut("text")
+                .expect("a text property") = RuntimeValue::String("x".to_string());
+            let bytes = node_heap(&node);
+            let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (node, barrier) = (Arc::clone(&node), Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let _ = estimate_value_bytes(&RuntimeValue::Node(node));
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            let held = budget.node_bytes();
+            if held < bytes {
+                under.push((round, held, bytes));
+            }
+            drop(node);
+        }
+        assert!(
+            under.is_empty(),
+            "under-counted (round, ledger, node bytes): {under:?}"
+        );
+    }
+
     /// The ledger counts on every check: a statement's node values alone can
     /// exceed its budget, and a node built outside any statement is charged
     /// to every holder (no ledger).
@@ -4238,42 +4306,33 @@ mod tests {
     }
 
     /// The same limit without the 2^24 statements: a slot one release away
-    /// from wrapping is retired, never handed to a later statement at the
-    /// generation an ended statement of it held.
+    /// from wrapping is retired (kept off the free list), never handed to a
+    /// later statement at the generation an ended statement of it held. The
+    /// slot stays this test's own from acquire to release, so tests running
+    /// beside it in one process (plain `cargo test`) can neither take it nor
+    /// move its generation.
     #[test]
     fn a_slot_at_the_last_generation_is_retired() {
-        let first = NodeLedger::default();
-        let index = first.ticket().expect("a slot").index();
-        drop(first);
-        // The slot as 2^24 - 1 releases leave it.
-        ledger_slot(index)
-            .expect("a published slot")
-            .0
+        let index = acquire_ledger_slot().expect("a slot").index();
+        let slot = ledger_slot(index).expect("a published slot");
+        // The slot as 2^24 - 1 releases leave it, held by a statement.
+        slot.0
             .store(ledger_word(LEDGER_GENERATION_MASK, 0), Ordering::Release);
-        let mut held = Vec::new();
-        let last = loop {
-            let ledger = NodeLedger::default();
-            if ledger.ticket().expect("a slot").index() == index {
-                break ledger;
-            }
-            held.push(ledger);
-            assert!(held.len() < 1 << 16, "the slot never came back");
-        };
-        assert_eq!(
-            last.ticket().expect("a slot").generation(),
-            LEDGER_GENERATION_MASK
+        let last = NodeLedgerTicket::new(index, LEDGER_GENERATION_MASK);
+        flush_node_ledger(last, 4_096);
+        assert_eq!(word_bytes(slot.0.load(Ordering::Acquire)), 4_096);
+        release_ledger_slot(last);
+        assert!(
+            !LEDGER_FREE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&index),
+            "a slot whose generation wrapped went back on the free list"
         );
-        drop(last);
-        drop(held);
-        // A ticket of an ended statement of that slot at generation 0: its
-        // late charge may reach the retired slot, which no statement reads.
-        let stale = NodeLedgerTicket::new(index, 0);
-        let later: Vec<NodeLedger> = (0..4096).map(|_| NodeLedger::default()).collect();
-        for ledger in &later {
-            let ticket = ledger.ticket().expect("a slot");
-            assert_ne!(ticket.index(), index, "a retired slot was handed out again");
-        }
-        flush_node_ledger(stale, 1 << 20);
-        assert!(later.iter().all(|ledger| ledger.bytes() == 0));
+        let word = slot.0.load(Ordering::Acquire);
+        assert_eq!((word_generation(word), word_bytes(word)), (0, 0));
+        // A late charge of the ended statement is dropped.
+        flush_node_ledger(last, 1 << 20);
+        assert_eq!(word_bytes(slot.0.load(Ordering::Acquire)), 0);
     }
 }

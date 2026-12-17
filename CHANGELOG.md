@@ -2013,16 +2013,20 @@ the entries under Added, Changed and Fixed have the detail.
   misses less than 64 KiB per other thread that charged it (a statement
   runs on its worker and the threads of its parallel legs, which flush
   when they end); refusals still trip within one check step
-  (`METER_FLUSH_BYTES`, 256 KiB) plus that. A node brings its own charge
-  up to its size with a plain load and store instead of a
-  compare-and-swap, which cost about 5 ns per node built and sized: in a
+  (`METER_FLUSH_BYTES`, 256 KiB) plus that. The first sizing of a node
+  (every node built) brings its charge up to its size with a plain load
+  and store instead of a compare-and-swap, which cost about 5 ns per
+  node: in a
   release microbenchmark (50,000 nodes built, sized and dropped per round,
   one core of the build host, three runs, the second of two alternations
   in each) the default rule went from 6.6-8.0 ns per node over `holder`
-  (about 1.2-1.4%) to -0.4 to 2.7 ns. Two threads sizing the same shared
-  node at the same moment may now both charge it: the statement's ledger
-  is then over-counted by that node until the statement ends, never
-  under-counted, and still below the per-holder rule. A ledger slot is identified
+  (about 1.2-1.4%) to -0.4 to 2.7 ns. Two threads sizing the same new
+  shared node at the same moment may both charge it: the statement's
+  ledger is then over-counted by that node until the statement ends, and
+  still below the per-holder rule. A node sized again after an in-place
+  change keeps the compare-and-swap, so threads sizing it at once credit
+  a shrink once (a test shrinks a shared node and sizes it from 8
+  threads, 300 rounds). A ledger slot is identified
   by a 24-bit generation that moves on with every statement that uses
   the slot, so a late credit of an ended statement is dropped; a slot
   whose generation would wrap (after 16,777,216 statements on it, under
@@ -2941,19 +2945,21 @@ affects 3.7.0 unless it says otherwise.
   and 6.0%, and IC14 1.7% and 0.1%, each beyond the 3.7.0 copies'
   spread in one of the two rounds; IC1 and IC2 were level (-1.1% to
   +0.3%), and IC3, IC4, IC5, IC7, IC9, IC10, IC11 and IC12 were 4% to 3.4
-  times faster. Run on its own (IC6 and IC12 only, 12 passes), IC6 was
-  level with 3.7.0 on the final build (-0.2% and +0.1%) and 1.2-1.7%
-  slower on the build before it, where `NAMIDB_NODE_CHARGE=holder` was
-  1.1% slower too; IC12 run on its own was level (-0.2% to +0.8%). The
-  causes of these remainders are not found; they were larger before the
-  last round of fixes. A store that 3.7.0 left with an L0 backlog is
+  times faster. In further paired rounds on the store as an upgrade
+  leaves it, IC6 took 1.1% to 2.3% longer than 3.7.0 in four rounds of
+  four, beyond the 3.7.0 copies' spread (0.0-1.2%) each time, with
+  `NAMIDB_NODE_CHARGE=holder` about half a point faster than the default,
+  so most of it is outside the node ledger; IC14 took 0.4% to 1.9% longer
+  and IC12 run on its own was level (-0.2% to +0.8%). The causes of these
+  remainders are not found; they were larger before the last round of
+  fixes. A store that 3.7.0 left with an L0 backlog is
   compacted at open by 3.7.0 and by 3.8.0 alike, into the same SSTs (byte
   for byte but for file ids and timestamps); a server that opens a store
   an earlier process compacted (an upgrade of a store 3.7.0 already
-  compacted, or a restart) served IC1 up to 8% slower during the first
-  passes than one that compacted the store itself, with the 3.7.0 binary
-  on 3.7.0's own compacted store as with 3.8.0's, and level in another
-  round: that is warm state, not the layout.
+  compacted, or a restart; 3.7.0 and 3.8.0 alike) served IC1 up to 8%
+  slower than one that compacted the store itself in one round of four
+  and level in the others; the cause is not established. 3.8.0 on a store
+  3.7.0 compacted was level with 3.7.0 on IC1 (-0.4% and 0.0%).
 - **A node SST holding a value an earlier release acknowledged has no
   property pages.** Such an SST (see **Fixed**) answers its property reads
   from the SST body, as 3.6 did, until its rows are rewritten to values the
