@@ -115,9 +115,11 @@ async fn cypher(base: &str, body: serde_json::Value) -> Answer {
     }
 }
 
-/// CPU-bound for far longer than any limit here, without materialising rows.
-const HEAVY: &str = "MATCH (p:Person) UNWIND range(1, 200) AS j \
-     RETURN sum(size(reduce(s = '', i IN range(1, 60000) | s + 'x'))) AS c";
+/// CPU-bound for far longer than any limit here, without materialising
+/// rows, in small steps: it notices its time limit promptly, so the
+/// holder's 504 comes at its limit (the order check below relies on it).
+const HEAVY: &str = "MATCH (p:Person) UNWIND range(1, 4000000) AS j \
+     RETURN sum(j % (p.seq + 7)) AS c";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refusals_follow_the_contract_over_http() {
