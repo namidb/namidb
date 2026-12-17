@@ -139,7 +139,11 @@ async fn operator_routes_answer_while_the_cypher_cap_is_full() {
     assert_eq!(over.status, StatusCode::SERVICE_UNAVAILABLE, "{over:?}");
     assert!(over.body.contains("\"gate\":\"http\""), "{over:?}");
 
-    // The operator routes answer, without waiting for a Cypher permit.
+    // The operator routes answer, without waiting for a Cypher permit: a
+    // request through the cap would now wait 20 s for one (and then be
+    // refused with `gate: http`); these answer well inside that, however
+    // loaded the machine.
+    std::env::set_var("NAMIDB_QUERY_ADMISSION_WAIT_MS", "20000");
     for (method, uri) in [
         ("GET", "/ns/v0/admin/queries"),
         ("POST", "/ns/v0/admin/queries/999999/cancel"),
@@ -151,7 +155,7 @@ async fn operator_routes_answer_while_the_cypher_cap_is_full() {
             "{method} {uri} refused by the Cypher cap: {answer:?}"
         );
         assert!(
-            answer.elapsed < Duration::from_secs(2),
+            answer.elapsed < Duration::from_secs(10),
             "{method} {uri} waited behind the Cypher cap: {answer:?}"
         );
         if uri.ends_with("/queries") {
