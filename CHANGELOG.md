@@ -1262,7 +1262,11 @@ the entries under Added, Changed and Fixed have the detail.
   it deletes up to 16 objects at once (never past a pin re-check) and
   starts no retired-manifest load past the middle of the budget. Listing
   the store is not cut short, so with very many objects such a sweep can
-  run past the budget.
+  run past the budget, as can a sweep in a process starved of CPU (one
+  sweep beside steps took 450 s during a machine-wide stall in a replica
+  soak; every other one took under 8 s). The sweep's log line says
+  whether it ran beside steps (`beside_steps`) and how long it took
+  (`elapsed_ms`).
   The retention horizon, the age guards and the restore point window are
   unchanged. New metrics: `namidb_sweep_periodic_total{entry="idle"|"between_passes"|"beside_steps"}`,
   `namidb_sweep_periodic_wait_seconds_total` and
