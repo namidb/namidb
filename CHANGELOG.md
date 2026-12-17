@@ -2893,7 +2893,7 @@ affects 3.7.0 unless it says otherwise.
 - **A read that reuses much working memory is still slower on a small
   plan than on 3.7.0 (3.8.0 only).** The read of 400 values of 4 KB
   described under **Fixed** takes 2-13 % longer on average than on 3.7.0
-  at 921 MiB (seven runs) and 2-8 % at 1.6 GiB (five runs), with 50-100 %
+  at 921 MiB (seven runs) and 2-8 % at 1.6 GiB (five runs), with 20-110 %
   more page faults per read, and its median up to 28 % longer in a single
   run at any ceiling from 512 MiB to 6.4 GiB, while its p90 stays within
   1 % of 3.7.0's or below (the release candidates: 2.1x). Part of it is
@@ -2902,7 +2902,7 @@ affects 3.7.0 unless it says otherwise.
   with `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS=60000` the read was level
   with 3.7.0 in two of three runs at 921 MiB (mean 75.6-77.5 ms against
   71.8-76.5 ms; in the third 81.8-82.7 ms against 74.2-77.8 ms) and in
-  two at 1.6 GiB. But a 1 GiB engine under the sustained 768-dimensional
+  both runs at 1.6 GiB. But a 1 GiB engine under the sustained 768-dimensional
   write load with 60000 reached 780 MiB resident after 24 minutes and
   refused one statement (one run, stopped there), where 10 s holds it at
   737 MiB with none refused, so 10 s stays the default; an engine that
