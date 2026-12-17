@@ -5,7 +5,8 @@
 //!
 //! This file holds one test so the process-wide workspace is its own: a
 //! 1 MiB workspace holds the statistics of about 5,400 terms (192 bytes
-//! each), and the query names 6,000.
+//! each), and the query names 6,000; documents are capped at 4 KiB so the
+//! exact scan's own reservation fits it.
 
 #![cfg(all(feature = "text-index", feature = "vector-index"))]
 
@@ -184,6 +185,9 @@ fn query(terms: usize, seed: u64, range: u64) -> String {
 #[tokio::test]
 async fn a_query_over_the_workspace_term_capacity_answers_from_the_exact_scan() {
     std::env::set_var("NAMIDB_SEARCH_WORKSPACE_MAX_BYTES", (1 << 20).to_string());
+    // The exact scan reserves 160 times its largest document: 4 KiB
+    // documents (these are under 400 bytes) fit the 1 MiB workspace.
+    std::env::set_var("NAMIDB_BM25_MAX_DOCUMENT_BYTES", "4096");
     std::env::remove_var("NAMIDB_SEARCH_TEXT_MAX_TERMS");
     let text = query(6_000, 17, 20_000);
     let flat = writer("workspace-terms-flat", Layout::Flat).await;
