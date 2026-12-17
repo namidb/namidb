@@ -2484,7 +2484,41 @@ pub(crate) struct SharedFreshText {
     /// statistics of the versions it holds; resolved by the first read of a
     /// generation and seeded from the analysis this one was carried from.
     negative: Arc<ShadowedCell>,
+    /// The memory this analysis holds outside its segments (its shadowed
+    /// ids and the dead bitmaps it allocated), charged to the same bound as
+    /// the segments, with the charges of the analyses it was carried from,
+    /// whose structure it shares.
+    side: Option<Arc<SideCharge>>,
 }
+
+/// One analysis's charge for what it added to the shadowed set and log and
+/// the dead bitmaps it allocated, and the charge of the analysis it was
+/// carried from (kept while any analysis shares that structure).
+#[cfg(feature = "text-index")]
+#[derive(Debug)]
+struct SideCharge {
+    _charge: crate::search_freshness::FreshTextCharge,
+    prev: Option<Arc<SideCharge>>,
+}
+
+#[cfg(feature = "text-index")]
+impl Drop for SideCharge {
+    /// Unlink a long chain one charge at a time instead of recursively.
+    fn drop(&mut self) {
+        let mut next = self.prev.take();
+        while let Some(charge) = next {
+            match Arc::try_unwrap(charge) {
+                Ok(mut charge) => next = charge.prev.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Bytes charged per id added to the shadowed set and log (the set's B-tree
+/// entry and the log's slot with their share of the nodes above them).
+#[cfg(feature = "text-index")]
+const SHADOWED_ID_BYTES: usize = 64;
 
 /// Where a [`SharedFreshText`] keeps its [`ShadowedCorpus`], and the cell of
 /// the analysis it was carried from (whose `shadow_log` is a prefix of its
@@ -2905,9 +2939,20 @@ impl FreshTextSegment {
     }
 }
 
-/// Parts at most an analysis keeps: past it every part is merged into one.
+/// Parts at most the index-side statistics of an analysis's shadowed ids
+/// keep: past it they are merged into one.
 #[cfg(feature = "text-index")]
 const MAX_FRESH_TEXT_PARTS: usize = 24;
+
+/// Parts at most a carried analysis keeps: past it the adjacent parts that
+/// hold the fewest documents together are merged.
+#[cfg(feature = "text-index")]
+const MAX_FRESH_TEXT_CARRIED_PARTS: usize = 64;
+
+/// A part holding at least this many live documents is not merged with the
+/// newer parts after it (see `SharedFreshText::compact_parts`).
+#[cfg(feature = "text-index")]
+const FRESH_TEXT_PART_MERGE_MAX_DOCS: usize = 32_768;
 
 /// A part whose superseded documents outnumber its live ones (and at least
 /// this many) is rewritten without them.
@@ -2953,7 +2998,12 @@ impl SharedFreshText {
                 shadow_log.push_back(id);
             }
         }
-        Ok(Some(Self::assemble(
+        let Some(side) = crate::search_freshness::FreshTextCharge::try_new(
+            shadow_log.len().saturating_mul(SHADOWED_ID_BYTES),
+        ) else {
+            return Ok(None);
+        };
+        let mut built = Self::assemble(
             analyzer,
             label,
             properties,
@@ -2963,7 +3013,12 @@ impl SharedFreshText {
             shadowed_set,
             shadow_log,
             Arc::default(),
-        )))
+        );
+        built.side = Some(Arc::new(SideCharge {
+            _charge: side,
+            prev: None,
+        }));
+        Ok(Some(built))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2991,7 +3046,13 @@ impl SharedFreshText {
             shadowed,
             shadow_log,
             negative,
+            side: None,
         }
+    }
+
+    /// The committed memtable whose node rows this analysis describes.
+    pub(crate) fn memtable(&self) -> &crate::memtable::MemtableSnapshot {
+        &self.memtable
     }
 
     /// This analysis carried over `changes` (ids ascending, every id whose
@@ -3004,11 +3065,52 @@ impl SharedFreshText {
         memtable: crate::memtable::MemtableSnapshot,
         changes: Vec<FreshTextChange>,
     ) -> Result<Option<Self>> {
+        self.advance_releasing(memtable, changes, Vec::new())
+    }
+
+    /// [`Self::advance`] that also forgets `released` (ids ascending): rows
+    /// a flush moved from the memtable into the index, whose versions the
+    /// index now holds, so they are neither shadowed nor scored from here.
+    /// An id in both lists is taken as changed. Forgetting shadowed ids
+    /// breaks the append-only shadow log, so the index-side statistics of
+    /// the shadowed ids are resolved again by the next read.
+    pub(crate) fn advance_releasing(
+        &self,
+        memtable: crate::memtable::MemtableSnapshot,
+        changes: Vec<FreshTextChange>,
+        released: Vec<NodeId>,
+    ) -> Result<Option<Self>> {
         let mut parts = self.parts.clone();
         let mut shadowed = self.shadowed.clone();
         let mut shadow_log = self.shadow_log.clone();
         let mut total_len = self.total_len;
         let mut documents = Vec::new();
+        let base_len = shadow_log.len();
+        let mut forgotten = false;
+        if !released.is_empty() {
+            let changed: std::collections::HashSet<NodeId> =
+                changes.iter().map(|(id, _)| *id).collect();
+            for id in released {
+                if changed.contains(&id) {
+                    continue;
+                }
+                for part in parts.iter_mut() {
+                    if let Some(ordinal) = part.live_ordinal(&id) {
+                        total_len -= part.segment.docs[ordinal as usize].1;
+                        part.kill(ordinal);
+                        break;
+                    }
+                }
+                forgotten |= shadowed.remove(&id).is_some();
+            }
+            if forgotten {
+                shadow_log = shadow_log
+                    .iter()
+                    .filter(|id| shadowed.contains(id))
+                    .copied()
+                    .collect();
+            }
+        }
         for (id, fields) in changes {
             for part in parts.iter_mut() {
                 if let Some(ordinal) = part.live_ordinal(&id) {
@@ -3038,11 +3140,37 @@ impl SharedFreshText {
         if !Self::compact_parts(&mut parts)? {
             return Ok(None);
         }
+        // Charge what this analysis adds outside its segments: the shadowed
+        // ids it appended (all of them when the log was rebuilt) and the dead
+        // bitmaps it allocated rather than shares.
+        let added_ids = if forgotten {
+            shadow_log.len()
+        } else {
+            shadow_log.len().saturating_sub(base_len)
+        };
+        let shared_dead: std::collections::HashSet<*const Vec<u64>> = self
+            .parts
+            .iter()
+            .filter_map(|part| part.dead.as_ref().map(Arc::as_ptr))
+            .collect();
+        let dead_bytes = parts
+            .iter()
+            .filter_map(|part| part.dead.as_ref())
+            .filter(|dead| !shared_dead.contains(&Arc::as_ptr(dead)))
+            .map(|dead| dead.len() * 8)
+            .sum::<usize>();
+        let Some(charge) = crate::search_freshness::FreshTextCharge::try_new(
+            added_ids
+                .saturating_mul(SHADOWED_ID_BYTES)
+                .saturating_add(dead_bytes),
+        ) else {
+            return Ok(None);
+        };
         let negative = Arc::new(ShadowedCell {
             corpus: tokio::sync::Mutex::new(None),
-            from: std::sync::Mutex::new(Some(Arc::clone(&self.negative))),
+            from: std::sync::Mutex::new((!forgotten).then(|| Arc::clone(&self.negative))),
         });
-        Ok(Some(Self::assemble(
+        let mut carried = Self::assemble(
             self.analyzer,
             &self.label,
             &self.properties,
@@ -3052,13 +3180,26 @@ impl SharedFreshText {
             shadowed,
             shadow_log,
             negative,
-        )))
+        );
+        carried.side = Some(Arc::new(SideCharge {
+            _charge: charge,
+            prev: if forgotten { None } else { self.side.clone() },
+        }));
+        Ok(Some(carried))
     }
 
     /// Merge parts of similar size (the newest into the one before while it
-    /// is at least as large), rewrite parts mostly superseded, and merge
-    /// everything past [`MAX_FRESH_TEXT_PARTS`]. `false` when a merge that
-    /// must happen does not fit the memory bound.
+    /// is at least as large, up to [`FRESH_TEXT_PART_MERGE_MAX_DOCS`]),
+    /// rewrite parts mostly superseded, and past
+    /// [`MAX_FRESH_TEXT_CARRIED_PARTS`] merge the adjacent parts that hold
+    /// the fewest documents together. `false` when a merge that must happen
+    /// does not fit the memory bound.
+    ///
+    /// The cap keeps each carry's merge work small: without it, the merges
+    /// cascaded into one part whenever the part sizes lined up (every
+    /// doubling of the unflushed documents), and the read that carried the
+    /// analysis then, with every read of a later memtable waiting for it,
+    /// re-merged all of them (seconds for a few hundred thousand passages).
     fn compact_parts(parts: &mut Vec<FreshTextPart>) -> Result<bool> {
         parts.retain(|part| part.live > 0);
         let merged = |inputs: &[FreshTextPart]| -> Result<Option<FreshTextPart>> {
@@ -3066,7 +3207,10 @@ impl SharedFreshText {
             let columns = FreshTextSegment::merge(&refs)?;
             Ok(columns.charge().map(FreshTextPart::new))
         };
-        while parts.len() >= 2 && parts[parts.len() - 1].live >= parts[parts.len() - 2].live {
+        while parts.len() >= 2
+            && parts[parts.len() - 1].live >= parts[parts.len() - 2].live
+            && parts[parts.len() - 2].live < FRESH_TEXT_PART_MERGE_MAX_DOCS
+        {
             let tail = parts.split_off(parts.len() - 2);
             match merged(&tail)? {
                 Some(part) => parts.push(part),
@@ -3083,14 +3227,19 @@ impl SharedFreshText {
                 }
             }
         }
-        if parts.len() > MAX_FRESH_TEXT_PARTS {
-            let all = std::mem::take(parts);
-            match merged(&all)? {
-                Some(part) => parts.push(part),
+        parts.retain(|part| part.live > 0);
+        while parts.len() > MAX_FRESH_TEXT_CARRIED_PARTS {
+            let Some(at) = (0..parts.len() - 1)
+                .min_by_key(|at| parts[*at].live.saturating_add(parts[*at + 1].live))
+            else {
+                break;
+            };
+            let pair = parts.drain(at..at + 2).collect::<Vec<_>>();
+            match merged(&pair)? {
+                Some(part) => parts.insert(at, part),
                 None => return Ok(false),
             }
         }
-        parts.retain(|part| part.live > 0);
         Ok(true)
     }
 
@@ -3387,6 +3536,7 @@ async fn shared_shadowed_corpus(
         }
     }
     let start = seed.as_ref().map_or(0, |seed| seed.resolved);
+    let resolving = std::time::Instant::now();
     let mut live = seed.as_ref().map_or(0, |seed| seed.live);
     let mut total_len = seed.as_ref().map_or(0, |seed| seed.total_len);
     let mut parts = seed
@@ -3471,6 +3621,27 @@ async fn shared_shadowed_corpus(
                 _charge: charge,
             })];
         }
+    }
+    let resolve_us = resolving.elapsed().as_micros() as u64;
+    if resolve_us >= 1_000_000 {
+        tracing::info!(
+            index = index_name,
+            seeded = start,
+            resolved = shared.shadow_log.len() - start,
+            live_in_index = live,
+            resolve_us,
+            "slow resolution of the shadowed ids of a shared full-text analysis against the \
+             index generation"
+        );
+    } else {
+        tracing::debug!(
+            index = index_name,
+            seeded = start,
+            resolved = shared.shadow_log.len() - start,
+            live_in_index = live,
+            resolve_us,
+            "shadowed ids of a shared full-text analysis resolved against the index generation"
+        );
     }
     let corpus = Arc::new(ShadowedCorpus {
         key,
@@ -7430,6 +7601,63 @@ mod fresh_text_carry_tests {
             assert_same(&carried, &scratch, &format!("commit {commit}"));
         }
         assert!(most_parts <= 16, "{most_parts} parts");
+    }
+
+    /// A bulk load carried one commit at a time: no carry merges parts that
+    /// hold more than the cap (before, the merges cascaded into one part at
+    /// every doubling, 128,000 documents re-merged by one carry here), the
+    /// part count stays bounded, and the analysis equals one built from
+    /// scratch.
+    #[test]
+    fn carried_parts_stop_merging_at_the_cap() {
+        let analyzer = crate::text::TextAnalyzer::default();
+        let properties = vec!["body".to_string()];
+        let memtable = crate::memtable::MemtableSnapshot::empty();
+        let mut carried = SharedFreshText::build(
+            analyzer,
+            "Doc",
+            &properties,
+            memtable.clone(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .unwrap();
+        let mut live: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
+        for commit in 0..130u64 {
+            let carry = (0..1_000u64)
+                .map(|offset| {
+                    let value = 1_000_000 + commit * 1_000 + offset;
+                    let fields = vec![format!("w{} graph", value % 97)];
+                    live.insert(id(value), fields.clone());
+                    (id(value), Some(fields))
+                })
+                .collect::<Vec<_>>();
+            carried = carried.advance(memtable.clone(), carry).unwrap().unwrap();
+            assert!(
+                carried.part_count() <= MAX_FRESH_TEXT_CARRIED_PARTS,
+                "commit {commit}: {} parts",
+                carried.part_count()
+            );
+            for part in &carried.parts {
+                assert!(
+                    part.live < 2 * FRESH_TEXT_PART_MERGE_MAX_DOCS,
+                    "commit {commit}: a part of {} documents",
+                    part.live
+                );
+            }
+        }
+        let scratch = SharedFreshText::build(
+            analyzer,
+            "Doc",
+            &properties,
+            memtable,
+            live.keys().copied(),
+            live.iter().map(|(id, f)| (*id, f.clone())).collect(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_same(&carried, &scratch, "after 130 commits");
     }
 
     /// The analyses are charged while they live, and one that would pass

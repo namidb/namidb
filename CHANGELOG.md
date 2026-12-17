@@ -2659,8 +2659,9 @@ the entries under Added, Changed and Fixed have the detail.
   documents in; at 64 connections those scans failed with 503 `overloaded`
   or memory pressure. The reads of a committed memtable now share one
   analysis of its unflushed documents, built once by the first read that
-  needs it (at most two are built at a time; a read that finds no slot falls
-  back as before), and the index serves them merged in, with the same hits
+  needs it (at most two analyses of a whole memtable are built at a time; a
+  read that needs one waits for a slot instead of taking the exact scan),
+  and the index serves them merged in, with the same hits
   and scores as the exact scan. Quoted phrases and `prefix*` queries are
   served the same way: the shared analysis keeps each document's words in
   order, so a phrase is checked on the documents that carry its rarest
@@ -2670,10 +2671,16 @@ the entries under Added, Changed and Fixed have the detail.
   The analysis is carried from commit to commit: the first read after a
   commit builds the new memtable's analysis from the previous one, masking
   the earlier versions of the documents the commits changed and appending
-  their new versions as one more part (parts of similar size are merged,
-  so there are few), so reads while a bulk load is still committing
-  neither analyse every unflushed document again after each commit nor
-  fall back to the exact scan because a commit landed. The index's
+  their new versions as one more part (parts of similar size are merged up
+  to 32,768 documents, so there are few and no carry re-merges them all).
+  A read whose memtable has no analysis to carry on its own chain (after a
+  background flush, which starts a new one for the rows written while it
+  ran, or after a commit that did not compute its text changes) carries
+  the newest analysis the writer built for the index over the rows the two
+  memtables differ in, forgetting the rows the flush moved into the index;
+  only the memtable after a synchronous flush, an index change or a
+  memory-pressure pass starts from scratch. See the during-load figures
+  below and **Known limits** for what remains. The index's
   versions of the documents the commits rewrote or deleted are looked up
   once per analysis, not by every read (before, such a document counted
   twice against the bound, and past it every read took the exact scan
@@ -2703,7 +2710,29 @@ the entries under Added, Changed and Fixed have the detail.
   analysis larger: about 54 MB for those 40,000 passages (35 MB without
   it), built in about 0.5 s. A 1 GiB engine (200,000 passages plus 20,000
   unflushed) answered phrases and prefixes at 64 connections with 0 errors
-  at a peak resident memory of 577 MB and 616 MB.
+  at a peak resident memory of 577 MB and 616 MB. During a bulk load
+  (800,000 indexed passages plus 40,000 unflushed, then 600,000 more loaded
+  in batches of 1,000 while 64 connections query for 300 s; 5 engine CPUs,
+  the loader and the client on 3 more) no read takes the exact scan and one
+  analysis of a whole memtable is built per run, every other one carried
+  across the load's commits and background flushes: plain, phrase and
+  prefix queries answered 36,749, 31,797 and 83,525 reads with no errors,
+  the slowest in 3.4, 2.8 and 3.1 s (a repeat of the plain run: 47,209
+  reads, no errors, slowest 4.0 s). The build
+  before this change had, on the same machine and cores, 264, 417 and 412
+  errors (503 `overloaded`) on plain, phrase and prefix queries with reads
+  stalled for up to 74, 107 and 98 s, and 3.7.0 answered 1,491 plain
+  queries with 414 errors and reads of up to 113 s. Paired against that
+  build on a quiet store with 40,000 or 3,500 unflushed documents (each
+  statement to both servers back to back, a second copy of the new build
+  as control, 200 statements per mode), the median per-statement ratio of
+  that build's latency to the new one's stayed inside the control's
+  spread for plain, phrase and prefix queries (40,000: 1.000, 1.003 and
+  1.000, control 0.999, 0.998 and 0.998; 3,500: 1.001, 1.002 and 0.998,
+  control 0.998, 0.998 and 0.999), with identical answers. 3.7.0 took 18-20
+  s per query on the 40,000 store, and on the 3,500 store its median plain
+  and phrase queries took 1.35 and 1.61 times as long and its prefix
+  queries 18 s.
 - **A full-text search that outgrew its memory model fell back to the
   exact scan (also in 3.7.0).** When a search of a full-text index segment
   finished having used more working memory than it had reserved, the read
@@ -2792,12 +2821,17 @@ affects 3.7.0 unless it says otherwise.
   past 5,000 unflushed documents,** take the exact scan of the label (see
   **Fixed**): the shared analysis of the unflushed documents does not
   carry their filter values or a transaction's staged rows. The early
-  flush ends it; `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound. Plain
-  reads while a bulk load is still committing are carried from commit to
-  commit since this release (in an earlier 3.8 build, plain queries at 64
-  connections against 800,000 indexed passages while a 600,000-document
-  load was still committing had 178 errors, 503 `overloaded`, and 3.7.0
-  had 102).
+  flush ends it; `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound.
+- **Full-text reads during a large bulk load cost more until the flush
+  catches up.** They no longer fail or take the exact scan (see **Fixed**),
+  but each read also scores every unflushed document it merges, so while
+  hundreds of thousands are unflushed reads cost more and compete for CPU
+  with the background flush that folds them into the index. With 5 engine
+  CPUs and 64 connections during a 600,000-passage load, 0.3% to 1.0% of
+  the reads took longer than 2 s (250, 319 and 261 of the plain, phrase
+  and prefix reads), the slowest 3.4 s (4.0 s in a repeat), and the read
+  that carries a large analysis over the commits since the last one took
+  up to about 1.4 s on its own.
 - **A row of a long pattern compares each relationship with every earlier
   one.** Planning a pattern is linear in its steps (see **Fixed**), but
   when a hop runs it still checks the relationship it binds against each

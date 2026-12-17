@@ -333,12 +333,71 @@ struct SnapshotByteCache<K, V> {
 /// `NAMIDB_SNAPSHOT_CACHE_BATCH_EVICT=0` restores the per-victim scan.
 /// Analyses of a whole memtable's unflushed full-text documents shared by
 /// its reads (`Snapshot::shared_text_freshness`) that may be built at once;
-/// a read that finds none free collects its own, as before 3.8. An analysis
-/// carried from the previous memtable's needs none.
+/// a read that finds none free waits for one (before, it collected its own
+/// and, past the bound, took the exact scan of the whole label). An
+/// analysis carried from an earlier one needs none.
 #[cfg(feature = "text-index")]
 fn shared_fresh_text_builds() -> &'static tokio::sync::Semaphore {
     static BUILDS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     BUILDS.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
+/// What [`Snapshot::shared_text_freshness`] found for a read.
+#[cfg(feature = "text-index")]
+enum SharedTextFreshness {
+    /// The shared analysis of the read's memtable.
+    Ready(search_lsm_read::TextFreshness),
+    /// The memory bound refused the analysis, which would have held at
+    /// least this many documents.
+    Refused(usize),
+    /// None for this read (no memtable cell, another memtable's analysis).
+    Unavailable,
+}
+
+/// The indexed string values of one memtable row for `label`: `None` when it
+/// is deleted, does not carry `label`, or holds none of `properties`.
+#[cfg(feature = "text-index")]
+fn fresh_text_fields(
+    entry: &MemEntry,
+    label: &str,
+    properties: &[String],
+    dict: &namidb_core::LabelDictionary,
+) -> Result<Option<Vec<String>>> {
+    Ok(match &entry.op {
+        MemOp::Tombstone => None,
+        MemOp::Upsert(payload) => {
+            let record = NodeWriteRecord::decode(payload)?;
+            if record_carries_label(&record, label, dict) {
+                let fields = properties
+                    .iter()
+                    .filter_map(|property| match record.properties.get(property) {
+                        Some(Value::Str(text)) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (!fields.is_empty()).then_some(fields)
+            } else {
+                None
+            }
+        }
+    })
+}
+
+/// The fewest live documents `base` carried over `changes` (and `released`
+/// forgotten ids) can hold.
+#[cfg(feature = "text-index")]
+fn fewest_carried_docs(
+    base: &search_lsm_read::SharedFreshText,
+    changes: &[search_lsm_read::FreshTextChange],
+    released: usize,
+) -> usize {
+    let added = changes
+        .iter()
+        .filter(|(_, fields)| fields.is_some())
+        .count();
+    base.len()
+        .saturating_sub(changes.len().saturating_add(released))
+        .saturating_add(added)
 }
 
 fn snapshot_cache_batch_evict() -> bool {
@@ -15136,11 +15195,19 @@ impl<'mt> Snapshot<'mt> {
             && self.overlay.is_none()
             && self.memtable.len() > limit / 2
         {
-            if let Some(fresh) = self
+            match self
                 .shared_text_freshness(index_name, label, analyzer, properties.clone(), limit)
                 .await?
             {
-                return Ok(Some(fresh));
+                SharedTextFreshness::Ready(fresh) => return Ok(Some(fresh)),
+                SharedTextFreshness::Refused(docs) if docs > limit => {
+                    // The memory bound refused this memtable's analysis, and
+                    // the per-read collection would hold even more: the
+                    // exact scan, without decoding every row again first.
+                    self.note_fresh_text_overflow(index_name, docs);
+                    return Ok(None);
+                }
+                SharedTextFreshness::Refused(_) | SharedTextFreshness::Unavailable => {}
             }
         }
         self.collect_text_freshness(index_name, label, properties, filter_properties, limit)
@@ -15271,13 +15338,11 @@ impl<'mt> Snapshot<'mt> {
     /// memtable and shared by its reads: tokenized into a
     /// [`search_lsm_read::SharedFreshText`] instead of sending every read
     /// past `limit` documents to the exact scan (3.8). The analysis is
-    /// carried from commit to commit: the first read of a new committed
-    /// memtable builds its analysis from the newest one already built, over
-    /// the ids the commits since changed, so a read never re-analyses every
-    /// unflushed document because a commit landed. `None` leaves the read to
-    /// the per-read collection (no memtable cell, an analysis of another
-    /// memtable, a full analysis needed while two are already being built,
-    /// or one past its memory bound).
+    /// carried: the first read of a new committed memtable builds its
+    /// analysis from the newest one already built (over the ids the commits
+    /// since changed, or over the rows that differ between the two
+    /// memtables, flushed rows included), so a read never re-analyses every
+    /// unflushed document because a commit, a flush or a compaction landed.
     #[cfg(feature = "text-index")]
     async fn shared_text_freshness(
         &self,
@@ -15286,29 +15351,43 @@ impl<'mt> Snapshot<'mt> {
         analyzer: crate::text::TextAnalyzer,
         properties: Vec<String>,
         limit: usize,
-    ) -> Result<Option<search_lsm_read::TextFreshness>> {
+    ) -> Result<SharedTextFreshness> {
         let Some(cell) = self.memtable_claimant_cell.as_ref() else {
-            return Ok(None);
+            return Ok(SharedTextFreshness::Unavailable);
         };
         let spec: BTreeSet<String> = properties.iter().cloned().collect();
         let link = cell.fresh_text_link(index_name, label, &spec);
+        if let Some(docs) = link.refused_docs() {
+            return Ok(SharedTextFreshness::Refused(docs));
+        }
         let built = link
             .slot
             .get_or_try_init(|| async {
-                self.build_shared_text_freshness(&link, index_name, label, analyzer, &properties)
-                    .await
-                    .map_err(Some)?
-                    .map(Arc::new)
-                    .ok_or(None)
+                self.build_shared_text_freshness(
+                    cell,
+                    &link,
+                    index_name,
+                    label,
+                    analyzer,
+                    &properties,
+                )
+                .await
+                .map_err(Some)?
+                .ok_or(None)
             })
             .await;
         let shared = match built {
             Ok(shared) => Arc::clone(shared),
-            Err(None) => return Ok(None),
+            Err(None) => {
+                return Ok(match link.refused_docs() {
+                    Some(docs) => SharedTextFreshness::Refused(docs),
+                    None => SharedTextFreshness::Unavailable,
+                })
+            }
             Err(Some(error)) => return Err(error),
         };
         if !shared.matches(label, analyzer, &properties) || !shared.describes(self.memtable) {
-            return Ok(None);
+            return Ok(SharedTextFreshness::Unavailable);
         }
         if shared.len() > limit {
             // Still served from the memtable: keep asking for the flush that
@@ -15316,7 +15395,7 @@ impl<'mt> Snapshot<'mt> {
             // an overflow: it is counted as merged when it is served).
             crate::search_freshness::request_flush(self.paths.namespace().as_str());
         }
-        Ok(Some(search_lsm_read::TextFreshness {
+        Ok(SharedTextFreshness::Ready(search_lsm_read::TextFreshness {
             label: label.to_string(),
             properties,
             rewritten: shared.len(),
@@ -15326,55 +15405,87 @@ impl<'mt> Snapshot<'mt> {
     }
 
     /// Build `link`'s analysis: carried from the newest analysis built
-    /// before it, or from the whole memtable when there is none.
+    /// before it on its chain, else from the newest one this writer built
+    /// for the index (over the rows that differ between the two memtables),
+    /// else from the whole memtable.
     #[cfg(feature = "text-index")]
     async fn build_shared_text_freshness(
         &self,
+        cell: &crate::property_index::MemtableClaimantCell,
         link: &crate::property_index::FreshTextLink,
         index_name: &str,
         label: &str,
         analyzer: crate::text::TextAnalyzer,
         properties: &[String],
-    ) -> Result<Option<search_lsm_read::SharedFreshText>> {
-        // A read of the previous memtable that is building its analysis now
-        // is waited for (not repeated): this one is then carried from it.
-        if let Some(prev) = link.prev() {
+    ) -> Result<Option<Arc<search_lsm_read::SharedFreshText>>> {
+        // A read of an earlier memtable on this chain that is building its
+        // analysis now is waited for (not repeated): this one is then carried
+        // from it. Links nobody is building are passed over.
+        let mut back = link.prev();
+        while let Some(prev) = back {
             let _ = prev
                 .slot
                 .get_or_try_init(|| async { Err::<Arc<search_lsm_read::SharedFreshText>, ()>(()) })
                 .await;
+            if prev.slot.initialized() {
+                break;
+            }
+            back = prev.prev();
         }
+        let version = self.manifest.manifest.version;
         let (base, pending) = link.base_and_pending();
         if let Some(base) = base.filter(|base| base.matches(label, analyzer, properties)) {
             let started = std::time::Instant::now();
-            if let Some(changes) = self.fresh_text_changes(label, properties, &pending)? {
+            let changes = match &pending {
+                Some(pending) => self.fresh_text_changes(label, properties, pending)?,
+                None => None,
+            };
+            if let Some(changes) = changes {
+                let fewest = fewest_carried_docs(&base, &changes, 0);
+                let changed = changes.len();
                 let carried = base.advance(self.memtable.clone(), changes)?;
-                match &carried {
-                    Some(carried) => {
-                        link.cut();
-                        crate::route_telemetry::record_text_fresh_analysis(true);
-                        tracing::debug!(
-                            namespace = self.paths.namespace().as_str(),
-                            index = index_name,
-                            changed = pending.len(),
-                            fresh_documents = carried.len(),
-                            parts = carried.part_count(),
-                            build_us = started.elapsed().as_micros() as u64,
-                            "full-text analysis of unflushed documents carried over a commit"
-                        );
-                    }
-                    None => crate::search_freshness::note_shared_over_bound(
-                        self.paths.namespace().as_str(),
-                        index_name,
-                    ),
-                }
-                return Ok(carried);
+                return Ok(self.carried_text_analysis(
+                    cell, link, index_name, version, carried, fewest, changed, 0, started,
+                ));
+            }
+            // A commit on the way did not record the ids it changed (or a
+            // row left the memtable): carry the chain's analysis over the
+            // rows the two memtables differ in.
+            if let Some((changes, released)) =
+                self.fresh_text_differences(&base, label, properties)?
+            {
+                let fewest = fewest_carried_docs(&base, &changes, released.len());
+                let (changed, forgotten) = (changes.len(), released.len());
+                let carried = base.advance_releasing(self.memtable.clone(), changes, released)?;
+                return Ok(self.carried_text_analysis(
+                    cell, link, index_name, version, carried, fewest, changed, forgotten, started,
+                ));
             }
         }
+        if let Some(carried) = self.carry_latest_text_analysis(
+            cell, link, index_name, label, analyzer, properties, version,
+        )? {
+            return Ok(carried);
+        }
         // Bounded: each collection holds a memtable's worth of decoded rows
-        // while it runs.
-        let Ok(_permit) = shared_fresh_text_builds().try_acquire() else {
-            return Ok(None);
+        // while it runs. A read that finds none free waits for one (an
+        // analysis of the whole memtable is seconds at most; the exact scan
+        // of the whole label it took before is far longer), and then carries
+        // the analysis a build finished meanwhile when there is one.
+        let _permit = match shared_fresh_text_builds().try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let permit = match shared_fresh_text_builds().acquire().await {
+                    Ok(permit) => permit,
+                    Err(_) => return Ok(None),
+                };
+                if let Some(carried) = self.carry_latest_text_analysis(
+                    cell, link, index_name, label, analyzer, properties, version,
+                )? {
+                    return Ok(carried);
+                }
+                permit
+            }
         };
         let started = std::time::Instant::now();
         let (fresh, carrying) = self
@@ -15400,6 +15511,7 @@ impl<'mt> Snapshot<'mt> {
             }
         }
         shadowed.sort_unstable();
+        let docs = documents.len();
         let shared = search_lsm_read::SharedFreshText::build(
             analyzer,
             label,
@@ -15408,9 +15520,11 @@ impl<'mt> Snapshot<'mt> {
             shadowed,
             documents,
         )?;
-        match &shared {
+        match shared {
             Some(shared) => {
+                let shared = Arc::new(shared);
                 link.cut();
+                cell.fresh_latest().offer(index_name, version, &shared);
                 crate::route_telemetry::record_text_fresh_analysis(false);
                 tracing::info!(
                     namespace = self.paths.namespace().as_str(),
@@ -15422,13 +15536,142 @@ impl<'mt> Snapshot<'mt> {
                     "full-text reads merge unflushed documents from one analysis of this \
                      memtable, carried over later commits"
                 );
+                Ok(Some(shared))
             }
-            None => crate::search_freshness::note_shared_over_bound(
-                self.paths.namespace().as_str(),
-                index_name,
-            ),
+            None => {
+                link.note_refused(docs);
+                crate::search_freshness::note_shared_over_bound(
+                    self.paths.namespace().as_str(),
+                    index_name,
+                );
+                Ok(None)
+            }
         }
-        Ok(shared)
+    }
+
+    /// `link`'s analysis carried from the newest one this writer built for
+    /// the index, over the rows the two memtables differ in; `None` when
+    /// there is none to carry (`Some(None)`: refused by the memory bound).
+    #[cfg(feature = "text-index")]
+    #[allow(clippy::too_many_arguments)]
+    fn carry_latest_text_analysis(
+        &self,
+        cell: &crate::property_index::MemtableClaimantCell,
+        link: &crate::property_index::FreshTextLink,
+        index_name: &str,
+        label: &str,
+        analyzer: crate::text::TextAnalyzer,
+        properties: &[String],
+        version: u64,
+    ) -> Result<Option<Option<Arc<search_lsm_read::SharedFreshText>>>> {
+        let Some(latest) = cell
+            .fresh_latest()
+            .get(index_name)
+            .filter(|latest| latest.matches(label, analyzer, properties))
+        else {
+            return Ok(None);
+        };
+        let started = std::time::Instant::now();
+        let Some((changes, released)) = self.fresh_text_differences(&latest, label, properties)?
+        else {
+            return Ok(None);
+        };
+        let fewest = fewest_carried_docs(&latest, &changes, released.len());
+        let (changed, forgotten) = (changes.len(), released.len());
+        let carried = latest.advance_releasing(self.memtable.clone(), changes, released)?;
+        Ok(Some(self.carried_text_analysis(
+            cell, link, index_name, version, carried, fewest, changed, forgotten, started,
+        )))
+    }
+
+    /// Install a carried analysis (`None`: refused by the memory bound).
+    #[cfg(feature = "text-index")]
+    #[allow(clippy::too_many_arguments)]
+    fn carried_text_analysis(
+        &self,
+        cell: &crate::property_index::MemtableClaimantCell,
+        link: &crate::property_index::FreshTextLink,
+        index_name: &str,
+        version: u64,
+        carried: Option<search_lsm_read::SharedFreshText>,
+        fewest: usize,
+        changed: usize,
+        released: usize,
+        started: std::time::Instant,
+    ) -> Option<Arc<search_lsm_read::SharedFreshText>> {
+        match carried {
+            Some(carried) => {
+                let carried = Arc::new(carried);
+                link.cut();
+                cell.fresh_latest().offer(index_name, version, &carried);
+                crate::route_telemetry::record_text_fresh_analysis(true);
+                let build_us = started.elapsed().as_micros() as u64;
+                if build_us >= 1_000_000 {
+                    tracing::info!(
+                        namespace = self.paths.namespace().as_str(),
+                        index = index_name,
+                        changed,
+                        released,
+                        fresh_documents = carried.len(),
+                        parts = carried.part_count(),
+                        build_us,
+                        "slow carry of the full-text analysis of unflushed documents"
+                    );
+                } else {
+                    tracing::debug!(
+                        namespace = self.paths.namespace().as_str(),
+                        index = index_name,
+                        changed,
+                        released,
+                        fresh_documents = carried.len(),
+                        parts = carried.part_count(),
+                        build_us,
+                        "full-text analysis of unflushed documents carried over a commit"
+                    );
+                }
+                Some(carried)
+            }
+            None => {
+                link.note_refused(fewest);
+                crate::search_freshness::note_shared_over_bound(
+                    self.paths.namespace().as_str(),
+                    index_name,
+                );
+                None
+            }
+        }
+    }
+
+    /// The node rows that differ between `base`'s memtable and this
+    /// snapshot's, as `base` must be carried over them: every row this
+    /// memtable holds in another version (or `base`'s does not hold) with
+    /// its indexed string values when it carries `label` and holds some
+    /// (`None` otherwise), and every row `base`'s memtable holds and this
+    /// one does not, which a flush moved into the index (`released`). Both
+    /// ascending. Shared subtrees are skipped, so this costs about the rows
+    /// that differ. Exact in either direction: each id takes the version
+    /// this snapshot reads.
+    #[cfg(feature = "text-index")]
+    fn fresh_text_differences(
+        &self,
+        base: &search_lsm_read::SharedFreshText,
+        label: &str,
+        properties: &[String],
+    ) -> Result<Option<(Vec<search_lsm_read::FreshTextChange>, Vec<NodeId>)>> {
+        let dict = &self.manifest.manifest.label_dict;
+        let mut changes = Vec::new();
+        let mut released = Vec::new();
+        for (id, _, entry) in base.memtable().node_changes_to(self.memtable) {
+            match entry {
+                None => released.push(id),
+                Some(entry) => {
+                    changes.push((id, fresh_text_fields(entry, label, properties, dict)?))
+                }
+            }
+        }
+        changes.sort_unstable_by_key(|change| change.0);
+        released.sort_unstable();
+        Ok(Some((changes, released)))
     }
 
     /// What the commits since an analysis did to each of `ids` (ascending):
@@ -15448,25 +15691,7 @@ impl<'mt> Snapshot<'mt> {
             let Some(entry) = self.memtable.get(&MemKey::Node { id: *id }) else {
                 return Ok(None);
             };
-            let fields = match &entry.op {
-                MemOp::Tombstone => None,
-                MemOp::Upsert(payload) => {
-                    let record = NodeWriteRecord::decode(payload)?;
-                    if record_carries_label(&record, label, dict) {
-                        let fields = properties
-                            .iter()
-                            .filter_map(|property| match record.properties.get(property) {
-                                Some(Value::Str(text)) => Some(text.clone()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>();
-                        (!fields.is_empty()).then_some(fields)
-                    } else {
-                        None
-                    }
-                }
-            };
-            changes.push((*id, fields));
+            changes.push((*id, fresh_text_fields(entry, label, properties, dict)?));
         }
         Ok(Some(changes))
     }
