@@ -2393,7 +2393,10 @@ the entries under Added, Changed and Fixed have the detail.
   41,000 levels deep, a relationship list 64, 10,000 and 44,000 levels deep
   and parallel relationships 60 and 10,000 levels deep. This build opened
   each store, read the value back equal to what was written, flushed,
-  accepted five updates of other properties and labels, refused a new
+  accepted the updates of other properties and labels (five on the node,
+  two on the relationship; a further relationship between the same two
+  nodes holding a value 59 to 62 levels deep was refused with 400 before
+  this fix), refused a new
   40-level value with 400, flushed, compacted, was killed again right after
   an acknowledged update, reopened with every row, and deleted the rows; no
   process aborted (before this fix the same runs aborted the compaction at
