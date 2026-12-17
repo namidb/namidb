@@ -2675,9 +2675,10 @@ the entries under Added, Changed and Fixed have the detail.
   same store and cores, the 1 GiB default is still ahead: 3.7.0 took
   27-32 % longer at `k` = 10 and 1-9 % longer at `k` = 100 (one run). On a
   2 GiB container (ceiling 1.6 GiB) delay 0 cost 10-21 % at `k` = 100 in
-  two runs for no measured gain, so ceilings above 1 GiB keep the 1 s
-  delay (an earlier 3.8 build used 0 up to 2 GiB; with delay 0 there
-  3.7.0 still took 22-28 % longer at `k` = 100). The same write load on a
+  three runs for no measured gain, so ceilings above 1 GiB keep the 1 s
+  delay (an earlier 3.8 build used 0 up to 2 GiB). There 3.7.0 took
+  44-50 % longer than 3.8.0 at `k` = 100 and about 2.5 times as long at
+  `k` = 10 (control: a second 3.8.0 engine, +2 % to +10 %). The same write load on a
   2 GiB container with the 1 s delay (one 60-minute run): 360,100 rows
   written, nothing refused, no errors, at most 1,071 MiB resident (52 %
   of the container).
