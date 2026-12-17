@@ -14124,12 +14124,13 @@ mod tests {
         );
     }
 
-    /// Two hundred slow clients with small bodies (30,000 bytes declared
-    /// each, 6 MB together) do not hold a short statement off.
+    /// Two hundred slow clients with small bodies (32 KiB declared each,
+    /// 6.25 MiB together; 128 of them declare the whole read-ahead) do not
+    /// hold a short statement off.
     #[tokio::test]
     async fn many_slow_small_requests_do_not_hold_the_idle_grant() {
         let (status, body, health, grants) =
-            idle_grant_with_slow_requests("idle-slow-many-small", 200, Some("30000")).await;
+            idle_grant_with_slow_requests("idle-slow-many-small", 200, Some("32768")).await;
         assert_eq!(
             (status, health),
             (StatusCode::OK, StatusCode::OK),
