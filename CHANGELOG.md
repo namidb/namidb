@@ -3257,12 +3257,15 @@ affects 3.7.0 unless it says otherwise.
   3.7.0 (beyond the spread in two rounds of three) and executes about 2%
   more instructions (290.5 M against 285.7 M per read; the same with
   every 3.8 switch that touches it: the late proof of path chains, late
-  binding, the computed-filter pushdown, `NAMIDB_NODE_CHARGE=holder`; and
-  the same, 291.3 M, in a build without the allocation count behind the
-  memory guard's measure of memory in use). A profile puts the difference
-  in the per-row memory estimates of the rows the path chain hands on
-  (the node ledger) and in the expression temporaries of the weight
-  computations; its cause is not removed in 3.8.0.
+  binding, the computed-filter pushdown, `NAMIDB_NODE_CHARGE=holder`). A
+  build without the allocation count behind the memory guard's measure of
+  memory in use executes as many instructions (291.3 M) but was level
+  with 3.7.0 on IC14 in three paired rounds of three (+0.5%, -0.1%, -0.9%,
+  inside the 3.7.0 copies' spread) where the release build took 1.1% to
+  2.4% longer in the same rounds, so the count's work on every allocation
+  and free is what IC14, which allocates and frees an expression
+  temporary per row, pays for; it stays on in 3.8.0 because the memory
+  guard reads it.
 - **A node SST holding a value an earlier release acknowledged has no
   property pages.** Such an SST (see **Fixed**) answers its property reads
   from the SST body, as 3.6 did, until its rows are rewritten to values the
