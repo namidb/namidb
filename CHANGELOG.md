@@ -2837,8 +2837,12 @@ the entries under Added, Changed and Fixed have the detail.
   on a 1 GiB container (six rounds in two runs; the control moved -2 % to
   +9 %), with 4-15 % more CPU per query; `k` = 10 took 2-7 % longer
   (control within 2 %). Against 3.7.0 built by the same toolchain, on the
-  same store and cores, the 1 GiB default is still ahead: 3.7.0 took
-  27-32 % longer at `k` = 10 and 1-9 % longer at `k` = 100 (one run). On a
+  same store and cores (two runs, three rounds each, with a control), the
+  1 GiB default is ahead at the median and behind in the tail: 3.7.0 took
+  29-34 % longer at the median at `k` = 10 and 6-10 % longer at `k` = 100,
+  but its `k` = 100 p99 was 20-24 % lower (3.8.0 about 310 ms against
+  about 240 ms; the control within 5 %); the 1 s delay removes about a
+  third of that tail gap, the rest is not explained. On a
   2 GiB container (ceiling 1.6 GiB) delay 0 cost 10-21 % at `k` = 100 in
   three runs for no measured gain, so ceilings above 1 GiB keep the 1 s
   delay (an earlier 3.8 build used 0 up to 2 GiB). There 3.7.0 took
@@ -2854,6 +2858,21 @@ the entries under Added, Changed and Fixed have the detail.
 
 Found in the release verification and not fixed in 3.8.0; each one also
 affects 3.7.0 unless it says otherwise.
+
+- **Small plans trade read latency for memory (3.8.0 only).** Under an
+  8 GiB ceiling the small-plan rules (see **Changed**) return freed memory
+  sooner, and memory freed and used again is faulted in again. A read that
+  gathers a few hundred rows of 4 KB values over an unindexed filter took
+  about twice as long as on 3.7.0 at a ceiling of 1 GiB or less (median
+  148-159 ms against 65-82 ms, five runs), and 30-40 % longer at 1.6 to
+  6.4 GiB; with `MIMALLOC_PURGE_DELAY=1000` about 35 % longer at 0.9 to
+  1.6 GiB, and with `NAMIDB_MEMORY_SMALL_PLAN=0` level with 3.7.0 at
+  6.4 GiB but still about 35 % longer at 0.9 GiB. At 9 GiB it was level.
+  At a 1 GiB container the `k` = 100 vector search p99 was 20-24 % higher
+  than 3.7.0's (the median 6-10 % lower). Point reads and the LDBC reads
+  were level. `NAMIDB_MEMORY_SMALL_PLAN=0` or `MIMALLOC_PURGE_DELAY` give
+  latency back for memory headroom; the 1 GiB vector-load figures above
+  are what the defaults buy.
 
 - **A 1 GiB engine under a sustained vector load runs close to 75 % of
   its container.** With freed memory returned at once (see **Fixed**),
