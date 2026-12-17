@@ -99,7 +99,7 @@ const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
 /// engine under sustained 768-dimensional vector writes holds 26-75% of
 /// its ceiling in use and frees 30-60 MB a second, and with any delay
 /// left on it reached its resident backstop (with 1 s: 864 MiB against
-/// 860 MiB, 24 statements refused in 60 minutes). An engine that mostly
+/// 860 MiB, 25 statements refused in 60 minutes). An engine that mostly
 /// reads holds a small share in use (14-130 MiB of a 921 MiB ceiling for
 /// a blob-scanning read), and there the earlier 3.8 rule (delay 0 at a
 /// ceiling of 1 GiB or less, 1 s up to 8 GiB) made the read fault its

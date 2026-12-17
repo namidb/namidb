@@ -1001,8 +1001,6 @@ mod tests {
         assert_eq!(after, DEFAULT_PURGE_DELAY_MS);
         // A small plan keeps the same delay (3.7.0's); it purges at once
         // only in prompt-return mode (below).
-        // (The delay no longer depends on the ceiling: tune_allocator takes
-        // none.)
         // 3.7: near the ceiling the delay is zero, then back to normal.
         mimalloc_pressure(true);
         // SAFETY: as above.
@@ -1024,8 +1022,8 @@ mod tests {
         if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
             return;
         }
-        // The 921 MiB engine (the ceiling only decides the mode now).
-        let _ceiling = 966_367_641usize;
+        // Whatever the ceiling (a 921 MiB engine here): the ceiling only
+        // decides when prompt-return mode starts.
         tune_allocator();
         // SAFETY: reading an option has no preconditions.
         let delay = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
