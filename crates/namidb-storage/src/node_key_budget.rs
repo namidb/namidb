@@ -67,7 +67,7 @@ pub(crate) struct NodeKeyBudget {
     last_names: Vec<String>,
     /// Slow-path passes (tests).
     #[cfg(test)]
-    lookups: std::cell::Cell<usize>,
+    lookups: std::sync::atomic::AtomicUsize,
 }
 
 fn catalog_bytes(name: &str) -> u64 {
@@ -159,7 +159,8 @@ impl NodeKeyBudget {
             return Ok(());
         }
         #[cfg(test)]
-        self.lookups.set(self.lookups.get() + 1);
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut new = 0usize;
         let mut new_bytes = 0u64;
         for name in properties.keys() {
@@ -222,7 +223,8 @@ impl NodeKeyBudget {
             return;
         }
         #[cfg(test)]
-        self.lookups.set(self.lookups.get() + 1);
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for name in properties.keys() {
             if self.known.contains(name.as_str()) || self.staged_set.contains(name.as_str()) {
                 continue;
@@ -377,12 +379,16 @@ mod tests {
         let row = props(&["s", "v"]);
         b.check(&row).unwrap();
         b.observe(0, &row);
-        assert_eq!(b.lookups.get(), 2);
+        assert_eq!(b.lookups.load(std::sync::atomic::Ordering::Relaxed), 2);
         for i in 1..1000 {
             b.check(&row).unwrap();
             b.observe(i, &row);
         }
-        assert_eq!(b.lookups.get(), 2, "same names: no lookup");
+        assert_eq!(
+            b.lookups.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "same names: no lookup"
+        );
         assert_eq!(b.len(), 2);
         // A rollback past the record that staged the names frees them: the
         // next row counts them again, and the limit sees them.
@@ -391,22 +397,25 @@ mod tests {
         b.check(&row).unwrap();
         b.observe(0, &row);
         assert_eq!(b.len(), 2);
-        assert!(b.lookups.get() > 2);
+        assert!(b.lookups.load(std::sync::atomic::Ordering::Relaxed) > 2);
         b.check(&props(&["s", "v", "w"])).unwrap();
         assert!(b.check(&props(&["s", "v", "w", "x"])).is_err());
         // A recount that keeps none of them frees them too.
         b.commit_prefix(1);
         b.replace_known(HashSet::new());
         assert_eq!(b.len(), 0);
-        let before = b.lookups.get();
+        let before = b.lookups.load(std::sync::atomic::Ordering::Relaxed);
         b.check(&row).unwrap();
         b.observe(0, &row);
         assert_eq!(b.len(), 2, "counted again after the recount");
-        assert!(b.lookups.get() > before);
+        assert!(b.lookups.load(std::sync::atomic::Ordering::Relaxed) > before);
         // Other names, or a subset, take the full path.
-        let before = b.lookups.get();
+        let before = b.lookups.load(std::sync::atomic::Ordering::Relaxed);
         b.check(&props(&["s"])).unwrap();
-        assert_eq!(b.lookups.get(), before + 1);
+        assert_eq!(
+            b.lookups.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1
+        );
     }
 
     #[test]
