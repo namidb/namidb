@@ -6706,6 +6706,260 @@ mod tests {
         }
     }
 
+    /// One compaction step of `scope`, as the worker runs it.
+    #[cfg(feature = "text-index")]
+    async fn run_scope_pass(
+        state: &AppState,
+        scope: PassScope,
+    ) -> namidb_storage::Result<CompactionPass> {
+        let in_flight = StdMutex::new(SearchKeys::new());
+        run_scoped_pass(
+            &state.compaction_scheduler,
+            scope,
+            CompactionTrigger::Periodic,
+            &state.writer,
+            &state.snapshot,
+            &state.writer_health,
+            &state.namespace,
+            &state.metrics,
+            None,
+            &in_flight,
+            false,
+        )
+        .await
+    }
+
+    /// A periodic sweep in the middle of a search delta run (the deltas of a
+    /// full-text index consolidated), at `stage`, keeps everything the run
+    /// reads and has uploaded and everything a manifest references; with
+    /// `crash` the run dies there and the store is reopened. The sweep runs
+    /// with the tightest guards, so only the steps-in-flight rule protects.
+    #[cfg(feature = "text-index")]
+    async fn sweep_in_the_middle_of_a_delta_run(stage: StepStage, crash: bool) {
+        use namidb_storage::manifest::TextIndexDescriptor;
+        use object_store::ObjectStoreExt;
+        let name = format!("maintenance-beside-delta-{stage:?}-{crash}").to_lowercase();
+        let (_unused, paths) = namidb_storage::parse_uri(&format!("memory://{name}")).unwrap();
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let pausing = Arc::new(PausingStore::new(inner.clone()));
+        let store: Arc<dyn ObjectStore> = pausing.clone();
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        writer
+            .register_text_index(
+                TextIndexDescriptor::new("doc_ft".into(), "Doc".into(), vec!["body".into()]),
+                false,
+            )
+            .await
+            .unwrap();
+        let state = Arc::new(AppState::new(writer, None, name.clone()));
+        let body = |text: String| NodeWriteRecord {
+            properties: BTreeMap::from([("body".into(), Value::Str(text))]),
+            schema_version: 0,
+            labels: vec![],
+        };
+        let mut ids = Vec::new();
+        let mut flush_docs = |round: usize| {
+            let state = Arc::clone(&state);
+            let new_ids: Vec<NodeId> = (0..5).map(|_| NodeId::new()).collect();
+            ids.extend(new_ids.iter().copied());
+            async move {
+                let mut writer = state.writer.lock().await;
+                for (n, id) in new_ids.iter().enumerate() {
+                    writer
+                        .upsert_node("Doc", *id, &body(format!("pension number {round} {n}")))
+                        .unwrap();
+                }
+                writer.commit_batch().await.unwrap();
+                writer.flush(Schema::empty()).await.unwrap();
+                state.snapshot.store(writer.owned_snapshot());
+            }
+        };
+        let delta_due = |state: Arc<AppState>| async move {
+            state
+                .writer
+                .lock()
+                .await
+                .compaction_basis()
+                .search_delta_compaction_due()
+        };
+        for round in 0..6 {
+            flush_docs(round).await;
+        }
+        let mut round = 6;
+        while !delta_due(Arc::clone(&state)).await {
+            // A base first, if the index wants one; then more deltas.
+            let _ = run_scope_pass(&state, PassScope::FirstBuilds).await;
+            let _ = run_scope_pass(&state, PassScope::SearchOnly).await;
+            for _ in 0..6 {
+                flush_docs(round).await;
+                round += 1;
+            }
+            assert!(round < 60, "no search delta run became due");
+        }
+        let orphan = paths.sst_object(0, "planted-orphan.parquet");
+        store
+            .put(
+                &orphan,
+                object_store::PutPayload::from(b"abandoned".to_vec()),
+            )
+            .await
+            .unwrap();
+        let inputs = referenced_objects(&store, &paths).await;
+
+        pausing.arm(stage);
+        let step = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _gate = state.compaction_scheduler.compaction_guard().await;
+                run_scope_pass(&state, PassScope::SearchDeltas).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), pausing.paused.notified())
+            .await
+            .unwrap_or_else(|_| panic!("the delta run never reached {stage:?}"));
+        assert_eq!(state.compaction_scheduler.steps_in_flight(), 1);
+        let uploaded = pausing.uploads();
+        if stage == StepStage::BeforeInputsAreRead {
+            // A competing delta run merges the same deltas away meanwhile,
+            // so only the paused run's basis still references them.
+            let competing = run_scope_pass(&state, PassScope::SearchDeltas)
+                .await
+                .expect("competing delta run");
+            assert!(
+                matches!(competing, CompactionPass::Applied { .. }),
+                "{competing:?}"
+            );
+            let current = referenced_objects(&store, &paths).await;
+            assert!(
+                inputs.iter().any(|path| !current.contains(path)),
+                "the competing run merged nothing away"
+            );
+        }
+
+        let (beside, _waited, report) = tokio::time::timeout(
+            Duration::from_secs(60),
+            periodic_sweep(&state, &manifest_store_of(&store, &paths), Duration::ZERO),
+        )
+        .await
+        .expect("the sweep waited for the delta run in flight");
+        assert!(beside, "the run holds the gate: the sweep runs beside it");
+        assert_all_exist(&store, &inputs, "an input of the delta run in flight").await;
+        assert_all_exist(&store, &uploaded, "an upload of the delta run in flight").await;
+        assert_all_exist(
+            &store,
+            &referenced_objects(&store, &paths).await,
+            "a manifest reference",
+        )
+        .await;
+        assert!(
+            store.head(&orphan).await.is_err(),
+            "a true orphan must be removed beside the run: {report:?}"
+        );
+
+        if crash {
+            step.abort();
+            assert!(step.await.unwrap_err().is_cancelled());
+            assert_eq!(state.compaction_scheduler.steps_in_flight(), 0);
+            let ids = ids.clone();
+            drop(state);
+            let writer = WriterSession::open(store.clone(), paths.clone())
+                .await
+                .unwrap();
+            let reopened = AppState::new(writer, None, name);
+            let _ = periodic_sweep(
+                &reopened,
+                &manifest_store_of(&store, &paths),
+                Duration::ZERO,
+            )
+            .await;
+            assert_all_exist(
+                &store,
+                &referenced_objects(&store, &paths).await,
+                "a manifest reference after the reopen",
+            )
+            .await;
+            assert_docs_readable(&reopened, &ids).await;
+            return;
+        }
+        pausing.release.notify_one();
+        let pass = tokio::time::timeout(Duration::from_secs(60), step)
+            .await
+            .expect("the run ends")
+            .unwrap();
+        if stage != StepStage::BeforeInputsAreRead {
+            assert!(
+                matches!(pass, Ok(CompactionPass::Applied { .. })),
+                "{pass:?}"
+            );
+        }
+        assert_eq!(state.compaction_scheduler.steps_in_flight(), 0);
+        let _ = periodic_sweep(&state, &manifest_store_of(&store, &paths), Duration::ZERO).await;
+        assert_all_exist(
+            &store,
+            &referenced_objects(&store, &paths).await,
+            "a manifest reference after the run",
+        )
+        .await;
+        // Reopen from the store: everything the manifest names loads.
+        let ids = ids.clone();
+        drop(state);
+        let writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let reopened = AppState::new(writer, None, name);
+        assert_docs_readable(&reopened, &ids).await;
+    }
+
+    #[cfg(feature = "text-index")]
+    fn manifest_store_of(
+        store: &Arc<dyn ObjectStore>,
+        paths: &namidb_storage::NamespacePaths,
+    ) -> namidb_storage::ManifestStore {
+        namidb_storage::ManifestStore::new(store.clone(), paths.clone())
+    }
+
+    #[cfg(feature = "text-index")]
+    async fn assert_docs_readable(state: &AppState, ids: &[NodeId]) {
+        let snapshot = state.snapshot.load();
+        for id in ids {
+            assert!(
+                snapshot
+                    .borrow()
+                    .lookup_node("Doc", *id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "doc {id:?} lost"
+            );
+        }
+    }
+
+    #[cfg(feature = "text-index")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sweep_before_a_delta_run_reads_its_inputs_keeps_them() {
+        sweep_in_the_middle_of_a_delta_run(StepStage::BeforeInputsAreRead, false).await;
+    }
+
+    #[cfg(feature = "text-index")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sweep_between_a_delta_run_upload_and_its_commit_keeps_the_upload() {
+        sweep_in_the_middle_of_a_delta_run(StepStage::BetweenUploadAndCommit, false).await;
+    }
+
+    #[cfg(feature = "text-index")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sweep_while_a_delta_run_publishes_its_commit_keeps_the_upload() {
+        sweep_in_the_middle_of_a_delta_run(StepStage::AboutToCommit, false).await;
+    }
+
+    #[cfg(feature = "text-index")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_crash_between_a_delta_run_upload_and_its_commit_loses_nothing() {
+        sweep_in_the_middle_of_a_delta_run(StepStage::BetweenUploadAndCommit, true).await;
+    }
+
     /// A refresh of the restore point window takes the sweep slot only:
     /// it does not wait for a step that holds the gate, and an admin sweep
     /// (the gate, then the slot) waits for it.
