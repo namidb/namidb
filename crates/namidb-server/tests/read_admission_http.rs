@@ -73,10 +73,10 @@ async fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
     // MUST run before anything touches the gate: one slot (explicit, so no
-    // adaptive growth and no long-read class), a 2 s window and a queue of
-    // at most two reads.
+    // adaptive growth and no long-read class), a 20 s window (far from what
+    // "at once" takes on a loaded machine) and a queue of at most two reads.
     std::env::set_var("NAMIDB_MAX_CONCURRENT_QUERIES", "1");
-    std::env::set_var("NAMIDB_QUERY_ADMISSION_WAIT_MS", "2000");
+    std::env::set_var("NAMIDB_QUERY_ADMISSION_WAIT_MS", "20000");
     std::env::set_var("NAMIDB_READ_QUEUE_MAX", "2");
 
     let (store, paths) = namidb_storage::parse_uri("memory://w7-admission").unwrap();
@@ -109,7 +109,7 @@ async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    // The third is refused at once, not after the 2 s window.
+    // The third is refused at once, not after the 20 s window.
     let refused = cypher(app.clone(), GATED).await;
     assert_eq!(
         refused.status,
@@ -117,8 +117,8 @@ async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
         "{refused:?}"
     );
     assert!(
-        refused.elapsed < Duration::from_millis(500),
-        "an early refusal answers at once: {:?}",
+        refused.elapsed < Duration::from_secs(10),
+        "an early refusal answers at once, not after the 20 s window: {:?}",
         refused.elapsed
     );
     assert!(
@@ -218,8 +218,9 @@ async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
     std::env::set_var("NAMIDB_QUERY_ADMISSION_WAIT_MS", "1000");
     let shed = cypher(capped.clone(), GATED).await;
     assert_eq!(shed.status, StatusCode::SERVICE_UNAVAILABLE, "{shed:?}");
+    // Its own 1 s window, not the 6 s one of the reads holding the cap.
     assert!(
-        shed.elapsed >= Duration::from_millis(950) && shed.elapsed < Duration::from_secs(3),
+        shed.elapsed >= Duration::from_millis(950) && shed.elapsed < Duration::from_secs(5),
         "refused after waiting the 1 s window for a permit: {shed:?}"
     );
     assert!(shed.body.contains("\"gate\":\"http\""), "{shed:?}");
@@ -232,10 +233,14 @@ async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
             "{probe} must answer while the cap is full: {answer:?}"
         );
     }
-    // xConc-3: the operator escape hatches are outside the Cypher cap.
+    // xConc-3: the operator escape hatches are outside the Cypher cap. A
+    // request through the cap would now wait 20 s for a permit (and then be
+    // refused with `gate: http`); these answer well inside that, however
+    // loaded the machine.
+    std::env::set_var("NAMIDB_QUERY_ADMISSION_WAIT_MS", "20000");
     let listed = send(capped.clone(), "GET", "/v0/admin/queries", None).await;
     assert_eq!(listed.status, StatusCode::OK, "{listed:?}");
-    assert!(listed.elapsed < Duration::from_millis(500), "{listed:?}");
+    assert!(listed.elapsed < Duration::from_secs(10), "{listed:?}");
     let cancel = send(
         capped.clone(),
         "POST",
@@ -244,7 +249,7 @@ async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
     )
     .await;
     assert!(
-        !cancel.body.contains("\"gate\":\"http\"") && cancel.elapsed < Duration::from_millis(500),
+        !cancel.body.contains("\"gate\":\"http\"") && cancel.elapsed < Duration::from_secs(10),
         "cancel must not wait for or be refused by the Cypher cap: {cancel:?}"
     );
     let flush = send(capped.clone(), "POST", "/v0/admin/flush", None).await;
