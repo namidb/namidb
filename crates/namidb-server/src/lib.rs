@@ -2953,16 +2953,61 @@ async fn admit_http_cypher_request(
         }
     };
     let started = std::time::Instant::now();
-    let reservation = match memory
-        .reserve_query_headroom_until(
-            estimated_http_request_memory_bytes(wire_bytes),
-            Some(admission.deadline),
-        )
+    let projected = estimated_http_request_memory_bytes(wire_bytes);
+    let mut reservation = match memory
+        .reserve_query_headroom_before_body(projected, wire_bytes, admission.deadline)
         .await
     {
         Ok(reservation) => reservation,
         Err(pressure) => return memory_pressure_observation(started, pressure).response,
     };
+    let mut req = req;
+    // 3.8: over the ceiling with nothing running, one statement at a time is
+    // admitted on the idle grant. Read the body before taking it, so that a
+    // client slow to send its body does not hold every other statement off
+    // (while the readiness probe, seeing nothing running, says ready).
+    if let Some(preread) = reservation.take_idle_preread() {
+        drop(reservation);
+        let (parts, body) = req.into_parts();
+        let bytes = match read_body_within(body, wire_bytes).await {
+            Ok(bytes) => bytes,
+            Err(BodyReadError::TooLarge { observed }) => {
+                let mut response = (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(ErrorBody {
+                        error: format!(
+                            "Cypher JSON body is over {observed} bytes; maximum is \
+                             {limit} bytes (NAMIDB_HTTP_MAX_BODY_BYTES); split the batch"
+                        ),
+                    }),
+                )
+                    .into_response();
+                response.headers_mut().insert(
+                    axum::http::header::CONNECTION,
+                    axum::http::HeaderValue::from_static("close"),
+                );
+                return response;
+            }
+            Err(BodyReadError::Failed) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorBody {
+                        error: "could not read the /v0/cypher request body".into(),
+                    }),
+                )
+                    .into_response();
+            }
+        };
+        req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+        reservation = match memory
+            .reserve_query_headroom_until(projected, Some(admission.deadline))
+            .await
+        {
+            Ok(reservation) => reservation,
+            Err(pressure) => return memory_pressure_observation(started, pressure).response,
+        };
+        drop(preread);
+    }
     let mut admission = admission;
     admission.idle_grant = reservation.holds_idle_grant();
 
@@ -2971,6 +3016,41 @@ async fn admit_http_cypher_request(
     // planning, execution, response construction, and every early error.
     drop(reservation);
     response
+}
+
+/// Why [`read_body_within`] did not return a body.
+#[derive(Debug)]
+enum BodyReadError {
+    /// More than the allowed bytes arrived (at least `observed`).
+    TooLarge { observed: usize },
+    /// The body ended in an error (the client went away).
+    Failed,
+}
+
+/// 3.8: read a request body of at most `max_bytes` into memory (the HTTP
+/// admission reads it before taking the idle grant).
+async fn read_body_within(
+    mut body: axum::body::Body,
+    max_bytes: usize,
+) -> Result<axum::body::Bytes, BodyReadError> {
+    use axum::body::HttpBody;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await;
+        match frame {
+            None => return Ok(axum::body::Bytes::from(buf)),
+            Some(Err(_)) => return Err(BodyReadError::Failed),
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    let observed = buf.len().saturating_add(data.len());
+                    if observed > max_bytes {
+                        return Err(BodyReadError::TooLarge { observed });
+                    }
+                    buf.extend_from_slice(data);
+                }
+            }
+        }
+    }
 }
 
 /// What [`require_memory_admission`] reads, cloned per request (3.8: one
@@ -13751,6 +13831,134 @@ mod tests {
             1,
             "watchdog/admin maintenance must not be counted as rejected queries"
         );
+    }
+
+    /// Idle admission (3.8): a request whose body has not arrived must not
+    /// keep the idle grant from every other request. The engine is over its
+    /// ceiling with nothing running; one client sends its headers and holds
+    /// its body; a `RETURN 1` from another client is still admitted. Before
+    /// the fix the first request took the grant before its body was read and
+    /// held it until the body came: `RETURN 1` got 503 while `/v0/health`
+    /// answered 200.
+    #[tokio::test]
+    async fn a_request_waiting_for_its_body_does_not_hold_the_idle_grant() {
+        let (store, paths) = namidb_storage::parse_uri("memory://idle-grant-slow-body").unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        // The memory sampled is twice the ceiling: the engine is over its
+        // ceiling for the whole test, with nothing running.
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over));
+        let state = AppState::new(writer, None, "idle-grant-slow-body".into())
+            .with_memory_governor(Arc::clone(&governor));
+        let app = build_router(state.clone());
+        let slow = tokio::spawn({
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v0/cypher")
+                        .header("content-type", "application/json")
+                        .header("content-length", "40")
+                        .body(Body::from_stream(futures::stream::pending::<
+                            Result<bytes::Bytes, std::io::Error>,
+                        >()))
+                        .unwrap(),
+                )
+                .await
+            }
+        });
+        // Let the slow request pass its admission and start on its body.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!slow.is_finished(), "the slow request waits for its body");
+        let _ = governor.sample();
+        assert!(governor.over_limit(), "the engine is over its ceiling");
+        let quick = post_cypher(&app, None, "RETURN 1 AS one").await;
+        let quick_status = quick.status();
+        let quick_body = to_bytes(quick.into_body(), 4096).await.unwrap();
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v0/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let health_status = health.status();
+        let still_waiting = !slow.is_finished();
+        let slow_answer = if still_waiting {
+            slow.abort();
+            String::new()
+        } else {
+            match slow.await {
+                Ok(Ok(response)) => {
+                    let status = response.status();
+                    let body = to_bytes(response.into_body(), 4096)
+                        .await
+                        .unwrap_or_default();
+                    format!("{status} {}", String::from_utf8_lossy(&body))
+                }
+                other => format!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            quick_status,
+            StatusCode::OK,
+            "a request still reading its body kept the idle grant: {}",
+            String::from_utf8_lossy(&quick_body)
+        );
+        assert_eq!(
+            governor.idle_grants(),
+            1,
+            "only the statement that ran took the grant"
+        );
+        assert_eq!(health_status, StatusCode::OK, "nothing is running");
+        assert!(
+            still_waiting,
+            "the slow request was answered before its body came: {slow_answer}"
+        );
+    }
+
+    /// Idle admission (3.8) with a body that does arrive: read first, then
+    /// admitted on the grant, and answered.
+    #[tokio::test]
+    async fn an_idle_engine_over_its_ceiling_reads_the_body_then_admits() {
+        let (store, paths) = namidb_storage::parse_uri("memory://idle-grant-body-read").unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over));
+        let state = AppState::new(writer, None, "idle-grant-body-read".into())
+            .with_memory_governor(Arc::clone(&governor));
+        let app = build_router(state.clone());
+        let body = serde_json::json!({ "query": "RETURN 41 + 1 AS answer" }).to_string();
+        let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = body
+            .as_bytes()
+            .chunks(5)
+            .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+            .collect();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v0/cypher")
+                    .header("content-type", "application/json")
+                    .body(Body::from_stream(futures::stream::iter(chunks)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&text));
+        assert!(String::from_utf8_lossy(&text).contains("42"));
+        assert_eq!(governor.idle_grants(), 1);
     }
 
     const ROLE_TOKENS: &str = r#"{ "tokens": [

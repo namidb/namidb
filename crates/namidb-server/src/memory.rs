@@ -123,6 +123,11 @@ const PURGE_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// How long the idle-thread sweep holds each runtime thread it reached, so
 /// one thread does not take two of its tasks.
 const SWEEP_WAIT: Duration = Duration::from_millis(50);
+
+/// 3.8: request bodies (all requests together) an HTTP request may read
+/// before it takes the idle grant ([`MemoryGovernor::reserve_query_headroom_before_body`]).
+/// Past it, a request takes the grant before its body as before.
+pub const IDLE_PREREAD_MAX_BYTES: usize = 4 << 20;
 const SWEEP_MAX_THREADS: usize = 1024;
 /// Over the ceiling, a running statement is stopped only when it holds the
 /// most working memory; past this grace any statement that probes stops.
@@ -691,6 +696,9 @@ pub struct MemoryGovernor {
     /// statement is running ([`Self::reserve_query_headroom_until`]).
     idle_grant: Arc<tokio::sync::Semaphore>,
     idle_grants: AtomicU64,
+    /// 3.8: body bytes being read ahead of the idle grant
+    /// ([`IDLE_PREREAD_MAX_BYTES`]).
+    idle_preread_bytes: AtomicUsize,
 }
 
 /// Default for [`MemoryGovernor`]'s admission sample reuse window, and the
@@ -721,6 +729,10 @@ pub struct MemoryHeadroomReservation {
     /// 3.8: held when this request was admitted over the ceiling because
     /// nothing was running ([`MemoryGovernor::reserve_query_headroom_until`]).
     idle_grant: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// 3.8: set instead of `idle_grant` by
+    /// [`MemoryGovernor::reserve_query_headroom_before_body`]: the request
+    /// may read its body and then ask for the grant.
+    idle_preread: Option<IdlePreread>,
 }
 
 impl MemoryHeadroomReservation {
@@ -730,6 +742,50 @@ impl MemoryHeadroomReservation {
     pub fn holds_idle_grant(&self) -> bool {
         self.idle_grant.is_some()
     }
+
+    /// 3.8: the body allowance of a request that is to read its body before
+    /// it asks for the idle grant (it holds no grant and no headroom).
+    pub fn take_idle_preread(&mut self) -> Option<IdlePreread> {
+        self.idle_preread.take()
+    }
+
+    fn unreserved(governor: &Arc<MemoryGovernor>) -> Self {
+        Self {
+            governor: Arc::clone(governor),
+            bytes: 0,
+            idle_grant: None,
+            idle_preread: None,
+        }
+    }
+}
+
+/// 3.8: body bytes a request reads before it takes the idle grant, counted
+/// against [`IDLE_PREREAD_MAX_BYTES`] until dropped.
+#[derive(Debug)]
+pub struct IdlePreread {
+    governor: Arc<MemoryGovernor>,
+    bytes: usize,
+}
+
+impl Drop for IdlePreread {
+    fn drop(&mut self) {
+        self.governor
+            .idle_preread_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// 3.8: what an admission over the ceiling may do with the idle grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleGrantUse {
+    /// Checked once (no deadline): never.
+    Never,
+    /// Take it now.
+    Take,
+    /// An HTTP request whose body has not been read: read it first (up to
+    /// the given bytes), then take the grant; take it now when the
+    /// read-ahead allowance is spent.
+    AfterBody(usize),
 }
 
 impl Drop for MemoryHeadroomReservation {
@@ -788,6 +844,7 @@ impl MemoryGovernor {
             planning_refusals: Default::default(),
             idle_grant: Arc::new(tokio::sync::Semaphore::new(1)),
             idle_grants: AtomicU64::new(0),
+            idle_preread_bytes: AtomicUsize::new(0),
         }
         .with_query_memory_max_bytes(percent(max_bytes, auto_query_memory_percent(max_bytes)))
     }
@@ -897,7 +954,16 @@ impl MemoryGovernor {
     /// statement at a time, so the readiness probe does not report the
     /// engine unavailable for memory then.
     pub fn refusing_for_memory(&self) -> bool {
-        self.over_limit() && !self.idle_now()
+        self.over_limit() && !(self.idle_now() && self.idle_admission_enabled())
+    }
+
+    /// 3.8: whether the idle grant exists at all. It needs the per-query
+    /// budget: a statement admitted over the ceiling must still be stopped
+    /// by the running-statement probe, which rides on that budget. With
+    /// `NAMIDB_QUERY_MEMORY_MAX_BYTES=0` nothing could stop it, so an engine
+    /// over its ceiling refuses as 3.7.0 did.
+    fn idle_admission_enabled(&self) -> bool {
+        self.query_memory_max_bytes > 0
     }
 
     /// 3.8 W9: the basis a refusal at the ceiling itself reports.
@@ -1335,7 +1401,7 @@ impl MemoryGovernor {
     /// 3.8: the idle grant, when no statement is running (none registered,
     /// none being planned) and no other request holds it.
     fn try_idle_grant(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        if !self.idle_now() || self.planning_reserved.load(Ordering::Acquire) > 0 {
+        if !self.idle_grant_open() {
             return None;
         }
         let grant = Arc::clone(&self.idle_grant).try_acquire_owned().ok()?;
@@ -1355,6 +1421,43 @@ impl MemoryGovernor {
             );
         }
         Some(grant)
+    }
+
+    /// 3.8: whether a request would get the idle grant now: enabled, no
+    /// statement running or being planned.
+    fn idle_grant_open(&self) -> bool {
+        self.idle_admission_enabled()
+            && self.idle_now()
+            && self.planning_reserved.load(Ordering::Acquire) == 0
+    }
+
+    /// 3.8: a read-ahead allowance of `bytes` when the idle grant is free
+    /// now and the allowance of all requests has room.
+    fn try_idle_preread(self: &Arc<Self>, bytes: usize) -> Option<IdlePreread> {
+        if !self.idle_grant_open() || self.idle_grant.available_permits() == 0 {
+            return None;
+        }
+        let mut current = self.idle_preread_bytes.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(bytes)?;
+            if next > IDLE_PREREAD_MAX_BYTES {
+                return None;
+            }
+            match self.idle_preread_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(IdlePreread {
+                        governor: Arc::clone(self),
+                        bytes,
+                    })
+                }
+                Err(seen) => current = seen,
+            }
+        }
     }
 
     /// 3.8: the refusal of a request that holds the idle grant but would
@@ -1649,24 +1752,54 @@ impl MemoryGovernor {
         additional_bytes: usize,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<MemoryHeadroomReservation, MemoryPressure> {
-        if self.max_bytes == 0 {
-            return Ok(MemoryHeadroomReservation {
-                governor: Arc::clone(self),
-                bytes: 0,
-                idle_grant: None,
-            });
-        }
         // 3.8: only a request with an admission deadline (a new HTTP request,
         // an auto-commit Bolt RUN) carries the idle grant to its later checks.
-        let may_take_idle_grant = deadline.is_some();
+        let idle = if deadline.is_some() {
+            IdleGrantUse::Take
+        } else {
+            IdleGrantUse::Never
+        };
+        self.reserve_headroom(additional_bytes, deadline, idle)
+            .await
+    }
+
+    /// 3.8: [`Self::reserve_query_headroom_until`] for an HTTP request whose
+    /// body (`body_bytes` at most) has not been read yet. Where that would
+    /// give the idle grant, it gives an [`IdlePreread`] allowance instead
+    /// ([`MemoryHeadroomReservation::take_idle_preread`]): the request reads
+    /// its body without holding the grant and then asks again with
+    /// [`Self::reserve_query_headroom_until`]. A client slow to send its body
+    /// so no longer holds every other statement off while the engine is over
+    /// its ceiling with nothing running. When the read-ahead allowance of
+    /// all requests ([`IDLE_PREREAD_MAX_BYTES`]) is spent the grant is taken
+    /// at once, as before.
+    pub async fn reserve_query_headroom_before_body(
+        self: &Arc<Self>,
+        additional_bytes: usize,
+        body_bytes: usize,
+        deadline: tokio::time::Instant,
+    ) -> Result<MemoryHeadroomReservation, MemoryPressure> {
+        self.reserve_headroom(
+            additional_bytes,
+            Some(deadline),
+            IdleGrantUse::AfterBody(body_bytes),
+        )
+        .await
+    }
+
+    async fn reserve_headroom(
+        self: &Arc<Self>,
+        additional_bytes: usize,
+        deadline: Option<tokio::time::Instant>,
+        idle: IdleGrantUse,
+    ) -> Result<MemoryHeadroomReservation, MemoryPressure> {
+        if self.max_bytes == 0 {
+            return Ok(MemoryHeadroomReservation::unreserved(self));
+        }
         let deadline = self.effective_deadline(deadline);
         loop {
             let Some(initial) = self.observe_admission_resident() else {
-                return Ok(MemoryHeadroomReservation {
-                    governor: Arc::clone(self),
-                    bytes: 0,
-                    idle_grant: None,
-                });
+                return Ok(MemoryHeadroomReservation::unreserved(self));
             };
             let resident = self.reclaim_off_worker(initial).await;
             let now = tokio::time::Instant::now();
@@ -1682,13 +1815,18 @@ impl MemoryGovernor {
                     // waiting only turns the engine away for good (it
                     // refused every statement and its readiness probe for
                     // as long as it idled). Admit one request at a time.
-                    if may_take_idle_grant && !hopeless {
+                    if idle != IdleGrantUse::Never && !hopeless {
+                        if let IdleGrantUse::AfterBody(body_bytes) = idle {
+                            if let Some(preread) = self.try_idle_preread(body_bytes) {
+                                let mut reservation = MemoryHeadroomReservation::unreserved(self);
+                                reservation.idle_preread = Some(preread);
+                                return Ok(reservation);
+                            }
+                        }
                         if let Some(grant) = self.try_idle_grant() {
-                            return Ok(MemoryHeadroomReservation {
-                                governor: Arc::clone(self),
-                                bytes: 0,
-                                idle_grant: Some(grant),
-                            });
+                            let mut reservation = MemoryHeadroomReservation::unreserved(self);
+                            reservation.idle_grant = Some(grant);
+                            return Ok(reservation);
                         }
                     }
                     if last_try {
@@ -1748,11 +1886,9 @@ impl MemoryGovernor {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    return Ok(MemoryHeadroomReservation {
-                        governor: Arc::clone(self),
-                        bytes: additional_bytes,
-                        idle_grant: None,
-                    });
+                    let mut reservation = MemoryHeadroomReservation::unreserved(self);
+                    reservation.bytes = additional_bytes;
+                    return Ok(reservation);
                 }
                 Err(_) => continue,
             }
@@ -3832,6 +3968,96 @@ mod tests {
             .await
             .unwrap()
             .holds_idle_grant());
+    }
+
+    /// 3.8 idle admission needs the per-query budget: with
+    /// `NAMIDB_QUERY_MEMORY_MAX_BYTES=0` the running-statement probe does
+    /// not exist, so a statement admitted over the ceiling could grow the
+    /// process until the kernel kills it. Over the ceiling with nothing
+    /// running the engine then refuses as 3.7.0 did, and its readiness probe
+    /// says so.
+    #[tokio::test]
+    async fn without_a_per_query_budget_an_idle_engine_over_its_ceiling_refuses() {
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(
+            MemoryGovernor::new(1 << 30)
+                .with_query_memory_max_bytes(0)
+                .with_resident_sampler(over)
+                .with_admission_wait(Duration::from_millis(200)),
+        );
+        assert!(governor.query_budget().is_none(), "the budget is off");
+        let registry = Arc::new(crate::metrics::QueryRegistry::default());
+        governor.attach_query_registry(Arc::clone(&registry));
+        let _ = governor.sample();
+        assert!(governor.over_limit());
+        assert!(
+            governor.refusing_for_memory(),
+            "no idle admission: the probe reports the pressure"
+        );
+        let near = || Some(tokio::time::Instant::now() + Duration::from_millis(50));
+        assert!(governor
+            .reserve_query_headroom_until(1024, near())
+            .await
+            .is_err());
+        assert!(governor
+            .reserve_query_headroom_before_body(1024, 64, tokio::time::Instant::now())
+            .await
+            .is_err());
+        assert_eq!(governor.idle_grants(), 0);
+    }
+
+    /// 3.8: an HTTP request whose body is unread gets a read-ahead allowance
+    /// instead of the idle grant; the grant stays free for a request whose
+    /// statement is ready, and a spent allowance falls back to the grant.
+    #[tokio::test]
+    async fn a_request_reads_its_body_before_it_takes_the_idle_grant() {
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(
+            MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .with_admission_wait(Duration::from_millis(200)),
+        );
+        let registry = Arc::new(crate::metrics::QueryRegistry::default());
+        governor.attach_query_registry(Arc::clone(&registry));
+        let _ = governor.sample();
+        let near = tokio::time::Instant::now() + Duration::from_millis(50);
+        let mut first = governor
+            .reserve_query_headroom_before_body(1024, 1 << 20, near)
+            .await
+            .expect("idle: a read-ahead allowance");
+        assert!(!first.holds_idle_grant());
+        let preread = first.take_idle_preread().expect("an allowance");
+        assert_eq!(governor.idle_grants(), 0, "no grant taken yet");
+        // The grant is still free for a request that is ready.
+        let ready = governor
+            .reserve_query_headroom_until(1024, Some(near))
+            .await
+            .expect("the grant is free");
+        assert!(ready.holds_idle_grant());
+        drop(ready);
+        // Allowances add up to IDLE_PREREAD_MAX_BYTES; past it the grant is
+        // taken before the body, as before.
+        let mut more = Vec::new();
+        for _ in 1..(IDLE_PREREAD_MAX_BYTES >> 20) {
+            let mut next = governor
+                .reserve_query_headroom_before_body(1024, 1 << 20, near)
+                .await
+                .unwrap();
+            more.push(next.take_idle_preread().expect("room left"));
+        }
+        let spent = governor
+            .reserve_query_headroom_before_body(1024, 1 << 20, near)
+            .await
+            .unwrap();
+        assert!(spent.holds_idle_grant(), "allowance spent: the grant");
+        drop(spent);
+        drop(more);
+        drop(preread);
+        assert_eq!(governor.idle_preread_bytes.load(Ordering::Relaxed), 0);
     }
 
     /// A refusal has to name the statements holding the memory. Without the
