@@ -3905,6 +3905,7 @@ impl ValueDecoder<'_> {
         Ok(())
     }
 
+    #[inline(always)]
     fn read_u8(&mut self) -> Result<u8> {
         let byte = *self
             .bytes
@@ -3914,6 +3915,7 @@ impl ValueDecoder<'_> {
         Ok(byte)
     }
 
+    #[inline(always)]
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self
             .read_exact(N)?
@@ -3921,6 +3923,7 @@ impl ValueDecoder<'_> {
             .expect("exact node property slice length"))
     }
 
+    #[inline(always)]
     fn read_exact(&mut self, len: usize) -> Result<&[u8]> {
         let end = self
             .cursor
@@ -3934,11 +3937,13 @@ impl ValueDecoder<'_> {
         Ok(bytes)
     }
 
+    #[inline(always)]
     fn read_length_prefixed(&mut self) -> Result<&[u8]> {
         let len = u32::from_le_bytes(self.read_array()?) as usize;
         self.read_exact(len)
     }
 
+    #[inline(always)]
     fn read_collection_count(&mut self) -> Result<usize> {
         let count = u32::from_le_bytes(self.read_array()?) as usize;
         if count as u64 > self.config.max_value_elements {
@@ -3950,6 +3955,7 @@ impl ValueDecoder<'_> {
         Ok(count)
     }
 
+    #[inline(always)]
     fn require_future_elements(&self, count: usize) -> Result<()> {
         if self
             .elements
@@ -3964,6 +3970,7 @@ impl ValueDecoder<'_> {
         Ok(())
     }
 
+    #[inline(always)]
     fn consume_leaf_elements(&mut self, count: usize) -> Result<()> {
         self.elements = self
             .elements
