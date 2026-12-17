@@ -250,6 +250,40 @@ fn deep_text(levels: usize, mut seed: u64) -> String {
     open
 }
 
+async fn check_deep(
+    writer: &WriterSession,
+    levels: usize,
+    stage: &str,
+    (id, a): (NodeId, NodeId),
+    value: &str,
+) {
+    let snapshot = writer.snapshot();
+    let node = snapshot
+        .lookup_node_by_id(id)
+        .await
+        .unwrap_or_else(|e| panic!("{levels} {stage}: node read: {e}"))
+        .unwrap_or_else(|| panic!("{levels} {stage}: node missing"));
+    assert!(
+        stored_text(node.properties.get("v")) == value,
+        "{levels} {stage}: node value differs"
+    );
+    let edges = snapshot
+        .out_edges("R", a)
+        .await
+        .unwrap_or_else(|e| panic!("{levels} {stage}: edge read: {e}"));
+    assert_eq!(edges.edges.len(), 1, "{levels} {stage}: edge missing");
+    assert!(
+        stored_text(edges.edges[0].properties.get("v")) == value,
+        "{levels} {stage}: edge value differs"
+    );
+    let scanned = snapshot.scan_label("Old").await.unwrap();
+    assert_eq!(scanned.len(), 1, "{levels} {stage}: scan");
+    assert!(
+        stored_text(scanned[0].properties.get("v")) == value,
+        "{levels} {stage}: scanned value differs"
+    );
+}
+
 fn stored_text(value: Option<&Value>) -> String {
     serde_json::to_string(value.expect("the property reads back")).unwrap()
 }
@@ -290,52 +324,26 @@ async fn values_acknowledged_at_any_depth_open_read_flush_compact_update_and_del
         writer.commit_batch().await.unwrap();
         drop(writer);
 
-        let check = |writer: &WriterSession, stage: &'static str| {
-            let snapshot = writer.snapshot();
-            let value = value.clone();
-            async move {
-                let node = snapshot
-                    .lookup_node_by_id(id)
-                    .await
-                    .unwrap_or_else(|e| panic!("{levels} {stage}: node read: {e}"))
-                    .unwrap_or_else(|| panic!("{levels} {stage}: node missing"));
-                assert!(
-                    stored_text(node.properties.get("v")) == value,
-                    "{levels} {stage}: node value differs"
-                );
-                let edges = snapshot
-                    .out_edges("R", a)
-                    .await
-                    .unwrap_or_else(|e| panic!("{levels} {stage}: edge read: {e}"));
-                assert_eq!(edges.edges.len(), 1, "{levels} {stage}: edge missing");
-                assert!(
-                    stored_text(edges.edges[0].properties.get("v")) == value,
-                    "{levels} {stage}: edge value differs"
-                );
-                let scanned = snapshot.scan_label("Old").await.unwrap();
-                assert_eq!(scanned.len(), 1, "{levels} {stage}: scan");
-                assert!(
-                    stored_text(scanned[0].properties.get("v")) == value,
-                    "{levels} {stage}: scanned value differs"
-                );
-            }
-        };
-
         // Open: the WAL replay decodes both rows.
         let mut writer = WriterSession::open(store.clone(), ns.clone())
             .await
             .unwrap_or_else(|e| panic!("{levels}: open: {e}"));
-        check(&writer, "replayed").await;
+        check_deep(&writer, levels, "replayed", (id, a), &value).await;
         writer
             .flush(Schema::empty())
             .await
             .unwrap_or_else(|e| panic!("{levels}: flush: {e}"));
-        check(&writer, "flushed").await;
+        check_deep(&writer, levels, "flushed", (id, a), &value).await;
 
         // Update the other properties of both rows, as a statement does: the
         // acknowledged value rides along unchanged.
-        let snapshot = writer.snapshot();
-        let node = snapshot.lookup_node_by_id(id).await.unwrap().unwrap();
+        let snapshot = writer.owned_snapshot();
+        let node = snapshot
+            .borrow()
+            .lookup_node_by_id(id)
+            .await
+            .unwrap()
+            .unwrap();
         let mut properties: BTreeMap<String, Value> = node.properties.into();
         properties.insert("g".into(), Value::I64(2));
         for (name, value) in properties.iter_mut() {
@@ -354,7 +362,13 @@ async fn values_acknowledged_at_any_depth_open_read_flush_compact_update_and_del
                 },
             )
             .unwrap_or_else(|e| panic!("{levels}: update of another node property: {e}"));
-        let mut edge = snapshot.out_edges("R", a).await.unwrap().edges.remove(0);
+        let mut edge = snapshot
+            .borrow()
+            .out_edges("R", a)
+            .await
+            .unwrap()
+            .edges
+            .remove(0);
         edge.properties.insert("g".into(), Value::I64(2));
         for (name, value) in edge.properties.iter_mut() {
             if name != "g" {
@@ -374,13 +388,13 @@ async fn values_acknowledged_at_any_depth_open_read_flush_compact_update_and_del
             .unwrap_or_else(|e| panic!("{levels}: update of another edge property: {e}"));
         drop(snapshot);
         writer.commit_batch().await.unwrap();
-        check(&writer, "updated").await;
+        check_deep(&writer, levels, "updated", (id, a), &value).await;
         writer.flush(Schema::empty()).await.unwrap();
         writer
             .compact_l0(&Schema::empty())
             .await
             .unwrap_or_else(|e| panic!("{levels}: compaction: {e}"));
-        check(&writer, "compacted").await;
+        check_deep(&writer, levels, "compacted", (id, a), &value).await;
         let node = writer
             .snapshot()
             .lookup_node_by_id(id)
@@ -394,7 +408,7 @@ async fn values_acknowledged_at_any_depth_open_read_flush_compact_update_and_del
         let mut writer = WriterSession::open(store.clone(), ns.clone())
             .await
             .unwrap_or_else(|e| panic!("{levels}: reopen: {e}"));
-        check(&writer, "reopened").await;
+        check_deep(&writer, levels, "reopened", (id, a), &value).await;
 
         // Delete both; the namespace keeps flushing and compacting.
         writer.tombstone_node("Old", id).unwrap();
