@@ -3630,7 +3630,7 @@ impl PendingBindings {
     }
 
     /// What `name` is bound to: a pending binding, else the row's.
-    #[inline]
+    #[inline(always)]
     fn get<'a>(&'a self, row: &'a Row, name: &str) -> Option<&'a RuntimeValue> {
         if !self.enabled {
             return row.get(name);
@@ -3641,7 +3641,7 @@ impl PendingBindings {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn set(&mut self, row: &mut Row, name: String, value: RuntimeValue) {
         if !self.enabled {
             row.set(name, value);
