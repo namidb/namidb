@@ -2612,10 +2612,14 @@ the entries under Added, Changed and Fixed have the detail.
   queries with 414 errors and reads of up to 113 s. Paired against that
   build on a quiet store with 40,000 or 3,500 unflushed documents (each
   statement to both servers back to back, a second copy of the new build
-  as control), the median latency ratio of plain, phrase and prefix
-  queries stayed inside the control's spread (40,000: 1.002, 1.001 and
-  0.999, control 0.999, 0.998, 0.997) with identical answers; 3.7.0 took
-  18-20 s per query on the 40,000 store.
+  as control, 200 statements per mode), the median per-statement ratio of
+  that build's latency to the new one's stayed inside the control's
+  spread for plain, phrase and prefix queries (40,000: 1.000, 1.003 and
+  1.000, control 0.999, 0.998 and 0.998; 3,500: 1.001, 1.002 and 0.998,
+  control 0.998, 0.998 and 0.999), with identical answers. 3.7.0 took 18-20
+  s per query on the 40,000 store, and on the 3,500 store its median plain
+  and phrase queries took 1.35 and 1.61 times as long and its prefix
+  queries 18 s.
 - **A full-text search that outgrew its memory model fell back to the
   exact scan (also in 3.7.0).** When a search of a full-text index segment
   finished having used more working memory than it had reserved, the read
