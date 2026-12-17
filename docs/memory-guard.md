@@ -190,7 +190,9 @@ given back and faulted in again. Vector search at `k` = 100 (200,000 real
 control) took
 4-15% longer at the median with delay 0 than with 1 s on a 1 GiB
 container, with 4-15% more CPU per query (`k` = 10: 2-7%); on a 2 GiB
-container it took 10-21% longer. The 1 GiB default is still faster than
+container it took 10-21% longer, and the same write load there with
+the 1 s delay peaked at 1,071 MiB resident (52% of the container) and
+refused nothing in one 60-minute run. The 1 GiB default is still faster than
 3.7.0 there (3.7.0 took 27-32% longer at `k` = 10 and 1-9% longer at
 `k` = 100). It is the delay the server already switches to from 80% of any
 ceiling (`NAMIDB_ALLOCATOR_PRESSURE_RETURN`). Above 1 GiB (a 2 GiB
