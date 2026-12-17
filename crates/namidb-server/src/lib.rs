@@ -2965,17 +2965,31 @@ async fn admit_http_cypher_request(
     // 3.8: over the ceiling with nothing running, one statement at a time is
     // admitted on the idle grant. Read the body before taking it, so that a
     // client slow to send its body does not hold every other statement off
-    // (while the readiness probe, seeing nothing running, says ready).
-    if let Some(preread) = reservation.take_idle_preread() {
+    // (while the readiness probe, seeing nothing running, says ready). The
+    // body bytes count against the read-ahead of all requests as they
+    // arrive, and the read ends at the admission deadline: a client that
+    // stalls loses its place and holds nothing.
+    if let Some(mut preread) = reservation.take_idle_preread() {
         drop(reservation);
         let (parts, body) = req.into_parts();
         // A body the read-ahead allowance covers only in part (a chunked
         // one, or one declared larger than the whole allowance) is read up
         // to the allowance; a longer one is refused for memory, as every
         // statement over the ceiling was before idle admission.
-        let read_limit = preread.bytes().min(wire_bytes);
-        let bytes = match read_body_within(body, read_limit).await {
+        let read_limit = preread.max_bytes().min(wire_bytes);
+        let bytes = match read_body_within(body, read_limit, &mut preread, admission.deadline).await
+        {
             Ok(bytes) => bytes,
+            Err(BodyReadError::Late { observed }) => {
+                drop(preread);
+                let pressure = memory.refuse_unread_body(observed);
+                let mut response = memory_pressure_observation(started, pressure).response;
+                response.headers_mut().insert(
+                    axum::http::header::CONNECTION,
+                    axum::http::HeaderValue::from_static("close"),
+                );
+                return response;
+            }
             Err(BodyReadError::TooLarge { observed }) if read_limit < wire_bytes => {
                 let pressure = memory.refuse_unread_body(observed);
                 let mut response = memory_pressure_observation(started, pressure).response;
@@ -3037,20 +3051,35 @@ async fn admit_http_cypher_request(
 enum BodyReadError {
     /// More than the allowed bytes arrived (at least `observed`).
     TooLarge { observed: usize },
+    /// The body (`observed` bytes of it so far) had not arrived by the
+    /// deadline, or the read-ahead of all requests had no room for it.
+    Late { observed: usize },
     /// The body ended in an error (the client went away).
     Failed,
 }
 
-/// 3.8: read a request body of at most `max_bytes` into memory (the HTTP
-/// admission reads it before taking the idle grant).
+/// How often a body read waits for room in the read-ahead of all requests.
+const PREREAD_ROOM_POLL: Duration = Duration::from_millis(10);
+
+/// 3.8: read a request body of at most `max_bytes` into memory by
+/// `deadline` (the HTTP admission reads it before taking the idle grant).
+/// Every frame is counted in `preread` as it arrives; a frame that does not
+/// fit the read-ahead of all requests waits for room until the deadline.
 async fn read_body_within(
     mut body: axum::body::Body,
     max_bytes: usize,
+    preread: &mut memory::IdlePreread,
+    deadline: tokio::time::Instant,
 ) -> Result<axum::body::Bytes, BodyReadError> {
     use axum::body::HttpBody;
     let mut buf: Vec<u8> = Vec::new();
     loop {
-        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await;
+        let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx));
+        let Ok(frame) = tokio::time::timeout_at(deadline, next).await else {
+            return Err(BodyReadError::Late {
+                observed: buf.len(),
+            });
+        };
         match frame {
             None => return Ok(axum::body::Bytes::from(buf)),
             Some(Err(_)) => return Err(BodyReadError::Failed),
@@ -3059,6 +3088,15 @@ async fn read_body_within(
                     let observed = buf.len().saturating_add(data.len());
                     if observed > max_bytes {
                         return Err(BodyReadError::TooLarge { observed });
+                    }
+                    while !preread.try_charge(data.len()) {
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            return Err(BodyReadError::Late {
+                                observed: buf.len(),
+                            });
+                        }
+                        tokio::time::sleep_until(deadline.min(now + PREREAD_ROOM_POLL)).await;
                     }
                     buf.extend_from_slice(data);
                 }
@@ -13976,7 +14014,8 @@ mod tests {
                 )
                 .await
             }));
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let gap = if slow_requests > 8 { 2 } else { 100 };
+            tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let quick = post_cypher(&app, None, "RETURN 1 AS one").await;
@@ -14042,6 +14081,136 @@ mod tests {
             (StatusCode::OK, StatusCode::OK),
             "RETURN 1 refused while health said {health} (grants {grants}): {body}"
         );
+    }
+
+    /// Four slow clients declaring 1 MiB each declare the whole 4 MiB
+    /// read-ahead; it counts bytes as they arrive, so a short statement
+    /// is still answered (it waited out its admission and was refused 503
+    /// while health said 200 when the declared size was counted).
+    #[tokio::test]
+    async fn four_slow_requests_declaring_a_mebibyte_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-four-mib", 4, Some("1048576")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Five slow chunked clients (each may read 1 MiB ahead) do not hold a
+    /// short statement off.
+    #[tokio::test]
+    async fn five_slow_chunked_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-five-chunked", 5, None).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Five slow clients declaring bodies larger than the whole read-ahead
+    /// (8 MiB each) do not hold a short statement off.
+    #[tokio::test]
+    async fn five_slow_large_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-five-large", 5, Some("8388608")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Two hundred slow clients with small bodies (30,000 bytes declared
+    /// each, 6 MB together) do not hold a short statement off.
+    #[tokio::test]
+    async fn many_slow_small_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-many-small", 200, Some("30000")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Clients that send part of their body and stall hold at most the
+    /// 4 MiB read-ahead together, and only until their admission deadline:
+    /// each is then refused (503, connection closed) and its bytes are
+    /// given back, so a statement that arrives meanwhile is answered.
+    #[tokio::test]
+    async fn stalled_bodies_lose_their_read_ahead_at_the_admission_deadline() {
+        use futures::StreamExt;
+        let label = "idle-stalled-bodies";
+        let (store, paths) = namidb_storage::parse_uri(&format!("memory://{label}")).unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over));
+        // An admission window of 500 ms (half the read timeout).
+        let state = AppState::new(writer, None, label.into())
+            .with_memory_governor(Arc::clone(&governor))
+            .with_query_timeout(std::time::Duration::from_secs(1));
+        let app = build_router(state.clone());
+        let mut stalled = Vec::new();
+        for _ in 0..5 {
+            let app = app.clone();
+            stalled.push(tokio::spawn(async move {
+                let sent: Vec<Result<bytes::Bytes, std::io::Error>> =
+                    vec![Ok(bytes::Bytes::from(vec![b' '; 1 << 20]))];
+                let body = futures::stream::iter(sent).chain(futures::stream::pending());
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v0/cypher")
+                        .header("content-type", "application/json")
+                        .header("content-length", "2097152")
+                        .body(Body::from_stream(body))
+                        .unwrap(),
+                )
+                .await
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let held = governor.idle_preread_bytes();
+        assert!(
+            held <= memory::IDLE_PREREAD_MAX_BYTES,
+            "read-ahead held {held} bytes"
+        );
+        // Arrives while the read-ahead is full; answered once the stalled
+        // requests' deadlines pass.
+        let quick = post_cypher(&app, None, "RETURN 1 AS one").await;
+        let quick_status = quick.status();
+        let quick_body = to_bytes(quick.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            quick_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&quick_body)
+        );
+        for task in stalled {
+            let response = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                .await
+                .expect("a stalled body is answered at its deadline")
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::CONNECTION)
+                    .map(|v| v.as_bytes().to_vec()),
+                Some(b"close".to_vec())
+            );
+            let text = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            assert!(String::from_utf8_lossy(&text).contains("memory_pressure"));
+        }
+        assert_eq!(governor.idle_preread_bytes(), 0, "every byte given back");
+        assert_eq!(governor.idle_grants(), 1, "only RETURN 1 took the grant");
     }
 
     /// Idle admission (3.8) with a body that does arrive: read first, then
