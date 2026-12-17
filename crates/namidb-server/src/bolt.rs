@@ -1038,7 +1038,7 @@ impl ServerBackend {
             Ok(_) => {
                 // Materialize the new index on already-flushed SSTs now
                 // instead of waiting for the periodic tick — same rationale
-                // as the HTTP DDL path (item 38). The worker belongs to the
+                // as the HTTP DDL path. The worker belongs to the
                 // incarnation this view serves.
                 if let Some(owner) = self.build_owner() {
                     let _ = crate::maintenance::request_owned_compaction(
@@ -1349,7 +1349,7 @@ impl ServerBackend {
                     result: Err(writer_busy_error()),
                 };
             };
-            // 3.6 r3-write: on its way to the group until it registers or
+            // 3.6: on its way to the group until it registers or
             // fails.
             let arrival = self.state.group_commit.as_ref().map(|group| group.arrive());
 
@@ -1437,7 +1437,7 @@ impl ServerBackend {
                 )
                 .await;
             }
-            // 3.6 r3-write (FIELD2-9): one deadline for every attempt of the
+            // 3.6: one deadline for every attempt of the
             // statement; the inline group commit above is not its time.
             let run_deadline = crate::concurrent_write::after_inline_commit(
                 run_deadline,
@@ -1458,7 +1458,7 @@ impl ServerBackend {
             // statement cannot keep other connections (and `RETURN 1`) from
             // being polled. It owns the writer while it runs and hands it
             // back; a disconnect raises its cancel flag so it stops at its
-            // next cooperative check. 3.6 review (SRV-4): an object-store
+            // next cooperative check. 3.6: an object-store
             // read in flight is not such a check, so after
             // `NAMIDB_BOLT_CANCEL_GRACE_MS` the apply drops its staging
             // future (the 3.5.5 behaviour, which `0` restores at once) and
@@ -2163,7 +2163,7 @@ impl ServerBackend {
             // 3.6 c-bolt: the apply runs off the connection's task, owning the
             // transaction while it runs, so the connection keeps reading: a
             // RESET or EOF raises the cancel flag at once and the apply stops
-            // at its next cooperative check (after the SRV-4 grace its
+            // at its next cooperative check (after the grace its
             // staging is dropped). Inline, a CPU-bound apply kept the writer
             // until it ended or hit its deadline.
             let home = TxHome::new(slot.take().expect("checked above"));
@@ -2435,7 +2435,7 @@ impl ServerBackend {
             &self.state.namespace,
             cypher,
         );
-        // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+        // 3.6: what a replica read was admitted against.
         let ticket = std::sync::OnceLock::new();
         let repin = crate::replica_answer::RepinSlot::default();
         let mut obs = registered
@@ -2869,7 +2869,7 @@ impl Backend for ServerBackend {
                 .await
                 .map_err(crate::replica::Refusal::into_bolt);
         }
-        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        // 3.6: unless its writer claim is still pending.
         crate::version_token::await_bookmarks(
             &self.state.namespace,
             bookmarks,
@@ -3337,7 +3337,7 @@ impl Backend for MultiTenantBackend {
         }
         // A primary never waits; the namespace is not opened just to count.
         let namespace = db.unwrap_or(self.shared.default_namespace.as_str());
-        // 3.6 c-write (SRV-8): bookmarks naming this namespace open it (the
+        // 3.6: bookmarks naming this namespace open it (the
         // statement that follows would) so a pending claim is waited for.
         if namidb_bolt::Bookmark::min_version_for(bookmarks, namespace).is_some() {
             if let Ok(delegate) = self.delegate_for(db).await {
@@ -4959,7 +4959,7 @@ mod tests {
         );
 
         cancellation.cancel();
-        // 3.6 review (SRV-4): the blocked object-store read is never
+        // 3.6: the blocked object-store read is never
         // released here. After the grace period the apply drops it (3.5.5
         // behaviour) and the writer comes back for the rollback.
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
@@ -5069,7 +5069,7 @@ mod tests {
         );
     }
 
-    /// 3.6 review (SRV-5): a Bolt statement on a multi-tenant view keeps
+    /// 3.6: a Bolt statement on a multi-tenant view keeps
     /// the view (and its writer handle) after the registry retired that
     /// incarnation. Its next writer acquisition (an auto-commit write, or
     /// the next batch of `CALL { … } IN TRANSACTIONS`) must be refused,

@@ -2639,7 +2639,7 @@ impl VectorV5Reader {
         let budget_forced = false;
         #[cfg(test)]
         let budget = RERANK_BUDGET.with(|cell| cell.get()).unwrap_or(budget);
-        // 3.6 gatefix2 (ab2-02): the row budget is opt-in. Its cut left
+        // 3.6: the row budget is opt-in. Its cut left
         // near-ties of the `k`-th estimate unread, which lowered recall below
         // 3.5.5's on large-`k` and diluted filtered searches (k=1000 with a
         // boolean filter 0.904 -> 0.869, k=10000 0.937 -> 0.874). Uncut, the
@@ -6202,7 +6202,7 @@ mod tests {
             .unwrap();
         let over_before = crate::search_tiers::counters().member_prime_over_budget;
         let query = &members[11].1;
-        // Priming is off by default since 3.6 gatefix2: switch it on.
+        // Priming is off by default since 3.6: switch it on.
         crate::search_tiers::set_member_prime_for_tests(Some(true));
         let result = reader
             .search_members(query, 10, 8, &admit)

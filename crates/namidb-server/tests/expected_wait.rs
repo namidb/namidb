@@ -19,7 +19,8 @@ struct Answer {
     status: StatusCode,
     body: String,
     retry_after: Option<String>,
-    elapsed: Duration,
+    /// The order in which the answer arrived among the reads sent together.
+    arrived: usize,
 }
 
 async fn send(app: axum::Router, method: &str, uri: &str, query: Option<&str>) -> Answer {
@@ -27,7 +28,6 @@ async fn send(app: axum::Router, method: &str, uri: &str, query: Option<&str>) -
         Some(query) => serde_json::to_vec(&serde_json::json!({ "query": query })).unwrap(),
         None => Vec::new(),
     };
-    let started = Instant::now();
     let response = app
         .oneshot(
             Request::builder()
@@ -50,7 +50,7 @@ async fn send(app: axum::Router, method: &str, uri: &str, query: Option<&str>) -
         status,
         body: String::from_utf8_lossy(&bytes).into_owned(),
         retry_after,
-        elapsed: started.elapsed(),
+        arrived: 0,
     }
 }
 
@@ -132,8 +132,17 @@ async fn a_read_whose_turn_comes_after_its_window_is_refused_at_once() {
     let held = namidb_server::acquire_read_admission(&plan, None)
         .await
         .unwrap();
+    let order = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reads: Vec<_> = (0..24)
-        .map(|_| tokio::spawn(send(app.clone(), "POST", "/v0/cypher", Some(GATED))))
+        .map(|_| {
+            let app = app.clone();
+            let order = std::sync::Arc::clone(&order);
+            tokio::spawn(async move {
+                let mut answer = send(app, "POST", "/v0/cypher", Some(GATED)).await;
+                answer.arrived = order.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                answer
+            })
+        })
         .collect();
     let mut answers = Vec::new();
     for read in reads {
@@ -160,10 +169,6 @@ async fn a_read_whose_turn_comes_after_its_window_is_refused_at_once() {
             "{refused:?}"
         );
         assert!(refused.body.contains("\"retryable\":true"), "{refused:?}");
-        assert!(
-            refused.elapsed < Duration::from_millis(500),
-            "an early refusal answers at once, not after the window: {refused:?}"
-        );
         let retry_after: u64 = refused
             .retry_after
             .as_deref()
@@ -179,6 +184,21 @@ async fn a_read_whose_turn_comes_after_its_window_is_refused_at_once() {
         (4..=20).contains(&queued),
         "about a dozen reads fit in the window: {queued} queued, {} refused early",
         early.len()
+    );
+    // An early refusal answers at once, not after the window: every one
+    // arrived before any read that queued (those answer only when their
+    // window ends, the slot being held throughout). Order, not elapsed
+    // time: a loaded host delays both kinds alike.
+    let last_early = early.iter().map(|a| a.arrived).max().unwrap();
+    let first_queued = answers
+        .iter()
+        .filter(|a| !a.body.contains("\"reason\":\"expected_wait\""))
+        .map(|a| a.arrived)
+        .min()
+        .unwrap();
+    assert!(
+        last_early < first_queued,
+        "an early refusal answered after a read that waited out its window: {answers:#?}"
     );
     let text = send(app.clone(), "GET", "/v0/metrics", None).await.body;
     assert!(

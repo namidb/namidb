@@ -243,7 +243,7 @@ impl StatsCatalog {
         // one SST carried no sketch for that column — we propagate that
         // gap and emit `ndv = None` (eq selectivity falls back to 0.1).
         let mut hll_merge: BTreeMap<(String, String), HllMerge> = BTreeMap::new();
-        // 3.6 c-write (stress-5): `(holder id, label id, property)` of every
+        // 3.6: `(holder id, label id, property)` of every
         // real sketch, for resolving the level-0 fold markers.
         let sketch_holders = ndv_sketch_holders(m);
 
@@ -412,7 +412,7 @@ impl StatsCatalog {
     }
 }
 
-/// 3.6 c-write (stress-5): the node SST sketches a level-0 fold marker may
+/// 3.6: the node SST sketches a level-0 fold marker may
 /// name (see `namidb_storage::ndv_fold`).
 type SketchHolders = std::collections::HashSet<([u8; 16], u32, String)>;
 
@@ -511,7 +511,7 @@ fn merge_node_sst(
         prop.null_count = prop.null_count.saturating_add(s.null_count);
         prop.min = merge_min(prop.min.take(), s.min.clone());
         prop.max = merge_max(prop.max.take(), s.max.clone());
-        // 3.6 c-write: a fold marker's values are in its holder's sketch;
+        // 3.6: a fold marker's values are in its holder's sketch;
         // with the holder gone (or sketch-less) the NDV is unknown.
         if let Some(holder) = s
             .ndv_estimate
@@ -854,7 +854,7 @@ mod tests {
         }
     }
 
-    /// 3.6 c-write (stress-5): fold markers resolve to their holder's
+    /// 3.6: fold markers resolve to their holder's
     /// sketch; a dangling marker leaves the NDV unknown, never wrong.
     #[test]
     fn ndv_fold_markers_resolve_to_the_holder_sketch() {

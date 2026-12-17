@@ -7439,7 +7439,7 @@ mod text_open_tests {
         crate::warm::set_max_defer_for_tests(None);
     }
 
-    /// 3.6 r3 (ab2-01): by default the bulk warm-up does not wait for
+    /// 3.6: by default the bulk warm-up does not wait for
     /// running statements (3.5.5): a statement held for the whole warm-up
     /// defers no span, and the tiers are loaded at once.
     #[tokio::test]

@@ -1,5 +1,4 @@
-//! Batched point lookups by non-String keys inside a write (3.6 gate r3,
-//! FIELD2-2 / F5).
+//! Batched point lookups by non-String keys inside a write (3.6).
 //!
 //! A correlated `MATCH (n:L {k: row.k})` inside a write statement resolves
 //! a String key for the whole input at once: one probe pass over the

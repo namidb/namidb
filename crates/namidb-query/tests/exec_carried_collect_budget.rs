@@ -1,4 +1,4 @@
-//! FIELD2-6 (3.6 gate 3): a `collect()` list carried by `WITH` is charged
+//! A `collect()` list carried by `WITH` is charged
 //! once. The consuming projection credited the input rows it had dropped only
 //! every few thousand rows, so a projection of a few wide rows (one hub and
 //! its list) checked the output on top of the still-charged input: the list

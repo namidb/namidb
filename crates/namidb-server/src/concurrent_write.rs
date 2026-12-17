@@ -25,7 +25,7 @@
 //! describe. `NAMIDB_CONCURRENT_WRITES=0` restores 3.5.5 exactly;
 //! `NAMIDB_CONCURRENT_WRITES_MAX` (default 64) bounds the forks in flight
 //! per namespace (beyond it statements wait for the writer, as before); 3.6
-//! c-write adds a process-wide bound (`NAMIDB_CONCURRENT_WRITES_MAX_TOTAL`,
+//! adds a process-wide bound (`NAMIDB_CONCURRENT_WRITES_MAX_TOTAL`,
 //! default 128). `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2` opts into the 3.6
 //! wider bounds (32 per CPU within 64..=256, and 256), `=1` the 3.6
 //! pre-fix CPU scaling.
@@ -282,11 +282,11 @@ pub(crate) fn max_in_flight() -> usize {
     env_usize("NAMIDB_CONCURRENT_WRITES_MAX", default_max_in_flight())
 }
 
-/// Default of [`max_in_flight`]. 3.6 c-write (SRV-6): sized from the CPUs
+/// Default of [`max_in_flight`]. 3.6: sized from the CPUs
 /// the process may use, 32 per CPU within 32..=256 (64 on two CPUs, the
 /// fixed default before). `NAMIDB_CONCURRENT_WRITES_MAX=64` restores it.
 ///
-/// 3.6 cf-writes (WP-6): each fork pins a blocking-pool thread for its whole
+/// 3.6: each fork pins a blocking-pool thread for its whole
 /// run (I/O waits included), next to the reads and the off-runtime writes on
 /// the same 512-thread pool, so 3.6.0 shipped the fixed 64.
 ///
@@ -356,11 +356,11 @@ fn default_max_in_flight_for_cpus(cpus: usize) -> usize {
     cpus.saturating_mul(32).clamp(FIXED_MAX_IN_FLIGHT, 256)
 }
 
-/// 3.6 c-write (SRV-6): `NAMIDB_CONCURRENT_WRITES_MAX_TOTAL`: forks in
+/// 3.6: `NAMIDB_CONCURRENT_WRITES_MAX_TOTAL`: forks in
 /// flight across every namespace of the process (`0` = no process-wide
 /// bound, 3.6.0-rc1). Each runs on a blocking thread and buffers its write
 /// set; beyond the bound statements wait for their writer, as in 3.5.5.
-/// 3.6 cf-writes (WP-6) defaulted it to 128, and it stays 128. 3.6: with
+/// 3.6 defaulted it to 128, and it stays 128. 3.6: with
 /// `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2` it is `min(256, 512 - 128)` =
 /// 256, which still leaves [`BLOCKING_POOL_RESERVED`] threads of the
 /// 512-thread pool to the reads, the off-runtime writes (one per active
@@ -379,7 +379,7 @@ fn default_max_in_flight_total() -> usize {
     256.min(BLOCKING_POOL_THREADS - BLOCKING_POOL_RESERVED)
 }
 
-/// 3.6 c-write (FMW-3): `NAMIDB_CONCURRENT_WRITES_RELOCK_BOUNDED` (default
+/// 3.6: `NAMIDB_CONCURRENT_WRITES_RELOCK_BOUNDED` (default
 /// on): the relocks after the forks wait within the optimistic share of the
 /// deadline; past it the statement takes the writer once more with the
 /// ordinary lock wait, as a 3.5.5 statement does, and no attempt follows.
@@ -405,7 +405,7 @@ pub(crate) fn deadline_pct() -> u32 {
     (env_usize("NAMIDB_CONCURRENT_WRITES_DEADLINE_PCT", default).clamp(1, 100)) as u32
 }
 
-/// 3.6 r3-write (FIELD2-9): `NAMIDB_WRITE_ONE_DEADLINE` (default on): a
+/// 3.6: `NAMIDB_WRITE_ONE_DEADLINE` (default on): a
 /// write statement has ONE deadline, set when it first holds the writer, and
 /// every attempt shares it: the optimistic forks, a pessimistic re-run after
 /// a conflict or a fallback, and the writer run itself. Only time spent
@@ -421,7 +421,7 @@ pub(crate) fn one_deadline() -> bool {
 }
 
 /// The deadline a statement's writer run keeps after its writer section
-/// committed other requests' group inline for `inline` (rv-commit CP-5: that
+/// committed other requests' group inline for `inline` (that
 /// time is not the statement's). Without [`one_deadline`]: a fresh write
 /// timeout, as before.
 pub(crate) fn after_inline_commit(
@@ -452,7 +452,7 @@ pub(crate) fn optimistic_ceiling(write_timeout: std::time::Duration) -> std::tim
     if !enabled() || max_in_flight() == 0 {
         return std::time::Duration::ZERO;
     }
-    // 3.6 r3-write: with one deadline the forks add no time of their own,
+    // 3.6: with one deadline the forks add no time of their own,
     // only the writer retakes do; the rc3 cushion (half the timeout) stays.
     let pct = if one_deadline() { 50 } else { deadline_pct() };
     write_timeout.mul_f64(f64::from(pct) / 100.0)
@@ -468,7 +468,7 @@ static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 static GROUP_BATCHES: AtomicU64 = AtomicU64::new(0);
 static GROUP_BATCH_MEMBERS: AtomicU64 = AtomicU64::new(0);
 static GROUP_BATCH_MAX: AtomicU64 = AtomicU64::new(0);
-// 3.6 c-write
+// 3.6
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static RELOCKS: AtomicU64 = AtomicU64::new(0);
 static RELOCK_DEADLINE: AtomicU64 = AtomicU64::new(0);
@@ -578,7 +578,7 @@ pub(crate) struct ConcurrentWriteMetrics {
     pub(crate) group_batches: u64,
     pub(crate) group_batch_members: u64,
     pub(crate) group_batch_max: u64,
-    /// 3.6 c-write: fork attempts, writer retakes after them, and retakes
+    /// 3.6: fork attempts, writer retakes after them, and retakes
     /// that ran past the optimistic share of the deadline.
     pub(crate) attempts: u64,
     pub(crate) relocks: u64,
@@ -615,7 +615,7 @@ pub(crate) fn metrics() -> ConcurrentWriteMetrics {
     }
 }
 
-/// 3.6 c-write (FMW-3): retake the writer after a fork. Within the
+/// 3.6: retake the writer after a fork. Within the
 /// optimistic deadline when [`relock_bounded`]; once that passes, one
 /// ordinary bounded retake (the 3.5.5 statement's single lock wait), after
 /// which the loop runs no further attempt (the deadline is spent). `None`
@@ -683,7 +683,7 @@ pub(crate) enum Prephase {
         writer: OwnedMutexGuard<WriterSession>,
         prepared: Option<Prepared>,
         budget: Option<Arc<QueryMemoryBudget>>,
-        /// 3.6 r3-write (FIELD2-9): the deadline the writer run gets. With
+        /// 3.6: the deadline the writer run gets. With
         /// [`one_deadline`], the statement's own deadline plus the time it
         /// waited to retake the writer; without, a fresh write timeout.
         deadline: Option<Instant>,
@@ -712,7 +712,7 @@ fn cancel_raised() -> bool {
 /// attempt so a re-run is not charged for the one before. `deadline` is the
 /// statement's write deadline: the optimistic attempts together get
 /// [`deadline_pct`] of it, and the writer run gets [`Prephase::Locked`]'s
-/// `deadline` (3.6 r3-write: the same one, see [`one_deadline`]).
+/// `deadline` (3.6: the same one, see [`one_deadline`]).
 pub(crate) async fn prepare<R, F>(
     writer: OwnedMutexGuard<WriterSession>,
     plan: LogicalPlan,
@@ -726,7 +726,7 @@ where
     R: FnMut() -> F,
     F: Future<Output = Option<OwnedMutexGuard<WriterSession>>>,
 {
-    // 3.6 r3-write (FIELD2-9): the statement's one deadline, and the time
+    // 3.6: the statement's one deadline, and the time
     // it spends waiting to retake the writer (not charged to it).
     let statement_deadline = deadline;
     let timeout_left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
@@ -791,7 +791,7 @@ where
         if total > 0 && IN_FLIGHT.load(Ordering::Relaxed) >= total as u64 {
             break Fallback::Admission;
         }
-        // 3.6 c-write (SRV-6): the budget exists before the fork, and a
+        // 3.6: the budget exists before the fork, and a
         // shared pool without room for one more statement sends this one to
         // the writer instead of starting a fork that buffers a write set.
         // 3.7: so does a process at its reclaim threshold, whatever the pool
@@ -903,12 +903,12 @@ where
                     "error" => Fallback::Error,
                     "timeout" => Fallback::Timeout,
                     "memory" => Fallback::Memory,
-                    // 3.6 c-write: a fork stopped by the statement's memory
+                    // 3.6: a fork stopped by the statement's memory
                     // budget or the process read-set cap.
                     budget if budget.starts_with("budget") => Fallback::Budget,
                     _ => Fallback::Unsupported,
                 };
-                // 3.6 r3-write (FIELD2-9): the fork used up the statement's
+                // 3.6: the fork used up the statement's
                 // one deadline. A re-run on the writer would only overshoot
                 // it: answer the timeout now (nothing was staged).
                 if reason == Fallback::Timeout
@@ -934,7 +934,7 @@ where
             }
         };
         // The buffered write set is the statement's working memory too
-        // (3.6 c-write: minus what the fork charged while it staged).
+        // (3.6: minus what the fork charged while it staged).
         let over_budget = budget.as_deref().is_some_and(|budget| {
             budget
                 .charge(set.bytes().saturating_sub(set.held_bytes()))
@@ -1466,9 +1466,9 @@ mod tests {
         writer.commit_batch().await.unwrap();
     }
 
-    /// FMW-1: a timeout raised in an optimistic attempt (here its deadline
+    /// A timeout raised in an optimistic attempt (here its deadline
     /// had already passed) is not the statement's answer: the writer runs it
-    /// with its own fresh deadline, as 3.5.5 did. 3.6 r3-write (FIELD2-9):
+    /// with its own fresh deadline, as 3.5.5 did. 3.6:
     /// only without [`one_deadline`]; see
     /// `a_fork_past_the_one_deadline_answers_the_timeout` for the default.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1500,7 +1500,7 @@ mod tests {
         assert_eq!(items.len(), 401);
     }
 
-    /// FMW-1: a retry after a conflict must not inherit a deadline the
+    /// A retry after a conflict must not inherit a deadline the
     /// first attempt (and the relock) already spent: the statement still
     /// commits, on the writer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1556,7 +1556,7 @@ mod tests {
         assert_eq!(items["u8"], 1);
     }
 
-    /// FMW-2: a fork stopped by the shared pool (other statements hold it)
+    /// A fork stopped by the shared pool (other statements hold it)
     /// is not the statement's answer: the writer runs it alone with a fresh
     /// budget, as 3.5.5 did.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1656,7 +1656,7 @@ mod tests {
         assert_eq!(items.len(), 401);
     }
 
-    /// 3.6 c-write (SRV-6): the per-namespace fork bound follows the CPUs.
+    /// 3.6: the per-namespace fork bound follows the CPUs.
     #[test]
     fn the_fork_bound_follows_the_cpu_count() {
         assert_eq!(max_in_flight_for_cpus(1), 32);
@@ -1690,7 +1690,7 @@ mod tests {
         }
     }
 
-    /// 3.6 c-write (FMW-3): a retake of the writer that outlasts the
+    /// 3.6: a retake of the writer that outlasts the
     /// optimistic share of the deadline is abandoned at it; the statement
     /// then takes the writer once with the ordinary wait and runs no further
     /// attempt. It retakes at most once per attempt (plus that one), and the
@@ -1745,7 +1745,7 @@ mod tests {
         assert_eq!(items.len(), 51);
     }
 
-    /// 3.6 r3-write (FIELD2-9): the statement has one deadline. A fork that
+    /// 3.6: the statement has one deadline. A fork that
     /// runs past it answers the timeout itself: no re-run on the writer with
     /// a fresh write timeout (rc3 cut a CPU-bound write at about 1.5x its
     /// limit that way), and nothing is staged.
@@ -1794,7 +1794,7 @@ mod tests {
         assert_eq!(items.len(), 1, "only the seed: nothing was staged");
     }
 
-    /// 3.6 r3-write (FIELD2-9): the writer run after a fallback keeps the
+    /// 3.6: the writer run after a fallback keeps the
     /// statement's deadline (plus only the time spent retaking the writer),
     /// never a fresh write timeout.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

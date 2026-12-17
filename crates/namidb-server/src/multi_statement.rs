@@ -257,7 +257,7 @@ fn json_object(bytes: &[u8]) -> serde_json::Map<String, serde_json::Value> {
 
 /// `object` with a `"results"` array of the raw JSON `results` (each one
 /// a complete JSON value) appended, as a response body. The
-/// per-statement bodies are spliced as bytes, never re-parsed (3.6 review:
+/// per-statement bodies are spliced as bytes, never re-parsed (3.6:
 /// a re-parsed `serde_json` tree is tens of times its wire size and no
 /// budget counted it).
 fn body_with_results(
@@ -505,7 +505,7 @@ mod tests {
         }
     }
 
-    /// SRV-1: the top-level params are parsed once and shared by every
+    /// The top-level params are parsed once and shared by every
     /// statement that uses them, never deep-copied per statement.
     #[test]
     fn statement_list_shares_top_level_params() {
@@ -557,7 +557,7 @@ mod tests {
         assert_eq!(requests[1].params.get_json("x").unwrap(), 2);
     }
 
-    /// SRV-2: the bodies are spliced as raw bytes into one valid JSON
+    /// The bodies are spliced as raw bytes into one valid JSON
     /// response, in order, and a body that is not JSON is wrapped.
     #[tokio::test]
     async fn results_are_spliced_in_order() {

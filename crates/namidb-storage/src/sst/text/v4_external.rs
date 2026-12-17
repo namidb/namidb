@@ -3808,7 +3808,7 @@ mod tests {
                     before: None,
                     after: Some(payload(
                         format!(
-                            "contrato laboral articulo termino_{value} repetido repetido vigente"
+                            "contrato laboral seccion termino_{value} repetido repetido vigente"
                         ),
                         value % 2 == 0,
                     )),
@@ -4321,7 +4321,7 @@ mod tests {
                     lsn: value + 1,
                     before: None,
                     after: Some(super::super::TextV4Payload {
-                        text: format!("articulo numero {value} de la norma"),
+                        text: format!("seccion numero {value} de la norma"),
                         filters: BTreeMap::from([
                             (
                                 "estado".into(),

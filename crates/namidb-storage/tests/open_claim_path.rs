@@ -768,7 +768,7 @@ async fn reads_are_served_before_the_claim_with_the_wal_tail_visible() {
     assert_eq!(keys(&reopened).await.len(), 6);
 }
 
-/// 3.6 gatefix2 (C1/F3): a manifest body one version past the current
+/// 3.6: a manifest body one version past the current
 /// pointer is an interrupted commit the claim may adopt. A deferred-claim
 /// open must not serve reads that omit it (a client reading "absent" and
 /// retrying would apply it twice), so it claims inline, adopting first.

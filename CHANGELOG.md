@@ -174,9 +174,12 @@ the entries under Added, Changed and Fixed have the detail.
   statement at a time after its reclaim, and the readiness probe reports
   memory pressure only while a statement is running (both refused for as
   long as the memory stayed high before). An HTTP request is admitted this
-  way only once its body has arrived; bodies read ahead share 4 MiB, and a
-  chunked body or one declared over 4 MiB that is longer than 1 MiB is
-  refused with 503 `memory_pressure`, as before.
+  way only once its body has arrived. The body bytes that have arrived
+  (not the sizes clients declare) share 4 MiB, and a body still unread at
+  the end of the request's admission wait is refused with 503
+  `memory_pressure` and gives its bytes back, so clients slow to send
+  their bodies hold no other statement off; a chunked body or one declared
+  over 4 MiB that is longer than 1 MiB is refused the same way, as before.
 
 **Cypher and schema**
 
@@ -2378,12 +2381,18 @@ the entries under Added, Changed and Fixed have the detail.
   readiness probe reports memory pressure only while something is running.
   An HTTP request takes that one admission only once its body has arrived,
   so a client slow to send its body does not hold every other statement
-  off (with the probe saying ready meanwhile). Bodies read ahead this way
-  share 4 MiB, counted by declared size; a chunked body, or one declared
-  larger than that, may read 1 MiB and is refused for memory if longer, and
-  a request that does not fit what is left waits for room and is refused at
-  the end of its admission wait, as 3.7.0 refused every statement over its
-  ceiling. Idle admission relies on the
+  off (with the probe saying ready meanwhile). The body bytes read ahead
+  this way share 4 MiB, counted as they arrive (a declared size counts for
+  nothing until the bytes come), and the read ends with the request's
+  admission wait: a client that has not sent its whole body by then is
+  refused (503 `memory_pressure`, connection closed) and gives its bytes
+  back. A chunked body, or one declared larger than 4 MiB, may read 1 MiB
+  and is refused for memory if longer, as 3.7.0 refused every statement
+  over its ceiling. Tests: four slow clients declaring 1 MiB each, five slow
+  chunked clients, five declaring 8 MiB and two hundred declaring 32 KiB
+  each left `RETURN 1` answered (each spent the shared allowance and had
+  it refused before), and stalled bodies are refused at their deadline.
+  Idle admission relies on the
   per-query budget to stop a statement that grows: with
   `NAMIDB_QUERY_MEMORY_MAX_BYTES=0` there is none, and an engine over its
   ceiling refuses as 3.7.0 did.
@@ -3080,12 +3089,28 @@ affects 3.7.0 unless it says otherwise.
   against 3.7.0 read 0.4 % to 1.2 % fewer rows (four rounds, 0.7 % on
   average; two copies of one build differed by 0.0-0.3 %), with a store
   of 4.8 and 10.1 GB instead of 14.8 and 21.3 GB in the two rounds whose
-  stores were measured. These runs used the aggressive settings above;
-  the cost at default settings was not measured. During machine-wide stalls
-  sweeps started up to 69 s late. Nothing was lost in any run: every
-  acknowledged row read back on the primary, on the replica, after a
-  restart, and from 3.7.0 opening the store. `NAMIDB_SWEEP_BESIDE_STEPS=0`
-  gives the throughput back and keeps the larger store.
+  stores were measured. These runs used the aggressive settings above.
+  At the default settings the cost is within run-to-run noise, and so is
+  the saving: a store of 15.3 million rows, 4 writers and the engine
+  sharing one CPU, 20-minute rounds of two runs at once on separate CPUs,
+  the CPUs swapped between rounds. With sweeps beside steps on, the rows
+  written were -0.8 % and +3.2 % against `NAMIDB_SWEEP_BESIDE_STEPS=0`
+  and -0.7 % and -0.8 % against sweeps held off for the whole load (as
+  3.7.0, which never sweeps under ingest), while two runs of the same
+  build differed by 4.3 %; the stores at the end differed by under 1 %.
+  At these settings each sweep beside a step (three per round) stopped at
+  its 5 s budget after loading the 23-27 manifest versions it keeps live
+  and reclaimed almost nothing, while with the setting off the one sweep
+  that got in between two passes, after waiting about 3 minutes,
+  reclaimed 402-741 superseded manifests and their WAL segments: on a
+  large store under sustained ingest, a sweep beside a step does not get
+  through the superseded manifests, and one that gets the gate does.
+  Every acknowledged row was counted in all ten runs. In the replica
+  soak, during machine-wide stalls sweeps started up to 69 s late, and
+  nothing was lost in any run: every acknowledged row read back on the
+  primary, on the replica, after a restart, and from 3.7.0 opening the
+  store. With the aggressive settings, `NAMIDB_SWEEP_BESIDE_STEPS=0` gives
+  the throughput back and keeps the larger store.
 - **Filtered vector search, member scan.** A filtered search whose members
   are spread over the corpus can miss a true top-`k` member: 21 of 57,600
   searches over 1,800 index builds at 16 dimensions (the widening route was

@@ -96,7 +96,7 @@ pub fn unique_point_seeds() -> u64 {
     UNIQUE_POINT_SEEDS.load(Ordering::Relaxed)
 }
 
-/// 3.6 c-write (CP-6): `NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES` (default
+/// 3.6: `NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES` (default
 /// 256 MiB): the most a writer stages (WAL record plus row, bytes) behind a
 /// sealed commit whose durable I/O is still in flight. A statement that
 /// would pass it fails with the retryable [`Error::StagingBacklog`] instead
@@ -132,7 +132,7 @@ pub fn staging_backlog_refusals() -> u64 {
     STAGING_BACKLOG_REFUSALS.load(Ordering::Relaxed)
 }
 
-/// 3.6 c-write (CP-6): `NAMIDB_STAGED_DURING_COMMIT_TOTAL_MAX_BYTES`
+/// 3.6: `NAMIDB_STAGED_DURING_COMMIT_TOTAL_MAX_BYTES`
 /// (default 1 GiB; `0` = no process-wide bound): what every writer of the
 /// process together stages behind commits in flight.
 pub fn staging_during_commit_total_cap_bytes() -> usize {
@@ -167,11 +167,11 @@ pub fn set_staging_during_commit_total_cap_for_tests(cap: Option<usize>) {
     STAGING_TOTAL_CAP_OVERRIDE.store(cap.unwrap_or(usize::MAX), Ordering::Relaxed);
 }
 
-/// 3.6 cf-writes: writers holding a non-zero [`StagedBehind`] (the fair
+/// 3.6: writers holding a non-zero [`StagedBehind`] (the fair
 /// share of [`staging_during_commit_total_cap_bytes`] divides by it).
 static STAGERS_BEHIND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// 3.6 cf-writes (WP-1): `NAMIDB_STAGED_DURING_COMMIT_REQUEST_EXEMPT`
+/// 3.6: `NAMIDB_STAGED_DURING_COMMIT_REQUEST_EXEMPT`
 /// (default on): once a statement (a staged request) is admitted behind an
 /// in-flight commit, or nothing is staged ahead of it, its own rows are not
 /// refused by the staging caps: the in-flight commit cannot settle while
@@ -185,7 +185,7 @@ fn request_exempt() -> bool {
     })
 }
 
-/// 3.6 cf-writes (WP-2): `NAMIDB_STAGED_DURING_COMMIT_ROLLBACK_RELEASE`
+/// 3.6: `NAMIDB_STAGED_DURING_COMMIT_ROLLBACK_RELEASE`
 /// (default on): a rolled-back statement's bytes leave the staging counters
 /// with its rows. `0` keeps them counted until the next seal (3.6 pre-fix).
 fn rollback_releases() -> bool {
@@ -195,7 +195,7 @@ fn rollback_releases() -> bool {
     })
 }
 
-/// 3.6 cf-writes (WP-2): `NAMIDB_STAGED_DURING_COMMIT_FAIR_SHARE` (default
+/// 3.6: `NAMIDB_STAGED_DURING_COMMIT_FAIR_SHARE` (default
 /// on): the process-wide cap refuses only a writer whose own staged bytes
 /// are over its share of it (the cap divided by the writers staging behind
 /// a commit), so a writer that staged little is never refused for others'
@@ -209,7 +209,7 @@ fn process_fair_share() -> bool {
 /// Statements admitted past the staging caps by [`request_exempt`].
 static STAGING_REQUEST_EXEMPTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// 3.6 cf-writes: staged requests that took what is staged behind an
+/// 3.6: staged requests that took what is staged behind an
 /// in-flight commit past `NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES` because
 /// they were already admitted (or had nothing ahead of them).
 pub fn staging_request_exemptions() -> u64 {
@@ -259,10 +259,10 @@ impl Drop for StagedBehind {
 #[derive(Debug, Default)]
 pub(super) struct PipelineState {
     in_flight: Option<InFlight>,
-    /// 3.6 c-write (CP-6): bytes staged since the in-flight batch was
+    /// 3.6: bytes staged since the in-flight batch was
     /// sealed.
     staged_since_seal: StagedBehind,
-    /// 3.6 cf-writes: `staged_since_seal` when the open staged request
+    /// 3.6: `staged_since_seal` when the open staged request
     /// began (`None` outside a request): the bytes ahead of it.
     request_base: Option<usize>,
     /// Point seeds taken by unique checks since the staged batch began.
@@ -292,8 +292,7 @@ pub(super) struct DropRecord {
     count: u64,
     /// The drop removed only staged rows with an LSN above `floor`.
     floor: u64,
-    /// Set when the drop followed a failed in-flight commit (rv-commit
-    /// CP-1): the rows in `(floor, sealed_last_lsn]` were in that commit,
+    /// Set when the drop followed a failed in-flight commit: the rows in `(floor, sealed_last_lsn]` were in that commit,
     /// whose outcome may be unknown (a lost pointer-CAS response, a
     /// panicked I/O task). Their waiters must get the commit's error, never
     /// "rolled back, safe to retry".
@@ -1255,7 +1254,7 @@ impl WriterSession {
         if self.pending_payloads.is_empty() {
             self.reset_request_parallel_bytes();
         }
-        // 3.6 review: only the rows staged after the seal still count
+        // 3.6: only the rows staged after the seal still count
         // against the batch's parallel-row byte cap.
         self.recount_parallel_staging(false);
         // A node commit makes every cached value→NodeId map stale. Clear it
@@ -1382,7 +1381,7 @@ impl WriterSession {
         });
         PIPELINED_COMMITS.fetch_add(1, Ordering::Relaxed);
         self.fw1.reset_staged_behind();
-        // 3.6 cf-writes: a request never straddles a seal; a scope still
+        // 3.6: a request never straddles a seal; a scope still
         // open here was abandoned and must not exempt later staging.
         self.fw1.request_base = None;
         self.fw1.in_flight = Some(InFlight {
@@ -1413,7 +1412,7 @@ impl WriterSession {
             .in_flight
             .take()
             .expect("in-flight batch present while settling");
-        // 3.6 c-write (CP-6): what was staged behind it is no longer behind
+        // 3.6: what was staged behind it is no longer behind
         // a commit in flight.
         self.fw1.reset_staged_behind();
         let durable = match joined {
@@ -1483,7 +1482,7 @@ impl WriterSession {
         self.unique_index.rollback_staged();
         self.pending_types.rollback_to(records);
         self.node_keys.rollback_to(records);
-        // 3.6 review: types only the dropped rows wrote parallel rows for
+        // 3.6: types only the dropped rows wrote parallel rows for
         // must not reach the next commit (the sealed prefix keeps its own).
         self.recount_parallel_staging(true);
         self.reset_request_parallel_bytes();
@@ -1519,7 +1518,7 @@ impl WriterSession {
             return Ok(false);
         }
         self.note_point_seed();
-        crate::deferred_counters::add(&UNIQUE_POINT_SEEDS, 1); // 3.6 c-write: FMW-7
+        crate::deferred_counters::add(&UNIQUE_POINT_SEEDS, 1); // 3.6
                                                                // Boxed: keeps the layout of every caller's future (each unique check
                                                                // of a write plan) shallow.
         let single = [value.to_string()];
@@ -1558,12 +1557,12 @@ impl WriterSession {
         if unknown.is_empty() || !self.snapshot().has_string_sidecar_coverage(label, property) {
             return Ok(0);
         }
-        crate::deferred_counters::add(&UNIQUE_POINT_SEEDS, 1); // 3.6 c-write: FMW-7
+        crate::deferred_counters::add(&UNIQUE_POINT_SEEDS, 1); // 3.6
         Box::pin(self.seed_unique_string_candidates(label, property, &unknown)).await?;
         Ok(unknown.len())
     }
 
-    /// 3.6 c-write (CP-6): admit `bytes` more staging. Unbounded when no
+    /// 3.6: admit `bytes` more staging. Unbounded when no
     /// batch is in flight (the commit then holds the writer, as before);
     /// behind an in-flight batch, bounded by
     /// [`staging_during_commit_cap_bytes`].
@@ -1572,7 +1571,7 @@ impl WriterSession {
             return Ok(());
         }
         let staged = self.fw1.staged_since_seal.0;
-        // 3.6 cf-writes (WP-1): a request is checked once, at its first row
+        // 3.6: a request is checked once, at its first row
         // behind the seal; nothing ahead of it means nothing to wait for.
         if let Some(base) = self.fw1.request_base.filter(|_| request_exempt()) {
             if staged > base || base == 0 {
@@ -1591,7 +1590,7 @@ impl WriterSession {
         let over_process = total_cap > 0
             && staged_during_commit_bytes().saturating_add(bytes) > total_cap
             && (!process_fair_share() || {
-                // 3.6 cf-writes (WP-2): only a writer over its fair share.
+                // 3.6: only a writer over its fair share.
                 let stagers = STAGERS_BEHIND
                     .load(Ordering::Relaxed)
                     .saturating_add(usize::from(staged == 0))
@@ -1613,14 +1612,14 @@ impl WriterSession {
         Ok(())
     }
 
-    /// 3.6 cf-writes: a staged request begins (see
+    /// 3.6: a staged request begins (see
     /// [`Self::admit_staging_during_commit`]).
     pub(super) fn note_staged_request_begin(&mut self) {
         self.fw1.request_base = Some(self.fw1.staged_since_seal.0);
     }
 
-    /// 3.6 cf-writes: the staged request ended; `rolled_back` releases the
-    /// bytes it staged behind the in-flight commit (WP-2).
+    /// 3.6: the staged request ended; `rolled_back` releases the
+    /// bytes it staged behind the in-flight commit.
     pub(super) fn note_staged_request_end(&mut self, rolled_back: bool) {
         if let Some(base) = self.fw1.request_base.take() {
             if rolled_back && rollback_releases() {

@@ -269,7 +269,7 @@ const LOG_KEYS_ENV: &str = "NAMIDB_CONCURRENT_WRITES_LOG_KEYS";
 const DEFAULT_READ_KEYS: usize = 1_000_000;
 const READ_KEYS_ENV: &str = "NAMIDB_CONCURRENT_WRITES_READ_KEYS";
 
-// 3.6 c-write (FMW-4 / SRV-6): process-wide bounds and memory accounting.
+// 3.6: process-wide bounds and memory accounting.
 //
 // The per-namespace caps above bound one log and one fork; with many active
 // namespaces their sum was unbounded and invisible to the memory budgets.
@@ -372,7 +372,7 @@ static SCAN_MEMO_EXPIRIES: AtomicU64 = AtomicU64::new(0);
 static SCAN_MEMO_PROBES: AtomicU64 = AtomicU64::new(0);
 static BUDGET_STOPS: AtomicU64 = AtomicU64::new(0);
 
-/// 3.6 c-write: process-wide memory and memo gauges of the concurrent
+/// 3.6: process-wide memory and memo gauges of the concurrent
 /// write path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConcurrentMemoryStats {
@@ -511,15 +511,15 @@ struct LogInner {
     /// `start chunk -> live tickets`.
     starts: BTreeMap<u64, usize>,
     cap: usize,
-    /// 3.6 c-write: this log's share of [`LOG_KEYS_TOTAL`].
+    /// 3.6: this log's share of [`LOG_KEYS_TOTAL`].
     accounted: usize,
 }
 
-/// 3.6 cf-writes: footprint logs holding at least one key (the fair share
+/// 3.6: footprint logs holding at least one key (the fair share
 /// of [`log_keys_total_cap`] divides by it).
 static LOGS_HOLDING_KEYS: AtomicUsize = AtomicUsize::new(0);
 
-/// 3.6 cf-writes (WP-5): `NAMIDB_CONCURRENT_WRITES_LOG_FAIR_SHARE` (default
+/// 3.6: `NAMIDB_CONCURRENT_WRITES_LOG_FAIR_SHARE` (default
 /// on): over the process-wide cap, a log evicts only while it holds more
 /// than its share (the cap divided by the logs holding keys), so a small
 /// namespace no longer evicts its own few keys, and conflicts all of its
@@ -601,7 +601,7 @@ impl LogInner {
         self.sync_total();
     }
 
-    /// 3.6 c-write: while every log of the process together retains more
+    /// 3.6: while every log of the process together retains more
     /// than [`log_keys_total_cap`], evict this log's oldest chunks (their
     /// tickets conflict, exactly as at the per-log cap).
     fn enforce_total_cap(&mut self) {
@@ -612,7 +612,7 @@ impl LogInner {
         if cap == 0 || LOG_KEYS_TOTAL.load(Ordering::Relaxed) <= cap {
             return;
         }
-        // 3.6 cf-writes (WP-5): only a log over its share gives keys back.
+        // 3.6: only a log over its share gives keys back.
         let over_share = |inner: &LogInner| {
             !log_fair_share()
                 || inner.keys > log_share(cap, LOGS_HOLDING_KEYS.load(Ordering::Relaxed))
@@ -647,7 +647,7 @@ pub struct ConcurrentLog {
     live: AtomicUsize,
     /// Labels whose unique/equality index a fork would have had to populate
     /// with a label scan: statements over them run the pessimistic way,
-    /// where the writer's warm index answers them. 3.6 c-write: each entry
+    /// where the writer's warm index answers them. 3.6: each entry
     /// counts down the statements it still sends to the writer
     /// ([`scan_memo_skips`]); at zero one probe fork is tried again
     /// ([`scan_probe_window`]).
@@ -834,7 +834,7 @@ impl ConcurrentLog {
     /// call counts one statement against the labels' memo entries; an entry
     /// that has sent its share of statements to the writer expires, so the
     /// next statement over the label tries a fork again (a point seed may
-    /// answer it now, 3.6 c-write). That statement is the probe: until it
+    /// answer it now, 3.6). That statement is the probe: until it
     /// answers ([`Self::note_fork_ran`] or [`Self::note_scan_label`]) or the
     /// probe window passes, every other statement over the label still goes
     /// to the writer.
@@ -1002,9 +1002,9 @@ pub(crate) struct ForkState {
     /// staged rows show (the labels a `REMOVE n:L` took away). The apply
     /// logs them for the forks still in flight.
     pub(crate) extra_footprint: Mutex<KeySet>,
-    /// 3.6 c-write: the read set's share of the process-wide key count.
+    /// 3.6: the read set's share of the process-wide key count.
     pub(crate) read_charge: KeyCharge,
-    /// 3.6 c-write: what the fork charged to the statement's budget.
+    /// 3.6: what the fork charged to the statement's budget.
     pub(crate) memory: ForkMemory,
     /// Property-index generation and cells captured at the fork: every
     /// snapshot the fork emits is pinned to them, exactly like an
@@ -1046,7 +1046,7 @@ impl ForkState {
     }
 
     pub(crate) fn note(&self, key: u64) {
-        // 3.6 c-write: a fork already bound for the pessimistic path keeps
+        // 3.6: a fork already bound for the pessimistic path keeps
         // nothing more (its read set cannot be used).
         if self.flags.unsupported.load(Ordering::Acquire) {
             return;
@@ -1065,7 +1065,7 @@ impl ForkState {
         }
         let len = reads.len();
         drop(reads);
-        // 3.6 c-write (FMW-4): the read set is the statement's memory too,
+        // 3.6: the read set is the statement's memory too,
         // and counts toward the process-wide bound; both are charged every
         // READ_HOLD_KEYS new keys (no shared atomic per key).
         if !len.is_multiple_of(READ_HOLD_KEYS) {
@@ -1086,7 +1086,7 @@ impl ForkState {
         }
     }
 
-    /// 3.6 c-write (SRV-6): the fork staged `bytes` more. Charged to the
+    /// 3.6: the fork staged `bytes` more. Charged to the
     /// statement's budget in chunks as they accumulate, so an oversized
     /// fork stops early instead of after building its whole write set.
     pub(crate) fn hold_staged(&self, bytes: usize) -> crate::error::Result<()> {
@@ -1102,7 +1102,7 @@ impl ForkState {
     }
 }
 
-/// 3.6 c-write: what a fork charged through the memory hook in scope (the
+/// 3.6: what a fork charged through the memory hook in scope (the
 /// statement's budget). Charges are kept until the budget is dropped,
 /// exactly like the write-set charge the caller made after the fork before.
 #[derive(Debug, Default)]
@@ -1187,14 +1187,14 @@ pub struct ConcurrentWriteSet {
     /// 3.6 c-call: footprint keys to log on apply besides the staged rows'
     /// own (see `ForkState::extra_footprint`).
     pub(crate) extra_footprint: Vec<u64>,
-    /// 3.6 c-write: the read set's share of the process-wide key count,
+    /// 3.6: the read set's share of the process-wide key count,
     /// held for its `Drop`.
     #[allow(dead_code)]
     pub(crate) read_charge: KeyCharge,
-    /// 3.6 c-write: staged bytes the fork already charged to the
+    /// 3.6: staged bytes the fork already charged to the
     /// statement's budget.
     pub(crate) held_bytes: usize,
-    /// 3.6 c-write (FMW-7): the attempt's buffered route counters,
+    /// 3.6: the attempt's buffered route counters,
     /// published when the writer applies the set.
     pub(crate) counters: Option<Arc<crate::deferred_counters::Deferred>>,
 }
@@ -1219,7 +1219,7 @@ impl ConcurrentWriteSet {
         self.reads.len()
     }
 
-    /// 3.6 c-write: staged bytes the fork already charged to the
+    /// 3.6: staged bytes the fork already charged to the
     /// statement's memory budget while it ran; the caller charges only the
     /// rest of [`Self::bytes`].
     pub fn held_bytes(&self) -> usize {
@@ -1235,7 +1235,7 @@ pub(crate) fn note_applied(ops: usize) {
 
 #[cfg(test)]
 mod tests {
-    /// 3.6 c-write (FMW-6): the population-scan memo sends a bounded number
+    /// 3.6: the population-scan memo sends a bounded number
     /// of statements to the writer, then lets a fork try the label again.
     #[test]
     fn the_scan_memo_expires_after_its_share_of_statements() {
@@ -1384,7 +1384,7 @@ mod tests {
         assert_eq!(log.retained_keys(), 0);
     }
 
-    /// 3.6 cf-writes (WP-5): over the process-wide cap, the log over its
+    /// 3.6: over the process-wide cap, the log over its
     /// share evicts; a small log keeps its keys and its forks validate.
     #[test]
     fn the_process_cap_evicts_from_the_log_over_its_share() {

@@ -1,4 +1,4 @@
-//! Release-safety pins for parallel relationships (3.6 review).
+//! Release-safety pins for parallel relationships (3.6).
 //!
 //! One sequential test: it toggles `NAMIDB_PARALLEL_EDGES` and the staging
 //! caps, which are process-wide, so no other test may live in this binary.

@@ -803,7 +803,7 @@ impl UploadedFlush {
     /// `next`. The caller decides which WAL segments the flush retires.
     pub(crate) fn apply(self, next: &mut Manifest) {
         next.schema = self.schema;
-        // 3.6 c-write (stress-5): the new level-0 node SSTs take over the
+        // 3.6: the new level-0 node SSTs take over the
         // older level-0 sketches, so the per-commit body stops carrying them.
         let new_l0_nodes: Vec<Uuid> = self
             .new_ssts
@@ -1755,7 +1755,7 @@ pub(crate) fn union_indexed_props(schema: &Schema) -> LabelDef {
     }
 }
 
-/// 3.6 gate r3 (stress-r2-2): property names whose shared synthetic
+/// 3.6: property names whose shared synthetic
 /// definition ([`union_indexed_props`]) is a String/Bool declaration while
 /// another label declares the same name numeric. The node SST's equality
 /// sidecar for such a name also harvests the numeric values, so it can
@@ -3241,7 +3241,7 @@ impl EqualitySidecarCollector {
         })
     }
 
-    /// 3.6 gate r3 (stress-r2-2): also harvest numeric values (and so
+    /// 3.6: also harvest numeric values (and so
     /// advertise `numeric_complete`) for `names`; see
     /// [`shadowed_numeric_names`].
     pub(crate) fn harvest_numeric_for(
@@ -4729,7 +4729,7 @@ mod tests {
         // `code` is numeric on one label and text on another. The union must
         // resolve to the TEXT declaration, so no tagged numeric key is ever
         // filed into a sidecar that the ordered-string iterator may walk for
-        // `ORDER BY code LIMIT k` on the text label. (3.6 gate r3: numbers ARE
+        // `ORDER BY code LIMIT k` on the text label. (3.6: numbers ARE
         // filed now, see `shadowed_numeric_names`; that iterator hydrates and
         // String-confirms every key that may be tagged, so they are only
         // extra candidates there.)
@@ -4786,7 +4786,7 @@ mod tests {
                 .unwrap()
                 .data_type
         ));
-        // 3.6 gate r3 (stress-r2-2): the text winner still harvests the
+        // 3.6: the text winner still harvests the
         // numbers of the numeric label, so its sidecar is numeric-complete.
         assert!(super::shadowed_numeric_names(&schema).contains("code"));
         assert!(super::shadowed_numeric_names(&numeric_only).is_empty());
@@ -5407,7 +5407,7 @@ mod tests {
     fn exact_node_record_round_trips_vector_and_tombstone() {
         let record = NodeWriteRecord {
             properties: BTreeMap::from([
-                ("key".into(), Value::Str("articulo-1".into())),
+                ("key".into(), Value::Str("section-1".into())),
                 (
                     "embedding".into(),
                     Value::Vec((0..1024).map(|i| (i % 17) as f32 / 17.0).collect()),

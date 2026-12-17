@@ -49,8 +49,8 @@ async fn boot() -> String {
         bolt_listen: None,
         bolt_max_message_bytes: 64 << 20,
         bolt_tx_timeout: Duration::ZERO,
-        // A 2 s limit: a 1 s admission window.
-        query_timeout: Duration::from_secs(2),
+        // A 3 s limit: a 1.5 s admission window.
+        query_timeout: Duration::from_secs(3),
         write_timeout: Duration::from_secs(30),
         query_row_cap: 0,
         compaction_l0_trigger: 0,
@@ -69,7 +69,7 @@ async fn boot() -> String {
         fence_policy: Default::default(),
         http_max_body_bytes: namidb_server::DEFAULT_HTTP_CYPHER_BODY_LIMIT_BYTES,
         // Short, so a request that raised its own limit is cut with a 408.
-        http_request_timeout: Some(Duration::from_secs(4)),
+        http_request_timeout: Some(Duration::from_secs(5)),
     };
     tokio::spawn(async move {
         if let Err(e) = namidb_server::run(config).await {
@@ -115,9 +115,11 @@ async fn cypher(base: &str, body: serde_json::Value) -> Answer {
     }
 }
 
-/// CPU-bound for far longer than any limit here, without materialising rows.
-const HEAVY: &str = "MATCH (p:Person) UNWIND range(1, 200) AS j \
-     RETURN sum(size(reduce(s = '', i IN range(1, 60000) | s + 'x'))) AS c";
+/// CPU-bound for far longer than any limit here, without materialising
+/// rows, in small steps: it notices its time limit promptly, so the
+/// holder's 504 comes at its limit (the order check below relies on it).
+const HEAVY: &str = "MATCH (p:Person) UNWIND range(1, 4000000) AS j \
+     RETURN sum(j % (p.seq + 7)) AS c";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refusals_follow_the_contract_over_http() {
@@ -153,11 +155,15 @@ async fn refusals_follow_the_contract_over_http() {
     assert!((1000..=36_000).contains(&retry_ms), "{}", waiter.body);
     let header: u64 = waiter.retry_after.as_deref().unwrap().parse().unwrap();
     assert_eq!(header, retry_ms.div_ceil(1000), "{}", waiter.body);
-    // Refused at the end of the 1 s window, not after the 2 s limit.
+    // Refused at the end of the 1.5 s window, not after the 3 s limit: the
+    // holder, which started 300 ms earlier, runs until its own 3 s limit,
+    // so it is still running when the waiter's window ends (1.2 s before).
+    // Order, not elapsed time: a loaded host delays both alike.
     assert!(
-        waiter.elapsed < Duration::from_millis(1900),
-        "{:?}",
-        waiter.elapsed
+        !holder.is_finished(),
+        "the waiter was answered only after the holder's 3 s limit ({:?}): {}",
+        waiter.elapsed,
+        waiter.body
     );
 
     let holder = holder.await.unwrap();
@@ -166,9 +172,13 @@ async fn refusals_follow_the_contract_over_http() {
     assert_eq!(holder.body["retryable"], false);
     assert!(holder.retry_after.is_none());
     assert!(holder.body.get("retry_after_ms").is_none());
-    assert_eq!(holder.body["details"]["timeout_ms"], 2000);
-    assert!(holder.body["details"]["queued_ms"].as_u64().unwrap() < 1000);
-    assert!(holder.body["details"]["executed_ms"].as_u64().unwrap() >= 1000);
+    assert_eq!(holder.body["details"]["timeout_ms"], 3000);
+    // Admitted at once and cut while executing: it spent its limit running,
+    // not queueing.
+    let queued_ms = holder.body["details"]["queued_ms"].as_u64().unwrap();
+    let executed_ms = holder.body["details"]["executed_ms"].as_u64().unwrap();
+    assert!(queued_ms < executed_ms, "{}", holder.body);
+    assert!(queued_ms + executed_ms >= 2900, "{}", holder.body);
 
     // ── a search larger than the whole workspace ───────────────────────
     let search = cypher(
@@ -194,7 +204,7 @@ async fn refusals_follow_the_contract_over_http() {
 
     // ── the HTTP request ceiling ───────────────────────────────────────
     // A storage-free statement (no scan permit) that raised its own limit
-    // past the 4 s request ceiling.
+    // past the 5 s request ceiling.
     let cut = cypher(
         &base,
         serde_json::json!({

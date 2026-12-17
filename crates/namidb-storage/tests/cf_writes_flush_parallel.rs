@@ -1,4 +1,4 @@
-//! 3.6 cf-writes (WP-3): a commit that writes a parallel relationship of a
+//! 3.6: a commit that writes a parallel relationship of a
 //! maintained type moves that type's `last_seq` in the manifest; an off-lock
 //! flush being built meanwhile still installs (it used to be superseded by
 //! every such commit, and after a few attempts redone under the writer

@@ -175,7 +175,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// 3.6 gatefix2 (ab2-02): `NAMIDB_VECTOR_RERANK_BUDGET=1` caps the rows the
+/// 3.6: `NAMIDB_VECTOR_RERANK_BUDGET=1` caps the rows the
 /// re-rank waves read at `max(4k, k + 16384)` (3.6.0-rc2), cutting the
 /// near-ties of the `k`-th estimate left at the cap. Off by default: the cut
 /// cost recall against 3.5.5 on large-`k` and diluted filtered searches.
@@ -3450,7 +3450,7 @@ fn score_nav_page_bounded(
     Ok(())
 }
 
-/// 3.6 gatefix2 (ab2-07): a page's filter groups, evaluated once for every
+/// 3.6: a page's filter groups, evaluated once for every
 /// row of the page. [`row_matches_filters`] looked every alternative of
 /// every group up per row (a 1,000-value `IN` filter did 1,000 map lookups
 /// per probed row, ~28 s for one search); the mask ORs each group's
@@ -4417,7 +4417,7 @@ mod kernel_tests;
 
 #[cfg(test)]
 mod tests {
-    /// 3.6 gatefix2 (ab2-07): the per-page mask answers every row exactly
+    /// 3.6: the per-page mask answers every row exactly
     /// like the per-row lookups, for missing properties, missing values,
     /// short bitsets and a wide `IN` list.
     #[test]

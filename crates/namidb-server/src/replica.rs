@@ -327,7 +327,7 @@ static COUNTERS: Counters = Counters {
 /// Every live link, for the metrics page (pruned as links drop).
 static LINKS: Mutex<Vec<Weak<ReplicaLink>>> = Mutex::new(Vec::new());
 
-// 3.6 gate r3 (F4)
+// 3.6
 /// Every live link (shutdown releases their leases).
 pub(crate) fn live_links() -> Vec<Arc<ReplicaLink>> {
     let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,7 +353,7 @@ pub(crate) enum Refusal {
 const NOT_PRIMARY_MESSAGE: &str =
     "this server is a read replica and does not accept writes; send writes to the primary";
 
-// 3.6 gate r3 (F6)
+// 3.6
 /// The Bolt refusal names the remedy: a driver connected with `bolt://`
 /// straight to a replica retries `NotALeader` inside managed transactions
 /// until its retry window ends.
@@ -498,7 +498,7 @@ pub struct ReplicaLink {
     /// Unix ms of the last read served (drives the idle poll interval).
     last_read_ms: AtomicU64,
     http: Option<reqwest::Client>,
-    // 3.6 gate r3 (v3-F2)
+    // 3.6
     /// Whether the replica's store answers (`None`: not watched).
     pub(crate) liveness: Option<Arc<namidb_storage::replica_liveness::StoreLiveness>>,
 }
@@ -647,7 +647,7 @@ impl ReplicaLink {
             // version wait cannot cancel.
             let since = now_ms();
             let refresh = self.follower.refresh_unless_confirmed_since(since);
-            // 3.6 gate r3 (v3-F2): a store declared unreachable gets one
+            // 3.6: a store declared unreachable gets one
             // short look (enough for one that has just come back), not the
             // whole budget.
             let budget = crate::replica_answer::stale_refresh_budget(self);
@@ -920,7 +920,7 @@ pub(crate) fn stamp(mut response: Response, link: Option<&Arc<ReplicaLink>>) -> 
     response
 }
 
-/// 3.6 gatefix2 (F2): [`stamp`] for a read's answer. A read admitted fresh
+/// 3.6: [`stamp`] for a read's answer. A read admitted fresh
 /// whose run outlasted the staleness bound while the head could not be
 /// confirmed (a store outage hung it) is answered 503 `replica_stale`
 /// instead of 200 past the bound. `NAMIDB_REPLICA_STALE_AT_RESPONSE=0`
@@ -930,7 +930,7 @@ pub(crate) fn stamp_read(
     link: Option<&Arc<ReplicaLink>>,
     ticket: Option<&crate::replica_answer::ReadTicket>,
 ) -> Response {
-    // 3.6 gate r3 (v3-F2): bound by the age of the read's own snapshot.
+    // 3.6: bound by the age of the read's own snapshot.
     if let (Some(link), Some(ticket)) = (link, ticket) {
         if crate::replica_answer::snapshot_age_enabled() {
             return crate::replica_answer::answer_http(response, link, ticket);
@@ -1214,7 +1214,7 @@ pub(crate) async fn refuse_admin_multi(
 }
 
 /// Wrap a store for a replica.
-/// 3.6 gate r3 (v3-F2): its reads are watched
+/// 3.6: its reads are watched
 /// ([`namidb_storage::replica_liveness`]).
 pub(crate) fn replica_store(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
     crate::replica_answer::watched_replica_store(store, crate::replica_answer::store_silence())

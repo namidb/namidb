@@ -252,7 +252,7 @@ where
         Ok(output) => output,
         Err(error) => match error.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
-            // 3.6 review (SRV-9): only a runtime shutting down cancels a
+            // 3.6: only a runtime shutting down cancels a
             // blocking task (its handle is never aborted). Panicking here
             // aborts the process (panic=abort) and skips the rest of
             // shutdown; park instead, and the runtime drops this task as
@@ -458,7 +458,7 @@ pub(crate) async fn commit_group_if_due(
     if !group_commit_inline() {
         return;
     }
-    // rv-commit CP-5: a sealed batch in flight belongs to the pipelined
+    // A sealed batch in flight belongs to the pipelined
     // committer, which seals everything staged meanwhile as soon as it
     // installs. Waiting for its I/O here, under the writer lock, would
     // serialize stagers behind the commit again and spend this statement's
@@ -466,7 +466,7 @@ pub(crate) async fn commit_group_if_due(
     if group_commit_inline_skips_in_flight() && writer.in_flight_last_lsn().is_some() {
         return;
     }
-    // 3.6 review (SRV-7): waiters of the batch whose commit I/O is already
+    // 3.6: waiters of the batch whose commit I/O is already
     // in flight are being committed; counting them made every statement
     // that took the lock during that I/O wait for it and commit inline
     // under the lock, undoing the fw1 pipeline on slow stores.
@@ -499,7 +499,7 @@ fn group_commit_inline_skips_in_flight() -> bool {
 /// `RETURN date()`, `WITH 1 AS a RETURN a + 1`). Expressions are evaluated
 /// without storage; `UNWIND` is excluded so the row count stays one.
 ///
-/// 3.6 review (SRV-3): "no storage" is not "cheap". A loop over a list
+/// 3.6: "no storage" is not "cheap". A loop over a list
 /// (`reduce`, a list comprehension or quantifier, a pattern comprehension,
 /// a subquery), `range()` / `replace()` (output far larger than the input)
 /// or a large expression can run CPU-bound for the whole query timeout, so
@@ -758,7 +758,7 @@ fn function_name(call: &serde_json::Value) -> Option<&str> {
 }
 
 /// Concurrent trivial reads admitted without a read slot
-/// (`NAMIDB_TRIVIAL_READ_SLOTS`, default `max(8, 4 x CPUs)`; 3.6 review:
+/// (`NAMIDB_TRIVIAL_READ_SLOTS`, default `max(8, 4 x CPUs)`; 3.6:
 /// was 64). A trivial read that finds it full takes the ordinary read
 /// queue.
 fn trivial_gate() -> &'static tokio::sync::Semaphore {
@@ -999,7 +999,7 @@ mod trivial_tests {
         }
     }
 
-    /// SRV-3: loops, amplifying functions and large expressions take the
+    /// Loops, amplifying functions and large expressions take the
     /// read queue.
     #[test]
     fn costly_storage_free_reads_are_not_trivial() {

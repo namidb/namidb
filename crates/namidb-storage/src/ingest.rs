@@ -94,7 +94,7 @@ mod pipeline;
 // 3.6 fmw: concurrent write statements (forks, write sets, validated apply).
 mod concurrent_fork;
 pub use concurrent_fork::ForkOutcome;
-// 3.6 c-write: unique point seeds for every indexable key type.
+// 3.6: unique point seeds for every indexable key type.
 mod unique_seed;
 pub use pipeline::{
     set_staging_during_commit_cap_for_tests, staged_during_commit_bytes, staging_backlog_refusals,
@@ -105,7 +105,7 @@ pub use unique_seed::{
     unique_scan_max_rows, unique_scan_projection_enabled, unique_staged_tracking_enabled,
     unique_staged_tracking_stats,
 };
-// 3.6 cf-writes
+// 3.6
 pub use pipeline::{set_staging_during_commit_total_cap_for_tests, staging_request_exemptions};
 // 3.6 c-edges: batched, deferred relationship-row read-modify-write.
 mod edge_rows;
@@ -509,7 +509,7 @@ struct OpenParts {
     claim: ClaimState,
 }
 
-/// 3.6 gatefix2: whether a deferred-claim open probes for a manifest body
+/// 3.6: whether a deferred-claim open probes for a manifest body
 /// past the loaded pointer and claims inline when one is there
 /// (`NAMIDB_PREPARED_ORPHAN_PROBE`, default on).
 fn prepared_orphan_probe_enabled() -> bool {
@@ -525,7 +525,7 @@ fn next_wal_seq_after(listed: &[crate::wal::WalSegmentRef]) -> u64 {
     listed.last().map(|r| r.seq.saturating_add(1)).unwrap_or(1)
 }
 
-/// 3.6 gatefix2 (stress-r2-1): the lowest WAL seq a claim's listing must
+/// 3.6: the lowest WAL seq a claim's listing must
 /// look above: the highest segment `manifest` references (every segment at
 /// or below it is either referenced or older, and only the highest one
 /// matters). `None` (list the whole family, the 3.5 claim) when the manifest
@@ -1033,7 +1033,7 @@ impl WriterSession {
         // an inline claim would.
         crate::format::check_upgrade(&store, &paths, &loaded.manifest, upgrade).await?;
         let recover_started = std::time::Instant::now();
-        // 3.6 gatefix2 (C1/F3): a manifest body one version past the loaded
+        // 3.6: a manifest body one version past the loaded
         // pointer is an interrupted commit (or one in flight). The claim may
         // adopt it, so reads served before the claim would show its writes
         // absent and then present: a client that read "absent" and retried
@@ -1706,7 +1706,7 @@ impl WriterSession {
                 }
             }
         }
-        // 3.6 c-write (stress-4): any other indexable key or tuple. 3.7
+        // 3.6: any other indexable key or tuple. 3.7
         // o-uniq: also a String key the String seed declined (a busy
         // writer's staged-size cap, a batch's seed cap on a large label).
         if (!single_string || (!seeded && unique_staged_tracking_enabled()))
@@ -2326,7 +2326,7 @@ impl WriterSession {
         self.abandon_unfinished_edge_rows();
         self.unique_index.begin_request();
         self.reset_request_parallel_bytes();
-        self.note_staged_request_begin(); // 3.6 cf-writes
+        self.note_staged_request_begin(); // 3.6
         StageMark {
             records: self.pending.records.len(),
             payloads: self.pending_payloads.len(),
@@ -2341,7 +2341,7 @@ impl WriterSession {
     pub fn commit_staged_request(&mut self) {
         self.unique_index.merge_request();
         self.reset_request_parallel_bytes();
-        self.note_staged_request_end(false); // 3.6 cf-writes
+        self.note_staged_request_end(false); // 3.6
     }
 
     /// Roll back everything staged since `mark`, leaving earlier requests'
@@ -2375,11 +2375,11 @@ impl WriterSession {
         self.unique_index.rollback_request();
         self.pending_types.rollback_to(mark.records);
         self.node_keys.rollback_to(mark.records);
-        // 3.6 review: the rolled-back rows' parallel types must not reach
+        // 3.6: the rolled-back rows' parallel types must not reach
         // the next commit's manifest (format stamp, fast-path reroute).
         self.recount_parallel_staging(true);
         self.reset_request_parallel_bytes();
-        // 3.6 cf-writes (WP-2): its bytes are no longer staged.
+        // 3.6: its bytes are no longer staged.
         self.note_staged_request_end(true);
     }
 
@@ -3146,7 +3146,7 @@ impl WriterSession {
                 if !parallel {
                     return self.upsert_edge(edge_type.to_string(), src, dst, &record);
                 }
-                // 3.6 review: the whole row is rewritten and the batch keeps
+                // 3.6: the whole row is rewritten and the batch keeps
                 // every version, so bound both the row and the batch's
                 // rewritten bytes before staging anything.
                 crate::flush::check_edge_record_nesting(&record.properties)?;
@@ -3287,7 +3287,7 @@ impl WriterSession {
         if self.pending.is_empty() {
             return Ok(CommitOutcome::Empty);
         }
-        // Determinate abort point (item 59): nothing has been sent yet, so a
+        // Determinate abort point: nothing has been sent yet, so a
         // write deadline that expired during staging (or an operator cancel)
         // fails the commit HERE with the pending batch preserved — instead of
         // starting an unbounded durability tail. Never probe between the WAL
@@ -5458,9 +5458,9 @@ impl WriterSession {
 
     fn append_pending(&mut self, entry: WalEntry, op: MemOp, lsn: u64, key: MemKey) -> Result<()> {
         let payload = entry.encode()?;
-        // 3.6 c-write: a fork charges its staged rows to the statement's
-        // budget as they grow (SRV-6); the writer bounds what it stages
-        // while a sealed commit is in flight (CP-6).
+        // 3.6: a fork charges its staged rows to the statement's
+        // budget as they grow; the writer bounds what it stages
+        // while a sealed commit is in flight.
         let op_bytes = match &op {
             MemOp::Upsert(bytes) => bytes.len(),
             MemOp::Tombstone => 0,
@@ -5545,7 +5545,7 @@ fn flush_basis_unchanged(base: &Manifest, current: &Manifest) -> Result<bool> {
     Ok(unchanged)
 }
 
-/// 3.6 cf-writes (WP-3): `NAMIDB_FLUSH_TOLERATES_PARALLEL_SEQ` (default
+/// 3.6: `NAMIDB_FLUSH_TOLERATES_PARALLEL_SEQ` (default
 /// on): an off-lock flush (and its rebase onto a compaction) ignores a
 /// change of `parallel_edge_meta` that only moved a type's `last_seq`, which
 /// every commit writing a parallel relationship of a maintained type does.
@@ -5562,7 +5562,7 @@ fn flush_tolerates_parallel_seq() -> bool {
 /// Off-lock flush installs whose basis differed only in `last_seq`.
 static FLUSH_PARALLEL_SEQ_TOLERATED: AtomicU64 = AtomicU64::new(0);
 
-/// 3.6 cf-writes: background-flush basis checks that passed although a
+/// 3.6: background-flush basis checks that passed although a
 /// commit moved a parallel relationship type's `last_seq` meanwhile.
 pub fn flush_parallel_seq_tolerated() -> u64 {
     FLUSH_PARALLEL_SEQ_TOLERATED.load(Ordering::Relaxed)
@@ -5607,7 +5607,7 @@ fn only_compaction_changed(base: &Manifest, current: &Manifest) -> Result<bool> 
             ] {
                 object.remove(volatile);
             }
-            strip_parallel_seq(object); // 3.6 cf-writes (WP-3)
+            strip_parallel_seq(object); // 3.6
         }
         Ok(value)
     }

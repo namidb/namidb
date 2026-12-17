@@ -247,7 +247,7 @@ pub(crate) fn note_commit<'a>(
     }
 }
 
-/// 3.6 cf-writes (WP-3): `NAMIDB_REPLICA_CARRY_TOLERATES_PARALLEL_SEQ`
+/// 3.6: `NAMIDB_REPLICA_CARRY_TOLERATES_PARALLEL_SEQ`
 /// (default on): a replica keeps its carried caches across a commit that
 /// only moved a maintained type's `last_seq` (every commit that writes a
 /// parallel relationship does); readers use only which types are

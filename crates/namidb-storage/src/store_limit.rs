@@ -296,7 +296,7 @@ impl StoreLimits {
             return Ok(None);
         };
         if in_commit_zone() {
-            // rv-commit CP-4: the WAL-PUT-to-pointer-CAS zone of a commit
+            // The WAL-PUT-to-pointer-CAS zone of a commit
             // takes no permit, so it neither queues behind flush and
             // compaction uploads nor stops part way at a statement's
             // deadline, cancel or memory limit.
@@ -421,7 +421,7 @@ tokio::task_local! {
 }
 
 /// Environment variable: `0` makes the requests of a commit's durable zone
-/// take permits like any other request (3.6 before rv-commit CP-4).
+/// take permits like any other request (as 3.6 did).
 pub const STORE_COMMIT_BYPASS_ENV: &str = "NAMIDB_STORE_COMMIT_BYPASS";
 
 fn commit_bypass_enabled() -> bool {

@@ -256,7 +256,7 @@ pub enum Error {
     )]
     StorageFormatUpgradeRequired { found: u32, current: u32 },
 
-    /// 3.6 c-write (CP-6): `staged_bytes` are already staged behind the
+    /// 3.6: `staged_bytes` are already staged behind the
     /// commit in flight (by this writer, or by every writer of the process),
     /// and staging more would pass `cap_bytes`
     /// (`NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES`, or its process-wide

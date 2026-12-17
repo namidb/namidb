@@ -22,9 +22,9 @@ mod inline_reads;
 mod drop_constraint;
 // 3.6 fmw: concurrent auto-commit write statements.
 mod concurrent_write;
-// 3.6 r3-write: the pipelined committer gathers returning writers.
+// 3.6: the pipelined committer gathers returning writers.
 pub mod group_gather;
-// 3.6 c-write: min-version waits on a pending claim, oversized-body drains,
+// 3.6: min-version waits on a pending claim, oversized-body drains,
 // compact JSON parameters.
 mod claim_wait;
 mod http_oversize;
@@ -52,9 +52,9 @@ pub mod recovery;
 pub(crate) mod refusal; // 3.8
 pub mod registry;
 pub mod replica; // 3.6 c-replica
-mod replica_answer; // 3.6 gate r3 (v3-F2, F4)
+mod replica_answer; // 3.6
 #[cfg(test)]
-mod replica_answer_tests; // 3.6 gate r3 (v3-F2, F4)
+mod replica_answer_tests; // 3.6
 #[cfg(test)]
 mod replica_tests; // 3.6 c-replica
 #[cfg(test)]
@@ -455,7 +455,7 @@ pub struct AppState {
     /// Sweep settings for `POST /v0/admin/sweep` (the periodic sweep reads
     /// the same values from [`Config`]).
     pub(crate) sweep: Arc<maintenance::SweepSettings>,
-    /// 3.6 review (SRV-5): the registry incarnation a multi-tenant view
+    /// 3.6: the registry incarnation a multi-tenant view
     /// ([`Self::for_namespace`]) was built from; `None` single-tenant. The
     /// view's foreground writer locks refuse it once it is retired (or
     /// gone), as the multi-tenant HTTP path does, so a long Bolt statement
@@ -831,7 +831,7 @@ impl AppState {
         .await;
         self.metrics
             .observe_writer_lock(kind, started.elapsed(), guard.is_some());
-        // A retired incarnation is closed to writes (SRV-5): `None` answers
+        // A retired incarnation is closed to writes: `None` answers
         // like a busy writer, which the client retries on the successor.
         guard.filter(|_| !self.incarnation_retired())
     }
@@ -854,7 +854,7 @@ impl AppState {
         .await;
         self.metrics
             .observe_writer_lock(kind, started.elapsed(), guard.is_some());
-        // A retired incarnation is closed to writes (SRV-5): `None` answers
+        // A retired incarnation is closed to writes: `None` answers
         // like a busy writer, which the client retries on the successor.
         guard.filter(|_| !self.incarnation_retired())
     }
@@ -1060,7 +1060,7 @@ pub(crate) fn resolve_http_request_timeout(config: &Config) -> Duration {
     });
     let resolved = match explicit {
         Some(explicit) => {
-            // 3.6 review (SRV-10): the per-request maxima too, or a request
+            // 3.6: the per-request maxima too, or a request
             // that raised its timeout is cut with a 408 (and its write
             // cancelled) before its own 504.
             for (name, budget) in [
@@ -2005,7 +2005,7 @@ pub async fn run_with_memory_limits(
         });
 
         info!(multi_tenant = true, "starting multi-tenant server");
-        // 3.6 gate r3 (F4): leases go first, the drains after.
+        // 3.6: leases go first, the drains after.
         replica_answer::release_leases_on_shutdown(shutdown_rx.clone());
         let bolt_drain_rx = shutdown_rx.clone();
         let served = serve_http(app, config, tls_config, shutdown_rx).await;
@@ -2628,12 +2628,12 @@ pub async fn run_with_memory_limits(
 
     let settle_state = state.clone();
     let app = build_router(state);
-    // 3.6 gate r3 (F4): leases go first, the drains after.
+    // 3.6: leases go first, the drains after.
     replica_answer::release_leases_on_shutdown(shutdown_rx.clone());
     let bolt_drain_rx = shutdown_rx.clone();
     let served = serve_http(app, config, tls_config, shutdown_rx).await;
     // 3.6 c-replica: let the primary's sweep move on at once.
-    // 3.6 gatefix2 (F4): an idle long-lived Bolt session holds the drain for
+    // 3.6: an idle long-lived Bolt session holds the drain for
     // its whole bound (25 s), and a supervisor's 30 s grace then killed the
     // process before the lease was deleted, pinning the primary's floor for
     // the lease TTL. Release it once the drain has run for
@@ -2947,7 +2947,7 @@ async fn admit_http_cypher_request(
                 }),
             )
                 .into_response();
-            // 3.6 c-write (ab-11): read the body away first so the client
+            // 3.6: read the body away first so the client
             // gets the 413 instead of a broken pipe.
             return http_oversize::respond_after_drain(req, response).await;
         }
@@ -2965,17 +2965,31 @@ async fn admit_http_cypher_request(
     // 3.8: over the ceiling with nothing running, one statement at a time is
     // admitted on the idle grant. Read the body before taking it, so that a
     // client slow to send its body does not hold every other statement off
-    // (while the readiness probe, seeing nothing running, says ready).
-    if let Some(preread) = reservation.take_idle_preread() {
+    // (while the readiness probe, seeing nothing running, says ready). The
+    // body bytes count against the read-ahead of all requests as they
+    // arrive, and the read ends at the admission deadline: a client that
+    // stalls loses its place and holds nothing.
+    if let Some(mut preread) = reservation.take_idle_preread() {
         drop(reservation);
         let (parts, body) = req.into_parts();
         // A body the read-ahead allowance covers only in part (a chunked
         // one, or one declared larger than the whole allowance) is read up
         // to the allowance; a longer one is refused for memory, as every
         // statement over the ceiling was before idle admission.
-        let read_limit = preread.bytes().min(wire_bytes);
-        let bytes = match read_body_within(body, read_limit).await {
+        let read_limit = preread.max_bytes().min(wire_bytes);
+        let bytes = match read_body_within(body, read_limit, &mut preread, admission.deadline).await
+        {
             Ok(bytes) => bytes,
+            Err(BodyReadError::Late { observed }) => {
+                drop(preread);
+                let pressure = memory.refuse_unread_body(observed);
+                let mut response = memory_pressure_observation(started, pressure).response;
+                response.headers_mut().insert(
+                    axum::http::header::CONNECTION,
+                    axum::http::HeaderValue::from_static("close"),
+                );
+                return response;
+            }
             Err(BodyReadError::TooLarge { observed }) if read_limit < wire_bytes => {
                 let pressure = memory.refuse_unread_body(observed);
                 let mut response = memory_pressure_observation(started, pressure).response;
@@ -3037,20 +3051,35 @@ async fn admit_http_cypher_request(
 enum BodyReadError {
     /// More than the allowed bytes arrived (at least `observed`).
     TooLarge { observed: usize },
+    /// The body (`observed` bytes of it so far) had not arrived by the
+    /// deadline, or the read-ahead of all requests had no room for it.
+    Late { observed: usize },
     /// The body ended in an error (the client went away).
     Failed,
 }
 
-/// 3.8: read a request body of at most `max_bytes` into memory (the HTTP
-/// admission reads it before taking the idle grant).
+/// How often a body read waits for room in the read-ahead of all requests.
+const PREREAD_ROOM_POLL: Duration = Duration::from_millis(10);
+
+/// 3.8: read a request body of at most `max_bytes` into memory by
+/// `deadline` (the HTTP admission reads it before taking the idle grant).
+/// Every frame is counted in `preread` as it arrives; a frame that does not
+/// fit the read-ahead of all requests waits for room until the deadline.
 async fn read_body_within(
     mut body: axum::body::Body,
     max_bytes: usize,
+    preread: &mut memory::IdlePreread,
+    deadline: tokio::time::Instant,
 ) -> Result<axum::body::Bytes, BodyReadError> {
     use axum::body::HttpBody;
     let mut buf: Vec<u8> = Vec::new();
     loop {
-        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await;
+        let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx));
+        let Ok(frame) = tokio::time::timeout_at(deadline, next).await else {
+            return Err(BodyReadError::Late {
+                observed: buf.len(),
+            });
+        };
         match frame {
             None => return Ok(axum::body::Bytes::from(buf)),
             Some(Err(_)) => return Err(BodyReadError::Failed),
@@ -3059,6 +3088,15 @@ async fn read_body_within(
                     let observed = buf.len().saturating_add(data.len());
                     if observed > max_bytes {
                         return Err(BodyReadError::TooLarge { observed });
+                    }
+                    while !preread.try_charge(data.len()) {
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            return Err(BodyReadError::Late {
+                                observed: buf.len(),
+                            });
+                        }
+                        tokio::time::sleep_until(deadline.min(now + PREREAD_ROOM_POLL)).await;
                     }
                     buf.extend_from_slice(data);
                 }
@@ -3320,7 +3358,7 @@ fn plan_error_response(e: &namidb_query::LowerError) -> Response {
 /// deliberately-unsupported feature surfaces as 400/`unsupported` instead of
 /// a bare 500. The `code` field is emitted only when classified, so existing
 /// clients that deserialize the body loosely see no change on plain 500s.
-/// Process-wide admission gate for full-scan queries (item 41).
+/// Process-wide admission gate for full-scan queries.
 ///
 /// A `NodeScan` materializes its whole label (and, through the LWW
 /// reconciliation fallback, potentially the whole store) into memory, and
@@ -4779,7 +4817,7 @@ pub(crate) struct GroupCommit {
     pub(crate) window: Duration,
     notify: tokio::sync::Notify,
     waiters: std::sync::Mutex<Vec<GroupWaiter>>,
-    /// 3.6 r3-write (FIELD2-4): arrivals and acknowledgements the
+    /// 3.6: arrivals and acknowledgements the
     /// pipelined committer gathers on ([`group_gather`]).
     pub(crate) gather: Arc<group_gather::GatherState>,
 }
@@ -4831,7 +4869,7 @@ impl GroupCommit {
         }
     }
 
-    /// 3.6 r3-write: a write statement took the writer; it departs (drop)
+    /// 3.6: a write statement took the writer; it departs (drop)
     /// when it registers with the group or fails.
     pub(crate) fn arrive(&self) -> group_gather::Arrival {
         self.gather.arrive()
@@ -4914,7 +4952,7 @@ impl GroupCommit {
             // 3.6 fw1: a drop only removes rows above its floor (a discard
             // with a batch in flight keeps the sealed rows).
             if writer.rows_dropped_since(waiter.dropped_batches, waiter.lsn) {
-                // rv-commit CP-1: rows of a failed in-flight commit that some
+                // Rows of a failed in-flight commit that some
                 // other path (a DDL, a maintenance install, a reopen) settled
                 // get that commit's error, as the committer would have sent:
                 // its outcome may be unknown, so "rolled back" would be a lie.
@@ -4987,7 +5025,7 @@ pub(crate) async fn commit_group_locked(
     // path that installed the in-flight batch (a DDL or maintenance install
     // that then changed nothing) may not have republished: republish first,
     // so an acknowledged write is visible to the next read (RFC-021,
-    // rv-commit CP-2), as `seal_group_locked` does.
+    // ), as `seal_group_locked` does.
     if snapshot.manifest_version() != writer.manifest_version() {
         snapshot.store(writer.owned_snapshot());
     }
@@ -5054,7 +5092,7 @@ pub(crate) async fn install_in_flight_locked(
     }
 }
 
-/// The install half of [`seal_group_locked`] (3.6 r3-write): republish if
+/// The install half of [`seal_group_locked`] (3.6): republish if
 /// another holder installed, answer settled waiters, install the batch in
 /// flight. `Err` when that install failed (its waiters were answered).
 async fn install_group_locked(
@@ -5153,7 +5191,7 @@ pub(crate) async fn group_committer_loop(
         }
         // Coalesce: writes arriving inside the window join this group. The
         // sleep happens OFF the writer lock, so stagers keep making
-        // progress while the group accumulates. 3.6 r3-write: adaptive, it
+        // progress while the group accumulates. 3.6: adaptive, it
         // waits only while some statement is on its way to the group.
         let adaptive = group_gather::adaptive();
         if !handles.group.window.is_zero() {
@@ -5170,7 +5208,7 @@ pub(crate) async fn group_committer_loop(
             // pass is not cancelled midway: eviction waits for it.
             loop {
                 let mut writer = handles.writer.lock().await;
-                // 3.6 r3-write (FIELD2-4): install the batch in flight
+                // 3.6: install the batch in flight
                 // first, then let the writers it acknowledged come back
                 // (bounded, off the writer) before the next seal.
                 if adaptive && writer.in_flight_last_lsn().is_some() {
@@ -5686,10 +5724,10 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
 struct CypherRequest {
     query: String,
     /// Shared, not copied: every statement of a list that uses the
-    /// top-level `params` points at the same parsed tree (3.6 review: a
+    /// top-level `params` points at the same parsed tree (3.6: a
     /// deep copy per statement let one small request ask for statements x
     /// params bytes at once).
-    /// 3.6 c-write: number arrays parsed flat ([`json_params`]).
+    /// 3.6: number arrays parsed flat ([`json_params`]).
     params: Arc<json_params::ParamMap>,
     /// Per-request statement timeout in milliseconds (3.6): lowers the
     /// server's read/write timeout, or raises it up to
@@ -7307,7 +7345,7 @@ async fn run_create_property_ddl(
                 // new index requires. Without this request, materialization
                 // waits for the next periodic tick — or never happens when
                 // periodic compaction is disabled — leaving the "index" at
-                // full-scan speed on already-loaded data (item 38). An
+                // full-scan speed on already-loaded data. An
                 // IF NOT EXISTS no-op re-request is harmless: the pass gates on
                 // metadata and answers Noop. The worker belongs to the
                 // incarnation the DDL ran on.
@@ -7374,7 +7412,7 @@ async fn cypher(
     Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
     let requests = envelope.split();
-    // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+    // 3.6: what a replica read was admitted against.
     let mut ticket = None;
     // 3.6 p2: a primary is at its own head; the token is only counted.
     // 3.6 c-replica: a replica waits for it (bounded) and checks staleness.
@@ -7400,7 +7438,7 @@ async fn cypher(
         }
         ticket = Some(link.ticket());
     } else {
-        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        // 3.6: unless its writer claim is still pending.
         version_token::await_min_version(&headers, &state.snapshot).await;
     }
     let ticket = ticket.as_ref();
@@ -7527,7 +7565,7 @@ async fn run_write_section(
     let Some(writer) = writer else {
         return WriteSection::Busy;
     };
-    // 3.6 r3-write: on its way to the group until it registers or fails.
+    // 3.6: on its way to the group until it registers or fails.
     let arrival = state.group_commit.as_ref().map(|group| group.arrive());
     // 3.6 fmw: an eligible statement first executes against a fork of the
     // writer, without holding it; the writer is held again below either way.
@@ -7563,7 +7601,7 @@ async fn run_write_section(
         }
     };
     // The statement's timeout counts from when it first held the writer
-    // (3.6 r3-write FIELD2-9: one deadline for every attempt; `prepare`
+    // (3.6: one deadline for every attempt; `prepare`
     // hands back what is left of it).
     let deadline = run_deadline;
     let (result, stall, progress) = if let Some(group) = state.group_commit.clone() {
@@ -7578,7 +7616,7 @@ async fn run_write_section(
             &state.namespace,
         )
         .await;
-        // rv-commit CP-5: other requests' inline group commit is not charged
+        // Other requests' inline group commit is not charged
         // to this statement's write timeout.
         let deadline = concurrent_write::after_inline_commit(
             deadline,
@@ -8374,7 +8412,7 @@ struct FlushResponse {
     manifest_version: u64,
 }
 
-/// `GET /v0/admin/queries` — the in-flight query list (item 56). Role-gated
+/// `GET /v0/admin/queries` — the in-flight query list. Role-gated
 /// like the other admin routes, and NEVER on the unauthenticated /v0/metrics:
 /// entries carry statement text.
 async fn admin_queries(
@@ -9118,7 +9156,7 @@ async fn admin_backup(
     }
     // Single-flight with a bounded wait: this route sits outside the request
     // timeout, so unbounded waiters would pin global concurrency slots
-    // (item 40's slot economy).
+    // (the read slot economy).
     let Ok(Ok(_permit)) = tokio::time::timeout(ADMIN_FLUSH_WAIT, backup.permit.acquire()).await
     else {
         return backup_busy_response();
@@ -10086,10 +10124,10 @@ async fn dispatch_cypher_multi(
             return refusal.into_response();
         }
     } else {
-        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        // 3.6: unless its writer claim is still pending.
         version_token::await_min_version(headers, &ns_state.snapshot).await;
     }
-    // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+    // 3.6: what a replica read was admitted against.
     let ticket = ns_state.replica.as_ref().map(|link| link.ticket());
 
     let registered = shared
@@ -10234,7 +10272,7 @@ async fn run_write_section_multi(
         drop(writer);
         return WriteSectionMulti::Retired;
     }
-    // 3.6 r3-write: on its way to the group until it registers or fails.
+    // 3.6: on its way to the group until it registers or fails.
     let arrival = ns_state.group_commit.as_ref().map(|group| group.arrive());
     // 3.6 fmw: an eligible statement first executes against a fork of the
     // writer, without holding it (see the single-tenant section). A retaken
@@ -10280,7 +10318,7 @@ async fn run_write_section_multi(
         }
     };
     // The statement's timeout counts from when it first held the writer
-    // (3.6 r3-write FIELD2-9: one deadline for every attempt).
+    // (3.6: one deadline for every attempt).
     let deadline = run_deadline;
     let (result, stall, progress) = if let Some(group) = ns_state.group_commit.clone() {
         // A group whose window has passed is committed now rather than after
@@ -10294,7 +10332,7 @@ async fn run_write_section_multi(
             &ns_state.namespace,
         )
         .await;
-        // rv-commit CP-5: other requests' inline group commit is not charged
+        // Other requests' inline group commit is not charged
         // to this statement's write timeout.
         let deadline = concurrent_write::after_inline_commit(
             deadline,
@@ -13976,7 +14014,8 @@ mod tests {
                 )
                 .await
             }));
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let gap = if slow_requests > 8 { 2 } else { 100 };
+            tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let quick = post_cypher(&app, None, "RETURN 1 AS one").await;
@@ -14042,6 +14081,137 @@ mod tests {
             (StatusCode::OK, StatusCode::OK),
             "RETURN 1 refused while health said {health} (grants {grants}): {body}"
         );
+    }
+
+    /// Four slow clients declaring 1 MiB each declare the whole 4 MiB
+    /// read-ahead; it counts bytes as they arrive, so a short statement
+    /// is still answered (it waited out its admission and was refused 503
+    /// while health said 200 when the declared size was counted).
+    #[tokio::test]
+    async fn four_slow_requests_declaring_a_mebibyte_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-four-mib", 4, Some("1048576")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Five slow chunked clients (each may read 1 MiB ahead) do not hold a
+    /// short statement off.
+    #[tokio::test]
+    async fn five_slow_chunked_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-five-chunked", 5, None).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Five slow clients declaring bodies larger than the whole read-ahead
+    /// (8 MiB each) do not hold a short statement off.
+    #[tokio::test]
+    async fn five_slow_large_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-five-large", 5, Some("8388608")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Two hundred slow clients with small bodies (32 KiB declared each,
+    /// 6.25 MiB together; 128 of them declare the whole read-ahead) do not
+    /// hold a short statement off.
+    #[tokio::test]
+    async fn many_slow_small_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-many-small", 200, Some("32768")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Clients that send part of their body and stall hold at most the
+    /// 4 MiB read-ahead together, and only until their admission deadline:
+    /// each is then refused (503, connection closed) and its bytes are
+    /// given back, so a statement that arrives meanwhile is answered.
+    #[tokio::test]
+    async fn stalled_bodies_lose_their_read_ahead_at_the_admission_deadline() {
+        use futures::StreamExt;
+        let label = "idle-stalled-bodies";
+        let (store, paths) = namidb_storage::parse_uri(&format!("memory://{label}")).unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over));
+        // An admission window of 500 ms (half the read timeout).
+        let state = AppState::new(writer, None, label.into())
+            .with_memory_governor(Arc::clone(&governor))
+            .with_query_timeout(std::time::Duration::from_secs(1));
+        let app = build_router(state.clone());
+        let mut stalled = Vec::new();
+        for _ in 0..5 {
+            let app = app.clone();
+            stalled.push(tokio::spawn(async move {
+                let sent: Vec<Result<bytes::Bytes, std::io::Error>> =
+                    vec![Ok(bytes::Bytes::from(vec![b' '; 1 << 20]))];
+                let body = futures::stream::iter(sent).chain(futures::stream::pending());
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v0/cypher")
+                        .header("content-type", "application/json")
+                        .header("content-length", "2097152")
+                        .body(Body::from_stream(body))
+                        .unwrap(),
+                )
+                .await
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let held = governor.idle_preread_bytes();
+        assert!(
+            held <= memory::IDLE_PREREAD_MAX_BYTES,
+            "read-ahead held {held} bytes"
+        );
+        // Arrives while the read-ahead is full; answered once the stalled
+        // requests' deadlines pass.
+        let quick = post_cypher(&app, None, "RETURN 1 AS one").await;
+        let quick_status = quick.status();
+        let quick_body = to_bytes(quick.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            quick_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&quick_body)
+        );
+        for task in stalled {
+            let response = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                .await
+                .expect("a stalled body is answered at its deadline")
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::CONNECTION)
+                    .map(|v| v.as_bytes().to_vec()),
+                Some(b"close".to_vec())
+            );
+            let text = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            assert!(String::from_utf8_lossy(&text).contains("memory_pressure"));
+        }
+        assert_eq!(governor.idle_preread_bytes(), 0, "every byte given back");
+        assert_eq!(governor.idle_grants(), 1, "only RETURN 1 took the grant");
     }
 
     /// Idle admission (3.8) with a body that does arrive: read first, then
@@ -15564,7 +15734,7 @@ mod tests {
     }
 
     /// Keep the committer's group window open, as a statement on its way to
-    /// the group does (3.6 r3-write): the adaptive window
+    /// the group does (3.6): the adaptive window
     /// (`NAMIDB_GROUP_COMMIT_ADAPTIVE`, default on) is only waited out while
     /// some statement is arriving, so a lone test write would otherwise
     /// commit at once and the race under test (a flush, a discard, a BEGIN
@@ -17344,7 +17514,7 @@ mod tests {
     async fn unsupported_function_is_typed_400_not_500() {
         // An unknown function is a deliberately-unsupported feature, not an
         // internal bug — it must surface as 400 with code:"unsupported", not
-        // a bare 500 (item 11: typed "not supported" errors).
+        // a bare 500 (typed "not supported" errors).
         let app = fixture(None).await;
         let resp = app
             .oneshot(
@@ -18424,7 +18594,7 @@ mod tests {
         assert!(none.is_none(), "errors carry no version");
     }
 
-    /// 3.6 review (SRV-7): the inline group commit judges only waiters
+    /// 3.6: the inline group commit judges only waiters
     /// whose rows are not in the batch already being committed.
     #[test]
     fn group_waiter_age_skips_the_in_flight_batch() {

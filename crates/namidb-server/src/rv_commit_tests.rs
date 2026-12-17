@@ -1,7 +1,7 @@
-//! Group commit answers around the pipelined committer (rv-commit review):
-//! CP-1 a failed in-flight commit settled by a non-committer path keeps its
-//! error, CP-2 an inline group commit republishes before it acknowledges,
-//! CP-5 the inline group commit leaves a batch in flight to the committer.
+//! Group commit answers around the pipelined committer: a failed in-flight
+//! commit settled by a non-committer path keeps its error, an inline group
+//! commit republishes before it acknowledges, and the inline group commit
+//! leaves a batch in flight to the committer.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -170,7 +170,7 @@ async fn answer(
         .map_err(|shared| shared.0.to_string())
 }
 
-/// CP-1: a pipelined commit whose pointer create landed but whose outcome
+/// A pipelined commit whose pointer create landed but whose outcome
 /// could not be resolved is settled by a reopen or by a DDL (not by the
 /// committer). Its waiter must get the indeterminate error, never "rolled
 /// back, safe to retry": the row IS durable. A row staged after the seal is
@@ -245,7 +245,7 @@ async fn a_failed_in_flight_commit_settled_elsewhere_keeps_its_error() {
     }
 }
 
-/// CP-2: a DDL (or a maintenance install) settles the in-flight batch and
+/// A DDL (or a maintenance install) settles the in-flight batch and
 /// then changes nothing, so it does not republish. The next inline group
 /// commit must republish before it acknowledges the batch's waiter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -292,7 +292,7 @@ async fn an_inline_group_commit_republishes_before_it_acks() {
     );
 }
 
-/// CP-5: with a batch in flight, the inline group commit returns at once
+/// With a batch in flight, the inline group commit returns at once
 /// instead of waiting for the committer's I/O under the writer lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_inline_group_commit_leaves_a_batch_in_flight_to_the_committer() {

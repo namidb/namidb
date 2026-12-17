@@ -1,4 +1,4 @@
-//! 3.6 c-write (FMW-4 / SRV-6): a concurrent-write fork charges its staged
+//! 3.6: a concurrent-write fork charges its staged
 //! rows and its read set to the statement's memory account as they grow,
 //! stops early (and is sent to the writer) when they do not fit, and its
 //! read set is counted in the process-wide gauge only while it lives.

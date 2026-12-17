@@ -319,12 +319,12 @@ struct SnapshotByteCache<K, V> {
     capacity_bytes: usize,
     max_entries: usize,
     clock: u64,
-    /// Entries visited choosing eviction victims (3.6 gate r3 FIELD2-3).
+    /// Entries visited choosing eviction victims (3.6).
     #[cfg_attr(not(test), allow(dead_code))]
     eviction_visits: u64,
 }
 
-/// 3.6 gate r3 (FIELD2-3): a full [`SnapshotByteCache`] evicts its oldest
+/// 3.6: a full [`SnapshotByteCache`] evicts its oldest
 /// eighth in one pass instead of scanning every entry for each single
 /// victim. The process-wide posting-length memo takes one insert per
 /// (sidecar, value) of a multi-value equality lookup: a 4,096-value
@@ -2786,7 +2786,7 @@ impl<'mt> Snapshot<'mt> {
         // One value per posting key (`1` and `1.0` share one); `null`
         // equals nothing.
         let mut keyed: Vec<(String, &Value)> = Vec::with_capacity(values.len());
-        // 3.6 gatefix2 (FIELD2-3): a set, not a linear search per value (a
+        // 3.6: a set, not a linear search per value (a
         // 4,096-value batch compared 8M keys).
         let mut seen_keys: HashSet<String> = HashSet::with_capacity(values.len());
         for value in values {
@@ -3004,7 +3004,7 @@ impl<'mt> Snapshot<'mt> {
         if advertised > max_candidates {
             return Ok(None);
         }
-        // 3.6 gatefix2 (FIELD2-3): with one cursor per (sidecar, value) a
+        // 3.6: with one cursor per (sidecar, value) a
         // k-way merge that scans every cursor per candidate is quadratic
         // (a 4,096-value correlated batch spent ~1.8 ms of CPU per outer
         // row). Many cursors are drained into one sorted, deduplicated list
@@ -3875,7 +3875,7 @@ impl<'mt> Snapshot<'mt> {
         // (Canonicalising `key_part` would also change unique-constraint
         // conflict semantics, which is a separate decision.)
         //
-        // 3.6 gatefix2 (FIELD2-2): instead, probe the overlay once per
+        // 3.6: instead, probe the overlay once per
         // numeric variant the value is Cypher-equal to (`I64(n)` and
         // `F64(n)`, both zeros) and confirm the union below with Cypher
         // equality. Declining made every keyed lookup of an integer key
@@ -4263,7 +4263,7 @@ impl<'mt> Snapshot<'mt> {
     /// demote to a label scan unless every in-scope SST is covered, so
     /// `covered < in_scope` means "the index exists in the schema but this
     /// snapshot pays scan prices" — the physical-route fact EXPLAIN
-    /// annotates (item 39). `(0, 0)` = memtable-only (no SSTs in scope;
+    /// annotates. `(0, 0)` = memtable-only (no SSTs in scope;
     /// the claimant map serves natively).
     pub fn property_index_coverage(&self, label: &str, property: &str) -> (usize, usize) {
         let in_scope: Vec<usize> = self
@@ -5518,7 +5518,7 @@ impl<'mt> Snapshot<'mt> {
                 set.insert(edge_type.clone());
             }
         }
-        // 3.6 gatefix2 (FIELD2-1): a read-your-own-writes snapshot also
+        // 3.6: a read-your-own-writes snapshot also
         // observes the relationship types its staged overlay holds, so a
         // `CREATE (a)-[:NEW]->(b) ... CALL algo.wcc()` in one statement
         // projects the edges of a type first created by that statement.
@@ -5962,7 +5962,7 @@ impl<'mt> Snapshot<'mt> {
         Ok(result)
     }
 
-    /// 3.6 gatefix2 (FIELD2-2): [`Self::lookup_node`] for the keyed point
+    /// 3.6: [`Self::lookup_node`] for the keyed point
     /// reads of a write statement (a unique-key match per UNWIND row). A
     /// cold id resolves through the batched lookup, whose node locator and
     /// decoded row-group tiers stay warm across rows, instead of the per-SST
@@ -14499,7 +14499,7 @@ impl<'mt> Snapshot<'mt> {
             .take(PREFETCH_NODE_SST_LIMIT)
             .map(|idx| &self.manifest.manifest.ssts[idx])
             .collect();
-        // 3.6 gate 3 (FIELD2-8): their navigation (a HEAD and two or three
+        // 3.6: their navigation (a HEAD and two or three
         // reads per sidecar, hundreds of requests on a deep L0) ran here at
         // full speed, beside the search and node metadata the first
         // statements wait for, and doubled the requests of the first search
@@ -14546,7 +14546,7 @@ impl<'mt> Snapshot<'mt> {
                 } else {
                     None
                 };
-                // 3.6 r3 (ab2-01): by default the 3.5.5 order, vector codes
+                // 3.6: by default the 3.5.5 order, vector codes
                 // then full-text metadata, then the 3.6 c-cold sidecar
                 // leaves. Text metadata and sidecar leaves first
                 // (`NAMIDB_WARM_TEXT_FIRST=1`, 3.6.0-rc3) held the codes
@@ -14563,7 +14563,7 @@ impl<'mt> Snapshot<'mt> {
                 // statement waits on them the way searches wait on codes and
                 // text metadata, and on that store their ~54 MB, fetched
                 // four spans at a time, competed with the first searches.
-                // Their deferred navigation (FIELD2-8) runs in the same scope
+                // Their deferred navigation runs in the same scope
                 // just before them, each tree waiting for running statements.
                 let nav_descs = &sidecar_descs;
                 let sidecar_tier = |sidecars: Vec<_>| {
@@ -17737,7 +17737,7 @@ impl EqualityNodePostingCursor {
 /// Pop the lowest NodeId across sorted posting cursors and advance every
 /// source currently pointing at it. Advancing all equal heads deduplicates
 /// stale versions across overlapping LSM levels without a `BTreeSet`.
-/// 3.6 gatefix2 (FIELD2-3): above this many posting cursors a multi-value
+/// 3.6: above this many posting cursors a multi-value
 /// equality lookup drains them into one sorted list instead of merging.
 const EQUALITY_MULTI_FLATTEN_CURSORS: usize = 8;
 
@@ -18079,7 +18079,7 @@ fn probe_is_numeric(value: &Value) -> bool {
     matches!(value, Value::I64(_) | Value::F64(_))
 }
 
-/// 3.6 gatefix2 (FIELD2-2): `NAMIDB_TX_NUMERIC_PROBE=0` declines a numeric
+/// 3.6: `NAMIDB_TX_NUMERIC_PROBE=0` declines a numeric
 /// equality probe of a write transaction's overlay index (the caller scans
 /// the label), as 3.6.0-rc2 did.
 fn transactional_numeric_probe_enabled() -> bool {
@@ -18087,7 +18087,7 @@ fn transactional_numeric_probe_enabled() -> bool {
     *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_TX_NUMERIC_PROBE"))
 }
 
-/// 3.6 gatefix2 (FIELD2-2): `NAMIDB_POINT_LOOKUP_BATCHED=0` resolves a
+/// 3.6: `NAMIDB_POINT_LOOKUP_BATCHED=0` resolves a
 /// cold `lookup_node` with the per-SST walk (3.6.0-rc2) instead of the
 /// batched lookup's locator and decoded row-group tiers.
 fn point_lookup_batched_enabled() -> bool {
@@ -18095,7 +18095,7 @@ fn point_lookup_batched_enabled() -> bool {
     *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_POINT_LOOKUP_BATCHED"))
 }
 
-/// 3.6 gatefix2 (FIELD2-2): numeric lookups a concurrent-write fork answers
+/// 3.6: numeric lookups a concurrent-write fork answers
 /// with a label scan before it gives the fork up
 /// (`NAMIDB_TX_NUMERIC_FORK_SCANS`, default 16; `0` never gives up, as
 /// 3.6.0-rc2).
@@ -19776,7 +19776,7 @@ pub(crate) mod tests {
         assert!(cache.used_bytes() <= 700);
     }
 
-    /// 3.6 gate r3 (FIELD2-3): a full cache does not scan every entry per
+    /// 3.6: a full cache does not scan every entry per
     /// insert. 45k inserts into a 10k-entry cache visited ~450M entries with
     /// the per-victim scan; batch eviction keeps it a small multiple of the
     /// inserts, and the most recently used entries survive.

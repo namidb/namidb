@@ -93,13 +93,18 @@ included, and its readiness probe for as long as it idled.
 An HTTP request takes this one admission only once its body has arrived:
 it reads the body first, so a client slow to send its body does not hold
 every other statement off while the probe, seeing nothing running, says
-ready. Bodies read this way share 4 MiB in all, counted by their declared
-size; a request with no declared size (chunked) or a larger one may read
-1 MiB of its body this way and is refused with `503 memory_pressure` if
-the body is longer. A request that does not fit what is left of the 4 MiB
-waits for room and is refused at the end of its admission wait. Either
-refusal is what every statement over the ceiling got before 3.8.0; no
-request takes the admission before its body.
+ready. The body bytes read this way share 4 MiB in all, counted as they
+arrive: a size a client declares counts for nothing until its bytes come,
+so clients slow to send their bodies hold back no one else. The read ends
+with the request's admission wait (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, at
+most half the read timeout): a body not complete by then is refused with
+`503 memory_pressure`, the connection is closed, and its bytes are given
+back. Bytes that do not fit what is left of the 4 MiB wait for room
+within that same wait. A request with no declared size (chunked) or a
+size over 4 MiB may read 1 MiB of its body this way and is refused with
+`503 memory_pressure` if the body is longer. Each refusal is what every
+statement over the ceiling got before 3.8.0; no request takes the
+admission before its body.
 A Bolt message is admitted whole, so it never waits on the client.
 
 Idle admission needs the per-query budget: the running-statement stop is

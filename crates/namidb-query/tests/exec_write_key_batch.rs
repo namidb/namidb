@@ -1,4 +1,4 @@
-//! 3.6 gate r3 (FIELD2-2, F5): a write statement's correlated lookups by
+//! 3.6: a write statement's correlated lookups by
 //! non-String keys (`UNWIND $rows AS row MATCH (a:A {k: row.s}), (b:B {k:
 //! row.d}) CREATE (a)-[:R]->(b)` over integer keys) are resolved for the
 //! whole input in one batch, like String keys, instead of one point read
@@ -324,7 +324,7 @@ fn pair_rows(n: i64, salt: i64) -> Params {
 const PAIRS: &str = "UNWIND $rows AS row MATCH (a:A {k: row.s}), (b:B {k: row.d}) \
                      CREATE (a)-[:R]->(b) RETURN a.k AS s, b.k AS d";
 
-/// FIELD2-2: the integer-keyed relationship load costs a bounded number of
+/// The integer-keyed relationship load costs a bounded number of
 /// round trips whatever its row count, with the per-row route's rows.
 #[tokio::test(start_paused = true)]
 async fn integer_keyed_relationship_load_is_one_batch() {
@@ -388,7 +388,7 @@ async fn integer_keyed_relationship_load_is_one_batch() {
     );
 }
 
-/// FIELD2-2 (RYOW): with node mutations already staged, the writer's unique
+/// Read your own writes: with node mutations already staged, the writer's unique
 /// index is seeded for the whole batch; created, re-keyed and deleted keys
 /// are seen exactly as the per-row route sees them.
 #[tokio::test(start_paused = true)]
@@ -462,7 +462,7 @@ async fn staged_writes_are_seen_by_the_batched_lookup() {
     );
 }
 
-/// F5: a NON-unique indexed integer lookup inside a write (bulk relationship
+/// A NON-unique indexed integer lookup inside a write (bulk relationship
 /// load) is one batch too, with the per-row route's rows (duplicates
 /// included).
 #[tokio::test(start_paused = true)]
@@ -495,7 +495,7 @@ async fn non_unique_integer_lookup_in_a_write_is_one_batch() {
     );
 }
 
-/// FIELD2-2: in a concurrent-write fork the integer-keyed load runs
+/// In a concurrent-write fork the integer-keyed load runs
 /// optimistically (the per-row route gave the fork up: a unique probe it
 /// could not answer needed a population scan).
 #[tokio::test(start_paused = true)]
@@ -517,7 +517,7 @@ async fn integer_keyed_load_runs_on_a_fork() {
     assert!(!writer.concurrent_log().needs_scan(&["A", "B"]));
 }
 
-/// stress-r2-2: an integer unique key whose property name another label
+/// An integer unique key whose property name another label
 /// declares as a String unique key is answered from the shared equality
 /// sidecar (which now also harvests the numbers), so a point MERGE runs on a
 /// fork; the ordered String route over the other label is unchanged.

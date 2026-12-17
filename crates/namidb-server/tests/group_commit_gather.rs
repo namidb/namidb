@@ -1,4 +1,4 @@
-//! 3.6 r3-write (FIELD2-4): with the fw1 pipeline the group committer sealed
+//! 3.6: with the fw1 pipeline the group committer sealed
 //! the next batch the moment the previous one installed, so the writers that
 //! batch acknowledged always missed it: under a closed loop of N writers the
 //! batches alternated between two halves of N/2 and each statement waited

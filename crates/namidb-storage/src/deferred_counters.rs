@@ -1,4 +1,4 @@
-//! 3.6 c-write (FMW-7): process-wide counters that a discarded attempt must
+//! 3.6: process-wide counters that a discarded attempt must
 //! not move.
 //!
 //! A concurrent write statement first runs against a fork of the writer

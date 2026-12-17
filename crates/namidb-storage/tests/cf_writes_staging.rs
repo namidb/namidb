@@ -1,7 +1,7 @@
-//! 3.6 cf-writes: the staging-during-commit caps (CP-6) never fail a
-//! statement midway for its own size (WP-1), a rolled-back statement's bytes
-//! leave the counters (WP-2), and the process-wide cap refuses only a writer
-//! over its fair share (WP-2).
+//! 3.6: the staging-during-commit caps never fail a
+//! statement midway for its own size, a rolled-back statement's bytes
+//! leave the counters, and the process-wide cap refuses only a writer
+//! over its fair share.
 //!
 //! One sequential test: the caps and counters are process-wide.
 
@@ -55,7 +55,7 @@ async fn staging_caps_bound_the_backlog_not_the_statement() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     namidb_storage::set_staging_during_commit_cap_for_tests(Some(4 * 1024));
 
-    // ── WP-1: a statement admitted behind an in-flight commit runs to its
+    // ── a statement admitted behind an in-flight commit runs to its
     // end although it alone stages far past the cap.
     let (mut a, a_paths) = open(&store, "cf-writes-a").await;
     in_flight(&mut a, 0, 10).await;
@@ -87,7 +87,7 @@ async fn staging_caps_bound_the_backlog_not_the_statement() {
     a.rollback_staged_request(mark);
     assert_eq!(namidb_storage::staged_during_commit_bytes(), behind);
 
-    // ── WP-2: a rolled-back statement's bytes leave the counters.
+    // ── a rolled-back statement's bytes leave the counters.
     a.settle_in_flight().await.unwrap();
     assert_eq!(namidb_storage::staged_during_commit_bytes(), 0);
     a.commit_batch().await.unwrap();
@@ -122,7 +122,7 @@ async fn staging_caps_bound_the_backlog_not_the_statement() {
     a.settle_in_flight().await.unwrap();
     a.commit_batch().await.unwrap();
 
-    // ── WP-2 (process-wide): a writer over the total cap but under its
+    // ── Process-wide: a writer over the total cap but under its
     // share is admitted; the one over its share is refused.
     namidb_storage::set_staging_during_commit_cap_for_tests(Some(0));
     namidb_storage::set_staging_during_commit_total_cap_for_tests(Some(8 * 1024));

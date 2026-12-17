@@ -307,7 +307,7 @@ async fn open_over_orphan(versions: u64) -> OpenCost {
     cost
 }
 
-/// stress-r2-1: an open over an orphan costs the same requests and LIST
+/// An open over an orphan costs the same requests and LIST
 /// pages at 100 and at 10,000 versions, and lists no manifest directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_orphan_claim_costs_the_same_at_any_pointer_version() {

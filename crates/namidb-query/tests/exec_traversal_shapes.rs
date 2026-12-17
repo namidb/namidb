@@ -282,7 +282,7 @@ const QUERIES: &[&str] = &[
     "MATCH (a:P)-[:K*1..2]-(f) WHERE rand() < 2 RETURN DISTINCT f.mid AS m",
     "MATCH (a:P {k: $k})-[:K*1..2]-(f) WHERE NOT a = f WITH DISTINCT f \
      MATCH (f)-[:LOC]->(c:C) RETURN c.mid AS c, count(*) AS n",
-    // C2: chains of row-local operators, and the exact length two.
+    // Chains of row-local operators, and the exact length two.
     "MATCH (a:P)-[:K*2..2]-(f) RETURN DISTINCT f.mid AS m",
     "MATCH (a:P)-[:K*2..2]->(f:Q) WITH DISTINCT a, f RETURN a.mid AS a, f.mid AS f",
     "MATCH (a:P {k: $k})-[:K*2..2]-(f) WITH DISTINCT f, a RETURN f.mid AS f, a.mid AS a",
