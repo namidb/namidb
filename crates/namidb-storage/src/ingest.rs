@@ -6652,7 +6652,12 @@ mod tests {
                 }
                 _ => {
                     writer
-                        .upsert_edge("R", NodeId::new(), NodeId::new(), &EdgeWriteRecord::default())
+                        .upsert_edge(
+                            "R",
+                            NodeId::new(),
+                            NodeId::new(),
+                            &EdgeWriteRecord::default(),
+                        )
                         .unwrap();
                     assert!(!writer.replay_scan_pending());
                     assert_eq!(writer.node_keys.len(), 4);
