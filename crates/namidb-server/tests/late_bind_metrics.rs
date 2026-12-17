@@ -1,4 +1,4 @@
-//! 3.8 (Q8) over HTTP: LDBC Interactive 7's liker is bound as an id-only
+//! 3.8 over HTTP: LDBC Interactive 7's liker is bound as an id-only
 //! stub below the grouping and its message with `id` only, both are
 //! hydrated where the statement reads them (the rows the final top-k ranks,
 //! the rows it returns), the answer is the plain one, EXPLAIN names the late

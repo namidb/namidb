@@ -1,4 +1,4 @@
-//! 3.8 (S8 with W8, review rW89-3): `/v0/health?ready=warm` waits for the
+//! 3.8: `/v0/health?ready=warm` waits for the
 //! open-time filter membership partitions (the `filter_sets` warm-up
 //! phase), bounded by `NAMIDB_WARM_FILTER_SETS_MAX_WAIT`.
 //!

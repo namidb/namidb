@@ -748,7 +748,7 @@ impl SectionBuilder {
         Ok(block)
     }
 
-    /// 3.8 W5: append the pages of `other`, whose blocks the caller has
+    /// 3.8: append the pages of `other`, whose blocks the caller has
     /// just copied to `out` right after this builder's blocks, as if they
     /// had been pushed here (offsets move by this builder's length).
     pub(crate) fn append_section(&mut self, other: SectionBuilder) -> Result<(), Error> {
@@ -1748,8 +1748,8 @@ const RERANK_SMALL_K: usize = 128;
 /// it lets the `k`-th exact score prune the rest before they are read. The
 /// code bound is probabilistic, though (`epsilon` 1.9: a few rows in a
 /// hundred fall outside it), and the rows of the first wave are read whether
-/// or not their bound holds, which is what 3.7's `8k` buys. Measured (3.8
-/// S1): `2k` lost 0.1-0.5% recall@k on test corpora and 768-d sets, and at
+/// or not their bound holds, which is what 3.7's `8k` buys. Measured (3.8):
+/// `2k` lost 0.1-0.5% recall@k on test corpora and 768-d sets, and at
 /// `k = 10` every first wave below `8k` lost some; `4k` for `k >= 32` lost
 /// less but not nothing. Both are opt-in.
 fn small_k_first_wave(mode: super::RerankFirstWave, k: usize, rerank_k: usize) -> usize {
@@ -5437,8 +5437,8 @@ mod tests {
     /// upper bound reaches the `k`-th best estimate) re-rank no more rows
     /// than 3.7's first wave, return exact scores, and keep recall against
     /// the exact top-`k` within what the probabilistic code bound gives up.
-    /// Both are opt-in: `legacy` (3.7's first wave) is the default (3.8 fix
-    /// round f6: `half`, the S10 default, missed neighbours 3.7.0 returns).
+    /// Both are opt-in: `legacy` (3.7's first wave) is the default (in 3.8
+    /// `half`, an earlier default, missed neighbours 3.7.0 returns).
     #[tokio::test]
     async fn smaller_first_waves_rerank_fewer_rows_and_legacy_is_the_default() {
         use super::super::RerankFirstWave;
@@ -5605,7 +5605,7 @@ mod tests {
         super::super::PROBE_FLOOR_OVERRIDE.with(|cell| cell.set(None));
     }
 
-    /// 3.8 S10: the leaf ranking from the precomputed leaf table returns
+    /// 3.8: the leaf ranking from the precomputed leaf table returns
     /// exactly 3.7's order for every metric, with and without the RaBitQ
     /// section, for zero and mismatched-length queries too.
     #[tokio::test]
@@ -5641,8 +5641,8 @@ mod tests {
         }
     }
 
-    /// Review rS10-2: from `k = 32` the opt-in row floor (`fast`) keeps
-    /// 3.7's page width (the S10 row floor cut recall@k under 0.955 at
+    /// From `k = 32` the opt-in row floor (`fast`) keeps
+    /// 3.7's page width (the row floor cut recall@k under 0.955 at
     /// 32 <= k < 92 on the Cohere set); below it the row floor applies, as
     /// `engine` gives.
     #[tokio::test]
@@ -5695,8 +5695,8 @@ mod tests {
         super::super::PROBE_FLOOR_OVERRIDE.with(|cell| cell.set(None));
     }
 
-    /// 3.8 fix round f6: by default every `k` probes 3.7's page width and
-    /// re-ranks 3.7's first wave (the S10 row floor and the `half` wave
+    /// 3.8: by default every `k` probes 3.7's page width and
+    /// re-ranks 3.7's first wave (the row floor and the `half` wave
     /// answered less accurately than 3.7.0 and are opt-in), so a default
     /// search answers exactly what the 3.7 settings answer.
     #[tokio::test]
@@ -5754,7 +5754,7 @@ mod tests {
         }
     }
 
-    /// 3.8 S10, opt-in since the f6 fix round (`fast`): a row floor of 28k
+    /// 3.8, opt-in (`fast`): a row floor of 28k
     /// rows at `ef = 64`, scaled with `ef`, capped at 3.7's page width, with
     /// 3.7's filtered widening budget. It never probes wider than 3.7 and
     /// covers at least the floor (or the cap) rows.
@@ -5935,7 +5935,7 @@ mod tests {
         assert!(shared.required_bytes <= whole_pool.required_bytes);
     }
 
-    /// 3.8 S5: a search granted any amount of read-ahead between the
+    /// 3.8: a search granted any amount of read-ahead between the
     /// minimal plan and its full plan re-plans within what it holds, and
     /// its batches never shrink below one page.
     #[tokio::test]

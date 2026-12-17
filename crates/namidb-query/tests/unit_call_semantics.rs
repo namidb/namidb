@@ -1,5 +1,5 @@
-//! rQ13-2 (second pass) and the "CREATE after a writing CALL" finding
-//! (already in 3.7.0): openCypher semantics of a writing CALL subquery.
+//! Writing CALL subqueries, and CREATE after a writing CALL (already in
+//! 3.7.0): openCypher semantics of a writing CALL subquery.
 //!
 //! - A unit subquery (no RETURN) runs once per outer row and keeps that row
 //!   exactly once and unchanged, whether its body yields 0, 1 or many rows;

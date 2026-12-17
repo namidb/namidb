@@ -1,6 +1,5 @@
-//! rW67-2 / xDefaults-2 regression (the review repro, kept). Before the
-//! fix, W7's cold queue bound (NAMIDB_READ_QUEUE_COLD_MAX, then 16 x read
-//! slots, at least 64 by default) applied whenever the drain meter held
+//! Regression. Before the fix, the 3.8 read admission's cold queue bound
+//! (NAMIDB_READ_QUEUE_COLD_MAX, then 16 x read slots, at least 64 by default) applied whenever the drain meter held
 //! fewer than 20 saturated completions over 2 whole seconds in the last
 //! 10 s: not only after a restart but after every 10 s without saturation.
 //! A burst of fast reads from idle got immediate 503 queue_full for every

@@ -1,4 +1,4 @@
-//! 3.8 W10: the one-round-trip commit (opt-in, `NAMIDB_COMMIT_ACK=body`).
+//! 3.8: the one-round-trip commit (opt-in, `NAMIDB_COMMIT_ACK=body`).
 //!
 //! ## The 3.7 commit (`NAMIDB_COMMIT_ACK=pointer`, the default)
 //!

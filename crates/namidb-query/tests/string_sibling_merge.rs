@@ -1,4 +1,4 @@
-//! rW12-3 (review of 3.8 W2): the sibling-lookup merge also covers String
+//! The sibling-lookup merge also covers String
 //! keys. `UNWIND $rows AS row MATCH (a:L {k: row.s}) MATCH (b:L {k: row.d})`
 //! resolves both endpoint key lists in one batched lookup when `k` is a
 //! String (UUID strings are a common relationship key), not only for
@@ -343,7 +343,7 @@ fn pairs(label: &str) -> String {
     )
 }
 
-/// rW12-3: with the sibling merge on, both endpoint MATCHes of a unique
+/// With the sibling merge on, both endpoint MATCHes of a unique
 /// String key resolve in one batched lookup: the same rows as with it off
 /// (and as the per-row route), with fewer reads and dependent round trips.
 #[tokio::test(start_paused = true)]
@@ -364,7 +364,7 @@ async fn unique_string_endpoints_share_one_lookup() {
     assert!(on.rounds < off.rounds, "{on:?} vs {off:?}");
 }
 
-/// rW12-3: the same for an indexed (non-unique) String key.
+/// The same for an indexed (non-unique) String key.
 #[tokio::test(start_paused = true)]
 async fn indexed_string_endpoints_share_one_lookup() {
     namidb_storage::fresh_objects::set_budget_for_tests(Some(0));
@@ -383,7 +383,7 @@ async fn indexed_string_endpoints_share_one_lookup() {
     assert!(on.rounds < off.rounds, "{on:?} vs {off:?}");
 }
 
-/// rW12-3: an outer key that reads the inner binding is not in the shared
+/// An outer key that reads the inner binding is not in the shared
 /// batch and takes the outer operator's own lookup; staged node mutations
 /// turn the merge off. Both keep the rows.
 #[tokio::test(start_paused = true)]

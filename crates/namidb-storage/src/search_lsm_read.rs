@@ -2153,7 +2153,7 @@ async fn index_expanded_text_query(
     // The term limit (`NAMIDB_SEARCH_TEXT_MAX_TERMS`) counts the typed
     // query, prefixes once each, and the caller checked it before any
     // posting was read; the expansions (at most 64 per prefix) are bounded
-    // here by the workspace only, as on the exact scan (review rS34-1).
+    // here by the workspace only, as on the exact scan.
     let mut expanded = query.clone();
     expanded.prefixes.clear();
     let mut prefix_expansions = Vec::with_capacity(query.prefixes.len());
@@ -4310,7 +4310,7 @@ async fn text_search_in_share(
     fresh: &TextFreshness,
     members: Option<&[[u8; 16]]>,
 ) -> Result<ActiveSearch<Vec<(NodeId, f64)>>> {
-    // 3.8 W1: one `namidb::search_timing` event per stage (op_timing).
+    // 3.8: one `namidb::search_timing` event per stage (op_timing).
     use crate::op_timing::SearchStage;
     let mut stage = SearchStage::start("open_generation");
     let generation = match open_text_generation_with(snapshot, index_name, fresh.is_dirty()).await?

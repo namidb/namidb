@@ -1,4 +1,4 @@
-//! 3.6 S1 outcome classification through the group commit: a sealed group
+//! 3.6 outcome classification through the group commit: a sealed group
 //! whose pointer a peer's stall repair published (with this commit's exact
 //! bytes) acknowledges every member; one whose outcome the store leaves
 //! ambiguous answers every member "unknown", which neither HTTP nor Bolt

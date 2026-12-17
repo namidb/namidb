@@ -107,7 +107,7 @@ async fn run(
 #[tokio::test]
 async fn collect_is_charged_once() {
     let writer = corpus("fpl-collect-peak").await;
-    // 3.8 (Q2): the routes are compared with node values charged to every
+    // 3.8: the routes are compared with node values charged to every
     // holder, the rule they were built against (this runtime is
     // single-threaded, so the override covers every node the statements
     // build). Charged once, the legacy route stops counting the expanded

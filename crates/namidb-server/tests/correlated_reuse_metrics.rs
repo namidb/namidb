@@ -1,4 +1,4 @@
-//! 3.8 (Q1) over HTTP: the correlated-subquery route counters are exported
+//! 3.8 over HTTP: the correlated-subquery route counters are exported
 //! on `/v0/metrics`, and they show the app's two-OPTIONAL-MATCH statement
 //! evaluating its filter once per neighbour (not once per row x neighbour)
 //! and a correlated `CALL` over 300 equal rows running its body once.

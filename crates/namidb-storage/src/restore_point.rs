@@ -167,7 +167,7 @@ pub const RESTORE_POINT_HEADER_BYTES: u64 = 4096;
 /// Read the version and commit time of a retained manifest without decoding
 /// its SST list.
 ///
-/// 3.7 S7: one ranged GET of the body's first
+/// 3.7: one ranged GET of the body's first
 /// [`RESTORE_POINT_HEADER_BYTES`] instead of the whole body (bodies of large
 /// namespaces run to tens of megabytes, and the window refresh and the
 /// restore point resolver read them on every pass). A body whose header does
@@ -1354,7 +1354,7 @@ mod tests {
         }
     }
 
-    /// 3.7 S7 (c): a restore point is read from the first 4 KiB of its
+    /// 3.7 (c): a restore point is read from the first 4 KiB of its
     /// body, whatever the body's size; a header past that, a store that
     /// refuses ranges, and a missing body behave as before.
     #[tokio::test]

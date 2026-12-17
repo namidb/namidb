@@ -218,7 +218,7 @@ impl Ticket {
 }
 
 impl Ticket {
-    /// The admission was given back unused (rW67-4): undo the lane count
+    /// The admission was given back unused: undo the lane count
     /// and learn nothing from it.
     pub(crate) fn returned_unused(mut self) {
         self.admitted = None;

@@ -1,4 +1,4 @@
-//! 3.8 W7: read admission end to end over HTTP. Single-test binary: the
+//! 3.8: read admission end to end over HTTP. Single-test binary: the
 //! read gate and the admission settings are process-wide and configured
 //! from env, so this test owns the process.
 
@@ -193,9 +193,9 @@ async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
     assert!(text.contains("namidb_read_admission_wait_seconds_count"));
 
     // A request over the full HTTP cap waits for a permit at most the
-    // admission window (1 s here) and is then refused (rW67-2: refusing at
+    // admission window (1 s here) and is then refused (refusing at
     // once turned away bursts 3.7 served); the probes, the metrics and the
-    // operator routes (xConc-3) still answer. A router built with a cap of
+    // operator routes still answer. A router built with a cap of
     // two: two queued reads hold both request permits.
     std::env::set_var("NAMIDB_HTTP_MAX_CONCURRENCY", "2");
     // The two reads that fill the cap get a 6 s admission window, so they
@@ -233,7 +233,7 @@ async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
             "{probe} must answer while the cap is full: {answer:?}"
         );
     }
-    // xConc-3: the operator escape hatches are outside the Cypher cap. A
+    // The operator escape hatches are outside the Cypher cap. A
     // request through the cap would now wait 20 s for a permit (and then be
     // refused with `gate: http`); these answer well inside that, however
     // loaded the machine.

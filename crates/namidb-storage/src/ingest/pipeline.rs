@@ -306,7 +306,7 @@ pub(super) struct CommitFailure {
     /// `Some(m)` when the error was `Error::Precondition(m)`: rebuilt as the
     /// same variant.
     precondition: Option<String>,
-    /// `Some((version, detail))` when the outcome was unknown (3.6 S1): the
+    /// `Some((version, detail))` when the outcome was unknown (3.6: the
     /// waiters get the same indeterminate error, never "rolled back".
     unknown: Option<(u64, String)>,
     display: String,
@@ -546,7 +546,7 @@ impl DurableIo {
         // the next manifest commit overwrites the reference, and the janitor
         // sweeps the orphan.
         let next = self.next(base_seq);
-        // 3.8 W10: with `NAMIDB_COMMIT_ACK=body` the commit is acknowledged
+        // 3.8: with `NAMIDB_COMMIT_ACK=body` the commit is acknowledged
         // once the WAL segment and the body landed; the pointer the previous
         // such commit still owes is settled in this same round.
         let body_ack = crate::commit_ack::body_ack_enabled();
@@ -563,7 +563,7 @@ impl DurableIo {
                 Ok(())
             }
         };
-        // 3.8 W1: each request of the two round trips is timed
+        // 3.8: each request of the two round trips is timed
         // (`namidb_commit_io_seconds`).
         let (wal_result, body_result, owed_result) = tokio::join!(
             timed_commit_io(
@@ -590,7 +590,7 @@ impl DurableIo {
             Ok(_) => {
                 let pointer = match body_result {
                     Ok(pointer) => pointer,
-                    // 3.6 S1: the WAL landed and the body create's answer was
+                    // 3.6: the WAL landed and the body create's answer was
                     // lost: if the body landed too, a peer's stall repair
                     // publishes this commit. Not a failure to retry.
                     Err(Error::ObjectStore(error))
@@ -606,7 +606,7 @@ impl DurableIo {
                     Err(error) => return Err(error),
                 };
                 if body_ack {
-                    // 3.8 W10: the body owns the version and the WAL segment
+                    // 3.8: the body owns the version and the WAL segment
                     // matches it, so the commit is durable now (a claim's
                     // stall repair publishes exactly this pointer). The
                     // pointer is created off the acknowledgement path.
@@ -695,7 +695,7 @@ impl DurableIo {
                     }
                 }
             }
-            // 3.6 S1: a WAL PUT whose answer was lost next to a body that
+            // 3.6: a WAL PUT whose answer was lost next to a body that
             // landed (or whose answer was lost too) may still be adopted by
             // a peer's stall repair: indeterminate.
             Err(Error::ObjectStore(error))
@@ -723,8 +723,8 @@ impl DurableIo {
 
     /// A fence or CAS loss of the pointer create after this commit's WAL
     /// segment and manifest body both landed: definitive only when the store
-    /// shows another commit owns the version, indeterminate otherwise (3.6
-    /// S1). `NAMIDB_COMMIT_OUTCOME_CHECK=0` reports `err` as is (3.6.0).
+    /// shows another commit owns the version, indeterminate otherwise (3.6).
+    /// `NAMIDB_COMMIT_OUTCOME_CHECK=0` reports `err` as is (3.6.0).
     async fn lost_after_first_round(&mut self, version: u64, err: Error) -> Error {
         if !crate::manifest::commit_outcome_check_enabled() {
             return err;
@@ -764,7 +764,7 @@ impl DurableIo {
         .await
         {
             Ok(_) => {}
-            // 3.6 S1: the body landed and the WAL answer was lost: a repair
+            // 3.6: the body landed and the WAL answer was lost: a repair
             // adopts the commit if the segment landed too.
             Err(Error::ObjectStore(error)) if crate::manifest::commit_outcome_check_enabled() => {
                 return Err(self.unknown_outcome(
@@ -822,7 +822,7 @@ impl DurableIo {
         };
         if reloaded.manifest.epoch > self.fence.epoch {
             self.poisoned = true;
-            // 3.6 S1: a claim on top of this commit does not prove it lost:
+            // 3.6: a claim on top of this commit does not prove it lost:
             // the create may have landed (or a repair published it) first.
             let fenced = Error::Fenced {
                 mine: self.fence.epoch.as_u64(),
@@ -850,7 +850,7 @@ impl DurableIo {
                 expected: probe.version.saturating_sub(1),
                 found: reloaded.manifest.version,
             };
-            // 3.6 S1: only definitive when the store shows another commit
+            // 3.6: only definitive when the store shows another commit
             // owns the version.
             return Err(self.lost_after_first_round(probe.version, lost).await);
         }

@@ -1,4 +1,4 @@
-//! 3.8 S5: `search.hybrid` next to searches that hold the search workspace.
+//! 3.8: `search.hybrid` next to searches that hold the search workspace.
 //!
 //! - With the workspace free, a hybrid search's legs (a RaBitQ vector base
 //!   and an FT4 text base) reserve their read-ahead and answer.
@@ -7,7 +7,7 @@
 //!   same statements get trimmed read-ahead (the trimmed counter rises and
 //!   fewer read-ahead bytes are granted than asked for), never wait (the
 //!   contended counter does not move), and return the same rows with the
-//!   same score bits well within their deadline (review rS5-1: the hold used
+//!   same score bits well within their deadline (the hold used
 //!   to leave room for the whole read-ahead, so nothing was trimmed).
 //! - With the whole workspace held, the bytes a search cannot do without
 //!   still wait, and the statement ends at its deadline (`Timeout`), not

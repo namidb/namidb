@@ -1,4 +1,4 @@
-//! 3.8 W2: relationship endpoints. A write statement's correlated lookups
+//! 3.8: relationship endpoints. A write statement's correlated lookups
 //! `UNWIND $rows AS row MATCH (a:L {k: row.s}) MATCH (b:L {k: row.d})
 //! CREATE (a)-[:R]->(b)` used to
 //!
@@ -286,7 +286,7 @@ fn sorted_rows(rows: &[namidb_query::exec::row::Row]) -> Vec<String> {
     out
 }
 
-/// Which W2 parts are on.
+/// Which parts of the 3.8 endpoint resolution are on.
 #[derive(Debug, Clone, Copy)]
 struct Config {
     key_batch: bool,
@@ -395,7 +395,7 @@ fn pairs(label: &str) -> String {
 }
 
 /// Unique keys: the same rows in every configuration; the label prefilter
-/// drops the `Event` twins; the W2 route needs fewer reads and fewer
+/// drops the `Event` twins; the 3.8 route needs fewer reads and fewer
 /// dependent round trips than the 3.7 batch.
 #[tokio::test(start_paused = true)]
 async fn unique_endpoints_match_the_per_row_route_with_fewer_round_trips() {
@@ -407,7 +407,7 @@ async fn unique_endpoints_match_the_per_row_route_with_fewer_round_trips() {
     let (truth, per_row, _) = run(&f, &query, &params, PER_ROW).await;
     let (old_rows, old, _) = run(&f, &query, &params, BATCHED_37).await;
     let (new_rows, new, filtered) = run(&f, &query, &params, W2).await;
-    // rW12-1: the cold run reads no label sidecar (the prefilter uses only
+    // The cold run reads no label sidecar (the prefilter uses only
     // resident label ids and asks for the labels in the background); once
     // they are resident, the twins are dropped before any record is read.
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -461,7 +461,7 @@ async fn indexed_endpoints_match_the_per_row_route() {
     let (truth, per_row, _) = run(&f, &query, &params, PER_ROW).await;
     let (old_rows, old, _) = run(&f, &query, &params, BATCHED_37).await;
     let (new_rows, new, filtered) = run(&f, &query, &params, W2).await;
-    // rW12-1: dropped from resident label ids once the background loads
+    // Dropped from resident label ids once the background loads
     // landed (see the unique test).
     tokio::time::sleep(Duration::from_secs(5)).await;
     let (warm_rows, warm, warm_filtered) = run(&f, &query, &params, W2).await;

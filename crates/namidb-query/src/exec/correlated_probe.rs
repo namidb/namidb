@@ -278,7 +278,7 @@ pub fn set_single_hydration_for_tests(on: Option<bool>) {
 
 /// `NAMIDB_CORRELATED_SINGLE_HYDRATION=0`: the batched lookup returns ids
 /// and the matches are read again (3.7). Default: the views the equality was
-/// confirmed on are kept (3.8 W2), one node read per endpoint.
+/// confirmed on are kept (3.8), one node read per endpoint.
 fn single_hydration_enabled() -> bool {
     if let Some(on) = SINGLE_HYDRATION_TEST_OVERRIDE.with(std::cell::Cell::get) {
         return on;
@@ -347,7 +347,7 @@ impl ProbeMemo {
         if !enabled() || !batch_enabled() || label.is_empty() || self.declined {
             return Ok(prefetched);
         }
-        // 3.8 W1: a write's batched key / endpoint resolution is its
+        // 3.8: a write's batched key / endpoint resolution is its
         // `resolve` phase.
         let _resolve = namidb_storage::op_timing::PhaseTimer::start(
             namidb_storage::op_timing::WritePhase::Resolve,
@@ -375,7 +375,7 @@ impl ProbeMemo {
             return Ok(prefetched);
         }
         let mut ids: Vec<NodeId> = Vec::new();
-        // 3.8 W2 (fix A): the views the lookup confirmed, when kept.
+        // 3.8: the views the lookup confirmed, when kept.
         let mut found_views: Vec<NodeView> = Vec::new();
         let single = single_hydration_enabled();
         let mut answered: Vec<String> = Vec::new();

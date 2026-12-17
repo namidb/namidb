@@ -82,7 +82,7 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
             && body.contains("\"code\":\"overloaded\""),
         "rejection must be actionable: {body}"
     );
-    // 3.8 W6: Retry-After is sized from the queue's drain rate, 1-30 s
+    // 3.8: Retry-After is sized from the queue's drain rate, 1-30 s
     // plus up to 20% jitter (it was a constant 2 s).
     let retry_after: u64 = retry_after
         .as_deref()
@@ -165,7 +165,7 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(started.elapsed() < Duration::from_millis(100));
 
-    // 3.8 W7: a read waiting for memory headroom waits BEFORE it takes a
+    // 3.8: a read waiting for memory headroom waits BEFORE it takes a
     // slot, so the slot serves other reads meanwhile (it used to stay with
     // the waiter), and a memory refusal has no slot to give back.
     let starved = std::sync::Arc::new(

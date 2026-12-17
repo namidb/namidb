@@ -1970,7 +1970,7 @@ impl PagedRangeSource for PinnedObjectRangeSource {
     /// Without a range cache (`NAMIDB_RAM_PAGE_CACHE_MAX_BYTES=0` and no
     /// device tier) there are no cache pages to share: a dense batch read
     /// "as pages" would be one GET per range. It is coalesced into block
-    /// requests instead, as a sparse batch is (rW12-2).
+    /// requests instead, as a sparse batch is.
     async fn read_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         if ranges.len() <= NARROW_PROBE_PAGES {
             return self
@@ -4103,7 +4103,7 @@ mod tests {
         assert!(!super::sparse_ranges(&[]));
     }
 
-    /// rW12-2: a dense batch of ranges (a one-batch equality confirm's
+    /// A dense batch of ranges (a one-batch equality confirm's
     /// records) over a source with no range cache is coalesced into a few
     /// block requests instead of one GET per range, and each range comes
     /// back exactly. With a cache it still reads cache pages, which then

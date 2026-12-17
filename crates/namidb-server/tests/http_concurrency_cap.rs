@@ -1,6 +1,5 @@
-//! rW67-2 / xConc-3 regression (the review repro, kept). Before the fix,
-//! W7 turned the HTTP in-flight cap (NAMIDB_HTTP_MAX_CONCURRENCY, default
-//! 1024) from a waiting cap (3.7: tower GlobalConcurrencyLimitLayer, excess
+//! Regression. Before the fix, the 3.8 read admission turned the HTTP
+//! in-flight cap (NAMIDB_HTTP_MAX_CONCURRENCY, default 1024) from a waiting cap (3.7: tower GlobalConcurrencyLimitLayer, excess
 //! requests queue) into an immediate 503: requests over the cap that 3.7
 //! served were refused, and so were the operator routes
 //! (/v0/admin/queries, cancel, flush) that sat inside the cap. Now a request

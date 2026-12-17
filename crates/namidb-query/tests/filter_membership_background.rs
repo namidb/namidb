@@ -1,4 +1,4 @@
-//! 3.8 (S8): a filter's member set over the flushed corpus is built once per
+//! 3.8: a filter's member set over the flushed corpus is built once per
 //! process, on a task of its own, and every statement that needs it waits on
 //! that one build until its own deadline. A statement that times out leaves
 //! the build running and its answer kept; a String/Bool equality filter is
@@ -336,7 +336,7 @@ async fn one_background_build_answers_every_statement_and_every_value() {
     assert_eq!(recomputed() - read_before, 2, "one read per value");
 
     // 7. A namespace that closes cancels its queued and running builds.
-    //    Integration with W6/W8: a statement whose deadline passes while it
+    //    With the refusal contract and the warm-up report: a statement whose deadline passes while it
     //    waits on the build leaves a warming note on its trace (the server
     //    answers a retryable 503 `warming`, not a 504), and the build is
     //    listed in the namespace's `/v0/health` without holding readiness.

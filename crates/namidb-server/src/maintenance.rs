@@ -66,7 +66,7 @@ pub(crate) struct CompactionScheduler {
     /// (the worker's search pass or the first-build lane's), with the
     /// segment prefix that base replaces. A search pass leaves them alone.
     search_in_flight: StdMutex<SearchKeys>,
-    /// 3.8 W3: whether the first-build lane of this namespace is running,
+    /// 3.8: whether the first-build lane of this namespace is running,
     /// and whether a DDL asked for it again while it ran.
     #[cfg_attr(
         not(any(feature = "vector-index", feature = "text-index")),
@@ -78,21 +78,21 @@ pub(crate) struct CompactionScheduler {
         allow(dead_code)
     )]
     first_build_again: std::sync::atomic::AtomicBool,
-    /// 3.8 W4 (ingest-stall fix 8): when the running pass started (until its
+    /// 3.8: when the running pass started (until its
     /// Nodes and edge merges installed), and how long that took in the last
     /// pass that merged any: the `Retry-After` of an L0-stall refusal.
     room_pass_started: StdMutex<Option<Instant>>,
     last_room_pass_ms: std::sync::atomic::AtomicU64,
     /// One off-writer-lock flush build of this namespace at a time, held
-    /// from before the flush's cut to its install (review rW3-1). The
+    /// from before the flush's cut to its install. The
     /// periodic flush and the flush before a search index DDL would
     /// otherwise both build the same memtable, and only one of the two can
     /// install (flush lineage): the DDL waits for a flush in flight to
     /// install and then flushes what is left.
     flush_build: Arc<tokio::sync::Mutex<()>>,
     /// Periodic sweeps (or window refreshes) of this namespace waiting for
-    /// the write side of `maintenance_gate` without queueing on it (review
-    /// rW1011-1): the worker does not start a new pass, nor the next step
+    /// the write side of `maintenance_gate` without queueing on it: the
+    /// worker does not start a new pass, nor the next step
     /// of its pass ([`PassGate::PerStep`]), while one waits, so the sweep
     /// comes between two steps; other passes (the first-build
     /// lane, an admin drain) are not held back by the waiting sweep.
@@ -101,15 +101,15 @@ pub(crate) struct CompactionScheduler {
     /// Passes holding the read side of `maintenance_gate` now (any kind:
     /// worker, first-build lane, admin drain; see [`PassGuard`]). A loop of
     /// back-to-back passes lets a waiting sweep in between two of its passes
-    /// only when no other pass holds the gate (pass 2 of rW1011-1).
+    /// only when no other pass holds the gate.
     passes_holding: std::sync::atomic::AtomicUsize,
     /// Loops of back-to-back passes running now (the first-build lane, an
     /// admin drain; see [`BackToBackLoop`]). A periodic sweep that takes the
     /// gate while one runs gets the busy budget: the loop waits for it
-    /// (review rW1011-1, check pass 2).
+    /// (check pass 2).
     back_to_back_loops: std::sync::atomic::AtomicUsize,
     /// The worker's Nodes merge in flight and the first-build lane's base
-    /// installs (review rW3-2), see [`MergeActivationHandshake`].
+    /// installs, see [`MergeActivationHandshake`].
     merge_activation: StdMutex<MergeActivationHandshake>,
     merge_activation_changed: tokio::sync::Notify,
     /// Every compaction step of this namespace from before it takes its
@@ -226,8 +226,8 @@ impl<'a> SweepGuard<'a> {
 type SearchGenerationKey = (namidb_storage::search_lsm::SearchLsmKind, String);
 
 /// Keeps the first-build lane from activating a generation under a Nodes
-/// merge the worker prepared while that generation was Building (review
-/// rW3-2). Such a merge captured the generation as Building, so its install
+/// merge the worker prepared while that generation was Building.
+/// Such a merge captured the generation as Building, so its install
 /// is abandoned once the lane's base has activated it, and minutes of L0
 /// relief are redone. A base installed after the merge is rebased over it
 /// and activates with exact answers, and a merge whose basis already holds
@@ -398,7 +398,7 @@ struct TextReanalysisSlot {
     started: StartedAt,
 }
 
-/// What [`CompactionScheduler::periodic_sweep_guard`] got (3.8 W11).
+/// What [`CompactionScheduler::periodic_sweep_guard`] got (3.8).
 pub(crate) struct PeriodicSweepEntry<'a> {
     /// The sweep guard: with the gate, no compaction pass runs while it is
     /// held; without it ([`Self::beside_steps`]), the sweep keeps what the
@@ -436,24 +436,24 @@ impl PeriodicSweepEntry<'_> {
     }
 }
 
-/// Default of `NAMIDB_SWEEP_BUSY_BUDGET` (review rW1011-1).
+/// Default of `NAMIDB_SWEEP_BUSY_BUDGET`.
 pub(crate) const DEFAULT_SWEEP_BUSY_BUDGET: Duration = Duration::from_secs(5);
 
 /// Retired manifest versions one sweep between passes loads at most
-/// (review rW1011-1); the next one loads the next ones. Loading also stops
+/// ; the next one loads the next ones. Loading also stops
 /// at the middle of the budget; this cap bounds the memory of the
-/// superseded set. At 64, with one deletion at a time, the sweeps of W11's
+/// superseded set. At 64, with one deletion at a time, the sweeps of a
 /// 1.5 M-document ingest fell behind (12 GB in the store after the idle).
 pub(crate) const BUSY_SWEEP_MAX_RETIRED_VERSIONS: usize = 1024;
 
 /// How long a periodic sweep that runs between two compaction passes may go
 /// on deleting (`NAMIDB_SWEEP_BUSY_BUDGET`, a duration such as `5s`; default
-/// 5 s; `0s` = no budget, the 3.8 W11 behaviour). Such a sweep holds the
+/// 5 s; `0s` = no budget, the 3.8 behaviour). Such a sweep holds the
 /// maintenance gate, so every pass waits for it: it deletes in concurrent
 /// batches and stops at the budget, starts no retired-manifest load past
 /// the middle of the budget (and loads at most
-/// [`BUSY_SWEEP_MAX_RETIRED_VERSIONS`]), and the next tick resumes it. Review rW1011-1: unbounded, the
-/// sweeps of W11's 1.5 M-document ingest held the gate 7.6 to 41.2 s each.
+/// [`BUSY_SWEEP_MAX_RETIRED_VERSIONS`]), and the next tick resumes it. Unbounded, the
+/// sweeps of a 1.5 M-document ingest held the gate 7.6 to 41.2 s each.
 pub(crate) fn sweep_busy_budget() -> Duration {
     static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -526,7 +526,7 @@ pub(crate) fn sweep_beside_steps_enabled() -> bool {
     })
 }
 
-/// Default of `NAMIDB_SWEEP_IDLE_WAIT` (3.8 W11).
+/// Default of `NAMIDB_SWEEP_IDLE_WAIT` (3.8).
 pub(crate) const DEFAULT_SWEEP_IDLE_WAIT: Duration = Duration::from_secs(30);
 
 /// How long a periodic sweep waits for the compaction scheduler to go idle
@@ -559,11 +559,11 @@ fn parse_sweep_idle_wait(raw: Option<&str>) -> Duration {
 #[cfg(feature = "text-index")]
 const TEXT_REANALYSIS_SWEEP_MARGIN: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-/// Longest `Retry-After` of an L0-stall refusal (3.8 W4).
+/// Longest `Retry-After` of an L0-stall refusal (3.8).
 pub(crate) const L0_STALL_RETRY_AFTER_MAX_SECS: u64 = 60;
 
 /// L0 SSTs in one bucket at which a compaction pass treats writes as held
-/// back (3.8 W4, ingest-stall fix 2): the soft write stall, or half the hard
+/// back (3.8): the soft write stall, or half the hard
 /// bound without one; `0` = never. Set from the server settings at start.
 static WRITE_PRESSURE_L0: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(24);
 
@@ -732,12 +732,12 @@ impl CompactionScheduler {
     /// between, so a sweep waiting between passes
     /// ([`Self::between_passes_sweep_guard`], which only polls the gate)
     /// would wait out the whole loop, up to 128 drain passes, with the worker
-    /// parked meanwhile (pass 2 of rW1011-1). So after each of its passes the
+    /// parked meanwhile. So after each of its passes the
     /// loop lets a waiting sweep take the gate first, and then waits for the
     /// sweep itself (bounded by [`sweep_busy_budget`]). It does so only when
     /// no other pass holds the gate: while one does, the sweep cannot get in
     /// anyway, and the loop must not queue behind a running pass AND the
-    /// sweep (review rW1011-1); it lets the sweep in after its next pass
+    /// sweep; it lets the sweep in after its next pass
     /// instead (two such loops running at once defer it until one of them
     /// ends). The loop's first pass never waits for a waiting sweep.
     ///
@@ -745,7 +745,7 @@ impl CompactionScheduler {
     /// for its whole run, so a sweep that takes the gate meanwhile runs under
     /// the busy budget even when the compaction worker is idle: the loop is
     /// not the worker, and without it such a sweep had no deadline and the
-    /// loop waited for all of it (review rW1011-1, check pass 2).
+    /// loop waited for all of it (check pass 2).
     async fn back_to_back_pass_guard(&self, after_a_pass: bool) -> PassGuard<'_> {
         if after_a_pass {
             self.let_a_waiting_sweep_in().await;
@@ -897,7 +897,7 @@ impl CompactionScheduler {
     }
 
     /// The sweep guard for the periodic maintenance loop, taken between two
-    /// passes without queueing on the gate (review rW1011-1).
+    /// passes without queueing on the gate.
     ///
     /// Queued on the fair gate, a sweep waiting behind a long pass held back
     /// every pass that asked after it (the first-build lane of a `CREATE
@@ -923,7 +923,7 @@ impl CompactionScheduler {
     }
 
     /// A first-build base is planned: it is being built until the guard
-    /// drops (review rW3-2, [`MergeActivationHandshake`]).
+    /// drops ([`MergeActivationHandshake`]).
     fn lane_build(&self) -> LaneBuild<'_> {
         self.merge_activation
             .lock()
@@ -934,8 +934,8 @@ impl CompactionScheduler {
 
     /// A pass is about to take a Nodes merge basis: wait while a first-build
     /// base waits to install or installs, and, while `under_pressure` says
-    /// no, while one is being built; then mark the merge in flight (review
-    /// rW3-2, [`MergeActivationHandshake`]). `None` when cancelled.
+    /// no, while one is being built; then mark the merge in flight
+    /// ([`MergeActivationHandshake`]). `None` when cancelled.
     async fn begin_nodes_merge(
         &self,
         under_pressure: impl Fn() -> bool,
@@ -983,7 +983,7 @@ impl CompactionScheduler {
     /// A first-build base for `keys` is ready to install: wait while a Nodes
     /// merge in flight captured one of those generations as Building
     /// (or has not taken its basis yet), so the base installs after it
-    /// (review rW3-2, [`MergeActivationHandshake`]). `None` when cancelled.
+    /// ([`MergeActivationHandshake`]). `None` when cancelled.
     async fn lane_install_slot(
         &self,
         keys: &[(namidb_storage::search_lsm::SearchLsmKind, String)],
@@ -1225,7 +1225,7 @@ impl CompactionScheduler {
     }
 
     /// Seconds a write refused at the L0 hard bound should wait before it
-    /// retries (3.8 W4, ingest-stall fix 8): what the running pass is
+    /// retries (3.8): what the running pass is
     /// expected to need until its Nodes and edge merges install, judged by
     /// the last such pass, within 1..=[`L0_STALL_RETRY_AFTER_MAX_SECS`]. With
     /// no pass running, or none measured yet, the overload default.
@@ -1935,7 +1935,7 @@ pub(crate) fn request_compaction(
 }
 
 /// Schedule the base build of a full-text or vector index a DDL just
-/// created (3.8 W3). The DDL already started its Building generation
+/// created (3.8). The DDL already started its Building generation
 /// (when the memtable was empty after its flush), so a search pass can build
 /// the base now instead of at the next flush or maintenance tick.
 ///
@@ -1943,7 +1943,7 @@ pub(crate) fn request_compaction(
 /// where the worker is detached as before). Both the worker and the
 /// first-build lane started here belong to it: they observe its maintenance
 /// cancellation and eviction aborts and joins them, so neither outlives the
-/// incarnation and touches its replacement (review xConc-1).
+/// incarnation and touches its replacement.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_new_search_index_build(
@@ -2011,8 +2011,8 @@ pub(crate) fn schedule_new_search_index_build(
 /// registry incarnation (`None` single-tenant, where the worker is detached
 /// as before). The worker it starts observes the incarnation's maintenance
 /// cancellation and is tracked with its maintenance tasks, so eviction
-/// cancels and joins it and it never outlives the incarnation (review
-/// xConc-1). Nothing starts for a retired incarnation. `true` when a worker
+/// cancels and joins it and it never outlives the incarnation.
+/// Nothing starts for a retired incarnation. `true` when a worker
 /// started; `false` when the trigger went to a running one (or none ran).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn request_owned_compaction(
@@ -2082,7 +2082,7 @@ impl Drop for FirstBuildLaneFlag {
 }
 
 /// `NAMIDB_SEARCH_FIRST_BUILD_LANE` (default on): the first base of an index
-/// a DDL created is built beside a busy compaction worker (3.8 W3).
+/// a DDL created is built beside a busy compaction worker (3.8).
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 const FIRST_BUILD_LANE_ENV: &str = "NAMIDB_SEARCH_FIRST_BUILD_LANE";
 
@@ -2102,15 +2102,15 @@ fn env_flag_on(name: &str) -> bool {
 const FIRST_BUILD_LANE_MAX_PASSES: usize = 16;
 
 /// Build the first base of every Building generation, beside the worker
-/// (3.8 W3). Only those bases: opportunistic rebuilds, delta runs and the
+/// (3.8). Only those bases: opportunistic rebuilds, delta runs and the
 /// Nodes and edge merges stay with the worker, and a base either builds is
 /// registered in [`CompactionScheduler::search_in_flight`], so the two never
 /// build the same one. The install is an ordinary search compaction install:
 /// it rebases over whatever the worker installed meanwhile. A Nodes merge
 /// that captured the generation as Building is not thrown away by the
 /// activation: the base installs after it, and without write pressure no
-/// such merge starts while the base builds (review rW3-2,
-/// [`MergeActivationHandshake`]). A merge prepared before the DDL is still
+/// such merge starts while the base builds
+/// ([`MergeActivationHandshake`]). A merge prepared before the DDL is still
 /// abandoned by the catalog change and redone by the worker's next pass.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 #[allow(clippy::too_many_arguments)]
@@ -2252,7 +2252,7 @@ async fn run_worker(
             Ok(CompactionPass::Noop) => {}
             // A prepare abandoned at its install because the manifest moved
             // under it (another pass, a DDL) is expected and redone by the
-            // next pass: not an error (review rW3-2).
+            // next pass: not an error.
             Err(error @ namidb_storage::Error::Precondition(_)) => {
                 warn!(
                     namespace = %namespace,
@@ -2517,7 +2517,7 @@ async fn run_compaction_pass(
     // rewrites the corpus) nor a base build may hold back the cheap delta
     // consolidations that keep each index below its segment ceiling.
     let in_flight = &scheduler.search_in_flight;
-    // 3.8 W4 (ingest-stall fix 2): with writes held back by L0 debt, the
+    // 3.8: with writes held back by L0 debt, the
     // Nodes and edge merges that make room for them go first. Only the first
     // base of a Building generation (an index a user just created and waits
     // for) still runs ahead of them; every other base build or activation
@@ -3275,7 +3275,7 @@ enum PassScope {
     /// Nodes and edges (`CompactionBasis::prepare_without_search`); the
     /// search passes above already ran.
     WithoutSearch,
-    /// 3.8 W3: [`Self::SearchOnly`] for the first base of Building
+    /// 3.8: [`Self::SearchOnly`] for the first base of Building
     /// generations only, run by the first-build lane beside the worker.
     #[cfg_attr(
         not(any(feature = "vector-index", feature = "text-index")),
@@ -3299,7 +3299,7 @@ async fn run_scoped_pass(
     write_pressure: bool,
 ) -> namidb_storage::Result<CompactionPass> {
     // The worker's Nodes merge, from before its basis to its install, and
-    // the lane's base install wait for each other (review rW3-2).
+    // the lane's base install wait for each other.
     let nodes_merge = if scope == PassScope::WithoutSearch {
         match scheduler
             .begin_nodes_merge(|| write_pressure_now(snapshot).is_some(), cancel)
@@ -3399,8 +3399,7 @@ async fn run_scoped_pass(
         );
         return Ok(CompactionPass::Noop);
     }
-    // Without write pressure, a Nodes merge waits for this first base
-    // (review rW3-2).
+    // Without write pressure, a Nodes merge waits for this first base.
     let _lane_build = (scope == PassScope::FirstBuilds).then(|| scheduler.lane_build());
 
     // A long pass started at the memory ceiling would only add its working
@@ -3518,7 +3517,7 @@ async fn run_scoped_pass(
     };
 
     // A first-build lane base installs after a Nodes merge in flight that
-    // captured its generation as Building (review rW3-2).
+    // captured its generation as Building.
     let _lane_install = if scope == PassScope::FirstBuilds {
         let keys: Vec<_> = basis
             .planned_search_bases()
@@ -4815,7 +4814,7 @@ mod tests {
         }
     }
 
-    /// 3.8 W11 (W3 left it to benchmark logs): the first base of a full-text
+    /// 3.8: the first base of a full-text
     /// index a DDL created is built by the first-build lane while the
     /// compaction worker is stuck in a long Nodes merge, so the index becomes
     /// active without waiting for that pass. The worker's pass then still
@@ -4940,7 +4939,7 @@ mod tests {
         }
     }
 
-    /// Review rW3-2: the worker's Nodes merge, prepared while a new index's
+    /// The worker's Nodes merge, prepared while a new index's
     /// generation is Building (the first-build lane had it in flight, so the
     /// worker's own search step left it alone), is not thrown away when the
     /// lane's base activates that generation: the base installs after the
@@ -5085,7 +5084,7 @@ mod tests {
         }
     }
 
-    /// Review rW3-2: without write pressure a Nodes merge waits for a first
+    /// Without write pressure a Nodes merge waits for a first
     /// base being built; under pressure it goes ahead. While a first base
     /// waits to install or installs, no merge starts at all.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5148,7 +5147,7 @@ mod tests {
         assert_eq!(scheduler.merge_activation.lock().unwrap().lane_builds, 0);
     }
 
-    /// 3.8 W11: `NAMIDB_SWEEP_IDLE_WAIT` parses durations; anything else
+    /// 3.8: `NAMIDB_SWEEP_IDLE_WAIT` parses durations; anything else
     /// keeps the default.
     #[test]
     fn the_sweep_idle_wait_parses_durations() {
@@ -5159,7 +5158,7 @@ mod tests {
         assert_eq!(parse_sweep_idle_wait(Some("soon")), DEFAULT_SWEEP_IDLE_WAIT);
     }
 
-    /// 3.8 W11: under sustained ingest the scheduler never goes idle. The
+    /// 3.8: under sustained ingest the scheduler never goes idle. The
     /// periodic sweep still gets its guard, between two passes: it waits
     /// for the running pass to end (never starts during one) and keeps the
     /// next pass out until it is done.
@@ -5252,7 +5251,7 @@ mod tests {
         assert!(!text.contains("namidb_sweep_periodic_last_start_seconds 0\n"));
     }
 
-    /// Review rW1011-1: a periodic sweep waiting for a running pass does not
+    /// A periodic sweep waiting for a running pass does not
     /// queue on the gate, so a pass that asks after it (the first-build lane
     /// of a `CREATE INDEX`, an admin drain) starts at once instead of after
     /// the running pass AND the whole sweep. The sweep still runs between
@@ -5316,7 +5315,7 @@ mod tests {
         );
     }
 
-    /// Review rW1011-1: the sweep no longer queues on the gate, so the worker
+    /// The sweep no longer queues on the gate, so the worker
     /// yields to it between two passes: a worker with back-to-back passes
     /// (sustained ingest) cannot starve it, and no pass runs while it does.
     // Virtual time: every wait below is a
@@ -5560,7 +5559,7 @@ mod tests {
         scheduler.worker_dropped();
     }
 
-    /// Pass 2 of rW1011-1 (the check of the first fix): a loop of
+    /// A loop of
     /// back-to-back passes (an admin drain, up to 128 passes; the
     /// first-build lane, up to 16) re-takes the gate with nothing in
     /// between, so a sweep waiting between passes only got the gate once the
@@ -5624,7 +5623,7 @@ mod tests {
         );
     }
 
-    /// Pass 2 of rW1011-1: a loop of back-to-back passes lets a waiting
+    /// A loop of back-to-back passes lets a waiting
     /// sweep in only when no other pass holds the gate. While a long worker
     /// pass runs, the sweep cannot get in, and the loop's passes go on rather
     /// than queue behind that pass AND the sweep (the first fix's property,
@@ -5684,12 +5683,12 @@ mod tests {
         );
     }
 
-    /// Review rW1011-1 (check pass 2): a sweep that takes the gate while an
+    /// A sweep that takes the gate while an
     /// admin drain (or the first-build lane) runs passes back to back, with
     /// no compaction worker running, runs under the busy budget: the loop
     /// waits for it before its next pass. Before, `between_passes` looked at
-    /// the worker only, so such a sweep had no deadline (W11 measured 7.6 to
-    /// 41.2 s unbudgeted sweeps).
+    /// the worker only, so such a sweep had no deadline (a 1.5 M-document
+    /// ingest measured 7.6 to 41.2 s unbudgeted sweeps).
     // Virtual time: every wait below is a
     // tokio timer, so the timing assertions hold however loaded the machine.
     #[tokio::test(start_paused = true)]
@@ -5779,7 +5778,7 @@ mod tests {
         assert_eq!(busy.max_retired_versions, BUSY_SWEEP_MAX_RETIRED_VERSIONS);
     }
 
-    /// 3.8 W11, end to end: while compaction stays busy, the periodic sweep
+    /// 3.8, end to end: while compaction stays busy, the periodic sweep
     /// waits for the running pass to install, keeps what a reader pinned to
     /// an older manifest still needs, and reclaims the merged-away inputs
     /// once that reader lets go. The data stays readable throughout.
@@ -7059,7 +7058,7 @@ mod tests {
 
     /// G6: the sweep runs on the first tick and then on every Nth; 1 (the
     /// default) and 0 (treated as 1) sweep every tick.
-    /// 3.8 W4 (ingest-stall fix 8): the `Retry-After` of an L0-stall
+    /// 3.8: the `Retry-After` of an L0-stall
     /// refusal is what the running pass still needs, judged by the last
     /// pass that merged, within 1..=60 s.
     #[test]
@@ -7106,7 +7105,7 @@ mod tests {
         );
     }
 
-    /// 3.8 W4 (ingest-stall fix 2): the pressure threshold follows the soft
+    /// 3.8: the pressure threshold follows the soft
     /// stall, or half the hard bound without one.
     #[test]
     fn the_write_pressure_threshold_follows_the_stall_settings() {
@@ -7134,7 +7133,7 @@ mod tests {
         assert_eq!(due(12), vec![1, 12, 24]);
     }
 
-    /// 3.8 Q4: the runtime `analyzerState` overlay of `SHOW INDEXES`.
+    /// 3.8: the runtime `analyzerState` overlay of `SHOW INDEXES`.
     #[cfg(feature = "text-index")]
     #[test]
     fn reanalysis_state_overlays_migrating_failed_and_off() {

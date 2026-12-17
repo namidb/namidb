@@ -250,7 +250,7 @@ impl Manifest {
         // pass on a claim that every SST of a type has one.
         crate::parallel_meta::drop_claims_when_disabled(&mut next);
         crate::format::stamp_feature_formats(&mut next);
-        // 3.8 W10: format 5 while commits are acknowledged on the body.
+        // 3.8: format 5 while commits are acknowledged on the body.
         crate::format::apply_commit_ack_format(&mut next);
         next
     }
@@ -1223,7 +1223,7 @@ pub struct ManifestStore {
     /// The advisory `current.json` this store has written and the one it
     /// still owes (see [`Self::cas_pointer_deferring_advisory`]).
     advisory: Arc<std::sync::Mutex<AdvisoryState>>,
-    /// 3.8 W10: the pointer a body-acknowledged commit still owes (see
+    /// 3.8: the pointer a body-acknowledged commit still owes (see
     /// [`crate::commit_ack`]), shared by every clone of this store.
     owed: Arc<std::sync::Mutex<OwedPointerState>>,
 }
@@ -2207,7 +2207,7 @@ impl ManifestStore {
         pointer: ManifestPointer,
         defer_advisory: bool,
     ) -> Result<LoadedManifest> {
-        // 3.8 W10: `p<v>` never lands before an owed `p<v-1>` (the family
+        // 3.8: `p<v>` never lands before an owed `p<v-1>` (the family
         // stays contiguous for the forward probes).
         self.settle_owed_pointer().await?;
         let pointer_path = self.paths.pointer_version(pointer.version);
@@ -2221,7 +2221,7 @@ impl ManifestStore {
                 // deterministic), and a create whose response was lost is
                 // retried by the client into `AlreadyExists` too. Our commit
                 // is then durable and must be reported as committed, not as a
-                // CAS loss or fence (3.6 S1, outcome classification).
+                // CAS loss or fence (3.6, outcome classification).
                 let lost_to = if commit_outcome_check_enabled() {
                     self.pointer_create_lost_to(&pointer_path, &pointer, &pointer_bytes)
                         .await?
@@ -2329,7 +2329,7 @@ impl ManifestStore {
     }
 
     /// Classify a fence or CAS loss reported for a commit whose WAL segment
-    /// and manifest body at `version` both landed (3.6 S1): `Ok(())` when the
+    /// and manifest body at `version` both landed (3.6: `Ok(())` when the
     /// loss is definitive (the published pointer names another body, or the
     /// body there is another writer's), so `error` stands and a retry is
     /// safe; otherwise [`Error::CommitOutcomeUnknown`], since a pointer to our
@@ -3061,7 +3061,7 @@ impl ManifestStore {
         }
     }
 
-    /// 3.8 W10: the error every commit on this store returns once an owed
+    /// 3.8: the error every commit on this store returns once an owed
     /// pointer could not be published (`None` while none failed).
     pub(crate) fn owed_pointer_failure(&self) -> Option<Error> {
         let state = self
@@ -3083,7 +3083,7 @@ impl ManifestStore {
             .is_some()
     }
 
-    /// 3.8 W10: wait until the pointer a body-acknowledged commit owes has
+    /// 3.8: wait until the pointer a body-acknowledged commit owes has
     /// landed (`Ok` at once when none is owed). Every pointer create runs it
     /// first, and the next body-acknowledged commit runs it beside its own
     /// first round. Cancel-safe: the pointer create is its own task, and the
@@ -3132,7 +3132,7 @@ impl ManifestStore {
         }
     }
 
-    /// 3.8 W10: a body-acknowledged commit at `pointer.version` owes its
+    /// 3.8: a body-acknowledged commit at `pointer.version` owes its
     /// pointer: create it in its own task (in the commit zone, retried, never
     /// resolved by deleting the body) and register it as owed. The caller
     /// settled the previous owed pointer and holds this version's
@@ -3280,7 +3280,7 @@ pub fn commit_outcome_unknown(version: u64, detail: String) -> Error {
     }
 }
 
-/// 3.8 W10: the error of a commit made on a store whose owed pointer (of
+/// 3.8: the error of a commit made on a store whose owed pointer (of
 /// the body-acknowledged commit at `version`) could not be published.
 fn owed_pointer_error(version: u64, reason: &str) -> Error {
     Error::CommitOutcomeUnknown {
@@ -3293,7 +3293,7 @@ fn owed_pointer_error(version: u64, reason: &str) -> Error {
     }
 }
 
-/// 3.6 S1: `NAMIDB_COMMIT_OUTCOME_CHECK` (default on). A pointer create
+/// 3.6: `NAMIDB_COMMIT_OUTCOME_CHECK` (default on). A pointer create
 /// that answers `AlreadyExists` reads the pointer back and is a success when
 /// it holds this commit's exact bytes (a peer's stall repair published it),
 /// and a fence or CAS loss after the commit's WAL segment and body landed is
@@ -4794,7 +4794,7 @@ mod tests {
 
     #[tokio::test]
     async fn cas_pointer_create_conflict_with_our_bytes_is_our_commit() {
-        // 3.6 S1: the pointer already holds exactly the bytes this create
+        // 3.6: the pointer already holds exactly the bytes this create
         // sends (a peer's stall repair published our body, or a retried
         // create): the commit is durable and is reported as committed.
         let (store, paths) = store();

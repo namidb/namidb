@@ -92,7 +92,7 @@ pub(crate) struct CypherEnvelope {
     /// of every statement that does not carry its own.
     #[serde(default)]
     timeout_ms: Option<u64>,
-    /// 3.8 S10: ask for the statement's CPU and waits in a response header
+    /// 3.8: ask for the statement's CPU and waits in a response header
     /// (single statements; ignored in a list).
     #[serde(default)]
     stats: bool,
@@ -213,13 +213,13 @@ pub(crate) async fn with_json_fields(
         .unwrap_or_default();
     let mut object = json_object(&bytes);
     edit(&mut object);
-    // 3.8 W6: an edit that made the answer not retryable takes its
+    // 3.8: an edit that made the answer not retryable takes its
     // Retry-After away too.
     if object.get("retryable") == Some(&serde_json::Value::Bool(false)) {
         object.remove("retry_after_ms");
         parts.headers.remove(header::RETRY_AFTER);
     }
-    // rW67-1: an error answer is completed here with what the edit decided,
+    // An error answer is completed here with what the edit decided,
     // and the response layer leaves it alone.
     let error = parts.status.as_u16() >= 400;
     crate::refusal::normalize_decided(&mut object, &mut parts.headers, parts.status);
@@ -297,7 +297,7 @@ fn json_response(
     let mut headers = axum::http::HeaderMap::new();
     let error = status.as_u16() >= 400;
     if error {
-        // rW67-1: complete the error object here, so the response layer
+        // Complete the error object here, so the response layer
         // never has to buffer (and could never drop) the results after it.
         crate::refusal::normalize_decided(&mut object, &mut headers, status);
     }
@@ -348,7 +348,7 @@ where
         let mut object = serde_json::Map::new();
         object.insert("error".into(), serde_json::Value::String(msg));
         object.insert("failed_statement".into(), serde_json::json!(index));
-        // 3.8 W6: once a statement ran, the list as a whole is not safe to
+        // 3.8: once a statement ran, the list as a whole is not safe to
         // send again (the refusal contract's `retryable`).
         if index > 0 {
             object.insert("retryable".into(), serde_json::Value::Bool(false));
@@ -382,7 +382,7 @@ where
             }
         }
         STATEMENTS.fetch_add(1, Ordering::Relaxed);
-        // rQ911-3: a later statement's intake starts here, not at the
+        // A later statement's intake starts here, not at the
         // request's arrival (which would count every statement before it).
         let response = if index == 0 {
             run_one(request).await
@@ -398,14 +398,14 @@ where
                 .unwrap_or_default();
             let mut object = json_object(&bytes);
             object.insert("failed_statement".into(), serde_json::json!(index));
-            // 3.8 W6: the statements before this one ran, so the list is not
+            // 3.8: the statements before this one ran, so the list is not
             // safe to send again, whatever this statement's own refusal said.
             if index > 0 {
                 object.insert("retryable".into(), serde_json::Value::Bool(false));
                 object.remove("retry_after_ms");
                 parts.headers.remove(header::RETRY_AFTER);
             }
-            // rW67-1: decided here, results and all; the layer leaves it.
+            // Decided here, results and all; the layer leaves it.
             crate::refusal::normalize_decided(&mut object, &mut parts.headers, status);
             parts.headers.remove(header::CONTENT_LENGTH);
             parts.headers.insert(
@@ -466,7 +466,7 @@ mod tests {
         serde_json::from_slice(&bytes).expect("combined body is JSON")
     }
 
-    /// rQ911-3: the first statement's intake counts from the request's
+    /// The first statement's intake counts from the request's
     /// arrival, every later one's from where the list hands it over.
     #[tokio::test]
     async fn later_statements_count_their_intake_from_the_hand_over() {
@@ -616,7 +616,7 @@ mod tests {
                 "error": "boom",
                 "failed_statement": 1,
                 "results": [ { "rows": [1] } ],
-                // 3.8 W6: statement 0 ran, so the list is not resent.
+                // 3.8: statement 0 ran, so the list is not resent.
                 "retryable": false,
             })
         );

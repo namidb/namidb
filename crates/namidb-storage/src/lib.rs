@@ -23,7 +23,7 @@ pub mod cache_tiers; // 3.7 per-tier cache metrics
 pub mod cancel;
 pub mod clock_probe;
 pub mod cold_path; // 3.6 fcold
-pub mod commit_ack; // 3.8 W10
+pub mod commit_ack; // 3.8
 pub mod compact;
 // 3.6 fmw
 pub mod concurrent;
@@ -33,7 +33,7 @@ pub mod edge_property_pages; // 3.7
 pub mod error;
 pub mod fence;
 pub mod flush;
-pub mod flush_pool; // 3.7 S2
+pub mod flush_pool; // 3.7
                     // 3.6 p2
 pub mod follower;
 pub mod format;
@@ -45,14 +45,14 @@ pub mod label_set; // 3.7 q5-shared
 pub mod load;
 pub mod local;
 pub mod manifest;
-pub mod manifest_slim; // 3.7 S7
+pub mod manifest_slim; // 3.7
 pub mod mem_estimate;
 pub mod memtable;
 pub mod ndv_fold; // 3.6 c-write
 pub mod node_cache;
-pub(crate) mod node_key_budget; // 3.8 g5
-pub mod node_properties; // 3.8 (Q10)
-pub mod op_timing; // 3.8 W1
+pub(crate) mod node_key_budget; // 3.8
+pub mod node_properties; // 3.8
+pub mod op_timing; // 3.8
 pub mod parallel_edges;
 pub mod parallel_meta; // 3.6 c-edges
 pub mod parquet_loader;
@@ -76,7 +76,7 @@ pub mod search_workspace;
 pub mod sidecar_fanout;
 pub(crate) mod spooled_object;
 pub mod sst;
-pub mod statement_waits; // 3.8 S10 per-statement waits
+pub mod statement_waits; // 3.8 per-statement waits
 pub mod store_keepalive; // 3.6 fcold
 pub mod store_limit;
 #[cfg(test)]
@@ -94,7 +94,7 @@ pub(crate) mod vector_tail;
 pub mod wal;
 // 3.6 p
 pub mod warm;
-pub mod warm_status; // 3.8 W8
+pub mod warm_status; // 3.8
                      // 3.6 t1
 pub mod search_query_telemetry;
 // 3.6 r

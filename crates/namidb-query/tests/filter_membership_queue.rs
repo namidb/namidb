@@ -1,4 +1,4 @@
-//! 3.8 (S8, review rS89-1): the background filter-set build queue is
+//! 3.8: the background filter-set build queue is
 //! bounded and drops work nobody waits for.
 //!
 //! - A flood of statements with filters never seen, each giving up at once,

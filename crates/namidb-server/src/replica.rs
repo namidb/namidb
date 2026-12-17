@@ -377,7 +377,7 @@ impl Refusal {
     /// `replica_stale`, each with `X-NamiDB-Role: replica`.
     pub(crate) fn into_response(self) -> Response {
         self.count();
-        // 3.8 W6: built from the refusal contract (retryable, Retry-After
+        // 3.8: built from the refusal contract (retryable, Retry-After
         // only on the two retryable codes: 1 s behind, 2 s stale).
         let mut response = match self {
             Refusal::NotPrimary => {
@@ -981,7 +981,7 @@ pub(crate) async fn health_response(
     // 3.8: not while nothing is running (the guard reclaims and admits).
     let memory_pressure = memory.refusing_for_memory();
     let ready = fresh && !memory_pressure;
-    // 3.8 W8: a replica that has not warmed up yet answers `warming` to
+    // 3.8: a replica that has not warmed up yet answers `warming` to
     // `?ready=warm` (a stale or memory-pressed one answers its own 503).
     if ready {
         if let Some(warming) = crate::warming_refusal(&link.namespace, warm, wants_warm) {

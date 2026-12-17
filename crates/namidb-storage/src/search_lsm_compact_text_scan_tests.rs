@@ -1,4 +1,4 @@
-//! 3.8 W3: the full-text base scan decides membership from the raw labels
+//! 3.8: the full-text base scan decides membership from the raw labels
 //! before decoding a row, decodes members without re-encoding them,
 //! tokenizes each member once and fetches the Nodes bodies concurrently.
 //! Its artifact must equal the 3.7 scan's byte for byte.

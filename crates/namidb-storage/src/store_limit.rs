@@ -97,7 +97,7 @@ impl StoreClass {
 
 /// Default read cap for `cpus` CPUs: 32 per CPU, at least 64, at most 1024.
 ///
-/// 3.8 W1 measured whether this floor (64 on 2 CPUs) slows cold full-text
+/// 3.8 measured whether this floor (64 on 2 CPUs) slows cold full-text
 /// queries on a store with 30 ms of latency: one query never waited for a
 /// permit, sixteen at once waited little, and a higher floor did not change
 /// their latency beyond run-to-run noise. The serial posting rounds were the
@@ -615,7 +615,7 @@ pub fn limit_remote_store(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
     // 3.6 fcold: keep the client's pooled connections warm while in use.
     crate::store_keepalive::spawn_for(&store);
     let limits = StoreLimits::process();
-    // 3.8 W1: wrapped even when both classes are unbounded, so every remote
+    // 3.8: wrapped even when both classes are unbounded, so every remote
     // request is timed (`namidb_store_request_seconds`); an unbounded class
     // takes no permit.
     let _ = PROCESS_LIMITS_USED.set(limits);
@@ -706,10 +706,10 @@ impl ObjectStore for LimitedStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         let permit = self.limits.acquire(StoreClass::Read).await?;
-        // 3.8 W1: `namidb_store_request_seconds`, from the permit to the
+        // 3.8: `namidb_store_request_seconds`, from the permit to the
         // end of the body (how long the request held its connection).
         let size = get_request_size(&options);
-        // 3.8 W2: `RUST_LOG=namidb::store_get=trace` lists every GET (the
+        // 3.8: `RUST_LOG=namidb::store_get=trace` lists every GET (the
         // dependent reads of one statement show as their timestamps).
         tracing::trace!(
             target: "namidb::store_get",
@@ -841,7 +841,7 @@ fn hold_until_read(
 struct PermitStream<S> {
     inner: S,
     permit: Option<ClassPermit>,
-    /// 3.8 W1: records the request when the body is complete or dropped.
+    /// 3.8: records the request when the body is complete or dropped.
     timer: Option<crate::op_timing::RequestTimer>,
 }
 
@@ -1402,7 +1402,7 @@ mod tests {
         assert_eq!(interrupt_in_chain(&other), None);
     }
 
-    /// 3.8 W1: every request through the wrapper is timed by class and
+    /// 3.8: every request through the wrapper is timed by class and
     /// size, bounded or not, a GET once its body was read.
     #[tokio::test]
     async fn requests_are_timed_by_class_and_size() {
@@ -1445,7 +1445,7 @@ mod tests {
         }
     }
 
-    /// rW12-5: a PUT that waits for a write slot is timed from the slot,
+    /// A PUT that waits for a write slot is timed from the slot,
     /// as a GET is: the limiter wait is not reported as store latency.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_put_is_timed_after_its_write_slot() {

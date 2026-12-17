@@ -1,4 +1,4 @@
-//! rW1011-3: with `NAMIDB_COMMIT_ACK=body` a commit is acknowledged before
+//! With `NAMIDB_COMMIT_ACK=body` a commit is acknowledged before
 //! its manifest pointer `p<N>` is created, by a task of its own. A
 //! single-tenant server that shut down right after its last acknowledged
 //! commit dropped that task with the runtime, so other processes (replicas,
@@ -213,7 +213,7 @@ fn a_single_tenant_shutdown_lands_the_last_acknowledged_commits_pointer() {
     commit_ack::set_commit_ack_for_tests(Some(CommitAck::Body));
     let mut failures = Vec::new();
     for group_commit in [false, true] {
-        // The mechanism (the 3.8 shutdown path before rW1011-3 took no
+        // The mechanism (the 3.8 shutdown path before its fix took no
         // settle step): dropping the runtime drops the owed pointer create.
         let before = lifetime(
             &format!("rw1011-before-{group_commit}"),

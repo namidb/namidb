@@ -133,7 +133,7 @@ pub struct VectorV5ExternalBuildMetrics {
     pub effective_target_rows_per_page: usize,
     /// Bytes of the RaBitQ section (page blocks, directory and locator).
     pub rabitq_section_bytes: u64,
-    /// 3.8 W5: threads that built subtrees (1 = the serial build). The
+    /// 3.8: threads that built subtrees (1 = the serial build). The
     /// working-memory peaks above are per thread; the thread count is
     /// chosen so that threads x the per-thread bound stays within the
     /// budget.
@@ -178,11 +178,11 @@ pub struct VectorV5ExternalCollector {
     max_record_wire_bytes: usize,
     peak_logical_memory_bytes: usize,
     scratch_bytes_written: u64,
-    /// 3.8 W5: threads for `finish` set by the caller (tests, benchmarks);
+    /// 3.8: threads for `finish` set by the caller (tests, benchmarks);
     /// `None` reads `NAMIDB_VECTOR_BUILD_THREADS` and takes only free
     /// build slots.
     build_threads: Option<usize>,
-    /// 3.8 W5: the first NodeId and the all-zero rows in the spool. With no
+    /// 3.8: the first NodeId and the all-zero rows in the spool. With no
     /// all-zero row (or a metric that keeps them) the spool is the root
     /// partition as it is, instead of a copy.
     first_id: Option<[u8; 16]>,
@@ -235,7 +235,7 @@ impl VectorV5ExternalCollector {
         })
     }
 
-    /// 3.8 W5: build with exactly `threads` threads (at most what the
+    /// 3.8: build with exactly `threads` threads (at most what the
     /// memory budget funds), without taking build slots. The artifact is
     /// byte-identical for every thread count.
     pub fn set_build_threads(&mut self, threads: usize) {
@@ -374,7 +374,7 @@ impl VectorV5ExternalCollector {
         };
         let keeps_every_row = desc.metric != VectorMetric::Cosine || self.zero_rows == 0;
         let prepared = match (keeps_every_row, self.first_id, self.last_id) {
-            // 3.8 W5: the spool already is the root partition.
+            // 3.8: the spool already is the root partition.
             (true, Some(first), Some(last)) => {
                 validate_spool_header(self.spool.as_file_mut(), dim)?;
                 let bytes = self.spool.as_file_mut().seek(SeekFrom::End(0))?;
@@ -1098,7 +1098,7 @@ fn read_u32(payload: &[u8], cursor: &mut usize, label: &str) -> Result<u32, Erro
     ))
 }
 
-/// 3.8 W5: appended records are gathered up to this many bytes before one
+/// 3.8: appended records are gathered up to this many bytes before one
 /// write, and passes read through a buffer of the same size (a record used
 /// to cost three read or write calls).
 const PARTITION_IO_BUFFER_BYTES: usize = 64 * 1024;
@@ -1259,7 +1259,7 @@ struct ExternalBuildContext<'a> {
     metadata_bytes: usize,
     metrics: &'a mut VectorV5ExternalBuildMetrics,
     rabitq: Option<RabitqBuild>,
-    /// 3.8 W5: helper threads for the splits down to the first node with
+    /// 3.8: helper threads for the splits down to the first node with
     /// children, which hands them its subtrees (a build forks once; the
     /// subtrees build serially).
     threads: super::BuildThreads,
@@ -1452,7 +1452,7 @@ fn build_partition(
     Ok(node)
 }
 
-// ── 3.8 W5: parallel subtree builds (ingest-stall fix 9) ────────────────
+// ── 3.8: parallel subtree builds ────────────────
 //
 // The tree is built depth first: a node is numbered before its children,
 // and every leaf appends its nav and exact blocks (and RaBitQ page blocks)
@@ -2048,7 +2048,7 @@ fn partition_kmeans(
                 .saturating_add(record.wire_bytes() as u64);
         }
     } else {
-        // 3.8 W5: a batch of frames at a time (at most an eighth of the
+        // 3.8: a batch of frames at a time (at most an eighth of the
         // budget): decode and nearest centroid on several threads, appends
         // in row order.
         let row_bytes = (partition_bytes / partition_rows.max(1)).max(1) as usize;
@@ -2107,7 +2107,7 @@ fn partition_kmeans(
     Ok(Some(children))
 }
 
-/// 3.8 W5: rows per batch of a parallel k-means assignment, and rows per
+/// 3.8: rows per batch of a parallel k-means assignment, and rows per
 /// thread chunk of it.
 const ASSIGN_BATCH_ROWS: usize = 8192;
 const ASSIGN_MIN_CHUNK: usize = 256;
@@ -3093,7 +3093,7 @@ mod tests {
         );
     }
 
-    /// 3.8 W5: a subtree that fails or panics on a helper thread fails the
+    /// 3.8: a subtree that fails or panics on a helper thread fails the
     /// build (no hang), and every scratch file is removed.
     #[test]
     fn parallel_subtree_failure_fails_the_build_and_cleans_scratch() {
@@ -3127,7 +3127,7 @@ mod tests {
         }
     }
 
-    /// 3.8 W5: the same corpus gives the same bytes on 1 to 6 threads, with
+    /// 3.8: the same corpus gives the same bytes on 1 to 6 threads, with
     /// and without the RaBitQ section and with k-means splits off.
     #[test]
     fn thread_count_does_not_change_the_artifact() {

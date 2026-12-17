@@ -510,7 +510,7 @@ impl TextQuery {
 /// limit. Above it the search fails with
 /// [`crate::Error::SearchQueryTooExpensive`] before any posting is read, on
 /// every route (exact scan or index), so a statement either answers or fails
-/// the same way whether the full-text index is active or not (review rS34-1:
+/// the same way whether the full-text index is active or not (before,
 /// the index routes counted the expansions, the scan did not).
 pub const SEARCH_TEXT_MAX_TERMS_ENV: &str = "NAMIDB_SEARCH_TEXT_MAX_TERMS";
 /// Default of [`SEARCH_TEXT_MAX_TERMS_ENV`].

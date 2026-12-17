@@ -1,4 +1,4 @@
-//! rW67-4 regression (the skeptic's reproducer, extended): memory was
+//! Regression: memory was
 //! checked before the slot wait and never again, so a read that queued for
 //! a slot was admitted even when memory ran out while it waited. Now the
 //! read checks again once it has the slot; on failure it gives every

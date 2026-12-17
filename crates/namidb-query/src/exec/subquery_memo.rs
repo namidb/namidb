@@ -424,7 +424,7 @@ pub(crate) fn store(snapshot: &Snapshot<'_>, key: MemoKey, answer: Memoised) {
     let Some(memo) = current(snapshot) else {
         return;
     };
-    // 3.8 (Q2): the memo's room is counted as in 3.7, every node value in
+    // 3.8: the memo's room is counted as in 3.7, every node value in
     // full for each holder, so what the memo admits does not change with
     // the node ledger.
     let answer_bytes = match &answer {

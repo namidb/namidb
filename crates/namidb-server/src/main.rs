@@ -603,7 +603,7 @@ struct Cli {
 /// pages to the OS on a short delay. Kernel time does not vanish: what
 /// remains is mostly copying range-cache misses out of the page cache.
 ///
-/// 3.8 W9: wrapped in a counter of live bytes ([`namidb_server::alloc_count`]),
+/// 3.8: wrapped in a counter of live bytes ([`namidb_server::alloc_count`]),
 /// which the memory guard compares with `NAMIDB_MEMORY_MAX_BYTES` instead of
 /// the resident set (`NAMIDB_MEMORY_GUARD_BASIS`).
 #[global_allocator]
@@ -758,7 +758,7 @@ fn raise_open_file_limit() {
 }
 
 fn main() -> anyhow::Result<()> {
-    // 3.8 W9: this binary's global allocator counts live bytes; the guard
+    // 3.8: this binary's global allocator counts live bytes; the guard
     // may use them unless told to compare the resident set.
     namidb_server::alloc_count::mark_installed();
     let guard_basis = namidb_server::memory::parse_guard_basis(
@@ -790,7 +790,7 @@ fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     if cli.prepare_rollback {
-        // xCompat-1: a one-shot step, not a server.
+        // A one-shot step, not a server.
         let code = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?
@@ -921,12 +921,12 @@ fn main() -> anyhow::Result<()> {
         // there too. The default ten-second keep-alive let a bursty workload
         // tear threads down and respawn them, and tokio spawns a thread while
         // holding the pool's queue lock; keep idle threads around longer.
-        // 3.8 W9: 10 s on a small plan, where an idle thread's heap is a
+        // 3.8: 10 s on a small plan, where an idle thread's heap is a
         // large share of the ceiling.
         .thread_keep_alive(namidb_server::memory::runtime_thread_keep_alive(
             memory_max_bytes,
         ))
-        // 3.8 W9: runtime threads collect their free pages once per
+        // 3.8: runtime threads collect their free pages once per
         // process-wide purge (workers when they park), and flush their
         // live-byte count and give their heap back when they stop.
         .on_thread_start(namidb_server::memory::on_runtime_thread_start)
@@ -935,11 +935,11 @@ fn main() -> anyhow::Result<()> {
             namidb_server::memory::on_runtime_thread_stop();
         })
         .on_thread_park(namidb_server::memory::on_runtime_thread_park)
-        // 3.8 W7: reads hold a blocking thread each; size the pool above
+        // 3.8: reads hold a blocking thread each; size the pool above
         // the most reads admission can run at once.
         .max_blocking_threads(namidb_server::max_blocking_threads())
         .build()?;
-    // 3.8 W9: what is resident outside the counted heap once the runtime's
+    // 3.8: what is resident outside the counted heap once the runtime's
     // threads exist (stacks, static data) is part of the memory in use.
     namidb_server::memory::init_in_use_baseline();
     let served = rt.block_on(namidb_server::run_with_memory_limits(
@@ -999,7 +999,7 @@ mod tests {
         // SAFETY: as above.
         let after = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
         assert_eq!(after, DEFAULT_PURGE_DELAY_MS);
-        // 3.8 W9: a small plan keeps mimalloc's own second.
+        // 3.8: a small plan keeps mimalloc's own second.
         if namidb_server::memory::small_plan(4 << 30) {
             tune_allocator(4 << 30);
             // SAFETY: as above.

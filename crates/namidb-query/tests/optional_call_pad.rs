@@ -1,4 +1,4 @@
-//! rQ13 review reproduction (Q3): an `OPTIONAL CALL (x) { … RETURN … }`
+//! Reproduction: an `OPTIONAL CALL (x) { … RETURN … }`
 //! whose body RETURNs a column named like a variable bound before the call
 //! (the imported variable itself, `RETURN *`, or an alias that reuses an
 //! outer name) pads that OUTER variable with NULL on the rows the body
@@ -130,7 +130,7 @@ async fn optional_call_count_of_the_outer_variable_counts_every_row() {
     }
 }
 
-// ---- fix(rQ13-1): the exact answers the fix gives -----------------------
+// ---- fix: the exact answers the fix gives -----------------------
 
 fn lower_refusal(q: &str) -> Option<String> {
     match lower(&parse(q).unwrap()) {

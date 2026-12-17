@@ -575,7 +575,7 @@ fn lower_clause_seq(
                     // names its own scope gave its elements) reach a
                     // following CREATE / MERGE / FOREACH, which would
                     // otherwise see a name already bound and create
-                    // nothing (rQ13-2).
+                    // nothing.
                     None if unit => LogicalPlan::Apply {
                         input: Box::new(LogicalPlan::Empty),
                         subplan: Box::new(unit_call_body(subplan)),
@@ -587,8 +587,7 @@ fn lower_clause_seq(
                     // each incoming row). A unit body (no RETURN) is marked
                     // by a `DiscardResult` root: the Apply then keeps each
                     // outer row once, unchanged, whatever the body yields,
-                    // and none of the body's variables reach the outer row
-                    // (rQ13-2).
+                    // and none of the body's variables reach the outer row.
                     Some(b) if correlated || writes => LogicalPlan::Apply {
                         input: Box::new(b),
                         subplan: Box::new(if unit {
@@ -2883,7 +2882,7 @@ fn lower_projection(
         BTreeSet::new()
     };
 
-    // xCompat-3: once a projection aggregates (or dedupes before a SKIP /
+    // Once a projection aggregates (or dedupes before a SKIP /
     // LIMIT), ORDER BY sees only its columns. A key that names a projected
     // expression (`RETURN b.id, count(r) ORDER BY b.id`, also when the item
     // has an alias) reads that column, as in Cypher; it used to be
@@ -3026,7 +3025,7 @@ fn lower_projection(
     Ok(plan)
 }
 
-/// xCompat-3: replaces every sub-expression of `expr` that is a projected
+/// Replaces every sub-expression of `expr` that is a projected
 /// item's expression (`projected`: its canonical text, fully parenthesised,
 /// and its alias) by that item's column. A bare variable that is itself a
 /// column name is the column already and stays. The bodies of

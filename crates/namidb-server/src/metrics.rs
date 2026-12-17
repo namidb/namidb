@@ -293,7 +293,7 @@ impl ProtoMetrics {
 struct WriterLockMetrics {
     wait: Histogram,
     timeouts: AtomicU64,
-    /// 3.8 W1: how long the writer was held once acquired.
+    /// 3.8: how long the writer was held once acquired.
     hold: Histogram,
 }
 
@@ -390,11 +390,11 @@ struct SweepGuardMetrics {
     thin_deleted: AtomicU64,
     thin_bytes_deleted: AtomicU64,
     thin_skipped_live: AtomicU64,
-    /// 3.8 W11: periodic sweeps by how they entered (`[idle, between_passes]`).
+    /// 3.8: periodic sweeps by how they entered (`[idle, between_passes]`).
     periodic_entries: [AtomicU64; 3],
-    /// 3.8 W11: time periodic sweeps waited for their guard, in microseconds.
+    /// 3.8: time periodic sweeps waited for their guard, in microseconds.
     periodic_wait_us: AtomicU64,
-    /// 3.8 W11: when the latest periodic sweep started (Unix seconds).
+    /// 3.8: when the latest periodic sweep started (Unix seconds).
     periodic_last_unix: AtomicU64,
 }
 
@@ -467,7 +467,7 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// 3.8 W11: count one periodic sweep that got its guard after `waited`,
+    /// 3.8: count one periodic sweep that got its guard after `waited`,
     /// with the compaction scheduler idle or between two passes of a burst
     /// that had not drained within `NAMIDB_SWEEP_IDLE_WAIT`.
     pub fn observe_periodic_sweep_entry(
@@ -533,7 +533,7 @@ impl Metrics {
         self.observe_query_traced(protocol, kind, ok, elapsed, query, None);
     }
 
-    /// [`Self::observe_query`] with the statement's trace (3.8 W1): a write
+    /// [`Self::observe_query`] with the statement's trace (3.8): a write
     /// records its phases (`namidb_write_phase_seconds`, and its staging
     /// under the writer in `namidb_writer_lock_hold_seconds`), logs them at
     /// DEBUG (`namidb::write_timing`), and the slow-query line carries them
@@ -615,13 +615,13 @@ impl Metrics {
         }
     }
 
-    /// 3.8 W1: record how long the writer was held by `kind` once acquired
+    /// 3.8: record how long the writer was held by `kind` once acquired
     /// (`namidb_writer_lock_hold_seconds`).
     pub fn observe_writer_hold(&self, kind: WriterLockKind, held: Duration) {
         self.writer_locks[kind as usize].hold.observe(held);
     }
 
-    /// 3.8 W1: a timer of one writer hold by `kind`, recorded when dropped
+    /// 3.8: a timer of one writer hold by `kind`, recorded when dropped
     /// (drop it where the writer guard is dropped).
     pub fn writer_hold(&self, kind: WriterLockKind) -> WriterHold<'_> {
         WriterHold {
@@ -1577,7 +1577,7 @@ impl Metrics {
                 "namidb_filter_membership_carry_total{{outcome=\"{outcome}\"}} {value}"
             );
         }
-        // 3.8 (S8): filter sets skipped because the vector index decides
+        // 3.8: filter sets skipped because the vector index decides
         // the filter, and the background builds that replace the
         // statement-side column reads.
         let (skipped_native, skipped_late) =
@@ -1712,7 +1712,7 @@ impl Metrics {
         render_c_int2_counters(&mut out); // 3.6 c-int2
         render_cf_edges_counters(&mut out); // 3.6 cf-edges
         render_cf_writes_counters(&mut out); // 3.6 cf-writes
-        render_flush_build_counters(&mut out); // 3.7 S2
+        render_flush_build_counters(&mut out); // 3.7
         let probes = namidb_storage::equality_sidecar_probe_stats();
         let _ = writeln!(
             out,
@@ -1822,9 +1822,9 @@ impl Metrics {
             out,
             "namidb_search_workspace_reservations_total{{outcome=\"rejected\"}} {workspace_rejected}"
         );
-        // 3.8 S5
+        // 3.8
         render_search_workspace_readahead(&mut out, search_workspace.as_ref());
-        // 3.8 S10
+        // 3.8
         render_statement_costs(&mut out);
         // 3.6 w0
         render_load(&mut out);
@@ -1854,13 +1854,13 @@ impl Metrics {
         render_ftxt(&mut out);
         // 3.6 fpl
         render_plan_routes(&mut out);
-        // 3.8 Q1
+        // 3.8
         render_correlated_reuse(&mut out);
         render_rel_read(&mut out);
         render_traversal_shapes(&mut out);
         render_ic_routes(&mut out);
         render_late_bind(&mut out);
-        // 3.8 Q9
+        // 3.8
         crate::statement_overhead::render(&mut out);
         // 3.6 ftrav
         render_traversal_work(&mut out);
@@ -1873,7 +1873,7 @@ impl Metrics {
         render_follower_and_version_tokens(&mut out);
         // 3.6 fw1
         render_commit_path(&mut out);
-        // 3.8 W1
+        // 3.8
         render_w1_timing(&mut out);
         // 3.6 fw2
         render_statement_lifecycle(&mut out);
@@ -1980,7 +1980,7 @@ pub(crate) fn render_search_build(out: &mut String) {
     }
 }
 
-// 3.8 S5
+// 3.8
 /// Render a storage [`namidb_storage::search_workspace::SecondsHistogramSnapshot`]
 /// like [`Histogram::render_into`] (cumulative buckets clamped to the count).
 fn render_seconds_snapshot(
@@ -2020,7 +2020,7 @@ fn render_seconds_snapshot(
 
 /// Optional read-ahead of search-workspace reservations (taken only from
 /// free workspace since 3.8) and the time reservations waited.
-/// 3.8 S10: CPU and waits per read statement, and waits for a pinned
+/// 3.8: CPU and waits per read statement, and waits for a pinned
 /// object's per-object read gates.
 fn render_statement_costs(out: &mut String) {
     use std::fmt::Write as _;
@@ -2630,7 +2630,7 @@ fn render_ftxt(out: &mut String) {
         "namidb_text_language_analyzer_queries_total {}",
         namidb_storage::text::language_analyzer_queries()
     );
-    // 3.8 Q4: background full-text re-analyses (legacy migration and ALTER).
+    // 3.8: background full-text re-analyses (legacy migration and ALTER).
     #[cfg(feature = "text-index")]
     {
         let _ = writeln!(
@@ -2714,7 +2714,7 @@ fn render_load(out: &mut String) {
     render_w7_admission(out);
 }
 
-/// 3.8 W7: the admission gate's size, queues, refusals, wait time and the
+/// 3.8: the admission gate's size, queues, refusals, wait time and the
 /// reads that outlived their client or their deadline.
 fn render_w7_admission(out: &mut String) {
     use std::fmt::Write as _;
@@ -3283,7 +3283,7 @@ struct QueryEntry {
     cut: bool,
     started: Instant,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    /// 3.8 W7: the handler is gone but the read still runs.
+    /// 3.8: the handler is gone but the read still runs.
     abandoned: bool,
 }
 
@@ -3327,7 +3327,7 @@ pub struct QueryInfo {
     pub namespace: String,
     pub statement: String,
     pub elapsed_ms: u64,
-    /// 3.8 W7: its client or handler is gone and the read has not stopped
+    /// 3.8: its client or handler is gone and the read has not stopped
     /// yet (it has no cooperative check where it is).
     pub abandoned: bool,
 }
@@ -3395,7 +3395,7 @@ impl QueryRegistry {
         self.next_id.load(Ordering::Relaxed)
     }
 
-    /// 3.8 W9: how many statements are registered now (the memory guard
+    /// 3.8: how many statements are registered now (the memory guard
     /// purges idle threads only when this is zero).
     pub fn running_count(&self) -> usize {
         self.shards
@@ -3462,11 +3462,11 @@ impl QueryRegistry {
 /// RAII registration: deregisters on Drop; exposes the cancel flag for the
 /// execution scope.
 pub struct RegisteredQuery {
-    /// 3.8 W7: the entry lives as long as this and every isolated read that
+    /// 3.8: the entry lives as long as this and every isolated read that
     /// took a share of it ([`RegisteredQuery::scope`]).
     keeper: Arc<EntryKeeper>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    /// 3.8 W1: the statement's write phases and search rounds, recorded
+    /// 3.8: the statement's write phases and search rounds, recorded
     /// under its cancel flag.
     trace: namidb_storage::op_timing::TraceGuard,
     /// Background builds yield while a statement runs. Shared with the
@@ -3481,14 +3481,14 @@ impl RegisteredQuery {
         Arc::clone(&self.cancel)
     }
 
-    /// 3.8 W1: the statement's trace, readable after the registration ends.
+    /// 3.8: the statement's trace, readable after the registration ends.
     pub fn trace(&self) -> Arc<namidb_storage::op_timing::StatementTrace> {
         self.trace.shared()
     }
 }
 
 impl RegisteredQuery {
-    /// 3.8 W7: run `fut` with this registration as the current one, so an
+    /// 3.8: run `fut` with this registration as the current one, so an
     /// isolated read it starts keeps the entry listed until it has stopped.
     ///
     /// The statement's foreground count is in scope too
@@ -3521,7 +3521,7 @@ impl Drop for RegisteredQuery {
     }
 }
 
-/// 3.8 W7: removes a query's registry entry when the last share is
+/// 3.8: removes a query's registry entry when the last share is
 /// dropped (the handler's, then any isolated read's).
 pub struct EntryKeeper {
     registry: Arc<QueryRegistry>,
@@ -3548,12 +3548,12 @@ tokio::task_local! {
     static CURRENT_ENTRY: Arc<EntryKeeper>;
 }
 
-/// 3.8 W7: a share of the current request's registry entry, if any.
+/// 3.8: a share of the current request's registry entry, if any.
 pub fn current_entry_keeper() -> Option<Arc<EntryKeeper>> {
     CURRENT_ENTRY.try_with(Arc::clone).ok()
 }
 
-/// 3.8 W1: see [`Metrics::writer_hold`].
+/// 3.8: see [`Metrics::writer_hold`].
 pub struct WriterHold<'m> {
     metrics: &'m Metrics,
     kind: WriterLockKind,
@@ -3818,7 +3818,7 @@ fn render_cache_tiers(out: &mut String, tiers: &[namidb_storage::CacheTierStats]
             "namidb_cache_tier_part_resident_bytes{{tier=\"projected_reads\",part=\"{part}\"}} {bytes}"
         );
     }
-    // 3.8 (Q10): how many views the shared node-view tier keeps, so its
+    // 3.8: how many views the shared node-view tier keeps, so its
     // resident bytes can be read per entry.
     let _ = writeln!(
         out,
@@ -3903,7 +3903,7 @@ fn render_cache_governor(out: &mut String) {
     }
 }
 
-/// 3.8 W9: the memory guard's measures, refusals by basis and the
+/// 3.8: the memory guard's measures, refusals by basis and the
 /// process-wide allocator purges.
 fn render_w9_memory_guard(out: &mut String, memory: &crate::memory::MemoryGovernor) {
     use std::fmt::Write as _;
@@ -4196,7 +4196,7 @@ mod cache_tier_tests {
                     evictions
                 );
             }
-            // 3.8 (S6): entries refused for being larger than the tier.
+            // 3.8: entries refused for being larger than the tier.
             let oversize = format!(
                 "namidb_cache_tier_oversize_rejections_total{{tier=\"{}\"}}",
                 tier.name
@@ -4206,7 +4206,7 @@ mod cache_tier_tests {
                 None => assert!(!out.contains(&oversize), "{oversize}"),
             }
         }
-        // 3.8 (S6): every tier with a working floor reports it, and whether
+        // 3.8: every tier with a working floor reports it, and whether
         // an explicit budget left it below.
         let floors = namidb_storage::shared_cache_capacities().tier_floors();
         assert!(
@@ -4571,7 +4571,7 @@ fn render_memory_bound_counters(out: &mut String) {
             "namidb_maintenance_memory_gate_total{{event=\"{event}\"}} {value}"
         );
     }
-    // 3.8 W4 (ingest-stall fix 5).
+    // 3.8 .
     let (configured_duty, raised_duty) = namidb_storage::background::duty_stats();
     let _ = writeln!(
         out,
@@ -4837,7 +4837,7 @@ fn render_cold_path(out: &mut String) {
 mod tests {
     use super::*;
 
-    /// 3.8 (Q9): the sharded registry lists, scopes, cancels and forgets
+    /// 3.8: the sharded registry lists, scopes, cancels and forgets
     /// entries exactly as the single map did, and shows the statement
     /// sanitized when listed.
     #[test]
@@ -4962,10 +4962,10 @@ mod tests {
         assert!(with_memory.contains("namidb_memory_resident_bytes "));
         assert!(with_memory.contains("namidb_memory_reclaims_total 0"));
         assert!(with_memory.contains("namidb_memory_rejected_queries_total 0"));
-        // auto: half of the ceiling per query on every plan (xDefaults-1),
+        // auto: half of the ceiling per query on every plan,
         // three quarters shared.
         assert!(with_memory.contains("namidb_query_memory_limit_bytes 61728"));
-        // 3.8 W9: the guard's measures and counters.
+        // 3.8: the guard's measures and counters.
         assert!(with_memory.contains("namidb_memory_guard_basis{basis=\"rss\"} 1"));
         assert!(with_memory.contains("namidb_memory_in_use_bytes "));
         assert!(with_memory.contains("namidb_memory_allocator_retained_bytes 0"));
@@ -4995,7 +4995,7 @@ mod tests {
             .contains("namidb_search_workspace_reservations_total{outcome=\"rejected\"} "));
     }
 
-    // 3.8 S10
+    // 3.8
     #[test]
     fn statement_costs_are_exported() {
         let mut out = String::new();
@@ -5015,7 +5015,7 @@ mod tests {
         }
     }
 
-    // 3.8 S5
+    // 3.8
     #[test]
     fn search_workspace_readahead_and_hybrid_parts_are_exported() {
         let mut out = String::new();
@@ -5209,7 +5209,7 @@ mod tests {
             .contains("namidb_compaction_ssts_total{trigger=\"reactive\",action=\"written\"} 2"));
     }
 
-    /// 3.8 W11: the warm-up states of the open namespaces, without a
+    /// 3.8: the warm-up states of the open namespaces, without a
     /// namespace label.
     #[test]
     fn the_warm_up_state_of_the_open_namespaces_is_rendered() {
@@ -5375,7 +5375,7 @@ fn render_plan_routes(out: &mut String) {
     }
 }
 
-// 3.8 Q1
+// 3.8
 /// Which batch route answered correlated subqueries and OPTIONAL MATCH
 /// (the 3.7 hash join, id-chain walks and statement memo), and how many
 /// correlated `Apply` rows ran their subplan or reused an earlier answer.
@@ -5441,7 +5441,7 @@ fn render_traversal_shapes(out: &mut String) {
     );
 }
 
-/// 3.8 Q7 routes: batched list comprehensions and the late proof of the
+/// 3.8 routes: batched list comprehensions and the late proof of the
 /// OPTIONAL chain walk.
 fn render_ic_routes(out: &mut String) {
     use std::fmt::Write as _;
@@ -5806,7 +5806,7 @@ fn render_follower_and_version_tokens(out: &mut String) {
 
 // 3.6 fw1
 /// Commit pipeline, unique point seeds and concurrent sidecar probes.
-/// 3.8 W1: commit I/O, object-store request, write-phase, compaction-bucket
+/// 3.8: commit I/O, object-store request, write-phase, compaction-bucket
 /// and search-build latency histograms, and the equality confirmations.
 fn render_w1_timing(out: &mut String) {
     use namidb_storage::op_timing as t;
@@ -6020,7 +6020,7 @@ fn render_commit_path(out: &mut String) {
 /// Warm-up states of `/v0/health`'s `warm` object, in exposition order.
 const WARM_STATES: [&str; 5] = ["off", "warming", "warm", "failed", "timed_out"];
 
-/// 3.8 W11 (W8's missing metric): the open-time warm-up of the open
+/// 3.8: the open-time warm-up of the open
 /// namespaces (one in single-tenant mode). No namespace label, so no
 /// user-controlled cardinality: namespaces counted by `warm` state, how
 /// many answer `?ready=warm` with 200, and the longest time to readiness and
@@ -6082,7 +6082,7 @@ pub(crate) fn render_warm_state(
     let _ = writeln!(out, "namidb_warm_background_namespaces {background}");
 }
 
-/// 3.8 W10: the body-acknowledged commit (`NAMIDB_COMMIT_ACK=body`).
+/// 3.8: the body-acknowledged commit (`NAMIDB_COMMIT_ACK=body`).
 fn render_w10_commit_ack(out: &mut String) {
     use std::fmt::Write as _;
     let ack = namidb_storage::commit_ack::commit_ack();
@@ -6664,7 +6664,7 @@ fn render_search_tiers_c_v2(out: &mut String) {
     ] {
         let _ = writeln!(out, "namidb_hybrid_legs_total{{mode=\"{mode}\"}} {value}");
     }
-    // 3.8 S5
+    // 3.8
     let _ = writeln!(
         out,
         "# HELP namidb_search_hybrid_seconds Wall time of search.hybrid by part (dense and \
@@ -7094,7 +7094,7 @@ fn render_cf_edges_counters(out: &mut String) {
     }
 }
 
-// 3.7 S2
+// 3.7
 fn render_flush_build_counters(out: &mut String) {
     use std::fmt::Write as _;
     let stats = namidb_storage::flush_pool::flush_build_stats();

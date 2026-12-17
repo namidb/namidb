@@ -1193,7 +1193,7 @@ async fn a_damaged_extent_falls_back_to_the_store() {
     cache.close().await.unwrap();
 }
 
-/// 3.8 (review rS67-1): a small read that crosses an extent boundary and
+/// 3.8: a small read that crosses an extent boundary and
 /// leads the GETs of both extents issues two object-store reads, and
 /// `outer_fetches` (`namidb_range_cache_remote_fetches_total`) counts both:
 /// a span GET is counted where it is issued, not once per read-through.

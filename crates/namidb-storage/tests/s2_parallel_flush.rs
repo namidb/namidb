@@ -1,4 +1,4 @@
-//! 3.7 S2: a flush built on the pool writes what the serial flush writes.
+//! 3.7: a flush built on the pool writes what the serial flush writes.
 //!
 //! Two namespaces receive exactly the same writes (random memtables with
 //! multi-label nodes, unique, equality and composite indexed properties,

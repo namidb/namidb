@@ -1,4 +1,4 @@
-//! rQ46-1 (already in 3.7.0): `MATCH (a)-[:K*1..n]-(f) RETURN DISTINCT f`
+//! Already in 3.7.0: `MATCH (a)-[:K*1..n]-(f) RETURN DISTINCT f`
 //! answered by the endpoint BFS left out the seed `a` when it lies on a
 //! cycle of three or more relationships within the range: the BFS's
 //! visited set pruned the walk back to the seed. Under trail semantics

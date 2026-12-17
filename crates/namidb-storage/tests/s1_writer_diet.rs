@@ -1,4 +1,4 @@
-//! 3.6 S1 (writer diet and outcome classification).
+//! 3.6 (writer diet and outcome classification).
 //!
 //! - The committed manifest is shared, never deep-copied, by a fork, a
 //!   snapshot and an installed commit; a new version never mutates its base;

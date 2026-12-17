@@ -1,4 +1,4 @@
-//! 3.8 W11 (W7 left it out): the `expected_wait` early refusal end to end
+//! 3.8: the `expected_wait` early refusal end to end
 //! over HTTP. Once the read gate's drain rate is measured, a read whose
 //! place in the queue divided by that rate is more than 1.2 x its admission
 //! window is refused at once with 503 `overloaded`, `reason:

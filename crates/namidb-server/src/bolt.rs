@@ -37,7 +37,7 @@ use crate::AppState;
 /// persistence is degraded (spool disk full/unwritable — the flush cannot
 /// drain the memtable). Distinct from `writer_busy_error`: this one is not
 /// resolved by retrying, so it carries the operator-facing reason. Mirrors
-/// HTTP's 507. 3.8 W6: `[storage_degraded]`, a DatabaseError (it was a
+/// HTTP's 507. 3.8: `[storage_degraded]`, a DatabaseError (it was a
 /// TransientError, which drivers retry on their own).
 fn persistence_degraded_error(reason: &str) -> BackendError {
     crate::refusal::Refusal::new("storage_degraded", format!("namespace degraded: {reason}"))
@@ -54,7 +54,7 @@ fn memory_pressure_error(pressure: crate::memory::MemoryPressure) -> BackendErro
     crate::memory_pressure_refusal(pressure).into_bolt()
 }
 
-/// 3.8 W6: the `[overloaded]` failure of a read the admission queue turned
+/// 3.8: the `[overloaded]` failure of a read the admission queue turned
 /// away, with a `retry after N ms` from the queue's drain rate.
 fn admission_exhausted_error(gate: &str) -> BackendError {
     crate::admission_exhausted_refusal(gate).into_bolt()
@@ -301,7 +301,7 @@ impl ServerBackend {
                 result: Err(persistence_degraded_error(&reason)),
             };
         }
-        // The flush before the DDL runs without the writer (rW3-1/xConc-4),
+        // The flush before the DDL runs without the writer,
         // one off-lock flush build of the namespace at a time.
         let may_create = crate::vector_index_ddl_creates(
             &self.state.snapshot.load().arc().manifest().manifest,
@@ -378,7 +378,7 @@ impl ServerBackend {
     }
 
     /// The registry incarnation a maintenance task started for this session
-    /// belongs to (review xConc-1): `Some(None)` single-tenant, where there
+    /// belongs to: `Some(None)` single-tenant, where there
     /// is none, and `None` when the incarnation was evicted (start nothing).
     fn build_owner(&self) -> Option<Option<Arc<crate::registry::NamespaceState>>> {
         match &self.state.incarnation {
@@ -387,7 +387,7 @@ impl ServerBackend {
         }
     }
 
-    /// 3.8 W3: schedule the base build of an index this session created.
+    /// 3.8: schedule the base build of an index this session created.
     #[cfg(any(feature = "vector-index", feature = "text-index"))]
     fn schedule_new_search_index_build(&self) {
         let Some(owner) = self.build_owner() else {
@@ -443,7 +443,7 @@ impl ServerBackend {
                 result: Err(persistence_degraded_error(&reason)),
             };
         }
-        // The flush before the DDL runs without the writer (rW3-1/xConc-4),
+        // The flush before the DDL runs without the writer,
         // one off-lock flush build of the namespace at a time.
         let may_create = crate::text_index_ddl_creates(
             &self.state.snapshot.load().arc().manifest().manifest,
@@ -1039,7 +1039,7 @@ impl ServerBackend {
                 // Materialize the new index on already-flushed SSTs now
                 // instead of waiting for the periodic tick — same rationale
                 // as the HTTP DDL path (item 38). The worker belongs to the
-                // incarnation this view serves (review xConc-1).
+                // incarnation this view serves.
                 if let Some(owner) = self.build_owner() {
                     let _ = crate::maintenance::request_owned_compaction(
                         &self.state.compaction_scheduler,
@@ -1684,7 +1684,7 @@ impl ServerBackend {
             // the slot and the execution headroom share it, and the read
             // timeout counts from the RUN's arrival.
             let request = crate::RequestAdmission::current_or_now(self.admission_window());
-            // 3.8 W6: the window never outlasts half the RUN's own limit,
+            // 3.8: the window never outlasts half the RUN's own limit,
             // and a read admitted with almost nothing left is refused as
             // `[overloaded]` rather than timed out (`admit_read`).
             let admission = tokio::select! {
@@ -2685,8 +2685,7 @@ impl Backend for ServerBackend {
         //
         // BEGIN registers no query: the admission wait's `Parked` guard then
         // brings a `Foreground` of its own, so a waiting BEGIN neither counts
-        // nor cancels another running statement's count (review finding
-        // rW45-3).
+        // nor cancels another running statement's count.
         let writer = self
             .state
             .lock_writer_owned_for_write(WriterLockKind::BoltTransaction)
@@ -2993,7 +2992,7 @@ fn show_run_outcome(rows: Vec<Row>, fields: Vec<String>) -> RunOutcome {
 /// returning, so the client sees a retryable storage error and the retry
 /// lands on a reopened session.
 fn map_storage_err(e: namidb_storage::Error) -> BackendError {
-    // 3.6 S1: except a commit whose outcome is unknown: it may already be
+    // 3.6: except a commit whose outcome is unknown: it may already be
     // durable, so it must not carry the class drivers retry automatically.
     if e.is_commit_outcome_unknown() {
         return BackendError::Other(format!("{e}"));
@@ -3101,7 +3100,7 @@ pub(crate) fn map_exec_err_ref(e: &ExecError) -> BackendError {
         ExecError::Runtime(m) if m != crate::GROUP_ROWS_DROPPED => {
             BackendError::Eval(format!("runtime: {m}"))
         }
-        // 3.8 W6: everything else follows the refusal contract, the same
+        // 3.8: everything else follows the refusal contract, the same
         // codes as HTTP (`crate::refusal::CONTRACT`): deterministic budgets
         // are ClientError classes drivers do not retry (row cap, memory
         // budget, search caps, `[query_too_expensive]`,
@@ -3622,7 +3621,7 @@ async fn serve_tenancy(
     )?;
     // `Duration::ZERO` disables the per-transaction idle timeout.
     let tx_idle_timeout = (!tx_timeout.is_zero()).then_some(tx_timeout);
-    // 3.8 W7: the same deep accept backlog as the HTTP listener.
+    // 3.8: the same deep accept backlog as the HTTP listener.
     let listener = crate::bind_listener(listen)?;
     info!(addr = %listen, "namidb bolt listening");
     // The HELLO `server` agent must look like a Neo4j build or the
@@ -4167,7 +4166,7 @@ mod tests {
     fn dropped_group_rows_map_to_a_transient_bolt_error() {
         let err = map_exec_err_ref(&ExecError::Runtime(crate::GROUP_ROWS_DROPPED.into()));
         assert_eq!(err.code(), "Neo.TransientError.General.DatabaseUnavailable");
-        // 3.8 W6: tagged with its code and the retry advice.
+        // 3.8: tagged with its code and the retry advice.
         assert_eq!(
             err.message(),
             format!(
@@ -4386,7 +4385,7 @@ mod tests {
         backend.commit_tx().await.unwrap();
     }
 
-    /// Review finding rW45-3: a BEGIN waiting for the writer takes a
+    /// A BEGIN waiting for the writer takes a
     /// `Parked` guard. It must not cancel the foreground count of another
     /// statement that is running, so maintenance keeps yielding to that
     /// statement while the BEGIN waits. (The counters are process-global:

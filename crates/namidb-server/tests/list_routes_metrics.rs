@@ -1,4 +1,4 @@
-//! 3.8 (Q7) over HTTP: LDBC Interactive 10's comprehension over a collected
+//! 3.8 over HTTP: LDBC Interactive 10's comprehension over a collected
 //! list is answered by the batched list route, the collected posts are
 //! bound by identity (not hydrated), Interactive 5's OPTIONAL chain with a
 //! list test is walked with the late proof, the answers are the expected

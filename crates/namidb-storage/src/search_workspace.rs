@@ -572,7 +572,7 @@ impl SearchWorkspacePool {
         if !crate::cancel::guarded() || !reserve_interruptible() {
             return acquire.await.map_err(|_| closed());
         }
-        // 3.8 W6: a deadline that passes here passed in the queue, behind
+        // 3.8: a deadline that passes here passed in the queue, behind
         // other statements' searches: the server answers it as a retryable
         // `overloaded` refusal, not as the 504 of a statement that ran out of
         // time doing its own work.
@@ -858,7 +858,7 @@ mod tests {
         assert_eq!(pool.metrics().contended_reservations, 1);
     }
 
-    /// 3.8 W6: a deadline that passes while the reservation waits behind
+    /// 3.8: a deadline that passes while the reservation waits behind
     /// other searches leaves a queue-deadline note on the statement's trace
     /// (the server answers it as `overloaded`); one already gone before the
     /// wait began leaves none (a plain timeout).
@@ -971,7 +971,7 @@ mod tests {
 
     const MIB: usize = 1024 * 1024;
 
-    /// 3.8 S5: read-ahead takes only free workspace. With 6 of 8 MiB held,
+    /// 3.8: read-ahead takes only free workspace. With 6 of 8 MiB held,
     /// a search that needs 1 MiB and wants 6 MiB gets at most the 2 free
     /// MiB at once, without waiting and without counting as contended;
     /// dropping it returns everything.

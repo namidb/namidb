@@ -3436,7 +3436,7 @@ impl<'src> Parser<'src> {
             };
             // The optimizer's tolerant filter copy (`optimize::pushdown`) is
             // a call the evaluator recognises by name; written by a user it
-            // would turn any error into `true` (rQ46-2). Refused as the
+            // would turn any error into `true`. Refused as the
             // unknown function it is, quoted or not.
             if qname
                 .joined()
@@ -5601,7 +5601,7 @@ mod tests {
         let _ = ok(&src);
     }
 
-    /// 3.8 (f8): the statements behind the depth limit, built `n` deep.
+    /// 3.8: the statements behind the depth limit, built `n` deep.
     /// Every shape recursed once per level somewhere between the parser and
     /// the plan's drop; at 4,096 levels and more each one overflowed the
     /// query stack and aborted the whole server (3.7.0 included).

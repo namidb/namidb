@@ -1889,7 +1889,7 @@ impl LowercaseName {
 }
 
 /// `btrim(s, chars)`: `s` without the leading and trailing characters found
-/// in `chars`. Linear in `|s| + |chars|` whatever they hold (rQ911-1: a scan
+/// in `chars`. Linear in `|s| + |chars|` whatever they hold (a scan
 /// of `chars` per character of `s` made 30 KB of each take 175 ms when every
 /// character of `s` was in `chars` near its end), without paying for a set
 /// on every call: like 3.7, the characters looked at are first found by a
@@ -2856,7 +2856,7 @@ mod tests {
         }
     }
 
-    /// rQ911-1: `btrim` with a character set answers as before, with a
+    /// `btrim` with a character set answers as before, with a
     /// short set (scanned) and a long one (hashed), and a 30 KB string
     /// whose every character is in a 30 KB set no longer costs
     /// `|s| x |chars|` (175 ms before; generous bound for a loaded box).

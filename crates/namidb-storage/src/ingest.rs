@@ -3240,7 +3240,7 @@ impl WriterSession {
     /// memtable is untouched until the pointer CAS lands, so a failed
     /// commit never ACKs records it did not make durable and referenced.
     pub async fn commit_batch(&mut self) -> Result<CommitOutcome> {
-        // 3.8 W1: a statement's own commit is its `commit_wait` phase.
+        // 3.8: a statement's own commit is its `commit_wait` phase.
         crate::op_timing::timed_phase(
             crate::op_timing::WritePhase::CommitWait,
             self.commit_batch_untimed(),
@@ -3248,7 +3248,7 @@ impl WriterSession {
         .await
     }
 
-    /// 3.8 W10: wait until the pointer of the last body-acknowledged commit
+    /// 3.8: wait until the pointer of the last body-acknowledged commit
     /// (`NAMIDB_COMMIT_ACK=body`, see [`crate::commit_ack`]) has landed, so
     /// other processes see every acknowledged commit. A no-op when none is
     /// owed. A pointer that could not be published poisons the session (the
@@ -4119,7 +4119,7 @@ impl WriterSession {
             .manifest_store
             .commit(&self.fence, &self.current, next)
             .await?;
-        // 3.8 W1: the wait until its first base build is measured.
+        // 3.8: the wait until its first base build is measured.
         crate::search_progress::note_index_created(&name);
         let version = committed.manifest.version;
         self.install_current(committed);
@@ -4190,7 +4190,7 @@ impl WriterSession {
             .manifest_store
             .commit(&self.fence, &self.current, next)
             .await?;
-        // 3.8 W1: the wait until its first base build is measured.
+        // 3.8: the wait until its first base build is measured.
         crate::search_progress::note_index_created(&name);
         let version = committed.manifest.version;
         self.install_current(committed);
@@ -10397,7 +10397,7 @@ mod tests {
         // Attempt 0: the pipelined WAL PUT fails while the body PUT lands.
         // A WAL error can hide a segment that landed with its answer lost,
         // and a peer's stall repair adopts body + segment: the outcome is
-        // unknown (3.6 S1), never a plain retryable failure, and the session
+        // unknown (3.6, never a plain retryable failure, and the session
         // is poisoned. (3.6.0, and `NAMIDB_COMMIT_OUTCOME_CHECK=0`, kept the
         // session and let the retry adopt its own body.)
         let fault = Arc::new(FaultStore::new(Arc::new(InMemory::new())));

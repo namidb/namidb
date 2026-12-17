@@ -1,4 +1,4 @@
-//! 3.8 W8: the warm-up state of an opened namespace, for a readiness that
+//! 3.8: the warm-up state of an opened namespace, for a readiness that
 //! means "answers at normal latency".
 //!
 //! Before 3.8 a namespace reported ready (`/v0/health` 200) as soon as it
@@ -52,7 +52,7 @@ pub const PHASE_TEXT_METADATA: &str = "text_metadata";
 pub const PHASE_COUNT_SEEDS: &str = "count_seeds";
 /// Paged node sidecar navigation and leaves (background: not waited for).
 pub const PHASE_SIDECAR_LEAVES: &str = "sidecar_leaves";
-/// 3.8 (S8): the filter membership partitions of every vector-index filter
+/// 3.8: the filter membership partitions of every vector-index filter
 /// property, built after the metadata and the count seeds (run by the
 /// server: `namidb_query::filter_partition_warm`). Holds readiness for at
 /// most [`filter_sets_max_wait`], then goes on in the background.

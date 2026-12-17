@@ -80,7 +80,7 @@ pub const REMOTE_RUNS_ENV: &str = "NAMIDB_SEARCH_BUILD_REMOTE_RUNS";
 pub const VECTOR_CHECKPOINT_ENV: &str = "NAMIDB_VECTOR_BUILD_CHECKPOINT";
 /// Estimated bytes of member payload (the indexed label's rows) below which
 /// a base build writes no checkpoint at all: no basis lease, no run or
-/// document uploads, local runs only, as in 3.5.4 (3.8 W3). A stop during
+/// document uploads, local runs only, as in 3.5.4 (3.8). A stop during
 /// such a build restarts it from scratch, which costs at most a few minutes.
 /// `0` checkpoints every build (3.7 behaviour).
 pub const CHECKPOINT_MIN_BYTES_ENV: &str = "NAMIDB_SEARCH_BUILD_CHECKPOINT_MIN_BYTES";

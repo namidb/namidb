@@ -1,4 +1,4 @@
-//! 3.8 (Q10): the node-view cache's weight against the heap it really holds.
+//! 3.8: the node-view cache's weight against the heap it really holds.
 //!
 //! The cache charges every entry a weight against its byte budget. Before
 //! 3.8 that weight was a deliberate overestimate (a 96-byte allowance per

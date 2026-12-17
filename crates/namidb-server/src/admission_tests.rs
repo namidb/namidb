@@ -1,4 +1,4 @@
-//! 3.8 W7: unit tests of the admission decisions, with stubbed inputs.
+//! 3.8: unit tests of the admission decisions, with stubbed inputs.
 
 use super::*;
 
@@ -23,7 +23,7 @@ fn defaults_follow_the_cpus_and_an_explicit_slot_count_turns_adaptation_off() {
     assert_eq!(s.max_slots, 512);
     assert_eq!(s.long_slots, 32, "one per CPU, half the slots");
     assert_eq!(s.queue_max, 0, "no fixed queue bound by default");
-    // rW67-2 / xDefaults-2: no cold bound by default (a burst from idle is
+    // No cold bound by default (a burst from idle is
     // served within the window, as in 3.7).
     assert_eq!(s.cold_queue_max, 0);
     assert_eq!(s.long_read, Duration::from_millis(DEFAULT_LONG_READ_MS));

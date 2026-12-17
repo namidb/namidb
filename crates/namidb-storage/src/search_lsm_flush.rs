@@ -151,8 +151,8 @@ impl SearchFlushManifestUpdate {
             }
             let appended = |old: usize, new: usize, max: usize| new >= old && new - old <= max;
             // The flush's own event, which it either gave a segment or
-            // proved empty. Its proven-empty list may have been merged (3.7
-            // S7), so it is compared with the base's as a set of events: the
+            // proved empty. Its proven-empty list may have been merged (3.7),
+            // so it is compared with the base's as a set of events: the
             // same events below the base's frontier, plus at most this one.
             let event = SearchEventRange::new(
                 before.next_event_seq,
@@ -1309,7 +1309,7 @@ fn finish_state(
     plan: &mut SearchFlushPlan,
 ) -> Result<()> {
     state.next_event_seq = event.end;
-    // 3.7 S7: adjacent proven-empty ranges say exactly what their union
+    // 3.7: adjacent proven-empty ranges say exactly what their union
     // says; merge them before the barrier below binds the state.
     crate::manifest_slim::merge_if_enabled(&mut state.proven_empty_event_ranges);
     state.coverage.push(SearchCoverage {

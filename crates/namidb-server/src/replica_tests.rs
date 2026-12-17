@@ -1169,7 +1169,7 @@ async fn a_released_link_never_writes_a_lease_again() {
     assert!(link.follower.lease_version().await.is_none());
 }
 
-/// 3.8 W8: a replica has no background count seeds, so its warm-up runs the
+/// 3.8: a replica has no background count seeds, so its warm-up runs the
 /// count reconciliation the first counting statement would run: once
 /// `?ready=warm` answers 200, the first count of a label the manifest cannot
 /// count (two overlapping node SSTs) reads nothing from the store.

@@ -1,4 +1,4 @@
-//! xCompat-1 (second pass): `--prepare-rollback` is the operator's check
+//! `--prepare-rollback` is the operator's check
 //! before starting 3.7, so a step that found no namespace at all (a wrong
 //! store URI, a mistyped `ns=`, an empty store) must not pass it. It exits
 //! with its own code (3) instead of 0; a store whose every namespace exists

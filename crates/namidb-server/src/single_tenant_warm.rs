@@ -37,7 +37,7 @@ pub fn single_tenant_warm_enabled() -> bool {
 }
 
 /// The warm-up state a single-tenant server reports in `/v0/health`
-/// (3.8 W8): `off` when the warm-up does not run.
+/// (3.8): `off` when the warm-up does not run.
 pub fn status_for_open() -> Arc<WarmStatus> {
     WarmStatus::for_open(single_tenant_warm_enabled())
 }
@@ -75,7 +75,7 @@ pub fn spawn(cell: Arc<SnapshotCell>, namespace: String, status: Arc<WarmStatus>
                 )
             )
         };
-        // 3.8 (S8): then the partitions of every vector-index filter
+        // 3.8: then the partitions of every vector-index filter
         // property (`NAMIDB_WARM_FILTER_SETS`), on a task of their own so the
         // published-state follow below starts now. Over the flushed corpus
         // only: it pins no memtable.
@@ -125,7 +125,7 @@ pub fn spawn(cell: Arc<SnapshotCell>, namespace: String, status: Arc<WarmStatus>
     });
 }
 
-/// 3.8 (S8 with W8): the open-time filter membership partitions as the
+/// 3.8: the open-time filter membership partitions as the
 /// [`warm_status::PHASE_FILTER_SETS`] phase of `status`: readiness waits for
 /// them for at most `NAMIDB_WARM_FILTER_SETS_MAX_WAIT` (then they go on in
 /// the background), so `/v0/health?ready=warm` does not answer 200 while the

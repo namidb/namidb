@@ -276,7 +276,7 @@ where
                     }
                 }
                 Err(e) if final_error(&e) => return Err(e),
-                // rQ78-1: a memory refusal is sticky; the serial loop below
+                // A memory refusal is sticky; the serial loop below
                 // needs it forgotten (a process-pressure one stands).
                 Err(e) if !crate::exec::memory::recover_for_fallback(&e, mark) => return Err(e),
                 Err(_) => unwind_failed = true,

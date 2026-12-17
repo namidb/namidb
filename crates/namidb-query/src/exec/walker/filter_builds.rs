@@ -1,4 +1,4 @@
-//! 3.8 (S8): filter membership sets built once per process, off the
+//! 3.8: filter membership sets built once per process, off the
 //! statement that first needs them.
 //!
 //! A search filter's exact member set over the flushed corpus
@@ -540,7 +540,7 @@ fn start_or_join(
         Scope::Partition { .. } => (partition_slots(), true),
         Scope::Filter(_) => (build_slots(), false),
     };
-    // 3.8 (W8, integration): listed in the namespace's `/v0/health` while it
+    // 3.8: listed in the namespace's `/v0/health` while it
     // is queued or reading. It does not hold readiness: the open-time
     // partition warm-up starts after the metadata warm-up, and readiness,
     // once reached, is never taken back.
@@ -702,7 +702,7 @@ async fn await_build(
         if let Err(error) = crate::exec::limits::check_deadline() {
             // The statement's deadline (or cancel) ends its wait, not the
             // build: what the build finds is kept for the next statement.
-            // 3.8 (W6/W8, integration): a deadline that passes while the
+            // 3.8: a deadline that passes while the
             // shared build is still queued or reading is answered as a
             // retryable 503 `warming`, not as the statement's own 504.
             BUILD_WAITS_TIMED_OUT.fetch_add(1, Relaxed);

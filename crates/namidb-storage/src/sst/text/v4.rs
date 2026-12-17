@@ -3707,7 +3707,7 @@ impl TextV4Reader {
             .iter()
             .map(|(term, block)| cursors[*term].blocks[*block].wire.range())
             .collect::<Result<Vec<_>>>()?;
-        // 3.8 W1: a dependent round of the statement, timed.
+        // 3.8: a dependent round of the statement, timed.
         crate::op_timing::note_search_round();
         let fetching = std::time::Instant::now();
         let fetched = self.source.read_blocks_coalesced(&ranges).await?;
@@ -5277,7 +5277,7 @@ mod test_knobs {
         pub(super) first_round_off: bool,
         pub(super) walk_limit: Option<u64>,
         pub(super) bulk_scorer: Option<bool>,
-        /// Caps the read-ahead a block-max search is granted (3.8 S5).
+        /// Caps the read-ahead a block-max search is granted (3.8).
         pub(super) readahead_grant: Option<usize>,
         /// The 3.8.0-rc cursor load: a block missing from the read-ahead
         /// queue re-reads a whole window behind the blocks still queued.
@@ -7408,7 +7408,7 @@ fn write_compressed_block<W: Write + Seek>(
 }
 
 thread_local! {
-    /// 3.8 W3: one zstd compression context per thread and level, reset
+    /// 3.8: one zstd compression context per thread and level, reset
     /// between blocks. A build writes a block per term (hundreds of
     /// thousands); 3.7 created and freed a context for each.
     static BLOCK_COMPRESSOR: std::cell::RefCell<Option<(i32, zstd::zstd_safe::CCtx<'static>)>> =
@@ -10054,7 +10054,7 @@ mod tests {
             assert!(fetched.0 <= fetched.1, "{fetched:?}");
         }
 
-        /// Review rS34-2: per `k` and per query, the blocks the window scorer
+        /// Per `k` and per query, the blocks the window scorer
         /// fetches (the decoded-block cache off, so each is a decode) against
         /// the 3.7 document-at-a-time loop. A window loads its essential
         /// blocks up front, so a term that leaves the essential set while the
@@ -10130,7 +10130,7 @@ mod tests {
             }
         }
 
-        /// 3.8 S5: a search granted less read-ahead than it asked for (the
+        /// 3.8: a search granted less read-ahead than it asked for (the
         /// workspace had none to spare) runs smaller MaxScore fetch rounds
         /// and a smaller first posting round, and returns the same hits and
         /// scores bit for bit, within what it was granted (the search fails

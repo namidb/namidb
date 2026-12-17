@@ -83,13 +83,13 @@ const PROBE_INTERVAL_BYTES: usize = 16 * 1024 * 1024;
 /// they also catch growth the estimates do not see.
 const PROBE_INTERVAL_NANOS: u64 = 10_000_000;
 
-/// 3.8 (Q11): the checks run once per row or edge in the hot loops (LDBC
+/// 3.8: the checks run once per row or edge in the hot loops (LDBC
 /// ic11 made about 10,000 of them per statement), and a read of the precise
 /// clock each time was 3% of the statement. [`QueryMemoryBudget::probe_now`]
 /// therefore reads the coarse monotonic clock (one kernel tick of
 /// resolution, about a quarter of the precise read's cost) on every check,
 /// so a due probe still runs at the first check after the interval whatever
-/// the number of checks (rQ911-2: counting checks instead left a statement
+/// the number of checks (counting checks instead left a statement
 /// with fewer than 65 checks never probed), and the precise clock on every
 /// `PROBE_CLOCK_EVERY`th check, so a coarse clock that stopped ticking cannot
 /// keep the probe from ever running.
@@ -369,7 +369,7 @@ pub struct QueryMemoryBudget {
     /// Cooperative checks so far; the precise clock is read on every
     /// [`PROBE_CLOCK_EVERY`]th one.
     probe_calls: AtomicU32,
-    /// 3.8 (Q2): the node values this statement built, each charged once
+    /// 3.8: the node values this statement built, each charged once
     /// and credited when it is dropped ([`NodeLedger`]). Counted on top of
     /// `used` by every check.
     nodes: NodeLedger,
@@ -467,7 +467,7 @@ impl QueryMemoryBudget {
         self.used.load(Ordering::Acquire)
     }
 
-    /// 3.8 (Q2): bytes of the node values this statement built and still
+    /// 3.8: bytes of the node values this statement built and still
     /// holds, each charged once whatever number of rows hold it.
     pub fn node_bytes(&self) -> usize {
         self.nodes.bytes()
@@ -497,7 +497,7 @@ impl QueryMemoryBudget {
         exceeded
     }
 
-    /// rQ78-1: forget the refusal this budget recorded, so a route that
+    /// Forget the refusal this budget recorded, so a route that
     /// stopped on it can hand the statement to a cheaper route: a refusal
     /// is sticky (every later probe stops the query), so without this the
     /// cheaper route stopped at its first probe. A process-pressure refusal
@@ -796,7 +796,7 @@ pub fn current_query_memory() -> Option<Arc<QueryMemoryBudget>> {
     BUDGET.try_with(Arc::clone).ok()
 }
 
-/// rQ78-1: before a route that failed with `err` hands the statement to a
+/// Before a route that failed with `err` hands the statement to a
 /// cheaper route, return the charged total to `mark` (a [`frame_base`]
 /// taken before the failed route ran) and, for a memory refusal, forget it
 /// (see [`QueryMemoryBudget::forget_refusal`]). `false`: the error must
@@ -1625,9 +1625,9 @@ fn trim_allocator_rate_limited() -> bool {
     }
 }
 
-// ─────────────────── node values charged once (3.8 Q2) ───────────────────
+// ─────────────────── node values charged once (3.8) ───────────────────
 
-/// The node values one statement built, each charged once (3.8, Q2).
+/// The node values one statement built, each charged once (3.8).
 ///
 /// Before 3.8 a node value shared by many rows (an expansion's input node
 /// is held by each of its output rows, a `collect()` list holds the same
@@ -2231,7 +2231,7 @@ fn map_heap_in(
 
 /// How one estimate counts the node values it meets.
 ///
-/// 3.8 (Q2): a node that charges its statement's ledger ([`NodeLedger`])
+/// 3.8: a node that charges its statement's ledger ([`NodeLedger`])
 /// counts 0 in the rows and values that hold it; sizing it charges the
 /// ledger the first time. A node without a ledger is counted in full for
 /// every holder, as in 3.7. `per_holder` counts every node in full whatever
@@ -2570,7 +2570,7 @@ pub fn estimate_row_vec_bytes(rows: &Vec<Row>) -> usize {
 }
 
 /// The estimate of the rows a cross product of `left` and `right` builds,
-/// before it builds them (3.8, Q2): every output row is a copy of one left
+/// before it builds them (3.8): every output row is a copy of one left
 /// row merged with copies of one right row's entries, so it holds one binding map as
 /// wide as both sides, each left row's entries `|right|` times and each
 /// right row's entries `|left|` times, in a buffer of `|left| x |right|`
@@ -2607,7 +2607,7 @@ pub(crate) fn estimate_cross_product_bytes(left: &[Row], right: &[Row]) -> usize
 }
 
 /// [`estimate_row_vec_bytes`] with every node value counted in full for
-/// every row that holds it, whatever it charged once (3.8, Q2): the size of
+/// every row that holds it, whatever it charged once (3.8): the size of
 /// a copy that duplicates each holder's node, such as the HTTP response's
 /// JSON tree. The 3.7 estimate of the rows.
 pub fn estimate_row_vec_bytes_per_holder(rows: &Vec<Row>) -> usize {
@@ -3166,7 +3166,7 @@ mod tests {
 
     #[test]
     fn cooperative_probe_reads_the_clock_every_few_checks() {
-        // A probe that is due trips at the next check (rQ911-2; before, it
+        // A probe that is due trips at the next check (before, it
         // could wait up to PROBE_CLOCK_EVERY checks).
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&calls);
@@ -3195,7 +3195,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
-    // rQ911-2 (the reviewer's test, kept as written): one early check, then
+    // One early check, then
     // checks 50 ms apart; the first check after the interval must probe.
     #[test]
     fn due_process_probe_trips_on_the_next_check_after_the_interval() {
@@ -3228,7 +3228,7 @@ mod tests {
         );
     }
 
-    // rQ911-2: a statement with very few checks in all (fewer than
+    // A statement with very few checks in all (fewer than
     // PROBE_CLOCK_EVERY) is still probed once the interval has passed, and
     // a probe that is not yet due is not run.
     #[test]
@@ -3257,7 +3257,7 @@ mod tests {
         }
     }
 
-    // rQ911-2: parallel workers checking together probe once per interval.
+    // Parallel workers checking together probe once per interval.
     #[test]
     fn concurrent_checks_probe_once_per_interval() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -3354,7 +3354,7 @@ mod tests {
         }
     }
 
-    // ─── 3.8 Q2: node values charged once ───
+    // ─── 3.8: node values charged once ───
 
     fn big_node(text_len: usize) -> Arc<NodeValue> {
         Arc::new(NodeValue::new(

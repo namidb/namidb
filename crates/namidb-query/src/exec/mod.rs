@@ -101,7 +101,7 @@ pub use walker::{
     set_filter_membership_seek_enabled, set_filter_membership_seek_population_divisor,
     set_vector_member_scan_enabled, vector_member_scans, ExecError, FilterMembershipCarries,
 };
-// 3.8 (S8): background filter-set builds and the open-time partitions.
+// 3.8: background filter-set builds and the open-time partitions.
 pub use walker::{
     filter_membership_builds, filter_membership_builds_pending, filter_partition_warm,
     set_filter_membership_builds_for_tests, set_filter_membership_queue_for_tests,

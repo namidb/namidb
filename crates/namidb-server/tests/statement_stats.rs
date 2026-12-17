@@ -1,4 +1,4 @@
-//! 3.8 S10: a read statement sent with `"stats": true` answers with the
+//! 3.8: a read statement sent with `"stats": true` answers with the
 //! `namidb-statement-stats` header (its CPU and waits, in microseconds), a
 //! request without it does not, and every read statement is observed in the
 //! statement-cost metrics.

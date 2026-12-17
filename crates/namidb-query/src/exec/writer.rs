@@ -683,7 +683,7 @@ fn execute_write_inner_mode<'a>(
             // earlier writes. A unit body (no RETURN; lowering marks it with
             // a `DiscardResult` root) keeps each outer row once and
             // unchanged, whatever number of rows the body yields, and none
-            // of the body's variables reach the outer row (rQ13-2). A body
+            // of the body's variables reach the outer row. A body
             // with RETURN emits the outer row combined with each RETURN
             // row. A read-only Apply falls through to the read delegation
             // below.
@@ -1065,9 +1065,9 @@ fn execute_write_inner_mode<'a>(
                 value,
                 multi,
             } => {
-                // 3.8 W2: two stacked lookups of the same label and property
+                // 3.8: two stacked lookups of the same label and property
                 // (`MATCH (a:L {k: r.x}) MATCH (b:L {k: r.y})`) resolve their
-                // keys in one batched lookup (rW12-3: String keys too).
+                // keys in one batched lookup (String keys too).
                 if let LogicalPlan::NodeByPropertyValue {
                     input: inner_input,
                     label: inner_label,
@@ -1808,7 +1808,7 @@ pub fn set_sibling_lookup_merge_for_tests(on: Option<bool>) {
     SIBLING_MERGE_TEST_OVERRIDE.with(|cell| cell.set(on));
 }
 
-/// 3.8 W2: `NAMIDB_SIBLING_LOOKUP_MERGE=0` resolves two stacked lookups of
+/// 3.8: `NAMIDB_SIBLING_LOOKUP_MERGE=0` resolves two stacked lookups of
 /// the same label and property one after the other (3.7).
 fn sibling_lookup_merge_enabled() -> bool {
     if let Some(on) = SIBLING_MERGE_TEST_OVERRIDE.with(std::cell::Cell::get) {
@@ -1824,9 +1824,9 @@ fn sibling_lookup_merge_enabled() -> bool {
 }
 
 /// The key answers one batched lookup made for two stacked
-/// `NodeByPropertyValue` operators of the same label and property (3.8 W2):
+/// `NodeByPropertyValue` operators of the same label and property (3.8):
 /// the non-String keys' (`write_key_batch`), and the String keys' by exact
-/// value (rW12-3), from the same batched storage call each operator would
+/// value, from the same batched storage call each operator would
 /// make for its own String keys.
 pub(crate) enum SharedKeyAnswers {
     Unique(
@@ -1871,7 +1871,7 @@ async fn resolve_sibling_lookups(
             }
         }
     }
-    // rW12-3: both operators' String keys, once each, in one call.
+    // Both operators' String keys, once each, in one call.
     let strings: Vec<String> = values
         .iter()
         .filter_map(|value| match value {
@@ -1937,7 +1937,7 @@ async fn resolve_sibling_lookups(
 
 /// The rows of a `NodeByPropertyValue` inside a write, over its input rows.
 /// `shared`: key answers resolved once for this operator and a stacked
-/// sibling (3.8 W2); a String key it answered is not looked up again.
+/// sibling (3.8); a String key it answered is not looked up again.
 #[allow(clippy::too_many_arguments)]
 async fn node_by_property_value_rows(
     writer: &WriterSession,
@@ -2067,7 +2067,7 @@ async fn node_by_property_value_rows(
                     Ok::<_, ExecError>((row, lookup_value))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            // rW12-3: String keys the sibling batch answered.
+            // String keys the sibling batch answered.
             let shared_strings = match shared {
                 Some(SharedKeyAnswers::Unique(_, strings)) => Some(strings),
                 _ => None,
@@ -2186,7 +2186,7 @@ async fn node_by_property_value_rows(
         // Same statement-level batching as the read walker's multi arm
         // (item 63); the transactional overlay is handled inside the
         // batched storage call.
-        // rW12-3: String keys the sibling batch answered.
+        // String keys the sibling batch answered.
         let shared_multi_strings = match (multi, shared) {
             (true, Some(SharedKeyAnswers::Multi(_, strings))) => Some(strings),
             _ => None,

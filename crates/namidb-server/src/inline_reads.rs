@@ -114,7 +114,7 @@ fn table() -> std::sync::MutexGuard<'static, HashMap<u64, u32>> {
 }
 
 /// Short runs (on the blocking pool) a trivial statement needs before it
-/// runs inline. rQ911-1: from the first run, any client could hold half the
+/// runs inline. From the first run, any client could hold half the
 /// runtime workers with reads whose cost the parameter bound does not
 /// bound (`split($s, '')` over a 60 KB `$s`, the same parameter many times),
 /// and with a new statement text each time no per-statement memory helps.
@@ -196,7 +196,7 @@ fn trivial_earned(key: u64) -> bool {
 /// Parameter bytes up to which a trivial read's size class is 0.
 const TRIVIAL_SMALL_PARAM_BYTES: usize = 1024;
 
-/// What a trivial read is learned and looked up under (rQ911-1).
+/// What a trivial read is learned and looked up under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TrivialKey {
     /// The statement key mixed with the size class of the parameters.
@@ -216,7 +216,7 @@ pub(crate) struct TrivialKey {
 /// evaluation (`'a'` in microseconds, `'\w{100}'` in hundreds of
 /// milliseconds, both class 0), and `split` returns one piece or one per
 /// character depending on the delimiter. Such a plan never runs inline
-/// (rQ911-1, second pass: [`crate::statement::TrivialClass`], which lets
+/// (second pass: [`crate::statement::TrivialClass`], which lets
 /// only functions on an audited list of size-following ones run inline);
 /// for the others, without loops or amplifying functions (they keep a plan
 /// out of the trivial class), a run with parameters of the same class and
@@ -277,7 +277,7 @@ pub(crate) struct Timing {
     budget: Duration,
     started: Instant,
     finished: bool,
-    /// A trivial read (rQ911-1): learned in its own table.
+    /// A trivial read: learned in its own table.
     trivial: bool,
 }
 
@@ -386,12 +386,12 @@ pub fn trivial_inline_reads() -> u64 {
     TRIVIAL_INLINE_READS.load(Ordering::Relaxed)
 }
 
-/// 3.8 (Q9): a slot to run a trivial read inline.
+/// 3.8: a slot to run a trivial read inline.
 ///
 /// A trivial read ([`crate::statement::plan_is_trivial`]) reads nothing from
 /// storage and holds at most a few operators and a bounded number of
 /// expression nodes, with parameters under [`TRIVIAL_INLINE_PARAM_BYTES`].
-/// rQ911-1: that does not bound its cost (a string function can turn one
+/// That does not bound its cost (a string function can turn one
 /// parameter into tens of thousands of values, and a parameter can be
 /// referenced many times), so it is measured like an anchored read: it
 /// runs inline once its statement under `key` finished
@@ -500,7 +500,7 @@ mod tests {
         assert!(earned(&anchored, key));
     }
 
-    /// rQ911-1: a trivial statement runs inline only after a short run, and
+    /// A trivial statement runs inline only after a short run, and
     /// after a slow one only after a streak of short runs again.
     #[test]
     fn a_trivial_statement_is_measured_before_it_runs_inline() {
@@ -619,7 +619,7 @@ mod tests {
              RETURN n, n.name AS name, n.f AS f, n.l AS l, r, m.k AS mk"
         );
         let scan = "MATCH (n:P) RETURN n.k AS k ORDER BY k";
-        // 3.8 (Q9): trivial reads, with and without parameters.
+        // 3.8: trivial reads, with and without parameters.
         let trivial = "RETURN $p AS p, size($l) AS n, 1 + 2 AS three, 'x' AS s";
         let trivial_params = serde_json::json!({
             "p": {"a": 1, "b": [1.5, "x", null], "c": {"d": true}},
@@ -701,7 +701,7 @@ mod tests {
         assert!(try_inline(&anchored, key).is_some());
     }
 
-    /// rQ911-1 (the review repro, adapted to the fix): a trivial statement
+    /// A trivial statement
     /// whose cost its parameters do not bound (18 x `split($s, '')` over a
     /// 60 KB `$s`) must not stall the runtime. Before the fix it ran inline
     /// from its first run and a 1 ms ticker on the same runtime stalled for
@@ -946,7 +946,7 @@ mod tests {
         Duration::from_millis(50).max(control * 3)
     }
 
-    /// rQ911-1 (second pass): a trivial statement that earned its inline
+    /// A trivial statement that earned its inline
     /// runs with cheap parameter content must not run inline with costly
     /// content of the same size class. `run` sends `cheap` until the
     /// statement has earned (a short run on the blocking pool), then 4 x
@@ -1055,7 +1055,7 @@ mod tests {
         );
     }
 
-    /// rQ911-1 (second pass, skeptic probe 1): `=~` compiles its pattern
+    /// `=~` compiles its pattern
     /// on every evaluation, and what that costs depends on the pattern,
     /// not on its length: `'a'` takes microseconds, `'\w{100}'` hundreds of
     /// milliseconds. Both are in size class 0.
@@ -1088,7 +1088,7 @@ mod tests {
         .await;
     }
 
-    /// rQ911-1 (second pass, skeptic probe 2): how many pieces `split`
+    /// How many pieces `split`
     /// returns depends on the delimiter and on the string, not on their
     /// size: 30 KB split by itself is two empty strings, 60 KB split by
     /// `''` is 60,000 strings (here concatenated ten times over).

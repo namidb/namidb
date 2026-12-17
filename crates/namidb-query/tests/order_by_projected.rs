@@ -1,4 +1,4 @@
-//! xCompat-3 (already in 3.7.0): after an aggregating projection, or a
+//! Already in 3.7.0: after an aggregating projection, or a
 //! DISTINCT one before SKIP / LIMIT, ORDER BY sees only the projected
 //! columns. A key that names a projected expression (`RETURN b.id,
 //! count(r) ORDER BY b.id`) failed at run time with "binding `b` not bound";

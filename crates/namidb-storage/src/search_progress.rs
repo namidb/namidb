@@ -43,7 +43,7 @@ struct BuildProgress {
     /// Highest tenth of the scan already logged.
     logged_tenths: AtomicU64,
     started: Instant,
-    /// 3.8 W1: the phase running now and when it started, and the time of
+    /// 3.8: the phase running now and when it started, and the time of
     /// every ended phase and accumulated part (fetch, checkpoint), in order.
     phase: Mutex<(&'static str, Instant)>,
     timings: Mutex<Vec<(&'static str, Duration)>>,
@@ -210,13 +210,13 @@ impl BuildGuard {
         }
     }
 
-    /// 3.8 W1: the base gate (one base build per process) was passed: the
+    /// 3.8: the base gate (one base build per process) was passed: the
     /// scan (or segment merge) starts.
     pub fn gate_passed(&self) {
         self.progress.mark_phase("scan");
     }
 
-    /// 3.8 W1: add `elapsed` to an accumulated part of the build (`fetch`:
+    /// 3.8: add `elapsed` to an accumulated part of the build (`fetch`:
     /// input GETs, overlapped with the scan; `checkpoint`: durable
     /// checkpoints, inside the scan), logged with the build's summary.
     pub fn add_time(&self, part: &'static str, elapsed: Duration) {
@@ -287,7 +287,7 @@ pub fn begin_build(
     let (generations, mut indexes): (Vec<Uuid>, Vec<String>) = generations.into_iter().unzip();
     indexes.sort();
     indexes.dedup();
-    // 3.8 W1: the wait from the index's DDL to its first base build.
+    // 3.8: the wait from the index's DDL to its first base build.
     let ddl_delay = indexes
         .iter()
         .filter_map(|name| take_index_created(name))
@@ -337,7 +337,7 @@ fn created_indexes() -> &'static Mutex<HashMap<String, Vec<Instant>>> {
 /// its DDL behind; the oldest go first).
 const MAX_CREATED_INDEXES: usize = 1024;
 
-/// 3.8 W1: a `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` named `name`
+/// 3.8: a `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` named `name`
 /// committed now; its first base build reports the wait
 /// (`namidb_search_build_start_delay_seconds`).
 pub fn note_index_created(name: &str) {

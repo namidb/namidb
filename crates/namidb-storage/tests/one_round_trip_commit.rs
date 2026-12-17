@@ -1,4 +1,4 @@
-//! 3.8 W10: the one-round-trip commit (`NAMIDB_COMMIT_ACK=body`), attacked.
+//! 3.8: the one-round-trip commit (`NAMIDB_COMMIT_ACK=body`), attacked.
 //!
 //! A commit is acknowledged once its WAL segment and manifest body landed;
 //! its pointer is created afterwards. These tests hold, lose and fail the

@@ -1424,7 +1424,7 @@ fn new_node_cache(options: &FollowerOptions) -> Option<Arc<NodeViewCache>> {
     })
 }
 
-/// 3.8 (review rS89-5): after a follower replaced its node-view cache and
+/// 3.8: after a follower replaced its node-view cache and
 /// republished the snapshot, size the live private caches again. The new
 /// cache was sized while the old one was still held (by the follower state
 /// and the published snapshot), so it got a part of the share as if both

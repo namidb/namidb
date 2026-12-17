@@ -1,4 +1,4 @@
-//! Per-statement wait accounting (3.8 S10).
+//! Per-statement wait accounting (3.8).
 //!
 //! A statement can spend its time computing, or waiting for one of three
 //! shared resources: search workspace (the fair pool of decoded-search
@@ -144,14 +144,14 @@ static OBJECT_GATE_WAIT: [SecondsHistogram; 2] = [SecondsHistogram::new(), Secon
 
 /// Record that the statement in scope (if any) waited `waited` for `kind`.
 /// The per-object gates are also observed in process histograms
-/// ([`object_gate_wait_seconds`]) and in the 3.8 W1 per-object cap wait
+/// ([`object_gate_wait_seconds`]) and in the 3.8 per-object cap wait
 /// counters ([`crate::op_timing::object_cap_waits`]); workspace and store-permit waits have
 /// their own process metrics at their sites.
 pub fn record(kind: WaitKind, waited: Duration) {
     match kind {
         WaitKind::ObjectRangeGate => {
             OBJECT_GATE_WAIT[0].observe(waited);
-            // 3.8 W1: the same wait in `namidb_store_object_cap_waits_total`.
+            // 3.8: the same wait in `namidb_store_object_cap_waits_total`.
             crate::op_timing::note_object_cap_wait(false, waited);
         }
         WaitKind::ObjectSmallGate => {

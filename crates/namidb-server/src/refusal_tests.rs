@@ -1,4 +1,4 @@
-//! 3.8 W6: the refusal contract table, the executor-error classification
+//! 3.8: the refusal contract table, the executor-error classification
 //! and the HTTP normalisation layer.
 
 use super::*;
@@ -423,7 +423,7 @@ async fn a_refusal_response_passes_the_layer_unchanged() {
     assert_eq!(headers.get(header::RETRY_AFTER).unwrap(), "2");
 }
 
-/// rW67-1: an error body larger than the layer buffers passes through byte
+/// An error body larger than the layer buffers passes through byte
 /// for byte, and the layer never adds `Retry-After` to it: the unread body
 /// (here a statement list that ran a write) may say retrying is unsafe.
 #[tokio::test]
@@ -490,7 +490,7 @@ async fn the_layer_passes_a_large_error_body_through_without_adding_retry_after(
     assert!(!out.headers().contains_key(header::RETRY_AFTER));
 }
 
-/// rW67-1: a statement-list error object completed at its source is left
+/// A statement-list error object completed at its source is left
 /// alone by the layer, results and all.
 #[tokio::test]
 async fn a_decided_answer_passes_the_layer_unchanged() {

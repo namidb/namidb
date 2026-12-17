@@ -1,4 +1,4 @@
-//! 3.8 (Q3): `OPTIONAL CALL`, `CALL (*) { … }` (also with IN
+//! 3.8: `OPTIONAL CALL`, `CALL (*) { … }` (also with IN
 //! TRANSACTIONS) and pattern comprehensions in the new clause positions,
 //! through the real router: the status codes and the rows a client sees.
 

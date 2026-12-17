@@ -1,4 +1,4 @@
-//! 3.8 (Q3): `OPTIONAL CALL` (procedures and subqueries), the `CALL (*)`
+//! 3.8: `OPTIONAL CALL` (procedures and subqueries), the `CALL (*)`
 //! scope, and pattern comprehensions / COUNT / COLLECT / EXISTS in the
 //! remaining clause positions (procedure arguments, CREATE / MERGE property
 //! maps and MERGE actions, inline MATCH property maps, FOREACH lists),

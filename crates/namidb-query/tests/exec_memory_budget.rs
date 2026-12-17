@@ -591,7 +591,7 @@ async fn flat_k1_vector_search_is_bounded_by_k_not_by_the_label() {
     assert!(budget.peak_bytes() <= limit, "peak {}", budget.peak_bytes());
 }
 
-// ─── 3.8 Q2: node values are charged once, not once per holder ───
+// ─── 3.8: node values are charged once, not once per holder ───
 
 async fn seed_nodes(
     name: &str,

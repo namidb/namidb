@@ -1,4 +1,4 @@
-//! xCompat-1: `namidb-server --prepare-rollback`, the step that makes every
+//! `namidb-server --prepare-rollback`, the step that makes every
 //! namespace of a store readable by 3.7 again after a 3.8 server ran with
 //! `NAMIDB_COMMIT_ACK=body`.
 //!
@@ -144,7 +144,7 @@ pub async fn namespaces_in(store: &Arc<dyn ObjectStore>) -> anyhow::Result<Vec<S
 /// which a body-acknowledged commit or claim leaves when its pointer never
 /// landed (a stop or crash in body mode). 3.7's stall repair reads those
 /// bodies and refuses a format-5 one, so they count as much as the current
-/// manifest (xCompat-1, found on a body-mode server that opened a namespace
+/// manifest (found on a body-mode server that opened a namespace
 /// and stopped before the claim's pointer landed: its pointer still named a
 /// 2/2/2 manifest above which sat a 5/5/5 body).
 #[derive(Debug, Clone)]

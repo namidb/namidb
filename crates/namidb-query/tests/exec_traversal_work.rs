@@ -501,7 +501,7 @@ async fn skip_over_relationships_hydrates_only_the_page() {
         );
         // An unlabelled endpoint sort key still reads one record per
         // candidate (keeping only the key); everything else reads the page.
-        // rW12-2: with no range cache (this file runs without one) a dense
+        // With no range cache (this file runs without one) a dense
         // record batch is read in coalesced blocks, so the 3.5.5 path that
         // hydrates every row no longer costs a read per row either (89 GETs
         // for 3,000 rows, 3,087 before; with ORDER BY r.w 55 GETs against

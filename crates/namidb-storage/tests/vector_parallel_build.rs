@@ -1,4 +1,4 @@
-//! 3.8 W5 (ingest-stall fix 9): an external V5 vector base built on several
+//! 3.8: an external V5 vector base built on several
 //! threads is byte-identical to the serial build, and to the 3.7.0 build.
 //!
 //! The golden digests were recorded by running this file against the

@@ -1,4 +1,4 @@
-//! 3.8 (S9, review rS89-5): in a replica process a follower that replaces
+//! 3.8: in a replica process a follower that replaces
 //! its private node-view cache keeps its whole part of the node-view share.
 //!
 //! The replacement cache used to be sized while the old one was still held

@@ -1,4 +1,4 @@
-//! 3.8 W8: readiness that means "normal latency".
+//! 3.8: readiness that means "normal latency".
 //!
 //! `/v0/health` reports the open-time warm-up (`warm`: state, phases, bytes,
 //! time to ready), and `/v0/health?ready=warm` answers 503 `warming` (with
@@ -304,7 +304,7 @@ async fn ready_warm_waits_for_the_warm_up_and_seeds_counts() {
         false
     );
 
-    // 3.8 W11: /v0/metrics reports the warm state too.
+    // 3.8: /v0/metrics reports the warm state too.
     let metrics = reqwest::Client::new()
         .get(format!("http://{addr}/v0/metrics"))
         .send()

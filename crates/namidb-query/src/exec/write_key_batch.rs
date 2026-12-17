@@ -37,7 +37,7 @@ use namidb_storage::{NodeView, Snapshot, UniqueProbe, WriterSession};
 
 use super::correlated_probe::{probe_key, ProbeMemo};
 
-/// 3.8 W2: see `correlated_probe` (`NAMIDB_CORRELATED_SINGLE_HYDRATION`).
+/// 3.8: see `correlated_probe` (`NAMIDB_CORRELATED_SINGLE_HYDRATION`).
 #[doc(hidden)]
 pub use super::correlated_probe::set_single_hydration_for_tests;
 use super::expr::is_equal;
@@ -184,7 +184,7 @@ pub(crate) async fn resolve_unique<'v>(
         return Ok(answers);
     }
 
-    // 3.8 W1: the `resolve` phase (the other branch's prefetch times
+    // 3.8: the `resolve` phase (the other branch's prefetch times
     // itself).
     let _resolve = namidb_storage::op_timing::PhaseTimer::start(
         namidb_storage::op_timing::WritePhase::Resolve,

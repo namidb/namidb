@@ -1,8 +1,8 @@
-//! rW12 (review of 3.8 W2), derived from endpoint_resolution.rs: what
+//! Derived from endpoint_resolution.rs: what
 //! the label prefilter and the one-batch confirm cost on a cold store, with
 //! and without other-label twins, with the RAM page cache off (default here)
 //! or on (`RW12_KEEP_PAGE_CACHE=1`); the numbers are printed as `RW12` lines.
-//! 3.8 W2: relationship endpoints. A write statement's correlated lookups
+//! 3.8: relationship endpoints. A write statement's correlated lookups
 //! `UNWIND $rows AS row MATCH (a:L {k: row.s}) MATCH (b:L {k: row.d})
 //! CREATE (a)-[:R]->(b)` used to
 //!
@@ -420,7 +420,7 @@ async fn small_labels_fresh_store_per_run() {
                 "RW12 fresh small rows={rows} merge={merge} confirm batch={batch:?}: {work:?} kinds {:?}",
                 f.counting.paths.lock().unwrap()
             );
-            // rW12-2: the batch's dense record reads are a few block
+            // The batch's dense record reads are a few block
             // requests, not one GET per record (776-2,518 GETs before).
             // - Default (one batch), with or without a RAM page cache: at
             //   most 64 GETs for every batch size here.
@@ -471,7 +471,7 @@ async fn prefilter_cost_without_twins_fresh_store_per_run() {
                 );
                 cold_rounds.push(first.rounds);
             }
-            // rW12-1: the prefilter adds no dependent round trip to a cold
+            // The prefilter adds no dependent round trip to a cold
             // twin-free batch (its background label load overlaps it).
             assert!(
                 cold_rounds[1] <= cold_rounds[0],
@@ -483,7 +483,7 @@ async fn prefilter_cost_without_twins_fresh_store_per_run() {
     }
 }
 
-/// rW12-1: the same with an other-label twin on every key, where the label
+/// The same with an other-label twin on every key, where the label
 /// prefilter has candidates to drop: cold first run and warm second run,
 /// fresh store per run, page cache as configured.
 #[tokio::test(start_paused = true)]

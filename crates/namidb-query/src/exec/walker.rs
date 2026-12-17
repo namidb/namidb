@@ -1574,7 +1574,7 @@ pub(crate) fn execute_topn_window<'a>(
         // 3.8 (`exec::late_bind`): keys that read nodes bound late below
         // rank the materialised input after those nodes are hydrated.
         if let Some(hydrations) = routing.late_plan().pre_hook(input) {
-            // rQ78-1: the input is materialised to rank it, where the 3.7
+            // The input is materialised to rank it, where the 3.7
             // routes keep a bounded heap. So it may hold only a bounded
             // number of rows (`late_bind::materialise_bound`); a larger one,
             // or one the memory budget refuses, goes to the 3.7 routes with
@@ -4392,7 +4392,7 @@ pub(crate) async fn execute_expand_projected_into(
     // The label set every id-only endpoint stub of this hop carries,
     // built once and shared.
     let stub_labels: namidb_storage::LabelSet = target_labels.iter().cloned().collect();
-    // 3.8 (Q11): the binding names this hop sets on every row it builds,
+    // 3.8: the binding names this hop sets on every row it builds,
     // interned once here instead of once per edge (an allocation and an
     // intern-table probe each, about 2% of LDBC ic11).
     let target_name = crate::exec::row::Name::new(target_alias);
@@ -5806,7 +5806,7 @@ pub(crate) async fn execute_expand_projected_into(
             }
         }
 
-        // rQ46-1: undirected, the endpoint BFS walks back to the seed only
+        // Undirected, the endpoint BFS walks back to the seed only
         // through a self-loop or two relationships to one neighbour: its
         // visited set prunes a longer cycle (a triangle under `*1..3`). Decide
         // the seed as its own endpoint apart, after its walk and in the same
@@ -6580,7 +6580,7 @@ fn record_projection(view: &namidb_storage::NodeView, keep: &BTreeSet<String>) {
     crate::exec::graph_routes::record_projected_binding(dropped);
 }
 
-/// rQ46-1: a trail of 1..=`max` relationships (of `edge_types`, either
+/// A trail of 1..=`max` relationships (of `edge_types`, either
 /// direction, none of them in `bound`) that leaves `seed` and comes back to
 /// it, in walk order; `None` when there is none.
 ///
@@ -8954,7 +8954,7 @@ async fn hydrate_ranked(
     const EXIST_BATCH: usize = 4096;
     let mode = hydrate_mode_for(snapshot, label, ids.len(), projection);
     record_hydrate(mode, ids.len());
-    // 3.8 W1: the hydration stage of a search (`namidb::search_timing`).
+    // 3.8: the hydration stage of a search (`namidb::search_timing`).
     let mut _stage = namidb_storage::op_timing::SearchStage::start("hydrate");
     _stage.set_detail(ids.len() as u64);
     let mut meter = crate::exec::memory::GrowthMeter::new();
@@ -14951,7 +14951,7 @@ async fn persisted_filter_membership(
     // A set the index route built is not an answer once that route is turned
     // off: the column read below replaces it.
     let seek_off = filter_membership_seek_cap() == 0;
-    // 3.8 (S8): nothing kept is built once per process, off the statement
+    // 3.8: nothing kept is built once per process, off the statement
     // (see `filter_builds`); a set built for an older corpus is carried
     // forward like any kept set, so the lookup runs again after it.
     let mut attach_seen = false;
@@ -16237,7 +16237,7 @@ async fn try_index_search(
     let index_decides_filter = !filter_groups.is_empty()
         && groups_native != Some(false)
         && !source_filter.is_some_and(|filter| filter_has_residual(filter, alias, params));
-    // 3.8 (S8): a filter the index provably decides (its metadata said so:
+    // 3.8: a filter the index provably decides (its metadata said so:
     // `Some(true)`, not merely "not refused") routes on its native groups
     // alone, so its exact member set would only re-check hits. Building that
     // set reads the filter's column over the whole label the first time a
@@ -16771,7 +16771,7 @@ async fn try_index_search(
         // A native round of a filter the index decides (its set skipped)
         // returns only rows the index's postings admit: hydrate exactly the
         // rows still missing, as with a known set, not growing windows of
-        // candidates (3.8, S8). Each hydrated row is still checked against
+        // candidates (3.8). Each hydrated row is still checked against
         // the filter below.
         let natively_admitted = skip_membership && round_route == Route::Native;
         let filter_reads_nodes =
@@ -19618,7 +19618,7 @@ pub(crate) fn cross_product(left: Vec<Row>, right: Vec<Row>) -> Result<Vec<Row>,
     // Every output row copies one left row's and one right row's entries
     // into one row, so the product costs about |R| copies of the left
     // side's entries plus |L| copies of the right's, plus a row map per
-    // pair. Check that before allocating it (#203; 3.8 Q2: one map per
+    // pair. Check that before allocating it (#203; 3.8: one map per
     // output row, not one per side).
     if crate::exec::memory::memory_scoped() {
         crate::exec::memory::check_transient(crate::exec::memory::estimate_cross_product_bytes(
@@ -19833,7 +19833,7 @@ pub(crate) fn fingerprint_into(out: &mut String, v: &RuntimeValue) {
         }
         // A node's id is its identity; an edge's identity is (type, src, dst)
         // — the storage key for edges — with the type length-prefixed.
-        // 3.8 (Q11): the id text is written with the uuid encoder instead of
+        // 3.8: the id text is written with the uuid encoder instead of
         // `Display` through `fmt` (the same lowercase hyphenated text, so
         // the fingerprint, and the group order it defines, are unchanged).
         RuntimeValue::Node(n) => {
@@ -25370,7 +25370,7 @@ mod tests {
     }
 
     #[test]
-    /// 3.8 (Q11): node and relationship ids are written with the uuid
+    /// 3.8: node and relationship ids are written with the uuid
     /// encoder; the text must stay the `Display` text, because the
     /// fingerprint order is the group order of an aggregation.
     fn identity_fingerprint_text_is_the_display_text() {

@@ -1,4 +1,4 @@
-//! 3.8 S2: the FastScan probe and the decoded scan-page tier, end to end
+//! 3.8: the FastScan probe and the decoded scan-page tier, end to end
 //! through `CALL search.vector`.
 //!
 //! - The first search decodes the pages it probes into the tier

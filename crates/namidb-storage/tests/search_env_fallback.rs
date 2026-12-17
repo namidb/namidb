@@ -1,4 +1,4 @@
-//! 3.8 W1 (ingest-stall fix 7): a malformed `NAMIDB_SEARCH_LSM_*` value no
+//! 3.8: a malformed `NAMIDB_SEARCH_LSM_*` value no
 //! longer stops the Nodes and edge merges.
 //!
 //! In 3.7 every compaction pass parsed the search policy first and failed on

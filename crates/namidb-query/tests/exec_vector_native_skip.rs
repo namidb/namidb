@@ -1,4 +1,4 @@
-//! 3.8 (S8): a filtered vector search whose filter the index decides
+//! 3.8: a filtered vector search whose filter the index decides
 //! natively (every conjunct a String/Bool equality on a property the index
 //! keeps postings for) answers without building the filter's exact member
 //! set: that set only re-checked native hits, and building it read the

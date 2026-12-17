@@ -398,7 +398,7 @@ fn read_partner_block_impl(
 }
 
 fn edge_decode_limit_bytes() -> Result<usize> {
-    // 3.8 (Q11): read once per process. This runs for every partner block an
+    // 3.8: read once per process. This runs for every partner block an
     // edge lookup decodes, and `std::env::var` takes the process environment
     // lock and allocates (about 1% of a warm LDBC ic11). No test sets the
     // variable at run time.
@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn edge_decode_limit_is_read_once() {
-        // 3.8 (Q11): the limit is cached for the process. Tests never set
+        // 3.8: the limit is cached for the process. Tests never set
         // the variable, so it is the default every time.
         if std::env::var_os(EDGE_DECODE_MAX_BYTES_ENV).is_none() {
             assert_eq!(

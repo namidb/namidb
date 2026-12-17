@@ -169,7 +169,7 @@ const SNAPSHOT_ROW_GROUP_CACHE_MAX_ENTRIES: usize = 2;
 const SNAPSHOT_EDGE_READER_CACHE_MAX_ENTRIES: usize = 32;
 const SNAPSHOT_NODE_PROPERTY_READER_CACHE_MAX_ENTRIES: usize = 32;
 const SNAPSHOT_CACHE_ENTRY_OVERHEAD_BYTES: usize = 256;
-/// 3.8 W11: blooms one snapshot fetched that the shared [`SstCache`] did not
+/// 3.8: blooms one snapshot fetched that the shared [`SstCache`] did not
 /// keep (see [`Snapshot::bloom_filter`]). A bloom of a 3.7 SST is tens of KiB.
 const SNAPSHOT_BLOOM_MEMO_MAX_BYTES: usize = 4 * 1024 * 1024;
 const SNAPSHOT_BLOOM_MEMO_MAX_ENTRIES: usize = 128;
@@ -605,7 +605,7 @@ static EQUALITY_SIDECAR_EARLY_DECLINES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static EQUALITY_MULTI_VALUE_LOOKUPS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-// 3.8 W2: label prefilter of equality candidates, per SST answer.
+// 3.8: label prefilter of equality candidates, per SST answer.
 static EQUALITY_LABEL_PREFILTER_RESIDENT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static EQUALITY_LABEL_PREFILTER_PAGED: std::sync::atomic::AtomicU64 =
@@ -615,13 +615,13 @@ static EQUALITY_LABEL_PREFILTER_SKIPPED: std::sync::atomic::AtomicU64 =
 static EQUALITY_LABEL_PREFILTER_DROPPED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-// 3.8 W11: blooms served from, and kept in, a snapshot's own memo.
+// 3.8: blooms served from, and kept in, a snapshot's own memo.
 static SNAPSHOT_BLOOM_MEMO_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static SNAPSHOT_BLOOM_MEMO_KEPT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// 3.8 W11: process-wide counters of the snapshot bloom memo: `(hits,
+/// 3.8: process-wide counters of the snapshot bloom memo: `(hits,
 /// kept)`. `kept` counts blooms a snapshot fetched and kept itself because
 /// the shared cache would not (no cache attached, or a path the cache no
 /// longer admits: an input of a compaction installed after the snapshot was
@@ -634,7 +634,7 @@ pub fn snapshot_bloom_memo_stats() -> (u64, u64) {
     )
 }
 
-/// 3.8 W2: how the label prefilter of equality candidates answered.
+/// 3.8: how the label prefilter of equality candidates answered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EqualityLabelPrefilterStats {
     /// SST answers from label ids resident in memory.
@@ -712,10 +712,10 @@ pub fn set_equality_label_prefilter_paged_for_tests(enabled: Option<bool>) {
     );
 }
 
-/// `NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED` (default off, rW12-1): whether a
+/// `NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED` (default off): whether a
 /// labelled equality lookup of at least [`EQUALITY_LABEL_PREFILTER_PAGED_MIN`]
 /// candidates reads the label sidecar of an SST whose label ids are not
-/// resident before it confirms the candidates (3.8 W2 as first written).
+/// resident before it confirms the candidates (3.8 as first written).
 ///
 /// Off, the label prefilter only uses label ids already in memory, and an
 /// SST whose ids are not resident keeps its candidates and has its label
@@ -746,11 +746,11 @@ fn equality_label_prefilter_paged() -> bool {
 
 /// `NAMIDB_EQUALITY_CONFIRM_BATCH`: candidates an unlimited equality lookup
 /// confirms per batched record read. Default 0: all of them in one batched
-/// read (3.8 W2), which reads each SST's record index level by level for
+/// read (3.8), which reads each SST's record index level by level for
 /// every candidate at once; `256` restores the 3.7 batches, read one after
 /// the other. The one batch is the better choice with or without a RAM page
 /// cache: without one (`NAMIDB_RAM_PAGE_CACHE_MAX_BYTES=0`) a dense batch of
-/// records is coalesced into block requests (rW12-2) instead of one GET per
+/// records is coalesced into block requests instead of one GET per
 /// record.
 fn equality_confirm_batch() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -766,7 +766,7 @@ fn equality_confirm_batch() -> usize {
 }
 
 /// Open the pinned range source of the immutable sidecar at `absolute` with
-/// the manifest's `expected_size`, outside any snapshot (rW12-1: a
+/// the manifest's `expected_size`, outside any snapshot (a
 /// background label load opens its sidecar itself). The same checks as
 /// `Snapshot::pinned_sidecar_source`.
 async fn open_sidecar_detached(
@@ -1718,7 +1718,7 @@ pub struct Snapshot<'mt> {
     /// holds only the tiny pinned handles.
     pinned_sidecar_sources:
         Mutex<SnapshotByteCache<String, crate::range_cache::PinnedObjectRangeSource>>,
-    /// 3.8 W11: bloom side-cars this snapshot fetched that the shared cache
+    /// 3.8: bloom side-cars this snapshot fetched that the shared cache
     /// did not keep. Installing a compaction prunes its inputs from the
     /// shared cache and stops it admitting them again (so a decode that
     /// finishes late cannot resurrect a dead path), but a statement that
@@ -2734,7 +2734,7 @@ impl<'mt> Snapshot<'mt> {
     }
 
     /// [`Self::indexed_node_ids_by_property_values_capped_where`] returning
-    /// the confirmed nodes' views (3.8 W2, fix A): the views the equality was
+    /// the confirmed nodes' views (3.8, fix A): the views the equality was
     /// confirmed on, so a caller that binds the nodes does not look them up
     /// a second time. Same nodes, in the same order, as the id-returning
     /// lookup.
@@ -2867,7 +2867,7 @@ impl<'mt> Snapshot<'mt> {
         let memtable = self.memtable_property_claimants(label, property)?;
         let mut cursors: Vec<EqualityNodePostingCursor> = Vec::new();
         let mut advertised = 0_usize;
-        // 3.8 W2: the unflushed claimants are never label-filtered.
+        // 3.8: the unflushed claimants are never label-filtered.
         let mut memtable_ids: HashSet<NodeId> = HashSet::new();
         for (key, _) in &keyed {
             let unflushed = memtable.get(key).map_or(0, |ids| ids.len());
@@ -2882,7 +2882,7 @@ impl<'mt> Snapshot<'mt> {
                 ));
             }
         }
-        // The SST of each probed sidecar (3.8 W2: its label sidecar filters
+        // The SST of each probed sidecar (3.8: its label sidecar filters
         // the ids it posts).
         let probe_ssts: Vec<usize> = sidecars.iter().map(|(idx, _)| *idx).collect();
         // (sidecar, its absolute path, the probe key of each value).
@@ -3041,9 +3041,9 @@ impl<'mt> Snapshot<'mt> {
                 .iter()
                 .any(|(_, value)| crate::cache::cypher_scalar_equal(current, value))
         };
-        // 3.8 W2 (A'): candidates of other labels are dropped from the label
+        // 3.8: candidates of other labels are dropped from the label
         // sidecars of the SSTs that posted them, before any record is read:
-        // from label ids already in memory (rW12-1: a batch reads label
+        // from label ids already in memory (a batch reads label
         // pages only with NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED=1).
         let mut dropped = self
             .equality_label_prefilter(
@@ -3057,7 +3057,7 @@ impl<'mt> Snapshot<'mt> {
             dropped.remove(id.as_bytes());
         }
         let mut confirmed: Vec<(NodeId, Option<NodeView>)> = Vec::with_capacity(advertised);
-        // 3.8 W2: every candidate in one batched record read by default (the
+        // 3.8: every candidate in one batched record read by default (the
         // candidates are bounded by `max_candidates` above), so each SST's
         // record index is walked once for all of them instead of once per
         // 256 candidates, one walk after the other.
@@ -3940,7 +3940,7 @@ impl<'mt> Snapshot<'mt> {
         let mut cursors: Vec<EqualityNodePostingCursor> = Vec::new();
         let mut advertised_source_entries: Option<usize> = None;
         let mut truncated_source_without_cursor = false;
-        // 3.8 W2 (A'): per probed sidecar, its SST and the ids it posted, and
+        // 3.8: per probed sidecar, its SST and the ids it posted, and
         // the unflushed claimants (never filtered by label).
         let mut posted: Vec<(usize, Vec<[u8; 16]>)> = Vec::new();
         let mut memtable_ids: Vec<NodeId> = Vec::new();
@@ -4126,7 +4126,7 @@ impl<'mt> Snapshot<'mt> {
                 .iter()
                 .fold(0_usize, |total, cursor| total.saturating_add(cursor.len()))
         });
-        // 3.8 W2 (A'): drop the candidates of other labels before reading
+        // 3.8: drop the candidates of other labels before reading
         // their records (see the multi-value lookup).
         let mut dropped = self
             .equality_label_prefilter(
@@ -4141,7 +4141,7 @@ impl<'mt> Snapshot<'mt> {
         }
         let mut confirmed = Vec::with_capacity(source_entries.min(target));
         // A LIMIT keeps the 3.7 batches (it stops early); an unlimited lookup
-        // confirms in one batched read (3.8 W2).
+        // confirms in one batched read (3.8).
         const CONFIRM_BATCH: usize = 256;
         let confirm_batch = if target == usize::MAX {
             equality_confirm_batch()
@@ -4174,7 +4174,7 @@ impl<'mt> Snapshot<'mt> {
             }
             self.telemetry(|t| t.record_equality_confirmation_candidates(batch.len()));
             let views = self.batch_lookup_nodes(label, &batch).await?;
-            // 3.8 W1: candidates against what they confirmed (the batch is
+            // 3.8: candidates against what they confirmed (the batch is
             // counted whole even when `target` stops it early).
             let candidates = batch.len();
             let kept_before = confirmed.len();
@@ -6862,7 +6862,7 @@ impl<'mt> Snapshot<'mt> {
         Ok(Some(matches))
     }
 
-    /// 3.8 W2 (A'): the equality candidates that cannot be a live node of
+    /// 3.8: the equality candidates that cannot be a live node of
     /// `label`, decided from the label sidecars of the SSTs that posted them,
     /// before any node record is read.
     ///
@@ -6971,7 +6971,7 @@ impl<'mt> Snapshot<'mt> {
                     .find(|(id, _)| *id == label_id)
                     .map_or(0, |(_, count)| *count);
                 if members::label_members_enabled() && !members::rejected(&key, expected) {
-                    // rW12-1: the sidecar's HEAD is made by the background
+                    // The sidecar's HEAD is made by the background
                     // task, not by this lookup.
                     let open = open_sidecar_detached(
                         self.store.clone(),
@@ -7297,7 +7297,7 @@ impl<'mt> Snapshot<'mt> {
         // (a deep L0 backlog of rewritten wide rows made that the largest
         // unmetered allocation of a batch write). The governor's stop of the
         // statement is observed between waves.
-        // 3.8 W2: a point lookup of a few ids holds only a few records per
+        // 3.8: a point lookup of a few ids holds only a few records per
         // SST, so it probes up to `NAMIDB_BATCH_LOOKUP_SMALL_FAN_OUT` (default
         // 32) SSTs at once instead of waiting for waves of 8.
         let exact_probe_fan_out = batch_lookup_exact_probe_fan_out(pending.len());
@@ -9358,7 +9358,7 @@ impl<'mt> Snapshot<'mt> {
                     }
                 }
             }
-            // 3.8 W6: a deadline that passes while the seed is really
+            // 3.8: a deadline that passes while the seed is really
             // running is answered as a retryable `warming` refusal.
             if cache.count_seed_running() {
                 crate::op_timing::note_if_timeout(
@@ -14360,7 +14360,7 @@ impl<'mt> Snapshot<'mt> {
     }
 
     /// [`Self::prefetch_read_metadata`], recording each phase on `status`
-    /// (3.8 W8: the readiness of `/v0/health?ready=warm`). On an error the
+    /// (3.8: the readiness of `/v0/health?ready=warm`). On an error the
     /// caller marks the unfinished phases failed.
     pub async fn prefetch_read_metadata_with(
         &self,
@@ -18472,7 +18472,7 @@ fn decode_node_row_properties(
     label_def: &LabelDef,
     projection: Option<&BTreeSet<&str>>,
 ) -> Result<PropMap<Value>> {
-    // 3.8 (Q10): built straight into the view's sorted vector, keys interned
+    // 3.8: built straight into the view's sorted vector, keys interned
     // (no `String` per key, no B-tree), sized for the declared columns kept.
     let room = projection.map_or(label_def.properties.len(), |keep| {
         keep.len().min(label_def.properties.len())
@@ -19052,7 +19052,7 @@ fn batch_lookup_exact_probe_fan_out(pending: usize) -> usize {
     }
 }
 
-/// Ids at or below which a batched node lookup is "small" (3.8 W2).
+/// Ids at or below which a batched node lookup is "small" (3.8).
 const BATCH_LOOKUP_SMALL_PENDING: usize = 64;
 
 /// `NAMIDB_BATCH_LOOKUP_SMALL_FAN_OUT` (default 32; a value below 8 counts
@@ -19264,7 +19264,7 @@ pub(crate) fn spawn_count_seed(
         cache: cache.clone(),
         id,
     };
-    // 3.8 W8: listed in the namespace's `/v0/health` while it runs.
+    // 3.8: listed in the namespace's `/v0/health` while it runs.
     let listed = crate::warm_status::begin_shared_build(
         owned.paths.namespace_prefix().as_ref(),
         "count_seed",
@@ -23258,7 +23258,7 @@ pub(crate) mod tests {
             .unwrap());
     }
 
-    /// 3.8 W11: a statement whose snapshot predates a compaction install
+    /// 3.8: a statement whose snapshot predates a compaction install
     /// still reads the compaction's inputs, whose blooms the shared cache
     /// no longer admits. The snapshot keeps such a bloom itself: one GET for
     /// the whole statement, not one per key looked up.

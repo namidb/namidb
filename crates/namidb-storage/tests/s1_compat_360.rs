@@ -1,4 +1,4 @@
-//! 3.6 S1: states this build can leave in a bucket, for a 3.6.0 claim.
+//! 3.6: states this build can leave in a bucket, for a 3.6.0 claim.
 //!
 //! The writer diet and the outcome classification change no object format,
 //! so every state a crash of this build can leave must be one a 3.6.0

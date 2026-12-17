@@ -1,4 +1,4 @@
-//! 3.8 W1: the write path, the commit and compaction report where their time
+//! 3.8: the write path, the commit and compaction report where their time
 //! goes on `/v0/metrics`, so the split of a write statement is measured
 //! instead of inferred.
 //!
@@ -176,7 +176,7 @@ async fn write_phases_commit_io_and_compaction_buckets_are_measured() {
     );
     // The Event ids collide with the Person ids in the shared sidecar: some
     // candidates were dropped for their label, by the label sidecars before
-    // any read (3.8 W2) or after reading them back.
+    // any read (3.8) or after reading them back.
     assert!(
         delta("namidb_equality_confirmations_total{outcome=\"candidates\"}") > 0.0,
         "candidates"

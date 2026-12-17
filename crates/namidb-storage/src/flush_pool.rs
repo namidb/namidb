@@ -1,4 +1,4 @@
-//! 3.7 S2: the bounded pool a flush builds its SSTs and sidecars on.
+//! 3.7: the bounded pool a flush builds its SSTs and sidecars on.
 //!
 //! A flush used to encode everything on one blocking thread: the node SST,
 //! each of its sidecars (unique, equality, composite, label index, exact

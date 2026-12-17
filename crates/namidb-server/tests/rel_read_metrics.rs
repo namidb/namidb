@@ -1,4 +1,4 @@
-//! 3.8 (Q5) over HTTP: a filter on a relationship property is decided as each
+//! 3.8 over HTTP: a filter on a relationship property is decided as each
 //! relationship is read, so the far nodes of the refused relationships are
 //! never read as whole nodes; the counters are exported on `/v0/metrics`; the
 //! whole relationship (`RETURN r`, `properties(r)`, `keys(r)`, `r{.*}`) still

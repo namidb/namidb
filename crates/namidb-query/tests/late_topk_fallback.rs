@@ -1,4 +1,4 @@
-//! rQ78-1 (3.8 Q8): a top-k whose keys read a late-bound node ranks a
+//! 3.8: a top-k whose keys read a late-bound node ranks a
 //! materialised input, where the 3.7 routes keep a bounded heap.
 //!
 //! - When that input passed the memory budget, the fallback to the 3.7

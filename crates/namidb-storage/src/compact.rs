@@ -149,7 +149,7 @@ mod search_lsm_compact;
 use search_lsm_compact::PreparedSearchCompaction;
 pub(crate) use search_lsm_compact::DEFAULT_SEARCH_LSM_MAX_SEGMENTS;
 
-/// 3.8 W1 (ingest-stall fix 7): check every `NAMIDB_SEARCH_LSM_*` variable
+/// 3.8: check every `NAMIDB_SEARCH_LSM_*` variable
 /// once, at startup. A malformed or zero value is an error naming the
 /// variable (3.7 only found it inside every compaction pass, and stopped
 /// the Nodes and edge merges with it, so writes stalled for good). Returns
@@ -334,7 +334,7 @@ pub struct CompactionBasis {
     /// segment prefix that build replaces (see
     /// [`Self::protecting_search_prefixes`]).
     pub(crate) protected_search: HashMap<(crate::search_lsm::SearchLsmKind, String), usize>,
-    /// 3.8 W4: writes are held back by L0 debt (see
+    /// 3.8: writes are held back by L0 debt (see
     /// [`Self::under_write_pressure`]).
     pub(crate) write_pressure: bool,
 }
@@ -353,7 +353,7 @@ impl CompactionBasis {
         self
     }
 
-    /// 3.8 W4 (ingest-stall fix 2): the caller saw writes held back by L0
+    /// 3.8: the caller saw writes held back by L0
     /// debt when it captured this basis. Its search passes then plan no
     /// opportunistic vector base rebuild (row bound, idle rule, layout or
     /// RaBitQ upgrade), and a generation whose flushes the stall stopped is
@@ -1777,16 +1777,16 @@ struct BucketPlan<'a> {
     /// tombstone / superseded-version GC is safe.
     is_deepest: bool,
     /// Whether every L0 of the bucket is an input. A merge that leaves newer
-    /// L0s out (a tiered run, or 3.8 W4's drain of the oldest run) may still
+    /// L0s out (a tiered run, or 3.8's drain of the oldest run) may still
     /// GC at the deepest level, but it is not the whole corpus, so no search
     /// index may be rebuilt from its winners.
     covers_all_l0: bool,
     /// Whether every SST of the bucket is an input, so the merge's winners
     /// are the bucket's whole corpus. Search indexes are rebuilt from a
-    /// merge's winners only then. A 3.8 W5 key-range merge takes only the
+    /// merge's winners only then. A 3.8 key-range merge takes only the
     /// SSTs whose key ranges overlap its L0s, so it is not.
     whole_bucket: bool,
-    /// 3.8 W5 (ingest-stall fix 10): planned by [`key_range_plan`].
+    /// 3.8: planned by [`key_range_plan`].
     key_range: bool,
 }
 
@@ -1839,7 +1839,7 @@ fn plan_bucket_merge_capped<'a>(
     )
 }
 
-/// [`plan_bucket_merge_capped`] with the tiered drain (3.8 W4) on or off
+/// [`plan_bucket_merge_capped`] with the tiered drain (3.8) on or off
 /// and no key-range merges.
 #[cfg(test)]
 fn plan_bucket_merge_capped_with<'a>(
@@ -1852,7 +1852,7 @@ fn plan_bucket_merge_capped_with<'a>(
     plan_bucket_merge_full(sources, base, ratio, cap, tiered_drain, None)
 }
 
-/// [`plan_bucket_merge_capped_with`] with 3.8 W5's key-range merges when
+/// [`plan_bucket_merge_capped_with`] with 3.8's key-range merges when
 /// `partition_bytes` is set (see [`key_range_plan`]).
 ///
 /// A key-range plan is taken only where it rewrites fewer level bytes than
@@ -1892,7 +1892,7 @@ fn plan_bucket_merge_full<'a>(
                 }
             }
         }
-        // 3.8 W4 (ingest-stall fix 6, opt-in): once L0 holds an earlier
+        // 3.8: once L0 holds an earlier
         // tiered output, the oldest run goes down into the levels instead of
         // tiering another run, so tiered outputs do not pile up in L0.
         if tiered_drain {
@@ -1941,12 +1941,12 @@ fn level_bytes(inputs: &[&SstDescriptor]) -> u64 {
         .sum()
 }
 
-// ── 3.8 W5 (ingest-stall fix 10): key-range merges ─────────────────────
+// ── 3.8: key-range merges ─────────────────────
 //
 // Leveled-lite keeps one SST per level, so every merge that reaches a level
 // rewrites all of it. Under sustained ingest the L0s never drain (each pass
 // tiers a run back into L0, and the tiered output grows with the data), or,
-// with the W4 drain, each drain cascades into the base and rewrites the
+// with the 3.8 L0 drain, each drain cascades into the base and rewrites the
 // whole bucket: either way a pass costs time in proportion to the data
 // stored, and the load's total time grows with its square. Node and edge
 // keys are node ids, UUIDv7 and so time-ordered: new rows land past every
@@ -1989,7 +1989,7 @@ const KEY_RANGE_MAX_LEVEL_INPUTS: usize = 64;
 
 static KEY_RANGE_MERGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 3.8 W5: key-range merges planned since start.
+/// 3.8: key-range merges planned since start.
 pub fn key_range_merges() -> u64 {
     KEY_RANGE_MERGES.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -2225,7 +2225,7 @@ fn tiered_output_factor(cap: usize) -> u64 {
     (cap as u64 / 2).max(2)
 }
 
-/// 3.8 W4 (ingest-stall fix 6). Under sustained writes a bucket stays above
+/// 3.8 . Under sustained writes a bucket stays above
 /// the L0 cap, so every pass tiered the cheapest run back into L0: each pass
 /// left one large output in L0 that later windows stepped around, the
 /// oldest flushes were never merged, and the deeper levels were never
@@ -2373,7 +2373,7 @@ fn note_planned_merge(plan: &BucketPlan<'_>) {
 
 static TIERED_L0_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 3.8 W4: merges planned since start that drained the oldest L0 run (a
+/// 3.8: merges planned since start that drained the oldest L0 run (a
 /// tiered output at its head) into the levels.
 pub fn tiered_l0_drains() -> u64 {
     TIERED_L0_DRAINS.load(std::sync::atomic::Ordering::Relaxed)
@@ -3290,7 +3290,7 @@ async fn prepare_leveled_scoped(
     let mut search_build_states = Vec::new();
     let mut node_rewrites = Vec::new();
     let mut search_selections_disabled = false;
-    // 3.8 W1 (ingest-stall fix 7): a malformed `NAMIDB_SEARCH_LSM_*` value
+    // 3.8: a malformed `NAMIDB_SEARCH_LSM_*` value
     // no longer stops the Nodes and edge merges (and so every write, once L0
     // is full): those run without the search consolidations, with the error
     // logged. A pass that only consolidates search fails as before. The
@@ -3345,7 +3345,7 @@ async fn prepare_leveled_scoped(
     };
     let rebuild_search = !search_rebuild_set.is_empty();
 
-    // 3.8 W4 (ingest-stall fix 4): every node and edge bucket merge is
+    // 3.8: every node and edge bucket merge is
     // independent (its own inputs, its own output), so the merges run
     // concurrently, up to `compaction_bucket_concurrency()` at once (bounded
     // by the build slots, and by the memory gate at every pace point), and
@@ -3475,7 +3475,7 @@ async fn prepare_leveled_scoped(
             // scope (no other scope can hold the key) AND the output is the
             // bucket's deepest level (no older un-merged level below it).
             let gc = node_gc_safe && plan.is_deepest;
-            // 3.8 W1 (ingest-stall fix 1): per-bucket step timing, logged at INFO.
+            // 3.8: per-bucket step timing, logged at INFO.
             let mut timer = crate::op_timing::BucketTimer::new(
                 crate::op_timing::BucketKind::Nodes,
                 &label,
@@ -3513,9 +3513,9 @@ async fn prepare_leveled_scoped(
             // rebuilding corpus-sized indexes just to attach a new node sidecar.
             // `gc` is still required: a stale search generation may only rebuild
             // from an authoritative, full-corpus merge.
-            // 3.8 W4: a drain of the oldest L0 run reaches the deepest level
+            // 3.8: a drain of the oldest L0 run reaches the deepest level
             // without the newer L0s, so it is not the full corpus.
-            // 3.8 W5: a key-range merge reaches no SST outside its key range,
+            // 3.8: a key-range merge reaches no SST outside its key range,
             // so it is not the full corpus either (`whole_bucket`).
             let rebuild_search_for_bucket = gc && rebuild_search && plan.whole_bucket;
             // Rebuild only the indexes that need it: replacing a healthy
@@ -3948,7 +3948,7 @@ async fn prepare_leveled_scoped(
     })
 }
 
-/// One node or edge bucket merge of a compaction prepare (3.8 W4).
+/// One node or edge bucket merge of a compaction prepare (3.8).
 type BucketJob<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<BucketOutcome>> + Send + 'a>>;
 
@@ -3958,7 +3958,7 @@ type BucketJob<'a> =
 /// A slot frees as soon as any merge ends: `buffered(n)` held a finished
 /// merge's slot until every earlier one had ended too, so the long Nodes
 /// merge queued first kept every edge merge past the first window waiting
-/// (review finding rW45-1). The outcomes are put back in plan order before
+/// . The outcomes are put back in plan order before
 /// the caller folds them, so the fold does not depend on which merge ends
 /// first. The first error fails the whole call; merges still running are
 /// dropped and what they uploaded stays unreferenced for the sweep, as before.
@@ -4012,7 +4012,7 @@ impl BucketOutcome {
 /// Default most bucket merges one compaction prepare runs at once.
 const DEFAULT_COMPACTION_BUCKET_CONCURRENCY: usize = 4;
 
-/// `NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (3.8 W4): bucket merges one prepare
+/// `NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (3.8): bucket merges one prepare
 /// runs at once; default the build slots ([`crate::background::build_threads`])
 /// up to [`DEFAULT_COMPACTION_BUCKET_CONCURRENCY`]. `1` merges one bucket at a
 /// time (3.7).
@@ -4029,7 +4029,7 @@ fn compaction_bucket_concurrency() -> usize {
 /// Default input GETs one bucket merge has in flight.
 const DEFAULT_COMPACTION_FETCH_CONCURRENCY: usize = 8;
 
-/// `NAMIDB_COMPACTION_FETCH_CONCURRENCY` (3.8 W4): input bodies one bucket
+/// `NAMIDB_COMPACTION_FETCH_CONCURRENCY` (3.8): input bodies one bucket
 /// merge fetches at once (each is spooled to disk); `1` fetches them one at a
 /// time (3.7).
 fn compaction_fetch_concurrency() -> usize {
@@ -4179,7 +4179,7 @@ pub(super) fn verify_search_segments_append_only(
         && current.equal_lsn_conflict_count == captured.equal_lsn_conflict_count;
     // Proven-empty ranges are compared as events, not as a list prefix: a
     // flush that landed meanwhile may have merged its new event into the
-    // last captured range (3.7 S7). Below the captured frontier the events
+    // last captured range (3.7. Below the captured frontier the events
     // must be exactly the captured ones; above it only new events exist.
     let prefix_matches = current.next_event_seq >= captured.next_event_seq
         && current.segments.starts_with(&captured.segments)
@@ -4735,7 +4735,7 @@ fn prepare_rebased_barrier(
     state: &SearchLsmState,
 ) -> Result<Option<RebasedBarrier>> {
     let mut state = state.clone();
-    // 3.7 S7: merge adjacent proven-empty ranges whenever a compaction
+    // 3.7: merge adjacent proven-empty ranges whenever a compaction
     // rewrites a state; the new barrier below binds the merged list.
     if state.compat_barrier_sst_id.is_some() {
         crate::manifest_slim::merge_if_enabled(&mut state.proven_empty_event_ranges);
@@ -5233,7 +5233,7 @@ async fn compact_and_write_edges(
     // GET every source body up front as a file-backed mapping, then k-way
     // stream the merge on the blocking pool — decoded partner blocks and
     // property strings never accumulate beyond the per-source cursor positions.
-    // 3.8 W1 (ingest-stall fix 1): per-bucket step timing, logged at INFO.
+    // 3.8: per-bucket step timing, logged at INFO.
     let mut timer = crate::op_timing::BucketTimer::new(
         match direction {
             EdgeDirection::Forward => crate::op_timing::BucketKind::EdgesFwd,
@@ -5705,7 +5705,7 @@ impl NodeSourceCursor {
     }
 
     #[cfg(any(feature = "vector-index", feature = "text-index"))]
-    /// Whether the current row is a tombstone (3.8 W3: a search base build
+    /// Whether the current row is a tombstone (3.8: a search base build
     /// decides membership before decoding a row).
     fn current_is_tombstone(&self) -> Result<bool> {
         let (view, row) = self.current_view()?;
@@ -7694,7 +7694,7 @@ mod tests {
         reader
     }
 
-    /// Review finding rW45-1: a long first bucket merge (the Nodes merge is
+    /// A long first bucket merge (the Nodes merge is
     /// queued first) must not keep merges queued past the first window from
     /// starting, and the outcomes still come back in plan order. Job 0 ends
     /// only once job 2 has started: with a window of 2, that can happen only
@@ -10562,7 +10562,7 @@ mod tests {
         assert_eq!(plan.target_level, 1);
     }
 
-    /// 3.8 W4 (ingest-stall fix 6): once L0 holds an earlier tiered output,
+    /// 3.8: once L0 holds an earlier tiered output,
     /// the oldest run goes down into the levels instead of another tier.
     #[tokio::test]
     async fn capped_plan_drains_the_oldest_run_once_l0_holds_a_tiered_output() {
@@ -10671,7 +10671,7 @@ mod tests {
         out
     }
 
-    /// 3.8 W5 (ingest-stall fix 10): L0s past every stored key (UUIDv7
+    /// 3.8: L0s past every stored key (UUIDv7
     /// appends) merge with no level SST and land beside the others at the
     /// deepest level; neighbours coalesce while they are no larger than
     /// what is merged; the leveled-lite plan keeps every case where it
@@ -10842,7 +10842,7 @@ mod tests {
         assert_eq!(plan.target_level, 0);
     }
 
-    /// 3.8 W5: whatever the layout, a key-range plan leaves out only SSTs
+    /// 3.8: whatever the layout, a key-range plan leaves out only SSTs
     /// disjoint from everything it merges, so its output can sit at the
     /// deepest level without reordering any key's versions.
     #[tokio::test]

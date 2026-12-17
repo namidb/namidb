@@ -1,4 +1,4 @@
-//! 3.8 W9: live heap bytes, counted by a wrapper around the global
+//! 3.8: live heap bytes, counted by a wrapper around the global
 //! allocator.
 //!
 //! The memory guard used to compare the process's resident set with the
@@ -19,7 +19,7 @@
 //!
 //! What a thread has not flushed yet (less than [`FLUSH_BYTES`] per thread)
 //! is missing from the sum while the thread runs. Every thread flushes when
-//! it exits, wherever it was started (rW89-1, xConc-2: threads outside the
+//! it exits, wherever it was started (threads outside the
 //! runtime, such as a parallel `search.hybrid` leg or a maintenance job,
 //! used to exit with their delta, and the sum drifted without bound, a few
 //! KiB per thread): on its first counted allocation a thread sets a POSIX
@@ -414,7 +414,7 @@ mod tests {
 
     /// The design's test: allocating and freeing 1 GiB across 64 threads
     /// returns the count to where it started, exactly, whether the threads
-    /// flush themselves or leave it to their exit (rW89-1: before, within
+    /// flush themselves or leave it to their exit (before, within
     /// one flush threshold per exited thread).
     #[test]
     fn a_gibibyte_across_64_threads_comes_back_to_the_start() {

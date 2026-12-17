@@ -691,7 +691,7 @@ mod tests {
     }
 
     /// What the default budgets hold, which the default flat-tail cap is
-    /// derived from (rW45-2): the decoded rows bind at every dimension.
+    /// derived from: the decoded rows bind at every dimension.
     #[test]
     fn resident_tail_rows_follow_the_dimension_and_both_budgets() {
         let (codes, rows) = (DEFAULT_CODE_CACHE_BYTES, DEFAULT_EXACT_ROW_CACHE_BYTES);
@@ -714,7 +714,7 @@ mod tests {
         assert!(resident_tail_rows_within(0, codes, rows) > 0);
     }
 
-    /// rW45-2: a segment merged away stays out of the caches while older
+    /// A segment merged away stays out of the caches while older
     /// snapshots may still read it, then may come back.
     #[test]
     fn forgotten_codes_are_not_installed_again_by_an_older_snapshot() {

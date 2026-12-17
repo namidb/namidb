@@ -1,5 +1,5 @@
-//! Review findings rW3-1 and xConc-4: the flush a `CREATE FULLTEXT INDEX` /
-//! `CREATE VECTOR INDEX` runs before it commits (3.8 W3) must not hold the
+//! The flush a `CREATE FULLTEXT INDEX` /
+//! `CREATE VECTOR INDEX` runs before it commits (3.8) must not hold the
 //! writer. It flushed the whole memtable under the writer mutex, including
 //! the search deltas of every index that already exists, so every write
 //! waited behind it and was refused at the writer-lock timeout (21-36 s with
@@ -400,7 +400,7 @@ async fn create_vector_index_does_not_hold_the_writer_for_its_flush() {
     .await;
 }
 
-/// Review rW3-1: the DDL's flush and the periodic flush build one at a time.
+/// The DDL's flush and the periodic flush build one at a time.
 /// A periodic flush in flight (here stuck uploading) already holds the rows
 /// the DDL would flush; building them a second time beside it doubles the
 /// work, and only one of the two can install. The DDL waits for it instead,

@@ -97,7 +97,7 @@ pub struct WriterHealth {
     /// Set when the registry evicts the namespace incarnation this writer
     /// belongs to. A retired writer is never reopened: a task of the old
     /// incarnation that outlived the eviction would otherwise claim the
-    /// namespace again and fence the live incarnation (review xConc-1).
+    /// namespace again and fence the live incarnation.
     retired: std::sync::atomic::AtomicBool,
 }
 
@@ -370,7 +370,7 @@ pub(crate) async fn recover_writer_if_needed(
         return;
     }
     // An evicted incarnation's writer stays as it is: reopening it would
-    // claim the namespace over the live incarnation (review xConc-1).
+    // claim the namespace over the live incarnation.
     if health.is_retired() {
         warn!(
             namespace,
@@ -489,7 +489,7 @@ mod tests {
         assert!(health.is_degraded(), "probe must not clear recovery state");
     }
 
-    /// Review xConc-1 (defence in depth): the writer of an evicted
+    /// Defence in depth: the writer of an evicted
     /// incarnation is never reopened, so a task of the old incarnation cannot
     /// claim the namespace over the live one. The same failure on a live
     /// writer still reopens it.

@@ -60,12 +60,12 @@ const SEARCH_LSM_FORCE_BASE_COMPACTION_ENV: &str = "NAMIDB_SEARCH_LSM_FORCE_BASE
 const SEARCH_LSM_VECTOR_BASE_DELTA_ROWS_ENV: &str = "NAMIDB_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS";
 const SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES_ENV: &str =
     "NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES";
-/// 3.8 W4 (ingest-stall fix 3): flat delta rows, as a percent of the base's
+/// 3.8: flat delta rows, as a percent of the base's
 /// rows, that make a vector base rebuild due (`0` = only the fixed row bound,
 /// the 3.7 rule).
 const SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT_ENV: &str =
     "NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT";
-/// 3.8 W4: the absolute cap on the flat delta tail. At this many rows a
+/// 3.8: the absolute cap on the flat delta tail. At this many rows a
 /// rebuild is due whatever the base size or write pressure.
 const SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV: &str =
     "NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS";
@@ -80,12 +80,12 @@ const DEFAULT_SEARCH_LSM_TIER_SEGMENTS: usize = 4;
 /// they are folded into its clustered base. Every query scans the deltas in
 /// full, so this bounds the per-query cost of the unclustered tail.
 const DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS: u64 = 32 * 1024;
-/// Geometric trigger (3.8 W4): a rebuild is due once the flat tail reaches
+/// Geometric trigger (3.8): a rebuild is due once the flat tail reaches
 /// this percent of the base, within the flat-tail cap (see
 /// [`vector_flat_tail_cap`]). While the base holds at most cap * 100 / this
 /// percent rows each rebuild grows the base by a constant factor; above that
 /// a rebuild comes every cap rows, so over a load of N vectors the total
-/// rebuild work is O(N^2 / cap) (review rW45-2). By default the cap is what
+/// rebuild work is O(N^2 / cap). By default the cap is what
 /// the resident tail caches hold at the index's dimension: 32,768 rows (the
 /// 3.7 rule, O(N^2 / 32k)) at 768 and 1024 dimensions, up to 131,072 at
 /// small ones. Removing the cap needs a clustered tier for the tail so
@@ -118,7 +118,7 @@ const MIN_SEARCH_LSM_SEGMENTS: usize = 2;
 /// fetch latency with build CPU, small enough that lookahead residency stays
 /// a constant, not a corpus fraction.
 const SEARCH_BASE_FETCH_LOOKAHEAD: usize = 2;
-/// Nodes bodies a base build fetches at once (3.8 W3; 3.7 fetched them one
+/// Nodes bodies a base build fetches at once (3.8; 3.7 fetched them one
 /// at a time). `1` restores the serial fetch.
 pub const SEARCH_BASE_FETCH_CONCURRENCY_ENV: &str = "NAMIDB_SEARCH_BASE_FETCH_CONCURRENCY";
 const DEFAULT_SEARCH_BASE_FETCH_CONCURRENCY: usize = 8;
@@ -176,18 +176,18 @@ pub(super) struct SearchCompactionPolicy {
     /// may read: the generation's segments when it folds them, else the Nodes
     /// corpus, a large share of which a node scan holds in memory.
     pub(super) vector_base_max_input_bytes: u64,
-    /// 3.8 W4: flat delta rows, in percent of the base rows, at which a
+    /// 3.8: flat delta rows, in percent of the base rows, at which a
     /// rebuild is due when that is above `vector_base_delta_rows` (`0` =
     /// the fixed bound only).
     pub(super) vector_base_growth_percent: u64,
-    /// 3.8 W4: the flat tail's absolute cap: a rebuild is due at this many
+    /// 3.8: the flat tail's absolute cap: a rebuild is due at this many
     /// delta rows (or `vector_base_delta_rows` when larger) whatever else
     /// holds, write pressure included. `None` (no
     /// `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`): derived per index
     /// from what the resident tail caches hold at its dimension (see
     /// [`default_vector_flat_tail_cap`]).
     pub(super) vector_base_max_delta_rows: Option<u64>,
-    /// 3.8 W4 (ingest-stall fix 2): writes are being held back by L0 debt.
+    /// 3.8: writes are being held back by L0 debt.
     /// Opportunistic vector rebuilds (row bound, idle rule, layout or RaBitQ
     /// upgrades) wait, so the Nodes and edge merges that make room for the
     /// writes are not queued behind a corpus-sized rebuild; and a generation
@@ -298,7 +298,7 @@ const KNOWN_SEARCH_LSM_ENV: [&str; 9] = [
     SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV,
 ];
 
-/// 3.8 W1: names of set `NAMIDB_SEARCH_LSM_*` variables the engine does not
+/// 3.8: names of set `NAMIDB_SEARCH_LSM_*` variables the engine does not
 /// read (a typo in a name is otherwise silently ignored).
 pub(super) fn unknown_search_lsm_env() -> Vec<String> {
     unknown_search_lsm_names(std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()))
@@ -517,13 +517,13 @@ fn vector_base_rebuild_due(
             SearchSegmentRole::Base => base_rows = segment.live_payload_count,
         }
     }
-    // 3.8 W4: the flat tail's absolute cap holds whatever else does (every
+    // 3.8: the flat tail's absolute cap holds whatever else does (every
     // query scans the deltas exactly).
     let tail_cap = vector_flat_tail_cap(policy, dim);
     if newest_delta.is_some() && delta_rows >= tail_cap {
         return Ok(true);
     }
-    // 3.8 W4 (ingest-stall fix 2): while writes wait for L0 room, every
+    // 3.8: while writes wait for L0 room, every
     // other rebuild is opportunistic and waits for the pressure to end.
     if policy.write_pressure {
         return Ok(false);
@@ -549,7 +549,7 @@ fn vector_base_rebuild_due(
 }
 
 /// Flat delta rows at which a busy generation's base rebuild is due: the
-/// fixed row bound, or (3.8 W4, ingest-stall fix 3) the growth percent of the
+/// fixed row bound, or (3.8) the growth percent of the
 /// base when that is larger, never above the flat-tail cap `tail_cap`
 /// ([`vector_flat_tail_cap`]).
 fn vector_base_due_rows(policy: SearchCompactionPolicy, base_rows: u64, tail_cap: u64) -> u64 {
@@ -587,7 +587,7 @@ fn resident_tail_rows(_dim: u32) -> Option<u64> {
 /// at the index's dimension (`None`: dimension unknown).
 ///
 /// Every query scans the flat tail exactly, from resident codes and rows
-/// while they fit their budgets and from pages past them (rW45-2: a 768-dim
+/// while they fit their budgets and from pages past them (a 768-dim
 /// 128Ki-row tail answered in 0.75 s p50 with the default budgets, 54 ms with
 /// every row resident). So the tail may grow past the 3.7 bound only while
 /// it stays resident with room to spare: [`VECTOR_FLAT_TAIL_CACHE_PERCENT`]
@@ -1705,7 +1705,7 @@ pub(super) fn rebase_prepared_search_compaction_with(
             }
             // The events proved empty after the capture: on an append-only
             // list the suffix past the captured prefix, on a merged one
-            // (3.7 S7) the part at or above the captured frontier, which
+            // (3.7 the part at or above the captured frontier, which
             // `verify_search_segments_append_only` proved is all new.
             proven_empty.extend(crate::manifest_slim::events_from(
                 &current.proven_empty_event_ranges,
@@ -3357,7 +3357,7 @@ async fn prepare_search_compactions_with(
     } else {
         Some(BASE_REBUILD_GATE.lock().await)
     };
-    // 3.8 W1: the gate wait is the build's first timed phase.
+    // 3.8: the gate wait is the build's first timed phase.
     if let Some(progress) = &progress {
         progress.gate_passed();
     }
@@ -3532,7 +3532,7 @@ async fn prepare_search_compactions_with(
             )
         });
         let fetch_progress = progress.clone();
-        // 3.8 W3: up to `base_fetch_concurrency()` bodies are fetched at
+        // 3.8: up to `base_fetch_concurrency()` bodies are fetched at
         // once (3.7: one after another, a store round trip plus a transfer
         // per Nodes SST on the build's critical path), still delivered in
         // activation order. Bodies are spooled to disk, and the bytes in
@@ -4634,7 +4634,7 @@ fn observe_winner_reference(
 }
 
 /// Observe the winning version of one node id in every base being built
-/// (3.8 W3): a tombstone or a row no build indexes (another label) feeds
+/// (3.8): a tombstone or a row no build indexes (another label) feeds
 /// only the winner digests, exactly as [`SearchBuildWork::observe`] would,
 /// without decoding its properties. Only member rows are decoded, and
 /// without the payload re-encode a merge output needs.
@@ -5255,7 +5255,7 @@ fn checkpoint_request_for(
 }
 
 /// Whether the base build of `selection` is large enough to checkpoint
-/// (3.8 W3): a durable job to resume always is; otherwise its estimated
+/// (3.8): a durable job to resume always is; otherwise its estimated
 /// member payload ([`estimated_member_bytes`]) must reach the request's
 /// `min_member_bytes`. A small build skips the lease, the run and document
 /// uploads and the ranged reads of its runs; a stop restarts it.
@@ -5837,7 +5837,7 @@ impl TextBaseWork {
             text: parts.join(" "),
             filters: native_filter_payload(&record.properties, &self.filters),
         };
-        // 3.8 W3: tokenize once. The fingerprint, the BM25 length and the
+        // 3.8: tokenize once. The fingerprint, the BM25 length and the
         // builder's postings all come from the same token list (3.7 ran the
         // analyzer three times per document); the artifact is unchanged.
         let prepared = crate::sst::text::v4::TextV4PreparedPayload::new(
@@ -6186,7 +6186,7 @@ fn checkpoint_at_boundary(
     if last_id.is_some() && setup.session.stop_requested() {
         return Err(Error::Cancelled);
     }
-    // 3.8 W1: durable checkpoints are timed as the build's `checkpoint` part.
+    // 3.8: durable checkpoints are timed as the build's `checkpoint` part.
     if scan_complete {
         let writing = Instant::now();
         let result = work.checkpoint(&mut setup.session, last_id, rows_scanned, true);
@@ -7149,7 +7149,7 @@ mod tests {
             .is_empty());
     }
 
-    /// 3.8 W4 (ingest-stall fix 3): the rebuild row bound grows with the
+    /// 3.8: the rebuild row bound grows with the
     /// base, within the flat-tail cap.
     #[test]
     fn the_vector_rebuild_bound_grows_with_the_base_up_to_the_flat_tail_cap() {
@@ -7181,7 +7181,7 @@ mod tests {
         assert_eq!(vector_flat_tail_cap(raised, Some(768)), 1 << 20);
     }
 
-    /// rW45-2: by default the flat tail grows past the 3.7 bound only while
+    /// By default the flat tail grows past the 3.7 bound only while
     /// the resident tail caches hold it with room to spare, at every
     /// dimension and cache size; it never goes below the 3.7 bound or above
     /// the 3.8 cap.
@@ -7225,12 +7225,12 @@ mod tests {
         }
     }
 
-    /// rW45-2: with the default caches a 768-dim index keeps the 3.7 flat
+    /// With the default caches a 768-dim index keeps the 3.7 flat
     /// tail (43,240 rows fit the 128 MiB of decoded rows), so a busy tail of
     /// 40k rows makes its rebuild due even while writes are held back; the
-    /// 3.8.0 W4 cap of 128Ki let it grow to 128Ki rows, past the caches,
+    /// earlier 3.8 cap of 128Ki let it grow to 128Ki rows, past the caches,
     /// where every query re-scored the tail from pages (0.75 s p50). A 128-dim
-    /// index still gets the larger tail W4 wanted, which its caches hold.
+    /// index still gets the larger tail that cap wanted, which its caches hold.
     #[cfg(feature = "vector-index")]
     #[test]
     fn a_busy_flat_tail_never_outgrows_the_default_tail_caches() {
@@ -7276,7 +7276,7 @@ mod tests {
         }
     }
 
-    /// rW45-2: a manifest that no longer lists a vector segment (merged away
+    /// A manifest that no longer lists a vector segment (merged away
     /// by a compaction) releases its resident codes and rows at once, so the
     /// tail caches are not held by dead entries until they idle out.
     #[cfg(feature = "vector-index")]
@@ -7316,7 +7316,7 @@ mod tests {
         );
     }
 
-    /// rW45-2: the derived cap follows the index's dimension; an explicit
+    /// The derived cap follows the index's dimension; an explicit
     /// `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS` wins over it at every
     /// dimension (still never below the fixed row bound).
     #[cfg(feature = "vector-index")]
@@ -7371,7 +7371,7 @@ mod tests {
         }));
     }
 
-    /// 3.8 W4 (ingest-stall fix 2): under write pressure the row bound and
+    /// 3.8: under write pressure the row bound and
     /// the idle rule wait; the flat-tail cap does not.
     #[test]
     fn write_pressure_defers_opportunistic_vector_rebuilds_but_not_the_cap() {

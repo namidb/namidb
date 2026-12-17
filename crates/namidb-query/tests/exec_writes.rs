@@ -3892,7 +3892,7 @@ async fn numeric_unique_match_ryow(batched: bool) {
 
 #[tokio::test]
 async fn unique_endpoint_matches_batch_for_relationship_merge_loader() {
-    // rW12-3: the two endpoint MATCHes resolve their String keys in one
+    // The two endpoint MATCHes resolve their String keys in one
     // storage batch (the sibling-lookup merge, on by default).
     relationship_merge_loader_endpoint_batches(true).await;
 }

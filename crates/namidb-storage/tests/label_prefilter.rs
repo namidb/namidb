@@ -1,4 +1,4 @@
-//! 3.8 W2 (A'): an equality lookup of one label drops the candidates the
+//! 3.8: an equality lookup of one label drops the candidates the
 //! per-SST label sidecars prove belong to other labels before confirming the
 //! rest by their records. The answer must be exactly the one without the
 //! prefilter: a node posted by an SST that does not hold it under the label
@@ -98,7 +98,7 @@ async fn label_prefilter_keeps_the_answer_and_drops_other_label_twins() {
         .collect();
     let keep = |_: &namidb_storage::read::NodeView| true;
     let snapshot = w.snapshot();
-    // rW12-1: request-path label reads are off by default; this test checks
+    // Request-path label reads are off by default; this test checks
     // the drop rule itself, so it has the first lookup read the sidecars
     // (label_prefilter_gate.rs covers the default route).
     namidb_storage::set_equality_label_prefilter_paged_for_tests(Some(true));

@@ -1,4 +1,4 @@
-//! 3.8 Q4 over HTTP: `SHOW INDEXES` reports each full-text index's analyzer,
+//! 3.8 over HTTP: `SHOW INDEXES` reports each full-text index's analyzer,
 //! its state and its options, and `ALTER FULLTEXT INDEX … SET OPTIONS
 //! {analyzer: …}` switches an index that serves natively without dropping
 //! it: searches keep answering with the old analyzer until the background

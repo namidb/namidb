@@ -27,7 +27,7 @@
 //! per namespace (beyond it statements wait for the writer, as before); 3.6
 //! c-write adds a process-wide bound (`NAMIDB_CONCURRENT_WRITES_MAX_TOTAL`,
 //! default 128). `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2` opts into the 3.6
-//! S1 wider bounds (32 per CPU within 64..=256, and 256), `=1` the 3.6
+//! wider bounds (32 per CPU within 64..=256, and 256), `=1` the 3.6
 //! pre-fix CPU scaling.
 
 use std::future::Future;
@@ -130,7 +130,7 @@ pub(crate) fn fork_ledger_bytes() -> (usize, usize) {
 }
 
 /// One fork's reservation from the decaying peak `expected`: at least
-/// [`FORK_RESERVATION_FLOOR`] and, 3.8 W9, at most a sixteenth of the
+/// [`FORK_RESERVATION_FLOOR`] and, 3.8, at most a sixteenth of the
 /// process ceiling (when there is one). One fork that peaked high (a large
 /// batch) used to make every following fork reserve that peak, so on a
 /// small plan a few forks filled the ledger and statements fell back to the
@@ -144,7 +144,7 @@ fn fork_reservation(expected: usize, ceiling: usize) -> usize {
     capped.max(FORK_RESERVATION_FLOOR)
 }
 
-/// 3.8 W9: a fork reserves at most `ceiling / 16`.
+/// 3.8: a fork reserves at most `ceiling / 16`.
 const FORK_RESERVATION_CEILING_DIVISOR: usize = 16;
 
 /// A finished fork reached `peak` bytes: a larger peak becomes the estimate
@@ -290,7 +290,7 @@ pub(crate) fn max_in_flight() -> usize {
 /// run (I/O waits included), next to the reads and the off-runtime writes on
 /// the same 512-thread pool, so 3.6.0 shipped the fixed 64.
 ///
-/// 3.6 S1: with the writer section no longer copying the manifest per fork,
+/// 3.6: with the writer section no longer copying the manifest per fork,
 /// 64 forks left many-core hosts idle while statements beyond them queued
 /// for the writer (admission fallbacks at 256 connections). The
 /// wider bound is 32 per CPU within 64..=256, and [`max_in_flight_total`]
@@ -325,7 +325,7 @@ enum ScaleMode {
     Fixed,
     /// `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=1`: 3.6 pre-fix scaling.
     PreFix,
-    /// `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2`: the 3.6 S1 wider bound
+    /// `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2`: the 3.6 wider bound
     /// (opt-in).
     Wide,
 }
@@ -350,7 +350,7 @@ fn max_in_flight_for_cpus(cpus: usize) -> usize {
     cpus.saturating_mul(32).clamp(32, 256)
 }
 
-/// 3.6 S1 wider bound (opt-in): `min(256, 32 x cpus)`, at least the 3.6.0
+/// 3.6 wider bound (opt-in): `min(256, 32 x cpus)`, at least the 3.6.0
 /// value of 64.
 fn default_max_in_flight_for_cpus(cpus: usize) -> usize {
     cpus.saturating_mul(32).clamp(FIXED_MAX_IN_FLIGHT, 256)
@@ -360,7 +360,7 @@ fn default_max_in_flight_for_cpus(cpus: usize) -> usize {
 /// flight across every namespace of the process (`0` = no process-wide
 /// bound, 3.6.0-rc1). Each runs on a blocking thread and buffers its write
 /// set; beyond the bound statements wait for their writer, as in 3.5.5.
-/// 3.6 cf-writes (WP-6) defaulted it to 128, and it stays 128. 3.6 S1: with
+/// 3.6 cf-writes (WP-6) defaulted it to 128, and it stays 128. 3.6: with
 /// `NAMIDB_CONCURRENT_WRITES_SCALE_BY_CPU=2` it is `min(256, 512 - 128)` =
 /// 256, which still leaves [`BLOCKING_POOL_RESERVED`] threads of the
 /// 512-thread pool to the reads, the off-runtime writes (one per active
@@ -1063,7 +1063,7 @@ mod tests {
     /// until it ends, so the next admission sees every fork in flight; a
     /// larger peak raises the estimate at once and smaller ones lower it
     /// slowly.
-    /// 3.8 W9: a fork's reservation is capped at a sixteenth of the
+    /// 3.8: a fork's reservation is capped at a sixteenth of the
     /// ceiling, never below the floor, and uncapped without a ceiling.
     #[test]
     fn a_fork_reserves_at_most_a_sixteenth_of_the_ceiling() {
@@ -1663,7 +1663,7 @@ mod tests {
         assert_eq!(max_in_flight_for_cpus(2), 64, "the 3.6.0-rc1 default");
         assert_eq!(max_in_flight_for_cpus(4), 128);
         assert_eq!(max_in_flight_for_cpus(64), 256);
-        // 3.6 S1 wider bound (opt-in): never below 3.6.0's 64, 256 from 8
+        // 3.6 wider bound (opt-in): never below 3.6.0's 64, 256 from 8
         // CPUs.
         assert_eq!(default_max_in_flight_for_cpus(1), 64);
         assert_eq!(default_max_in_flight_for_cpus(2), 64);

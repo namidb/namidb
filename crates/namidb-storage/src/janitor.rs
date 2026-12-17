@@ -465,7 +465,7 @@ pub struct SweepOptions {
     /// [`ThinOptions::grace`]. `None` (the default) thins nothing.
     pub thin: Option<ThinOptions>,
     /// Stop deleting once this instant has passed (checked after every
-    /// deletion), leaving the rest for the next pass (review rW1011-1: a
+    /// deletion), leaving the rest for the next pass (a
     /// sweep that runs between two compaction passes holds the maintenance
     /// gate, so its hold must be bounded). Stopping early is always safe:
     /// it only deletes less. `None` runs the pass to the end.
@@ -646,7 +646,7 @@ impl SweepOptions {
 /// Most deletions one concurrent batch runs when the pass has a deadline.
 const DEADLINE_DELETE_BATCH: usize = 16;
 
-/// Deletions a pass has decided on and not run yet (3.8 review rW1011-1).
+/// Deletions a pass has decided on and not run yet (3.8).
 /// A pass without a deadline runs each one as it is decided, one store
 /// round trip after the other, as before. A pass with a deadline (a sweep
 /// between two compaction passes) runs up to [`DEADLINE_DELETE_BATCH`] at
@@ -1325,7 +1325,7 @@ pub async fn sweep_orphans_with(
     };
     live.mark(&current.manifest);
     report.live_versions_loaded += 1;
-    // 3.8 W10: a manifest body above the current pointer is a commit whose
+    // 3.8: a manifest body above the current pointer is a commit whose
     // pointer is not created yet: a body-acknowledged commit (acknowledged,
     // its pointer owed or left to the next claim's repair, see
     // `crate::commit_ack`) or one whose pointer CAS is in flight. Whatever
@@ -4180,7 +4180,7 @@ mod tests {
         )
     }
 
-    /// Review rW1011-1: a pass with a deadline stops deleting once it has
+    /// A pass with a deadline stops deleting once it has
     /// passed, deletes only what it would have deleted anyway, and later
     /// passes reclaim the rest. Nothing live is deleted and no row is lost.
     #[tokio::test]
@@ -4415,7 +4415,7 @@ mod tests {
         );
     }
 
-    /// Review rW1011-1 (measured): one deletion at a time against a store
+    /// Measured: one deletion at a time against a store
     /// 30 ms away, a sweep's 5 s budget between two compaction passes
     /// deleted 30-70 objects, so it never caught up under load. A pass with
     /// a deadline runs its deletions in concurrent batches (at most
@@ -4477,7 +4477,7 @@ mod tests {
         assert_eq!(reports[0].bytes_freed, reports[1].bytes_freed);
     }
 
-    /// Review rW1011-1: a pass with a deadline starts no retired-manifest
+    /// A pass with a deadline starts no retired-manifest
     /// load past the middle of its budget (the oldest always loads), says
     /// so with `stopped_by_budget`, and the passes after it load the rest.
     /// No live object or row is lost.
@@ -4564,7 +4564,7 @@ mod tests {
         assert_nothing_live_lost(&inner, &paths, &live, 48).await;
     }
 
-    /// Review rW1011-1: a pass loads at most `max_retired_versions` retired
+    /// A pass loads at most `max_retired_versions` retired
     /// manifests, the oldest first, and reclaims only what those prove
     /// superseded; later passes load the next ones. No row is lost.
     #[tokio::test]

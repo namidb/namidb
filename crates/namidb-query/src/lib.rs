@@ -54,7 +54,7 @@ pub use exec::{
     QueryMemoryPool, QueryMemoryScope, Row, RuntimeValue, WriteOutcome,
 };
 pub use exec::{merge_lookup_stats, MergeLookupStats};
-// 3.8 (S8): background filter-set builds and the open-time partitions.
+// 3.8: background filter-set builds and the open-time partitions.
 pub use exec::{
     filter_membership_builds, filter_membership_builds_pending, filter_partition_warm,
     set_filter_membership_builds_for_tests, set_filter_membership_queue_for_tests,

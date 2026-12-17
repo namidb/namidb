@@ -854,7 +854,7 @@ pub(crate) async fn build_and_upload(
     let build_label_dict = base.manifest.label_dict.clone();
     let build_rel_indexes = base.manifest.relationship_indexes.clone();
     let build_par_backfill = crate::parallel_meta::backfill_types(&base.manifest);
-    // 3.7 S2: the pieces build on a bounded pool; one thread is the 3.6
+    // 3.7: the pieces build on a bounded pool; one thread is the 3.6
     // serial code path.
     let threads = crate::flush_pool::flush_build_threads();
     let (pendings, node_rows) = run_flush_build(move || {
@@ -1234,7 +1234,7 @@ fn build_pending_ssts(
     Ok(pendings)
 }
 
-/// [`build_pending_ssts`] on `threads` threads (3.7 S2). One thread runs the
+/// [`build_pending_ssts`] on `threads` threads (3.7. One thread runs the
 /// 3.6 serial code unchanged.
 #[allow(clippy::too_many_arguments)]
 fn build_pending_ssts_with(
@@ -1271,7 +1271,7 @@ fn build_pending_ssts_with(
     )
 }
 
-/// The parallel flush build (3.7 S2). The node SST (its body chunks and each
+/// The parallel flush build (3.7. The node SST (its body chunks and each
 /// of its sidecars) and every edge type (both directions) are independent
 /// pieces of work; they run on `pool` and are assembled in the order the
 /// serial build produces them. Every piece reads only the frozen rows and
@@ -2713,7 +2713,7 @@ impl PerLabelStatsCollector {
             }
         }
 
-        // 3.7 S7: string and binary bounds keep a 64-byte prefix that is
+        // 3.7: string and binary bounds keep a 64-byte prefix that is
         // still a valid bound (see `manifest_slim`). The NDV sketch above
         // saw every whole value; only the stored bounds are cut.
         let cap = crate::manifest_slim::stat_string_cap();
@@ -5202,7 +5202,7 @@ mod tests {
         assert_eq!(per_row, 7);
     }
 
-    /// 3.7 S2: chunk ranges follow the serial writer's chunking, and the
+    /// 3.7: chunk ranges follow the serial writer's chunking, and the
     /// pooled node body is byte for byte the serial body.
     #[test]
     fn pooled_node_body_is_the_serial_body() {
@@ -5293,7 +5293,7 @@ mod tests {
         assert_eq!(build_node_sst(&label, &rows).unwrap().body, pooled.body);
     }
 
-    /// 3.7 S2: the whole pooled build produces the serial build's SST set
+    /// 3.7: the whole pooled build produces the serial build's SST set
     /// (kinds, scopes, row counts, sidecar count) on a mixed memtable.
     #[test]
     fn pooled_build_has_the_serial_shape() {

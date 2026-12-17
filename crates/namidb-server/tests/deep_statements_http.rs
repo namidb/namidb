@@ -1,4 +1,4 @@
-//! 3.8 (f8): one request must never be able to abort the server process.
+//! 3.8: one request must never be able to abort the server process.
 //!
 //! A single statement with thousands of chained clauses, UNION parts,
 //! nested `CALL { … }` / `FOREACH` blocks, pattern steps, label

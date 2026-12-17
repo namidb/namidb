@@ -1,4 +1,4 @@
-//! 3.8 (Q1): correlated subplans answered once per distinct imported value,
+//! 3.8: correlated subplans answered once per distinct imported value,
 //! the hash join's WHERE split into a build part (once per chain row) and a
 //! probe part, and the hash join and id-chain walk under a LIMIT.
 //!

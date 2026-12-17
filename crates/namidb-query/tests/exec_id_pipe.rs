@@ -353,7 +353,7 @@ async fn the_row_cap_is_kept() {
                 }
                 // The borrowed route counts the rows the Filters right after
                 // an inner Expand keep, the copied one every row the Expand
-                // produced; since 3.8 (Q6) a filter on a computed alias puts a
+                // produced; since 3.8 a filter on a computed alias puts a
                 // tolerant copy there, so the borrowed route may answer what
                 // the copied one refuses. It then answers as without a cap.
                 (Err(copied), Ok(borrowed)) if copied.contains("row cap") => {

@@ -7,7 +7,7 @@
 //!   (default 1,024) fails with the typed `SearchQueryTooExpensive` on every
 //!   route, the flat scan included; 1,024 terms still answer.
 //! - The limit counts what the query names, each prefix (`foo*`) once
-//!   (review rS34-1: the index routes counted its up-to-64 expansions, the
+//!   (the index routes counted its up-to-64 expansions, the
 //!   flat scan did not, so 17 prefixes answered without the index and failed
 //!   with it). 17 prefixes of 64 expansions each answer on every route with
 //!   identical scores; 1,009 words plus 16 prefixes fail typed on every

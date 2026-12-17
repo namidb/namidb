@@ -55,7 +55,7 @@ const MAX_PARALLEL_PAGE_FETCHES: usize = 16;
 
 /// `NAMIDB_STORE_OBJECT_RANGE_READS`: concurrent page-range and span reads
 /// of one pinned object (default [`MAX_PINNED_OBJECT_RANGE_READS`]). Read
-/// once. 3.8 W1 measured 64 against 16 with sixteen cold BM25 queries at
+/// once. 3.8 measured 64 against 16 with sixteen cold BM25 queries at
 /// once on 2 CPUs and a 30 ms store: no waits, but slower queries (mean
 /// 10.9 s against 7.7 s), so the default stays.
 pub fn object_range_reads() -> usize {
@@ -74,7 +74,7 @@ pub const OBJECT_SMALL_READS_ENV: &str = "NAMIDB_STORE_OBJECT_SMALL_READS";
 /// pinned object, the reads of point-index probes and record confirms
 /// (default [`MAX_PINNED_OBJECT_SMALL_READS`]). Read once. Every read still
 /// takes a slot of the store-wide read limiter
-/// (`NAMIDB_STORE_MAX_INFLIGHT_READS`). rW12-4: a setting so the cap can be
+/// (`NAMIDB_STORE_MAX_INFLIGHT_READS`). A setting so the cap can be
 /// raised where `namidb_store_object_cap_waits_total{cap="small"}` shows
 /// waits; it never did in the 3.8 runs, so the default stays.
 pub fn object_small_reads() -> usize {
@@ -6166,7 +6166,7 @@ mod tests {
 
     use super::*;
 
-    /// rW12-4: the per-object cap settings read 1-1024, keep the default
+    /// The per-object cap settings read 1-1024, keep the default
     /// when unset or malformed (a test-only variable name: the real ones are
     /// read once per process).
     #[test]

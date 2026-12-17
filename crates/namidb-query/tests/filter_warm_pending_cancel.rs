@@ -1,4 +1,4 @@
-//! 3.8 (S8, review rS89-4): dropping `FilterPartitionWarm::run` mid-warm,
+//! 3.8: dropping `FilterPartitionWarm::run` mid-warm,
 //! as the registry does when a namespace closes or is evicted, takes every
 //! pending unit off `warm_pending_now` (the gauge
 //! `namidb_filter_membership_builds{state="warm_pending"}`).

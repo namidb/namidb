@@ -1,4 +1,4 @@
-//! 3.8 (Q1): the route counters prove the work is done once. This file
+//! 3.8: the route counters prove the work is done once. This file
 //! holds ONE test, so the process-wide counters move only for it (under
 //! plain `cargo test` the tests of one file share a process).
 

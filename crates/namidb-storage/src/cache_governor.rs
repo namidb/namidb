@@ -38,17 +38,17 @@
 //!    demand. The 30 s peak spans several dead-generation sweeps: a tier
 //!    whose use saw-tooths (superseded node views dropped every 5 s) is not
 //!    lent out on each dip and taken back on each regrowth, evicting range
-//!    pages every few ticks (review rS89-3, pass 2).
+//!    pages every few ticks (pass 2).
 //!
 //! The sum of the targets never exceeds the sum of the planned shares, so
 //! the process bound is unchanged. A lender that fills its lowered target
 //! and starts missing, or refuses an entry that fit its share, takes its
-//! bytes back through rule 2 (review rS89-2/3: before, it did so only when
+//! bytes back through rule 2 (before, it did so only when
 //! its misses outweighed the borrower's, and a CSR tier lent below one CSR
 //! never filled, so it never got its share back). A tier that takes back
 //! because it is full takes what brings its fill to 85 %, at most a step,
 //! not a whole step whatever it needs: the excess would be lent again on
-//! the next tick (review rS89-3, pass 2).
+//! the next tick (pass 2).
 //!
 //! **Idle ageing** ([`NAMIDB_CACHE_IDLE_SECS`](CACHE_IDLE_SECS_ENV), 900 s,
 //! `0` = off): node views, decoded text blocks and CSRs carry the epoch of
@@ -443,7 +443,7 @@ pub(crate) fn rebalance(tiers: &[TierView], step: usize) -> Option<Vec<usize>> {
     // from tiers above their share what brings its fill to
     // LEND_FILL_PERCENT, not a whole step: those bytes are evicted from the
     // other tier, and the rest would be lent again on the next tick
-    // (review rS89-3, pass 2).
+    // (pass 2).
     let owed = match &tiers[borrower] {
         tier if tier.demand <= tier.capacity => {
             owed.min(tier.lend_keep().saturating_sub(tier.capacity).max(1))
@@ -940,7 +940,7 @@ pub fn start() {
             .then(|| Duration::from_millis((idle_secs * 1_000 / SWEEPS_PER_IDLE_PERIOD).max(1)));
         let dead_secs = env_u64(NODE_CACHE_DEAD_SWEEP_SECS_ENV, DEFAULT_DEAD_SWEEP_SECS);
         let dead_every = (dead_secs > 0).then(|| Duration::from_secs(dead_secs));
-        // A replica process always runs the thread (review rS89-5): its
+        // A replica process always runs the thread: its
         // tick sizes the followers' private node-view caches again once a
         // replaced or closed one is released, whatever the switches.
         if !elastic
@@ -1066,7 +1066,7 @@ mod tests {
         nodes.weight = 1;
         let range_heavy = TierView { weight: 8, ..range };
         // Range misses are worth more, but the nodes are below their share
-        // and hungry: they take it back first (review rS89-3: they used to
+        // and hungry: they take it back first (they used to
         // wait until range stopped missing, which on a dataset larger than
         // the cache is never).
         let targets = rebalance(&[range_heavy, nodes], 10 * MIB).expect("moves");
@@ -1164,7 +1164,7 @@ mod tests {
         assert_eq!(idle_decay(&floor, 0, 0), None);
     }
 
-    /// Review rS89-3: node views lent down at startup (empty while range
+    /// Node views lent down at startup (empty while range
     /// pages fill and miss) take their share back once they are full and
     /// missing, although range pages keep missing more (weight 8) on a
     /// dataset far larger than the cache; and nothing oscillates.
@@ -1215,7 +1215,7 @@ mod tests {
         }
     }
 
-    /// Review c1-f4 (second pass of rS89-3): a tier lent below its planned
+    /// A tier lent below its planned
     /// share whose working set is smaller than that share (60 of 100 MiB)
     /// and that keeps missing a little every tick (views invalidated by
     /// steady writes and read again, so its bytes stay flat), beside a
@@ -1274,7 +1274,7 @@ mod tests {
         }
     }
 
-    /// Review rS89-2: the CSR tier caches whole CSRs. Lent down to its floor
+    /// The CSR tier caches whole CSRs. Lent down to its floor
     /// while empty at startup, it refuses a CSR larger than that floor but
     /// within its planned share; the refusal is demand, so the tier takes
     /// its share back while range pages keep missing, is never lent below
@@ -1366,7 +1366,7 @@ mod tests {
         assert!(!is_idle(1, 253));
     }
 
-    /// Review rS89-3 (pass 2): an owed tier full and missing takes back what
+    /// An owed tier full and missing takes back what
     /// brings its fill to 85 %, at most a step, not a whole step.
     #[test]
     fn an_owed_full_tier_takes_back_what_it_needs_not_a_whole_step() {
@@ -1468,7 +1468,7 @@ mod tests {
         (drops, evicted / MIB, relent)
     }
 
-    /// Review rS89-3 (pass 2, skeptic probe): a lent tier whose use
+    /// A lent tier whose use
     /// saw-tooths (superseded node views dropped by the dead-generation
     /// sweep every 5 ticks) was lent out on each dip and took a step back
     /// from the range tier on each regrowth: 600-800 range drops and up to

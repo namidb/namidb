@@ -170,7 +170,7 @@ impl std::fmt::Debug for NodeValue {
 /// made to be changed (`Arc::make_mut` on a shared node) never inherits a
 /// size; equality ignores it.
 ///
-/// 3.8 (Q2): a node built while a statement's working-memory budget is in
+/// 3.8: a node built while a statement's working-memory budget is in
 /// scope also carries that statement's node ledger
 /// ([`crate::exec::memory::NodeLedger`]). The accounting then charges the
 /// node's heap to the ledger once, the first time it sizes the node, and

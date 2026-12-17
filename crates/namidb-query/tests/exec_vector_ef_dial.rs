@@ -1,4 +1,4 @@
-//! 3.8 S1: the vector probe width and the first exact re-rank wave, end to
+//! 3.8: the vector probe width and the first exact re-rank wave, end to
 //! end through `CALL search.vector`.
 //!
 //! - `ef` below the default 64 probes what `ef` 64 probes (3.7's floor) and

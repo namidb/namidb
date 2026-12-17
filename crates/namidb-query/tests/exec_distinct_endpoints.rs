@@ -349,7 +349,7 @@ async fn ineligible_dense_expand_hits_budget_instead_of_hanging() {
         &StatsCatalog::default(),
     );
 
-    // 3.8 (Q6): a DISTINCT that reads the seed walks each endpoint once per
+    // 3.8: a DISTINCT that reads the seed walks each endpoint once per
     // seed too, so only a projection of the relationship list keeps this
     // shape on the path enumeration; the seed-reading form answers.
     let walked = optimize(

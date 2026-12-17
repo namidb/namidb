@@ -1532,7 +1532,7 @@ mod indexed {
             .filter(|(_, kind, _)| *kind == "Y")
             .map(|(title, _, emb)| (title.clone(), emb.clone()))
             .collect();
-        // 3.8 (S8): `.vg` decides `vigente = true` natively, so the filter's
+        // 3.8: `.vg` decides `vigente = true` natively, so the filter's
         // membership set (which only re-checked native hits) is not built:
         // no posting lookup at all.
         let equality_lookups = w.property_index_cache().equality_lookup_calls();

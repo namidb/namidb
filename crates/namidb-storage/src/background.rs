@@ -235,7 +235,7 @@ pub fn carry_statement<F: std::future::Future>(
     }
 }
 
-/// 3.8 W4 (ingest-stall fix 5): held by a statement while it waits for the
+/// 3.8: held by a statement while it waits for the
 /// writer, or for memtable or L0 room (the server's write admission). A
 /// parked statement uses no CPU, and what it waits for is maintenance: a
 /// flush or a compaction pass. Counting it as foreground made every
@@ -246,8 +246,7 @@ pub fn carry_statement<F: std::future::Future>(
 ///
 /// A `Parked` guard cancels exactly one [`Foreground`]. It brings the one it
 /// cancels with it, so it can never cancel the count of another, running
-/// statement (review findings rW45-3 and, for the shielded write section, its
-/// second pass):
+/// statement (also for the shielded write section):
 /// - inside a statement's scope ([`with_statement`], [`carry_statement`]) it
 ///   holds a share of that statement's `Foreground`, so the statement stays
 ///   counted while it waits even if its handler is gone, and the wait itself
@@ -335,7 +334,7 @@ thread_local! {
     static PAUSED_FOR_TEST: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
-// ── Adaptive duty (3.8 W4, ingest-stall fix 5) ──────────────────────────
+// ── Adaptive duty (3.8) ──────────────────────────
 //
 // The duty cycle bounds what maintenance takes from statements, but a
 // statement that waits on the object store uses no CPU: with the CPUs idle,
@@ -471,7 +470,7 @@ static DUTY_RAISED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static DUTY_CONFIGURED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `(paused slices at the configured duty, paused slices at a duty raised by
-/// spare CPU)` since start (3.8 W4).
+/// spare CPU)` since start (3.8).
 pub fn duty_stats() -> (u64, u64) {
     (
         DUTY_CONFIGURED.load(Ordering::Relaxed),
@@ -594,7 +593,7 @@ impl Drop for MaintenanceThread {
     }
 }
 
-/// 3.8 W5: up to `wanted` build slots that are free right now, taken
+/// 3.8: up to `wanted` build slots that are free right now, taken
 /// without waiting. Each one is handed to a helper thread through
 /// [`run_as_maintenance_helper`] (with `holds_slot`), or given back with
 /// [`release_build_slots`].
@@ -615,7 +614,7 @@ pub(crate) fn release_build_slots(count: usize) {
     }
 }
 
-/// 3.8 W5: run `f` on the calling thread (a helper a build spawned in a
+/// 3.8: run `f` on the calling thread (a helper a build spawned in a
 /// thread scope) as a maintenance thread: lower priority, [`pace`] yields
 /// to statements and to the memory gate, CPU counted as maintenance.
 /// `holds_slot` is whether the caller took a build slot for this helper
@@ -1021,7 +1020,7 @@ mod tests {
         );
     }
 
-    /// 3.8 W4 (ingest-stall fix 5): a statement parked on write admission
+    /// 3.8: a statement parked on write admission
     /// does not count as foreground.
     #[tokio::test]
     async fn a_parked_statement_does_not_hold_maintenance_back() {
@@ -1040,7 +1039,7 @@ mod tests {
         drop(statement);
     }
 
-    /// Second pass of review rW45-3: a `Parked` can never cancel the count
+    /// A `Parked` can never cancel the count
     /// of another, running statement. A wait outside any statement brings a
     /// `Foreground` of its own; one inside a statement's scope keeps a share
     /// of that statement's, so a statement whose handler is gone (a shielded
@@ -1084,7 +1083,7 @@ mod tests {
         drop(running);
     }
 
-    /// 3.8 W4: the duty in force is never below the configured one, and the
+    /// 3.8: the duty in force is never below the configured one, and the
     /// spare CPU is what the statements left of the capacity.
     #[test]
     fn the_adaptive_duty_never_goes_below_the_configured_one() {

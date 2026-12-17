@@ -836,7 +836,7 @@ impl NamespaceRegistry {
                     let mut segment_cap = false;
                     let should_compact = 'flush: {
                         // One off-lock flush build at a time (a search index
-                        // DDL's flush waits for this one; review rW3-1).
+                        // DDL's flush waits for this one).
                         let _flush_slot = s.compaction_scheduler.flush_build_slot().await;
                         let lock_started = Instant::now();
                         let mut w = s.writer.lock().await;
@@ -845,7 +845,7 @@ impl NamespaceRegistry {
                             lock_started.elapsed(),
                             true,
                         );
-                        // 3.8 W1: each locked section of the flush.
+                        // 3.8: each locked section of the flush.
                         let mut hold = Some(metrics.writer_hold(WriterLockKind::Flush));
                         // Eviction marks retirement before it cancels this
                         // task. If the flush worker was already queued on the
@@ -1137,7 +1137,7 @@ impl NamespaceRegistry {
                 // and then every `--sweep-every-ticks`.
                 let mut tick_index: u64 = 0;
                 // A sweep between passes that stopped at its budget resumes
-                // on the next tick (review rW1011-1).
+                // on the next tick.
                 let mut resume_sweep = false;
                 loop {
                     tokio::select! {
@@ -1186,7 +1186,7 @@ impl NamespaceRegistry {
                         // side across prepare+install, so no unreferenced
                         // output can be uploaded meanwhile. The sweep waits
                         // a bounded time for the burst to drain and then
-                        // runs between two passes (3.8 W11: an unbounded
+                        // runs between two passes (3.8: an unbounded
                         // wait for idle never ended under sustained ingest).
                         let entry = s
                             .compaction_scheduler
@@ -1288,7 +1288,7 @@ impl NamespaceRegistry {
             .count()
     }
 
-    /// The warm-up state of every open namespace (3.8 W11: the
+    /// The warm-up state of every open namespace (3.8: the
     /// `namidb_warm_*` metrics).
     pub(crate) async fn warm_reports(&self) -> Vec<namidb_storage::warm_status::WarmReport> {
         let states: Vec<Arc<NamespaceState>> = self
@@ -1364,7 +1364,7 @@ pub struct NamespaceState {
     /// 3.6 c-replica: the follower this namespace is served from on a read
     /// replica; `None` on a primary.
     pub(crate) replica: Option<Arc<crate::replica::ReplicaLink>>,
-    /// 3.8 W8: the open-time warm-up, reported by this namespace's
+    /// 3.8: the open-time warm-up, reported by this namespace's
     /// `/v0/health` and awaited by `?ready=warm`.
     pub(crate) warm: Arc<namidb_storage::warm_status::WarmStatus>,
 }
@@ -1384,8 +1384,8 @@ impl NamespaceState {
     }
 
     /// A receiver of this incarnation's maintenance cancellation, for a task
-    /// started on its behalf outside the maintenance loops (3.8 W3's search
-    /// index base build; review xConc-1).
+    /// started on its behalf outside the maintenance loops (3.8's search
+    /// index base build).
     pub(crate) fn maintenance_cancel(&self) -> watch::Receiver<bool> {
         self.cancel_tx.subscribe()
     }
@@ -1480,7 +1480,7 @@ impl NamespaceState {
                             }
                         }
                     }
-                    // 3.8 W10: with `NAMIDB_COMMIT_ACK=body` the last
+                    // 3.8: with `NAMIDB_COMMIT_ACK=body` the last
                     // commit's pointer may still be owed: let it land, so
                     // the next incarnation's claim does not wait for its
                     // stall repair (nothing is lost either way).
@@ -1803,7 +1803,7 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
     let namespace = state.namespace.clone();
     let mut cancel = state.cancel_tx.subscribe();
     let status = Arc::clone(&state.warm);
-    // 3.8 W8: label count seeds, from the namespace's current snapshot.
+    // 3.8: label count seeds, from the namespace's current snapshot.
     // Held weakly, like the follow loop.
     let seed_state = Arc::downgrade(state);
     let mut partitions_cancel = state.cancel_tx.subscribe();
@@ -1861,11 +1861,11 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
                 }
             },
         }
-        // 3.8 (S8): then the partitions of every vector-index filter
+        // 3.8: then the partitions of every vector-index filter
         // property (`NAMIDB_WARM_FILTER_SETS`), on a task of their own that
         // eviction stops (its builds are cancelled with the namespace too).
         // Over the flushed corpus only: it pins no memtable.
-        // 3.8 (S8 with W8): it is the warm-up's `filter_sets` phase, which
+        // 3.8: it is the warm-up's `filter_sets` phase, which
         // holds readiness (bounded); never left pending.
         if *cancel.borrow() {
             status.skip(
@@ -3374,7 +3374,7 @@ mod tests {
         }
     }
 
-    /// Review xConc-1: a compaction a DDL requests on behalf of an evicted
+    /// A compaction a DDL requests on behalf of an evicted
     /// incarnation (the property-index DDL, the search index DDL) starts no
     /// worker, so nothing of the old incarnation runs against its writer.
     #[tokio::test]
@@ -3404,8 +3404,8 @@ mod tests {
         );
     }
 
-    /// Review xConc-1: the compaction worker a FULLTEXT/VECTOR DDL starts
-    /// for the new index's base (3.8 W3) belongs to the incarnation the DDL
+    /// The compaction worker a FULLTEXT/VECTOR DDL starts
+    /// for the new index's base (3.8) belongs to the incarnation the DDL
     /// ran on. Eviction cancels and joins it like every maintenance task, so
     /// it neither outlives the incarnation nor reopens the retired writer
     /// and fences the replacement.
@@ -3575,7 +3575,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
 
             // The DDL, as `apply_create_fulltext_index` runs it, then its
-            // W3 build, owned by this incarnation (as the DDL handlers pass).
+            // base build, owned by this incarnation (as the DDL handlers pass).
             {
                 let mut writer = acme.writer.lock().await;
                 writer

@@ -1,4 +1,4 @@
-//! 3.8 W9: the memory guard compares the memory in use, not the resident
+//! 3.8: the memory guard compares the memory in use, not the resident
 //! set, end to end over HTTP. Single-test binary: it installs the counting
 //! allocator as this process's global allocator and moves the process's
 //! resident set on purpose (an anonymous mapping the allocator does not

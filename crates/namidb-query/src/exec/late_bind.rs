@@ -118,7 +118,7 @@ pub fn late_bind_counts() -> LateBindCounts {
     }
 }
 
-/// rQ78-1: input rows a top-k that ranks late-bound nodes may materialise:
+/// Input rows a top-k that ranks late-bound nodes may materialise:
 /// a multiple of its window, and at least [`MATERIALISE_MIN_ROWS`]. Past
 /// that, it takes its 3.7 routes (a bounded heap) with the plain bindings,
 /// so a large input costs at most this many rows of extra work and memory

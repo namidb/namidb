@@ -1,4 +1,4 @@
-//! rQ13-2 (already in 3.7.0): a correlated writing CALL subquery whose body
+//! Already in 3.7.0: a correlated writing CALL subquery whose body
 //! MATCHes, filters, projects or RETURNs before or after it writes failed
 //! with "operator `…` is not allowed in a FOREACH body". The body now runs
 //! once per outer row through the general write executor, seeded with that

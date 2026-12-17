@@ -1,4 +1,4 @@
-//! 3.8 W5: wall time of one external V5 base build over real embeddings,
+//! 3.8: wall time of one external V5 base build over real embeddings,
 //! serial and parallel, with a digest of the artifact bytes (they must be
 //! equal for every thread count).
 //!

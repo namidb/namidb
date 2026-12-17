@@ -1,4 +1,4 @@
-//! rQ46-2: the optimizer's tolerant filter copy is a call the evaluator
+//! The optimizer's tolerant filter copy is a call the evaluator
 //! recognises by name (`__keep_on_error`). Written by a user it turned any
 //! error into `true` (`RETURN __keep_on_error(1 / 0)` answered `true`); 3.7.0
 //! had no such function. User text naming it is now refused, quoted or not,

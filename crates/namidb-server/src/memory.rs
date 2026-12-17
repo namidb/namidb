@@ -50,7 +50,7 @@ const RECLAIM_PERCENT: usize = 90;
 const RESUME_PERCENT: usize = 80;
 const HARD_RECLAIM_COOLDOWN: Duration = Duration::from_secs(1);
 
-// ───────────────────── 3.8 W9: the memory guard's basis ─────────────────────
+// ───────────────────── 3.8: the memory guard's basis ─────────────────────
 
 /// `NAMIDB_MEMORY_GUARD_BASIS`: what the ceiling is compared with.
 /// `in_use` (default): memory the process uses, the live heap counted by
@@ -73,7 +73,7 @@ pub const SMALL_PLAN_ENV: &str = "NAMIDB_MEMORY_SMALL_PLAN";
 /// Ceilings under this get the small-plan defaults: allocator purge delay
 /// 1 s (none at or under [`PROMPT_PURGE_MAX_BYTES`]), runtime threads kept 10 s when idle, a query-pool admission floor
 /// of at most 64 MiB, and cache reclaim at 85%. The per-query `auto` budget
-/// stays [`AUTO_QUERY_MEMORY_PERCENT`] (xDefaults-1: 25% on small plans made
+/// stays [`AUTO_QUERY_MEMORY_PERCENT`] (25% on small plans made
 /// every hosted plan answer 413 `query_memory_limit` to statements 3.7.0
 /// answered, with no measurement showing what it prevented).
 pub const SMALL_PLAN_MAX_BYTES: usize = 8 << 30;
@@ -204,7 +204,7 @@ fn reclaim_percent_for(max_bytes: usize) -> usize {
 }
 
 /// Share of the ceiling one query's `auto` budget gets: the same on every
-/// plan (xDefaults-1).
+/// plan.
 pub fn auto_query_memory_percent(_max_bytes: usize) -> usize {
     AUTO_QUERY_MEMORY_PERCENT
 }
@@ -425,7 +425,7 @@ pub fn resolve_query_memory_max_bytes_with(
             return Ok(system_memory_bytes
                 .map_or(0, |bytes| percent(bytes, AUTO_QUERY_MEMORY_SYSTEM_PERCENT)));
         }
-        // Half the ceiling on every plan (xDefaults-1).
+        // Half the ceiling on every plan.
         return Ok(percent(
             memory_max_bytes,
             auto_query_memory_percent(memory_max_bytes),
@@ -542,13 +542,13 @@ pub struct MemoryPressure {
     pub resident_bytes: usize,
     pub requested_headroom_bytes: usize,
     pub max_bytes: usize,
-    /// 3.8 W9: the resident set at the same sample.
+    /// 3.8: the resident set at the same sample.
     pub rss_bytes: usize,
-    /// 3.8 W9: which limit refused.
+    /// 3.8: which limit refused.
     pub basis: PressureBasis,
 }
 
-/// 3.8 W9: which measure reached its limit (`details.basis` of a
+/// 3.8: which measure reached its limit (`details.basis` of a
 /// `memory_pressure` refusal, `basis` label of the guard metrics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PressureBasis {
@@ -668,22 +668,22 @@ pub struct MemoryGovernor {
     /// When an admission last sampled, in nanoseconds since `created_at`
     /// plus one (zero: never).
     last_admission_sample_nanos: AtomicU64,
-    /// 3.8 W9: how the memory in use is sampled; `None` guards on the
+    /// 3.8: how the memory in use is sampled; `None` guards on the
     /// resident set (`NAMIDB_MEMORY_GUARD_BASIS=rss`, no counting
     /// allocator, or a test's resident sampler).
     in_use_sampler: Option<fn() -> Option<usize>>,
-    /// 3.8 W9: the last value compared with the ceiling (the memory in use,
+    /// 3.8: the last value compared with the ceiling (the memory in use,
     /// or the resident set without an in-use sampler).
     guard_bytes: AtomicUsize,
-    /// 3.8 W9: running statements' budgets, to stop only the largest one at
+    /// 3.8: running statements' budgets, to stop only the largest one at
     /// the ceiling. Dead entries are pruned as it grows.
     holders: Mutex<Vec<std::sync::Weak<namidb_query::QueryMemoryBudget>>>,
     holders_prune_at: AtomicUsize,
-    /// 3.8 W9: when a running statement's probe first saw the process over
+    /// 3.8: when a running statement's probe first saw the process over
     /// its limit in the current episode (milliseconds since `created_at`
     /// plus one; zero: not over).
     over_since_millis: AtomicU64,
-    /// 3.8 W9: admission refusals and running stops by [`PressureBasis`].
+    /// 3.8: admission refusals and running stops by [`PressureBasis`].
     refusals_by_basis: [AtomicU64; 3],
     stops_by_basis: [AtomicU64; 3],
     /// 3.8: the memory statements being planned may take at once, in
@@ -853,7 +853,7 @@ impl MemoryGovernor {
         .with_query_memory_max_bytes(percent(max_bytes, auto_query_memory_percent(max_bytes)))
     }
 
-    /// 3.8 W9: guard on `basis` (builder style). `InUse` needs the counting
+    /// 3.8: guard on `basis` (builder style). `InUse` needs the counting
     /// allocator; without it the governor keeps guarding on the resident
     /// set.
     pub fn with_guard_basis(mut self, basis: GuardBasis) -> Self {
@@ -866,7 +866,7 @@ impl MemoryGovernor {
         self
     }
 
-    /// 3.8 W9: sample the resident set with `rss` and the memory in use with
+    /// 3.8: sample the resident set with `rss` and the memory in use with
     /// `in_use` (tests: the `in_use` basis with fixed values).
     #[doc(hidden)]
     pub fn with_samplers(
@@ -880,7 +880,7 @@ impl MemoryGovernor {
         self
     }
 
-    /// 3.8 W9: what this governor compares with its ceiling.
+    /// 3.8: what this governor compares with its ceiling.
     pub fn basis(&self) -> GuardBasis {
         if self.in_use_sampler.is_some() {
             GuardBasis::InUse
@@ -889,7 +889,7 @@ impl MemoryGovernor {
         }
     }
 
-    /// 3.8 W9: the resident set at which the `in_use` guard refuses whatever
+    /// 3.8: the resident set at which the `in_use` guard refuses whatever
     /// the memory in use (the ceiling itself on the `rss` basis).
     fn backstop_bytes(&self) -> usize {
         if self.in_use_sampler.is_some() {
@@ -899,7 +899,7 @@ impl MemoryGovernor {
         }
     }
 
-    /// 3.8 W9: sample the resident set and, on the `in_use` basis, the
+    /// 3.8: sample the resident set and, on the `in_use` basis, the
     /// memory in use (capped at the resident set: memory allocated but never
     /// touched is not resident). Stores both and returns the value the guard
     /// compares with the ceiling.
@@ -914,7 +914,7 @@ impl MemoryGovernor {
         Some(guard)
     }
 
-    /// 3.8 W9: whether `guard` (with `headroom` more requested) is over a
+    /// 3.8: whether `guard` (with `headroom` more requested) is over a
     /// limit: the ceiling for the guard value, or the backstop for the
     /// resident set of the same sample.
     fn guard_pressure(&self, guard: usize, headroom: usize) -> Option<MemoryPressure> {
@@ -970,7 +970,7 @@ impl MemoryGovernor {
         self.query_memory_max_bytes > 0
     }
 
-    /// 3.8 W9: the basis a refusal at the ceiling itself reports.
+    /// 3.8: the basis a refusal at the ceiling itself reports.
     fn ceiling_basis(&self) -> PressureBasis {
         if self.in_use_sampler.is_some() {
             PressureBasis::InUse
@@ -979,7 +979,7 @@ impl MemoryGovernor {
         }
     }
 
-    /// 3.8 W9: whether no statement is running (the idle-thread sweep only
+    /// 3.8: whether no statement is running (the idle-thread sweep only
     /// runs then). Unknown without the query registry.
     fn idle_now(&self) -> bool {
         self.query_registry
@@ -987,13 +987,13 @@ impl MemoryGovernor {
             .is_some_and(|registry| registry.running_count() == 0)
     }
 
-    /// 3.8 W9: the memory in use at the last sample (the resident set on
+    /// 3.8: the memory in use at the last sample (the resident set on
     /// the `rss` basis).
     pub fn guard_bytes(&self) -> usize {
         self.guard_bytes.load(Ordering::Relaxed)
     }
 
-    /// 3.8 W9: admission refusals of this governor by basis.
+    /// 3.8: admission refusals of this governor by basis.
     pub fn refusals_by_basis(&self) -> [(PressureBasis, u64); 3] {
         PressureBasis::ALL.map(|basis| {
             (
@@ -1003,7 +1003,7 @@ impl MemoryGovernor {
         })
     }
 
-    /// 3.8 W9: running statements stopped by this governor, by basis.
+    /// 3.8: running statements stopped by this governor, by basis.
     pub fn stops_by_basis(&self) -> [(PressureBasis, u64); 3] {
         PressureBasis::ALL.map(|basis| {
             (
@@ -1024,7 +1024,7 @@ impl MemoryGovernor {
             .saturating_add(1)
     }
 
-    /// 3.8 W9: remember a running statement's budget (see `holders`).
+    /// 3.8: remember a running statement's budget (see `holders`).
     fn register_holder(&self, budget: &Arc<namidb_query::QueryMemoryBudget>) {
         let mut holders = self
             .holders
@@ -1040,7 +1040,7 @@ impl MemoryGovernor {
         holders.push(Arc::downgrade(budget));
     }
 
-    /// 3.8 W9: whether the statement owning `me` should be the one stopped:
+    /// 3.8: whether the statement owning `me` should be the one stopped:
     /// no other running statement holds more working memory, or the process
     /// has been over its limit for [`VICTIM_GRACE`] (the largest one may not
     /// be probing).
@@ -1058,7 +1058,7 @@ impl MemoryGovernor {
         let Some(me) = me.get().and_then(std::sync::Weak::upgrade) else {
             return true;
         };
-        // 3.8 Q2: `used_bytes` is only the rows and operator state; the
+        // 3.8: `used_bytes` is only the rows and operator state; the
         // node values a statement holds are charged on top of it. The
         // largest holder is judged by everything charged.
         let mine = me.charged_bytes();
@@ -1108,7 +1108,7 @@ impl MemoryGovernor {
     #[doc(hidden)]
     pub fn with_resident_sampler(mut self, sampler: fn() -> Option<usize>) -> Self {
         self.resident_sampler = sampler;
-        // 3.8 W9: one fixed value is the resident set: guard on it.
+        // 3.8: one fixed value is the resident set: guard on it.
         self.in_use_sampler = None;
         // A test's sampler answers what the test needs at each step.
         self.sample_reuse = Duration::ZERO;
@@ -1130,7 +1130,7 @@ impl MemoryGovernor {
 
     /// Whether the shared query working-memory pool can take another
     /// statement: at least an eighth of one query's budget (and never more
-    /// than an eighth of the pool; on a 3.8 W9 small plan never more than a
+    /// than an eighth of the pool; on a 3.8 small plan never more than a
     /// sixteenth of it nor 64 MiB) must be unreserved. Admitting into a full
     /// pool only moves the refusal from the queue, where it can wait, into
     /// the running statement, where it is an error.
@@ -1190,7 +1190,7 @@ impl MemoryGovernor {
         }
     }
 
-    /// rW67-4: the non-blocking check a read repeats once it waited for its
+    /// The non-blocking check a read repeats once it waited for its
     /// slot, after [`Self::await_query_headroom`] passed before that wait:
     /// the guard below the ceiling (on the admission sample, reused when
     /// recent) and, with an admission wait, room in the query pool. Starts
@@ -1256,7 +1256,7 @@ impl MemoryGovernor {
         if let Some(pool) = &self.query_memory_pool {
             budget = budget.with_pool(Arc::clone(pool));
         }
-        // 3.8 W9: the probe knows its own budget, so that at the ceiling
+        // 3.8: the probe knows its own budget, so that at the ceiling
         // only the statement holding the most working memory is stopped.
         let me: Arc<std::sync::OnceLock<std::sync::Weak<namidb_query::QueryMemoryBudget>>> =
             Arc::default();
@@ -1285,7 +1285,7 @@ impl MemoryGovernor {
     /// ledger's reservations). Otherwise the statement runs on the writer,
     /// queued behind it, where the writer's own index answers it.
     fn fork_has_room(&self, uncharged: usize) -> bool {
-        // 3.8 W9: the guard value (memory in use on the default basis).
+        // 3.8: the guard value (memory in use on the default basis).
         let Some(resident) = self.sample_guard() else {
             return true;
         };
@@ -1295,7 +1295,7 @@ impl MemoryGovernor {
     /// Memory probe for a running query: `Some((bytes, max))` when this
     /// query is to stop because the process is at its limit.
     ///
-    /// 3.8 W9: the limit is the memory in use reaching the ceiling, or the
+    /// 3.8: the limit is the memory in use reaching the ceiling, or the
     /// resident set reaching the backstop. A resident set over the ceiling
     /// with the memory in use under it first makes every thread give its
     /// free pages back ([`global_purge`], at most once a second process
@@ -1942,7 +1942,7 @@ impl MemoryGovernor {
         if now.saturating_sub(last) > self.sample_reuse.as_nanos() as u64 {
             return None;
         }
-        // 3.8 W9: the guard value, reused only while the resident set is
+        // 3.8: the guard value, reused only while the resident set is
         // also under the reclaim threshold (a resident set over it may need
         // a purge).
         let resident = self.resident_bytes.load(Ordering::Relaxed);
@@ -1981,7 +1981,7 @@ impl MemoryGovernor {
     /// requests continue but do not enqueue no-op blocking jobs. At the hard
     /// ceiling, another pass becomes eligible only after the monotonic retry
     /// cooldown.
-    /// 3.8 W9: the measure the reclaim decisions use. The guard value,
+    /// 3.8: the measure the reclaim decisions use. The guard value,
     /// except on the in-use basis while the resident set is at or above the
     /// backstop: what is resident then decides, as on the rss basis, so the
     /// caches are cleared instead of the process refusing every statement
@@ -1999,7 +1999,7 @@ impl MemoryGovernor {
     fn reclaim_job_due(&self, resident: usize) -> bool {
         let resident = self.reclaim_measure(resident);
         if resident < self.reclaim_bytes {
-            // 3.8 W9: the memory in use is under the threshold but the
+            // 3.8: the memory in use is under the threshold but the
             // resident set is over it: what the allocator keeps can go back
             // (a purge-only pass), rate limited.
             let rss = self.resident_bytes.load(Ordering::Relaxed);
@@ -2102,7 +2102,7 @@ impl MemoryGovernor {
         };
         self.publish_pressure(guard);
 
-        // 3.8 W9: the memory in use is under the reclaim threshold but the
+        // 3.8: the memory in use is under the reclaim threshold but the
         // resident set is over it. That gap is free memory the allocator
         // keeps (in idle threads' heaps, or committed for its purge delay):
         // make every thread hand it back instead of clearing warm caches.
@@ -2137,7 +2137,7 @@ impl MemoryGovernor {
             // otherwise cost every following statement its cold round trips
             // again) stay. Bounded to one trim-only pass per
             // `TRIM_ONLY_MIN_INTERVAL`, so a process that keeps refilling
-            // its heap still clears caches. 3.8 W9: the trim reaches every
+            // its heap still clears caches. 3.8: the trim reaches every
             // runtime thread ([`global_purge`]), not only this one.
             let trimmed_enough = reclaim_trim_first() && self.trim_only_due() && {
                 global_purge(PurgeTrigger::Reclaim, self.idle_now());
@@ -2159,7 +2159,7 @@ impl MemoryGovernor {
                 !trimmed_enough && namidb_storage::cache_governor::reclaim_shed_enabled() && {
                     let want = resident.saturating_sub(self.resume_bytes);
                     let released = namidb_storage::cache_governor::shed(want);
-                    // Judged like every other step of this pass (3.8 W9): a
+                    // Judged like every other step of this pass (3.8): a
                     // purge on every runtime thread, then the guard measure
                     // (in use, or RSS at the backstop) from the governor's
                     // own sampler, not a fresh RSS read on this thread.
@@ -2216,7 +2216,7 @@ impl MemoryGovernor {
     /// Tell storage's maintenance memory gate what the last sample showed.
     fn publish_pressure(&self, resident: usize) {
         use namidb_storage::background::{set_memory_pressure, MemoryPressure};
-        // 3.8 W9: `resident` is the guard value. The allocator's
+        // 3.8: `resident` is the guard value. The allocator's
         // prompt-return mode follows the resident set (what it returns is
         // resident, not in use), and the backstop counts as the ceiling.
         let rss = if self.in_use_sampler.is_some() {
@@ -2277,7 +2277,7 @@ impl MemoryGovernor {
                         if let Some(initial) = self.observe_resident() {
                             let _ = self.reclaim_off_worker(initial).await;
                         }
-                        // 3.8 W9: give retained allocator memory back once
+                        // 3.8: give retained allocator memory back once
                         // the process is idle, or when it grows large.
                         if let Some(trigger) = self.background_purge_due(&mut idle, Instant::now()) {
                             let idle_now = trigger == PurgeTrigger::Idle;
@@ -2297,7 +2297,7 @@ impl MemoryGovernor {
         })
     }
 
-    /// 3.8 W9: whether the watchdog should purge now (see
+    /// 3.8: whether the watchdog should purge now (see
     /// [`PURGE_IDLE_ENV`] and [`PURGE_RETAINED_ENV`]), from the last sample.
     /// Only on the `in_use` basis, where the retained part is known.
     fn background_purge_due(&self, idle: &mut IdlePurge, now: Instant) -> Option<PurgeTrigger> {
@@ -2401,7 +2401,7 @@ impl MemoryGovernor {
 
     /// Refresh the resident-byte gauge without applying admission/reclaim.
     pub fn sample(&self) -> Option<usize> {
-        // 3.8 W9: refreshes the in-use gauge too; answers the resident set.
+        // 3.8: refreshes the in-use gauge too; answers the resident set.
         self.sample_guard()?;
         Some(self.resident_bytes.load(Ordering::Relaxed))
     }
@@ -2619,7 +2619,7 @@ fn idle_grant_in_scope() -> bool {
 }
 
 /// Unreserved pool bytes a statement needs to be admitted: an eighth of
-/// one query's budget, at most an eighth of the pool; 3.8 W9 small plans:
+/// one query's budget, at most an eighth of the pool; 3.8 small plans:
 /// at most a sixteenth of the pool and at most 64 MiB.
 fn pool_admission_floor(per_query_bytes: usize, pool_bytes: usize, small: bool) -> usize {
     if small {
@@ -2693,7 +2693,7 @@ pub(crate) async fn pressure_flush_requested() {
 fn sample_resident_bytes() -> Option<usize> {
     // Anonymous + shared resident memory on Linux: clean file-backed pages
     // (compaction's mapped spool inputs) are reclaimable and must not hold
-    // the process "at its ceiling" (see `process_resident_bytes`). 3.8 W9:
+    // the process "at its ceiling" (see `process_resident_bytes`). 3.8:
     // read here so the shared part is kept for the in-use measure.
     if let Some((anon, shmem)) = status_rss_parts() {
         SHMEM_BYTES.store(shmem, Ordering::Relaxed);
@@ -2703,7 +2703,7 @@ fn sample_resident_bytes() -> Option<usize> {
         .or_else(|| memory_stats::memory_stats().map(|stats| stats.physical_mem))
 }
 
-// ───────────────────── 3.8 W9: memory in use ─────────────────────
+// ───────────────────── 3.8: memory in use ─────────────────────
 
 /// `RssShmem` at the last resident sample (shared memory is not in the
 /// counted heap but cannot be reclaimed by the allocator either).
@@ -2782,7 +2782,7 @@ pub fn init_in_use_baseline() -> usize {
 
 /// What the configured guard measures right now: the memory in use (capped
 /// at the resident set) on the `in_use` basis with the counting allocator,
-/// else the resident set (3.8 W7's live-memory bound reads it).
+/// else the resident set (3.8's live-memory bound reads it).
 pub(crate) fn sample_guard_bytes() -> Option<usize> {
     let rss = sample_resident_bytes()?;
     if guard_basis() == GuardBasis::InUse {
@@ -2920,7 +2920,7 @@ pub(crate) fn return_thread_memory() {
 
 /// Called on a blocking thread when the statement it ran ends: give this
 /// thread's free pages back now if a process-wide purge ran since it last
-/// did (3.8 W9, [`global_purge`]), or in prompt-return mode (the allocator
+/// did (3.8, [`global_purge`]), or in prompt-return mode (the allocator
 /// cannot reach another thread's heap, and an idle pool thread keeps them
 /// until it runs again).
 pub(crate) fn after_blocking_statement() {
@@ -2935,7 +2935,7 @@ pub(crate) fn after_blocking_statement() {
     }
 }
 
-// ─────────────── 3.8 W9: process-wide allocator purge ───────────────
+// ─────────────── 3.8: process-wide allocator purge ───────────────
 //
 // mimalloc returns a thread's free pages only when that thread collects
 // (`mi_collect` reaches the calling thread's heap and the shared arenas).
@@ -3384,7 +3384,7 @@ mod tests {
 
     #[test]
     fn reclaim_has_hysteresis_and_limit_rejects() {
-        // A ceiling above the 3.8 W9 small-plan range (reclaim at 90%).
+        // A ceiling above the 3.8 small-plan range (reclaim at 90%).
         let k = 1usize << 30;
         let governor = MemoryGovernor::new(1_000 * k);
         assert_eq!(governor.observe_for_test(899 * k), Ok(false));
@@ -3402,7 +3402,7 @@ mod tests {
         );
         assert_eq!(governor.observe_for_test(800 * k), Ok(false));
         assert_eq!(governor.observe_for_test(900 * k), Ok(true));
-        // 3.8 W9: a small plan reclaims at 85%.
+        // 3.8: a small plan reclaims at 85%.
         if small_plan_enabled() {
             let small = MemoryGovernor::new(1_000);
             assert_eq!(small.observe_for_test(849), Ok(false));
@@ -3493,7 +3493,7 @@ mod tests {
 
     #[test]
     fn reclaim_is_single_flight_and_hard_retries_are_cooled_down() {
-        // Above the 3.8 W9 small-plan range: reclaim at 90%.
+        // Above the 3.8 small-plan range: reclaim at 90%.
         let k = 1usize << 30;
         let governor = MemoryGovernor::new(1_000 * k);
         assert!(governor.try_begin_reclaim(true, false));
@@ -4442,7 +4442,7 @@ mod tests {
         assert!(!governor.reclaim_job_scheduled.load(Ordering::Acquire));
     }
 
-    // ───────────────────────── 3.8 W9 ─────────────────────────
+    // ───────────────────────── 3.8 ─────────────────────────
 
     static W9_RSS: AtomicUsize = AtomicUsize::new(0);
     static W9_IN_USE: AtomicUsize = AtomicUsize::new(0);
@@ -4644,7 +4644,7 @@ mod tests {
         if small_plan_enabled() {
             assert_eq!(reclaim_percent_for(6 * gib), 85);
             assert_eq!(reclaim_percent_for(64 * gib), 90);
-            // xDefaults-1: the 3.7 per-query budget on every plan.
+            // The 3.7 per-query budget on every plan.
             assert_eq!(auto_query_memory_percent(6 * gib), 50);
             assert_eq!(auto_query_memory_percent(64 * gib), 50);
             assert_eq!(runtime_thread_keep_alive(6 * gib), Duration::from_secs(10));

@@ -20,7 +20,7 @@
 //! admission gate (`NAMIDB_MAX_CONCURRENT_QUERIES`).
 
 //!
-//! 3.8 W7: every isolated read is listed while it runs ([`RUNNING_READS`]):
+//! 3.8: every isolated read is listed while it runs ([`RUNNING_READS`]):
 //! a read whose caller went away is counted as abandoned (it keeps its
 //! entry in `/v0/admin/queries`, marked `abandoned`, until it has really
 //! stopped), and [`spawn_overrun_watchdog`] logs, once, every read still
@@ -46,7 +46,7 @@ pub fn running_isolated_reads() -> usize {
     RUNNING.load(Ordering::Acquire)
 }
 
-/// 3.8 W7: one isolated read while it runs.
+/// 3.8: one isolated read while it runs.
 struct ReadEntry {
     started: Instant,
     deadline: Option<Instant>,
@@ -131,7 +131,7 @@ impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if let Some(flag) = &self.0 {
             flag.store(true, Ordering::Relaxed);
-            // 3.8 W7: the caller left before the read finished.
+            // 3.8: the caller left before the read finished.
             if !self.1.swap(true, Ordering::Relaxed) {
                 ABANDONED_RUNNING.fetch_add(1, Ordering::Relaxed);
             }
@@ -172,7 +172,7 @@ fn overrun_pass(now: Instant) -> Vec<(Duration, Duration, bool, Option<String>)>
     found
 }
 
-/// 3.8 W7: start the overrun watchdog. It never holds the list's lock
+/// 3.8: start the overrun watchdog. It never holds the list's lock
 /// across anything but a scan of it, and logs outside it.
 pub(crate) fn spawn_overrun_watchdog(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -225,7 +225,7 @@ where
     run_read_isolated_until(None, fut).await
 }
 
-/// `run_read_isolated` for a read whose deadline is `deadline` (3.8 W7:
+/// `run_read_isolated` for a read whose deadline is `deadline` (3.8:
 /// the overrun watchdog judges it by that).
 pub(crate) async fn run_read_isolated_until<T, F>(deadline: Option<Instant>, fut: F) -> T
 where
@@ -235,7 +235,7 @@ where
     run_read_isolated_measured(deadline, fut).await.0
 }
 
-/// What one read statement cost besides its wall time (3.8 S10): the CPU
+/// What one read statement cost besides its wall time (3.8): the CPU
 /// time of its own thread and its waits for shared resources (see
 /// [`namidb_storage::statement_waits`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -399,7 +399,7 @@ mod tests {
         }
     }
 
-    // 3.8 W7: a read whose caller left is counted, stays listed in the
+    // 3.8: a read whose caller left is counted, stays listed in the
     // query registry (marked abandoned) until it has really stopped, and
     // the overrun watchdog reports it once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -469,7 +469,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_output_comes_back() {
         assert_eq!(run_read_isolated(async { 42 }).await, 42);
-        // 3.8 S10: the measured variant reports the read's own CPU and waits.
+        // 3.8: the measured variant reports the read's own CPU and waits.
         let (value, cost) = run_read_isolated_measured(None, async {
             namidb_storage::statement_waits::record(
                 namidb_storage::statement_waits::WaitKind::Workspace,

@@ -146,7 +146,7 @@ pub enum Scenario {
     Bulk,
     Vectors,
     VectorSearch,
-    /// 3.8 (Q9): the fixed cost of a statement: `RETURN 1`, the same with a
+    /// 3.8: the fixed cost of a statement: `RETURN 1`, the same with a
     /// `dim`-float list parameter, and a point read of a `Doc` by its id,
     /// `queries` times each at `concurrency` connections.
     FixedCost,
@@ -553,7 +553,7 @@ async fn overhead_phases(client: &Client) -> BTreeMap<String, (f64, f64)> {
 /// The parameters of a fixed-cost statement's `i`-th run.
 type ParamsOf = Box<dyn Fn(usize) -> Value + Send + Sync>;
 
-/// 3.8 (Q9): see [`Scenario::FixedCost`]. With `--setup` it first loads
+/// 3.8: see [`Scenario::FixedCost`]. With `--setup` it first loads
 /// `count` small `Doc` nodes (and the schema's `Doc.id` index) to read.
 async fn fixed_cost(
     client: &Arc<Client>,

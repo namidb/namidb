@@ -1,4 +1,4 @@
-//! rQ13-2 (already in 3.7.0): a correlated writing CALL subquery whose body
+//! Already in 3.7.0: a correlated writing CALL subquery whose body
 //! MATCHes before it writes, or RETURNs, answered HTTP 500 ("operator … is
 //! not allowed in a FOREACH body"), in every form: importing WITH,
 //! CALL (x), CALL (*), and IN TRANSACTIONS. Through the real router.
@@ -138,7 +138,7 @@ async fn returning_writing_call_bodies_answer() {
     assert_eq!(count(&app, "MATCH (f:F) RETURN count(f) AS c").await, 0);
 }
 
-/// Second pass of rQ13-2 over HTTP: a unit body (no RETURN) keeps each
+/// Over HTTP: a unit body (no RETURN) keeps each
 /// outer row once and its variables stay local, and an updating clause
 /// right after a writing CALL runs once per row (3.7.0 answered 200 and
 /// created nothing for a trailing CREATE or MERGE).

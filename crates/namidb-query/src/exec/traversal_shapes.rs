@@ -157,7 +157,7 @@ thread_local! {
     static THREAD_SEED_CYCLES: Cell<u64> = const { Cell::new(0) };
 }
 
-/// rQ46-1: the undirected endpoint BFS emitted a seed as its own endpoint
+/// The undirected endpoint BFS emitted a seed as its own endpoint
 /// through a cycle its visited set had pruned.
 pub(crate) fn record_seed_cycle() {
     SEED_CYCLES.fetch_add(1, Ordering::Relaxed);

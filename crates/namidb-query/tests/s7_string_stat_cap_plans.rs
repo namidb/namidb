@@ -1,4 +1,4 @@
-//! 3.7 S7 (b): the per-SST minimum and maximum of text properties keep a
+//! 3.7 (b): the per-SST minimum and maximum of text properties keep a
 //! 64-byte prefix. The planner never reads string bounds, so every plan,
 //! every estimate and every answer must be identical with the cap on and
 //! off, on statistics-sensitive shapes: anchor choice between a string and

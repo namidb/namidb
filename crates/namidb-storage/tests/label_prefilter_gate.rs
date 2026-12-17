@@ -1,4 +1,4 @@
-//! rW12-1: the label prefilter of equality candidates (3.8 W2, A') no longer
+//! The label prefilter of equality candidates (3.8, A') no longer
 //! reads label sidecar pages in the request path by default. On a cold store
 //! that read chain cost more dependent round trips than it saved, with or
 //! without other-label twins (see `equality_label_prefilter_paged` in

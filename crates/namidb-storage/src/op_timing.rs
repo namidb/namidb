@@ -1,4 +1,4 @@
-//! 3.8 W1: where the time of a write, a commit, an object-store request, a
+//! 3.8: where the time of a write, a commit, an object-store request, a
 //! compaction bucket and a full-text search goes.
 //!
 //! Before 3.8 these splits were inferred from cycle counts (a commit was
@@ -322,12 +322,12 @@ pub struct StatementTrace {
     /// Bit `phase` set once the phase was recorded at least once.
     phases_seen: AtomicU64,
     search_rounds: AtomicU64,
-    /// 3.8 W6: why the statement's deadline passed, when it passed while the
+    /// 3.8: why the statement's deadline passed, when it passed while the
     /// statement waited rather than worked (first note wins).
     stop: OnceLock<StopNote>,
 }
 
-/// 3.8 W6: what a statement was waiting for when its deadline passed. The
+/// 3.8: what a statement was waiting for when its deadline passed. The
 /// server turns a timeout with one of these into a retryable refusal
 /// (`overloaded` or `warming`) instead of the 504 of a statement that ran
 /// out of time doing its own work.
@@ -353,7 +353,7 @@ pub enum StopKind {
 }
 
 impl StatementTrace {
-    /// 3.8 W6: the note left by the wait the deadline passed in, if any.
+    /// 3.8: the note left by the wait the deadline passed in, if any.
     pub fn stop(&self) -> Option<StopNote> {
         self.stop.get().copied()
     }
@@ -481,7 +481,7 @@ pub fn current_trace() -> Option<Arc<StatementTrace>> {
         .cloned()
 }
 
-/// 3.8 W6: record why the deadline of the statement in scope passed (see
+/// 3.8: record why the deadline of the statement in scope passed (see
 /// [`StopNote`]). No-op without a registered statement; the first note wins.
 pub fn note_stop(kind: StopKind, what: &'static str, waited: Duration) {
     if let Some(trace) = current_trace() {
@@ -489,7 +489,7 @@ pub fn note_stop(kind: StopKind, what: &'static str, waited: Duration) {
     }
 }
 
-/// 3.8 W6: `result` unchanged, after noting `what` when it is the
+/// 3.8: `result` unchanged, after noting `what` when it is the
 /// deadline's [`crate::Error::Timeout`] (see [`note_stop`]).
 pub fn note_if_timeout<T>(
     result: crate::error::Result<T>,
@@ -597,13 +597,13 @@ pub struct EqualityConfirmations {
     /// Dropped: the node has the label, but another value (a lossy index
     /// key) or a filter refused it.
     pub other_value: u64,
-    /// 3.8 W2: dropped BEFORE any record read, because the label sidecars of
+    /// 3.8: dropped BEFORE any record read, because the label sidecars of
     /// the SSTs that posted them show no node of the lookup's label (not
     /// counted in `candidates`).
     pub label_filtered: u64,
 }
 
-/// 3.8 W2: record candidates the label prefilter dropped.
+/// 3.8: record candidates the label prefilter dropped.
 pub(crate) fn note_equality_label_filtered(dropped: usize) {
     EQ_LABEL_FILTERED.fetch_add(dropped as u64, Ordering::Relaxed);
 }

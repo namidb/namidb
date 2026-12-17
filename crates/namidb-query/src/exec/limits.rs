@@ -86,7 +86,7 @@ pub(crate) fn scoped_row_cap() -> Option<usize> {
     ROW_CAP.try_with(|cap| *cap).ok()
 }
 
-/// Run `fut` with the row cap in scope lowered to at most `cap` (rQ78-1: a
+/// Run `fut` with the row cap in scope lowered to at most `cap` (a
 /// route that may materialise only a bounded input tries it under this cap
 /// and takes another route on `RowCap`).
 pub(crate) async fn with_row_cap_at_most<F: Future>(cap: usize, fut: F) -> F::Output {

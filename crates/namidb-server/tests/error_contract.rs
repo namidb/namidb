@@ -1,4 +1,4 @@
-//! 3.8 W6: the refusal contract end to end over HTTP.
+//! 3.8: the refusal contract end to end over HTTP.
 //!
 //! * A scan that waits for the scan gate's only permit is refused with a
 //!   retryable 503 `overloaded` (`details.gate: "scan"`) when the admission

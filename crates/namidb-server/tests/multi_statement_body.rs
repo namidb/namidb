@@ -1,4 +1,4 @@
-//! rW67-1 regression (review repro, kept): the W6 response layer (`refusal::normalize`) drops the
+//! Regression: the 3.8 response layer (`refusal::normalize`) dropped the
 //! body of an error answer larger than 256 KiB. A statement list that stops
 //! after earlier statements ran carries those statements' results in its
 //! error body, so a big earlier result makes the whole answer an empty body:
@@ -8,7 +8,7 @@
 //! list and applies the earlier writes twice.
 //!
 //! Expected (3.7 and the module docs of multi_statement.rs): the error body
-//! with `failed_statement` and `results`, and (W6) `retryable: false` with no
+//! with `failed_statement` and `results`, and `retryable: false` with no
 //! `Retry-After`.
 
 use std::time::{Duration, Instant};

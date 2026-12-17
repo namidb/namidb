@@ -1,4 +1,4 @@
-//! 3.8 (Q9): where the fixed cost of an HTTP read goes.
+//! 3.8: where the fixed cost of an HTTP read goes.
 //!
 //! A statement that does almost nothing (`RETURN 1`, one node by its key)
 //! still pays for the request around it: the JSON body, the statement and
@@ -139,7 +139,7 @@ fn enabled() -> bool {
 }
 
 tokio::task_local! {
-    /// rQ911-3: where the `intake` lap of a statement after the first of a
+    /// Where the `intake` lap of a statement after the first of a
     /// statement list starts (the end of the statement before it), instead
     /// of the request's arrival.
     static INTAKE_FROM: Instant;
@@ -317,7 +317,7 @@ pub(crate) fn render(out: &mut String) {
 mod tests {
     use super::*;
 
-    /// rQ911-3: a later statement of a list counts its intake from where
+    /// A later statement of a list counts its intake from where
     /// the list handed it over, the first from the request's arrival.
     #[tokio::test]
     async fn intake_counts_from_the_hand_over_of_a_later_statement() {

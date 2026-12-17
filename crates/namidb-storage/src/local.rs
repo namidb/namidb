@@ -1370,7 +1370,7 @@ mod tests {
             ms_a.commit(&fence_a, &base_a, next).await
         });
         // B is another writer: two commits of identical content would both be
-        // the same durable state (3.6 S1 reports a re-published commit of ours
+        // the same durable state (3.6 reports a re-published commit of ours
         // as committed).
         let h_b = tokio::spawn(async move {
             let next = base_b.manifest.next_version(Uuid::now_v7());

@@ -1,4 +1,4 @@
-//! 3.8 W5 (ingest-stall fix 10): key-range merges
+//! 3.8: key-range merges
 //! (`NAMIDB_COMPACTION_KEY_RANGE_PARTITIONS=1`) keep every read exact.
 //!
 //! A sustained load appends new nodes and relationships (UUIDv7 ids, so new

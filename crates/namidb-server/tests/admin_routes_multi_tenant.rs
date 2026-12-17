@@ -1,6 +1,6 @@
-//! xConc-3 regression, multi-tenant router: with the Cypher request cap
+//! Regression, multi-tenant router: with the Cypher request cap
 //! full, the operator routes (statement list, cancel, flush) answer instead
-//! of being refused with 503 `gate: "http"` (3.7 queued them; 3.8 W7 shed
+//! of being refused with 503 `gate: "http"` (3.7 queued them; 3.8 shed
 //! them with the Cypher load they exist to relieve). Single-test binary:
 //! the read gate and the HTTP cap are process-wide and set from env.
 

@@ -1,4 +1,4 @@
-//! rQ911-3 regression (the review repro, as its own process so no other
+//! Regression (as its own process so no other
 //! test's requests add to the histogram): in a statement list, the
 //! `intake` phase of `namidb_statement_overhead_seconds` counted every
 //! earlier statement of the request, because each statement's clock started
@@ -50,7 +50,7 @@ async fn intake_sum(app: &axum::Router) -> Duration {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_statement_intake_is_not_the_previous_statements() {
-    let (store, paths) = namidb_storage::parse_uri("memory://rq911-intake").unwrap();
+    let (store, paths) = namidb_storage::parse_uri("memory://statement-intake").unwrap();
     let writer = namidb_storage::WriterSession::open(store, paths)
         .await
         .unwrap();

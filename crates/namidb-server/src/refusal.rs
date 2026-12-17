@@ -1,4 +1,4 @@
-//! 3.8 W6: the engine's refusal contract.
+//! 3.8: the engine's refusal contract.
 //!
 //! Every error the engine answers carries a machine `code`, and the code
 //! decides whether retrying the same request can help (`retryable`). A
@@ -228,7 +228,7 @@ impl DrainTick {
 }
 
 impl DrainTick {
-    /// The admission was given back unused (rW67-4): not a drained read.
+    /// The admission was given back unused: not a drained read.
     pub(crate) fn disarm(self) {
         std::mem::forget(self);
     }
@@ -237,7 +237,7 @@ impl DrainTick {
 impl Drop for DrainTick {
     fn drop(&mut self) {
         DRAINED.fetch_add(1, Ordering::Relaxed);
-        // 3.8 W7: the saturated-drain meter behind the early refusals.
+        // 3.8: the saturated-drain meter behind the early refusals.
         crate::admission::note_drained();
     }
 }
@@ -761,7 +761,7 @@ fn timeout_refusal(e: &ExecError, ctx: &ExecContext) -> Refusal {
 /// Largest error body [`normalize`] rewrites. A larger one (or one that is
 /// not JSON, or whose stream breaks) passes through byte for byte: the layer
 /// may take its `Retry-After` away but never adds one, because it cannot
-/// read what the body says about retrying (rW67-1: a statement list that
+/// read what the body says about retrying (a statement list that
 /// stopped after committed writes carries their results and says
 /// `retryable: false`; dropping that body and advising a retry made a
 /// client apply the writes twice).

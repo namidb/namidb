@@ -515,7 +515,7 @@ pub(crate) fn plan_is_trivial(plan: &LogicalPlan) -> bool {
 /// What admission knows of a trivial plan ([`plan_is_trivial`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TrivialClass {
-    /// rQ911-1: what the plan's expressions cost follows the size of its
+    /// What the plan's expressions cost follows the size of its
     /// parameters, whatever they hold: no `=~` and only
     /// [`SIZE_COST_FUNCTIONS`] calls. Only such a plan may earn inline
     /// runs ([`crate::inline_reads::try_inline_trivial`]), which are
@@ -579,7 +579,7 @@ const UNBOUNDED_EXPRESSION_KINDS: &[&str] = &[
 const AMPLIFYING_FUNCTIONS: &[&str] = &["range", "replace"];
 
 /// Functions whose work follows the size of their arguments, whatever they
-/// hold (rQ911-1): a trivial plan may run inline only when every function
+/// hold: a trivial plan may run inline only when every function
 /// it calls is on this list ([`TrivialClass::cost_follows_size`]). It is an
 /// allow-list, so a function added later stays off the inline path until
 /// it is audited. Left off on purpose: `split` (one piece or one per
@@ -1025,7 +1025,7 @@ mod trivial_tests {
         trivial_class(&plan)
     }
 
-    /// rQ911-1 (second pass): a trivial plan whose cost depends on what its
+    /// A trivial plan whose cost depends on what its
     /// parameters hold, not only on their size, stays trivial (admitted
     /// without a read slot, as in 3.7) but is marked so it never runs
     /// inline; the others may.

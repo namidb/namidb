@@ -510,7 +510,7 @@ pub(crate) async fn http_failure(
             let committed = totals.batches > 0;
             crate::multi_statement::with_json_fields(response, |body| {
                 body.insert("transactions".into(), progress);
-                // 3.8 W6: the committed batches would run again.
+                // 3.8: the committed batches would run again.
                 if committed {
                     body.insert("retryable".into(), serde_json::Value::Bool(false));
                 }
@@ -525,7 +525,7 @@ pub(crate) async fn http_failure(
                      committed before it",
                     totals.batches, totals.rows
                 ),
-                // 3.8 W6: the committed batches would run again.
+                // 3.8: the committed batches would run again.
                 "retryable": totals.batches == 0,
                 "transactions": progress,
             })),
@@ -796,7 +796,7 @@ impl HttpHost for crate::AppState {
         // engine write timeout.
         let write_timeout = state.write_timeout;
         // `spawn_write_section`: the batch carries its statement's
-        // foreground count (second pass of rW45-3).
+        // foreground count.
         let section = crate::spawn_write_section(async move {
             // Boxed: the write section's state machine is large, and this
             // task must not carry it inline (it is built and moved on the
@@ -896,7 +896,7 @@ impl HttpHost for MultiHost<'_> {
         // engine write timeout.
         let write_timeout = shared.write_timeout;
         // `spawn_write_section`: the batch carries its statement's
-        // foreground count (second pass of rW45-3).
+        // foreground count.
         let section = crate::spawn_write_section(async move {
             // Boxed, as in the single-tenant host.
             let section = Box::pin(crate::run_write_section_multi(

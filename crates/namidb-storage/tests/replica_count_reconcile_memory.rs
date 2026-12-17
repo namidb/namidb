@@ -1,4 +1,4 @@
-//! 3.8 (W8, review rW89-2): a read replica's open-time count reconciliation
+//! 3.8: a read replica's open-time count reconciliation
 //! runs under a memory account of its own.
 //!
 //! The reconciliation keeps every node's id and labels while it runs. It

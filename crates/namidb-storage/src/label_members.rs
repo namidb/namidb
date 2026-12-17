@@ -415,7 +415,7 @@ pub(crate) fn request_background_load(
 
 /// [`request_background_load`] that also opens the sidecar (its HEAD) in
 /// the background task, so the lookup that asks for the load makes no read
-/// for it (rW12-1).
+/// for it.
 pub(crate) fn request_background_load_with<F>(open: F, key: MembersKey, binding: LoadBinding)
 where
     F: std::future::Future<Output = Result<PinnedObjectRangeSource>> + Send + 'static,

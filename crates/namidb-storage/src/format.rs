@@ -70,7 +70,7 @@ pub const STORAGE_FORMAT_VERSION: u32 = 2;
 /// The newest storage format this build reads and writes.
 pub const NEWEST_STORAGE_FORMAT_VERSION: u32 = 5;
 
-/// 3.8 W10: format of every manifest a writer commits while it acknowledges
+/// 3.8: format of every manifest a writer commits while it acknowledges
 /// commits on the manifest body ([`crate::commit_ack`]). Such a namespace can
 /// hold an acknowledged commit whose pointer is not created yet; a release
 /// that does not know that (3.7 and older) must refuse it rather than act on
@@ -298,7 +298,7 @@ fn restamp_from_contents(next: &mut Manifest) {
     }
 }
 
-/// 3.8 W10, every new manifest version ([`Manifest::next_version`]): while
+/// 3.8, every new manifest version ([`Manifest::next_version`]): while
 /// this process acknowledges commits on the manifest body, raise the stamp to
 /// [`BODY_ACK_COMMIT_FORMAT`]; with the setting off, lower an exact `5/5/5`
 /// stamp to what the contents need. Lowering is safe at any commit of a
@@ -671,7 +671,7 @@ mod tests {
         m
     }
 
-    /// 3.8 W10: with the body acknowledgement off (the default), the next
+    /// 3.8: with the body acknowledgement off (the default), the next
     /// version of an exact format-5 stamp needs only what its contents
     /// need; any other stamp (a newer release's) is kept.
     #[test]

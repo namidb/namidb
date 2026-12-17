@@ -1,4 +1,4 @@
-//! 3.8 (S8): the filtered cold-start series (native skips, background
+//! 3.8: the filtered cold-start series (native skips, background
 //! member-set builds, partitions, the open-time warm-up and the builds in
 //! flight) are on `/v0/metrics`.
 

@@ -1,4 +1,4 @@
-//! xCompat-1: after a 3.8 server ran with `NAMIDB_COMMIT_ACK=body`, the
+//! After a 3.8 server ran with `NAMIDB_COMMIT_ACK=body`, the
 //! `--prepare-rollback` step relaxes every namespace of a multi-tenant store
 //! stamped storage format 5 (also those no request opened), leaves the others
 //! untouched, and leaves every namespace readable by a format-4 reader (3.7)

@@ -1,4 +1,4 @@
-//! rW89-1 / xConc-2 regression: the live-heap count (W9 `CountingAlloc`,
+//! Regression: the live-heap count (`CountingAlloc`,
 //! installed here as the test binary's global allocator) must not drift
 //! when threads started outside the tokio runtime exit. Before the fix
 //! such a thread exited with its unflushed delta (up to 16 KiB, either
@@ -60,7 +60,7 @@ fn threads_returning_their_result_leave_the_count_where_it_was() {
         );
     }
 
-    // Scoped helper threads, as the W5 parallel builds start per stage.
+    // Scoped helper threads, as the parallel index builds start per stage.
     flush_thread();
     let before = counted_bytes();
     for _ in 0..500 {

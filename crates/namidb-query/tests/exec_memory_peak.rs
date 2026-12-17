@@ -192,7 +192,7 @@ async fn budget_estimate_is_conservative_and_bounds_the_real_heap() {
         "factorised estimate {estimated_peak} more than 3x the real peak {real_peak}"
     );
 
-    // 5. (3.8 Q2) Rows that share node values: 3,600 rows over 60 nodes
+    // 5. (3.8) Rows that share node values: 3,600 rows over 60 nodes
     //    carrying 1,024-float lists. Each node is charged once (to the
     //    statement's node ledger), and the estimate still covers the real
     //    heap; charged to every holder (the 3.7 rule) it was far above it.

@@ -1,4 +1,4 @@
-//! 3.8 (Q6) over HTTP: LDBC Interactive 11's and 10's friend stages take the
+//! 3.8 over HTTP: LDBC Interactive 11's and 10's friend stages take the
 //! distinct-endpoint routes (a Filter between the DISTINCT and the
 //! variable-length hop; a chain of hops, an anti-join and a computed-alias
 //! filter over an exact length of two), the answers are the expected ones,

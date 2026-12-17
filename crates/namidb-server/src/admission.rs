@@ -1,4 +1,4 @@
-//! 3.8 W7: read admission that degrades gracefully.
+//! 3.8: read admission that degrades gracefully.
 //!
 //! The read gate of [`crate::acquire_read_admission_for_statement`] used to
 //! be a fixed number of slots (two per CPU) with a FIFO queue of unbounded
@@ -57,7 +57,7 @@ pub const QUEUE_MAX_ENV: &str = "NAMIDB_READ_QUEUE_MAX";
 /// Bound on the queue while the drain meter holds too few saturated
 /// completions in its last 10 s to give a rate: right after start, and
 /// again after any 10 s in which the gate was not saturated (`0`, the
-/// default: none, the window decides as in 3.7). rW67-2 / xDefaults-2: a
+/// default: none, the window decides as in 3.7). A
 /// default of 16 x slots refused 75-85% of a burst from idle that 3.7.0
 /// served within the window.
 pub const COLD_QUEUE_MAX_ENV: &str = "NAMIDB_READ_QUEUE_COLD_MAX";
@@ -72,7 +72,7 @@ pub const ADAPTIVE_MAX_ENV: &str = "NAMIDB_ADAPTIVE_READ_SLOTS_MAX";
 pub const LONG_SLOTS_ENV: &str = "NAMIDB_LONG_READ_SLOTS";
 /// Slot-hold time above which a statement counts as long.
 pub const LONG_READ_MS_ENV: &str = "NAMIDB_LONG_READ_MS";
-/// Live memory (what the memory guard measures, minus caches: 3.8 W9 the
+/// Live memory (what the memory guard measures, minus caches: 3.8 the
 /// memory in use, before that the resident set), in percent of the memory the
 /// process may use, at which new reads wait (`0`: no bound).
 pub const LIVE_MEMORY_PERCENT_ENV: &str = "NAMIDB_READ_LIVE_MEMORY_PERCENT";
@@ -135,7 +135,7 @@ impl Settings {
         let adaptive = base_slots > 0 && flag(ADAPTIVE_ENV).unwrap_or(!explicit_slots);
         // 8 x the base, at least 32: on 2 CPUs with a 20 ms store, one-hop
         // reads at 64 connections ran 202 q/s capped at 16 slots and 560 q/s
-        // at 64 slots with the CPUs still idle (wp/W7 scenario B).
+        // at 64 slots with the CPUs still idle (a 3.8 load test).
         let max_slots = num(ADAPTIVE_MAX_ENV)
             .unwrap_or_else(|| base_slots.saturating_mul(8).max(32))
             .max(base_slots);
@@ -147,7 +147,7 @@ impl Settings {
             // short ones. The verifier's three quarters of the CPUs cost
             // 25% of long throughput with a CPU idle (4 CPUs, 10% long
             // reads at 64 connections: 37 -> 27.6 long/s); one per CPU kept
-            // 34.7 long/s and short p50 0.13 ms, p99 5.2 ms (wp/W7 C).
+            // 34.7 long/s and short p50 0.13 ms, p99 5.2 ms (the same load test).
             cpus.min(base_slots - 1)
         };
         let long_slots = match num(LONG_SLOTS_ENV) {
@@ -507,7 +507,7 @@ impl HoldTicket {
 }
 
 impl HoldTicket {
-    /// The admission was given back unused (rW67-4): record nothing.
+    /// The admission was given back unused: record nothing.
     pub(crate) fn disarm(self) {
         std::mem::forget(self);
     }
@@ -716,7 +716,7 @@ pub(crate) async fn await_live_memory(
     }
 }
 
-/// rW67-4: the live-memory check repeated by a read that already holds its
+/// The live-memory check repeated by a read that already holds its
 /// slot (and so counts itself among the admitted reads): it may run unless
 /// live memory is over its bound and another read is running too (one read
 /// always runs, so the bound never stalls the engine).
@@ -909,10 +909,10 @@ fn sample_live(limit: Option<usize>) {
         LIVE_OVER.store(false, Ordering::Relaxed);
         return;
     };
-    // 3.8 W9: what the memory guard measures (the memory in use on its
+    // 3.8: what the memory guard measures (the memory in use on its
     // default basis, so free memory the allocator keeps does not hold new
     // reads back), minus the caches: every cache tier, inside the maximum
-    // or with a budget of its own (S2's vector scan pages, the vector codes,
+    // or with a budget of its own (the vector scan pages, the vector codes,
     // the edge property pages...), all reconstructible.
     let Some(resident) = crate::memory::sample_guard_bytes() else {
         return;

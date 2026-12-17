@@ -37,19 +37,19 @@ pub use isolate::running_isolated_reads;
 pub use maintenance::{configure_sweep_guards, SweepGuards};
 #[doc(hidden)]
 pub use read_body::set_read_body_on_query_thread_for_tests;
-pub(crate) mod admission; // 3.8 W7
+pub(crate) mod admission; // 3.8
 #[doc(hidden)]
 pub use admission::set_live_over_for_tests;
-pub mod alloc_count; // 3.8 W9
+pub mod alloc_count; // 3.8
 mod maintenance;
 pub mod memory;
 pub mod metrics;
 pub mod panic_log;
 mod plan_cost; // 3.8
-pub mod prepare_rollback; // xCompat-1
+pub mod prepare_rollback; // 3.8
 mod read_body; // 3.6 gate r4 (T03.B)
 pub mod recovery;
-pub(crate) mod refusal; // 3.8 W6
+pub(crate) mod refusal; // 3.8
 pub mod registry;
 pub mod replica; // 3.6 c-replica
 mod replica_answer; // 3.6 gate r3 (v3-F2, F4)
@@ -60,7 +60,7 @@ mod replica_tests; // 3.6 c-replica
 #[cfg(test)]
 mod rv_commit_tests;
 #[cfg(test)]
-mod s1_outcome_tests; // 3.6 S1
+mod s1_outcome_tests; // 3.6
 pub mod shared;
 #[doc(hidden)]
 pub mod short_reads;
@@ -467,7 +467,7 @@ pub struct AppState {
     /// follower (`--role replica`): reads come from its cell and every
     /// write is refused.
     pub(crate) replica: Option<Arc<replica::ReplicaLink>>,
-    /// 3.8 W8: the open-time warm-up of this namespace, reported by
+    /// 3.8: the open-time warm-up of this namespace, reported by
     /// `/v0/health` (`warm`) and awaited by `/v0/health?ready=warm`.
     pub(crate) warm: Arc<namidb_storage::warm_status::WarmStatus>,
 }
@@ -538,7 +538,7 @@ impl AppState {
         }
     }
 
-    /// 3.8 W8: start this namespace's open-time warm-up (read metadata,
+    /// 3.8: start this namespace's open-time warm-up (read metadata,
     /// vector codes, full-text metadata, label count seeds, then the
     /// published-state follow loop) and report it in `/v0/health`; with
     /// `NAMIDB_PREFETCH=0` or `NAMIDB_SINGLE_TENANT_WARM=0` nothing runs and
@@ -962,7 +962,7 @@ pub fn build_router(state: AppState) -> Router {
     // Admission reserves conservative Content-Length/body-limit amplification
     // before its JSON extractor and retains it through the complete response.
     //
-    // 3.8 (Q9): every layer and the handler extract their state per request,
+    // 3.8: every layer and the handler extract their state per request,
     // so each gets a state that is cheap to clone (one reference count)
     // rather than a copy of the whole `AppState`.
     let admitted = Router::new()
@@ -1014,9 +1014,9 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .with_state(state.clone());
 
-    // 3.8 W7: the probes and metrics sit outside the request cap, so they
+    // 3.8: the probes and metrics sit outside the request cap, so they
     // answer while it is full (a full cap refuses).
-    // xConc-3 / rW67-2: so do the operator routes, behind a waiting cap of
+    // So do the operator routes, behind a waiting cap of
     // their own, so listing and cancelling statements and the relief flush
     // stay reachable while Cypher fills the request cap.
     let probes = timeout_router(public).with_state(state.clone());
@@ -1117,10 +1117,10 @@ fn http_request_timeout() -> Duration {
         .unwrap_or(DEFAULT_HTTP_REQUEST_TIMEOUT)
 }
 
-/// 3.8 W7: default of `NAMIDB_HTTP_LISTEN_BACKLOG`.
+/// 3.8: default of `NAMIDB_HTTP_LISTEN_BACKLOG`.
 pub const DEFAULT_LISTEN_BACKLOG: u32 = 4096;
 
-/// 3.8 W7: the accept backlog of the HTTP and Bolt listeners
+/// 3.8: the accept backlog of the HTTP and Bolt listeners
 /// (`NAMIDB_HTTP_LISTEN_BACKLOG`; the kernel caps it at
 /// `net.core.somaxconn`). tokio's default of 1024 overflowed when thousands
 /// of clients connected at once, and the SYN retransmits that follow (1, 3,
@@ -1133,7 +1133,7 @@ pub(crate) fn listen_backlog() -> u32 {
         .unwrap_or(DEFAULT_LISTEN_BACKLOG)
 }
 
-/// 3.8 W7: bind a listener with [`listen_backlog`] (and `SO_REUSEADDR`, as
+/// 3.8: bind a listener with [`listen_backlog`] (and `SO_REUSEADDR`, as
 /// `TcpListener::bind` sets it).
 pub(crate) fn bind_listener(addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
     let socket = if addr.is_ipv4() {
@@ -1176,7 +1176,7 @@ where
     ))
 }
 
-/// 3.8 W6: every HTTP error answer follows the refusal contract
+/// 3.8: every HTTP error answer follows the refusal contract
 /// ([`refusal::normalize`]): a `retryable` field, a code on every 5xx, a
 /// JSON body on the request-timeout 408, and `Retry-After` exactly when
 /// retryable. Outermost, so it also sees the 408 of [`timeout_router`].
@@ -1186,11 +1186,11 @@ fn normalize_router(router: Router) -> Router {
 
 /// Keep one process-wide in-flight cap on the Cypher route.
 ///
-/// 3.8 W7: a request over the cap waits for a permit at most the read
+/// 3.8: a request over the cap waits for a permit at most the read
 /// admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, default 10 s; `0`
 /// refuses at once) and is then refused (503 `overloaded`,
 /// `details.gate: "http"`, `reason: "queue_full"`), instead of waiting with
-/// no bound in front of the request timeout. rW67-2: an immediate refusal
+/// no bound in front of the request timeout. An immediate refusal
 /// turned away bursts over the cap that 3.7 queued and served within
 /// seconds. `NAMIDB_HTTP_SHED=0` restores the 3.7 waiting cap. The probes,
 /// metrics and operator routes are outside it ([`admin_limit_router`]).
@@ -1269,7 +1269,7 @@ fn http_admin_max_concurrency() -> usize {
 
 /// The operator routes (flush, compact, sweep, backup, restore points,
 /// restore, the statement list and cancel): outside the Cypher cap, so they
-/// answer while Cypher fills it (xConc-3), behind a waiting cap of their
+/// answer while Cypher fills it, behind a waiting cap of their
 /// own (`NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY`, default 64). It bounds the
 /// clients queuing behind the flush and compaction single-flight gates;
 /// excess requests wait, in order, as all requests did in 3.7. Not under
@@ -1391,8 +1391,8 @@ pub fn build_multi_tenant_router(shared: SharedAppState) -> Router {
         ))
         .with_state(shared.clone());
 
-    // 3.8 W7: probes and metrics outside the request cap (see build_router),
-    // and (xConc-3) the operator routes behind their own waiting cap.
+    // 3.8: probes and metrics outside the request cap (see build_router),
+    // and the operator routes behind their own waiting cap.
     let probes = timeout_router(Router::new().merge(public).merge(namespace_public))
         .with_state(shared.clone());
     normalize_router(
@@ -1591,7 +1591,7 @@ pub async fn run_with_memory_limits(
     // grows linearly with the relationship steps of the statement's
     // patterns, charged per step).
     namidb_query::set_plan_memory_limit(query_memory_max_bytes);
-    // 3.8 W1 (ingest-stall fix 7): a malformed NAMIDB_SEARCH_LSM_* value
+    // 3.8: a malformed NAMIDB_SEARCH_LSM_* value
     // stops the boot here, naming the variable, instead of failing every
     // compaction pass (3.7 stopped the Nodes/edge merges with it, and so
     // every write once L0 was full). An unknown name is only warned about.
@@ -1600,7 +1600,7 @@ pub async fn run_with_memory_limits(
     {
         warn!(env = %name, "unknown NAMIDB_SEARCH_LSM_* variable ignored (a typo?)");
     }
-    // 3.8 W10: the commit acknowledgement point (one or two round trips).
+    // 3.8: the commit acknowledgement point (one or two round trips).
     namidb_storage::commit_ack::validate_commit_ack_env().map_err(anyhow::Error::msg)?;
     if namidb_storage::commit_ack::body_ack_enabled() {
         warn!(
@@ -1640,7 +1640,7 @@ pub async fn run_with_memory_limits(
         );
         config.http_max_body_bytes = http_max_body_bytes;
     }
-    // 3.7 S2: size the flush build pool for this process's CPUs and memory.
+    // 3.7: size the flush build pool for this process's CPUs and memory.
     let (flush_build_threads, flush_threads_explicit) =
         namidb_storage::flush_pool::configure_flush_build_threads(memory_max_bytes);
     info!(
@@ -1765,7 +1765,7 @@ pub async fn run_with_memory_limits(
             .with_admission_wait(admission_window(config.query_timeout)),
     );
     if memory.query_memory_max_bytes() > 0 {
-        // `auto` is 50% of the process ceiling (on every plan, xDefaults-1;
+        // `auto` is 50% of the process ceiling (on every plan;
         // 25% of the available memory without a ceiling); log the ceiling
         // too so the ratio is visible.
         info!(
@@ -1852,12 +1852,12 @@ pub async fn run_with_memory_limits(
     // Process CPU sampling for load-aware reads (`NAMIDB_LOAD_AWARE=0` starts
     // nothing). Detached like the watchdog; shutdown stops it.
     drop(namidb_storage::load::spawn_cpu_sampler(shutdown_rx.clone()));
-    // 3.8 W7: adaptive read slots and the live-memory bound of admission.
+    // 3.8: adaptive read slots and the live-memory bound of admission.
     drop(admission::spawn_controller(
         memory_max_bytes,
         shutdown_rx.clone(),
     ));
-    // 3.8 W7: reads still running long after their deadline are logged.
+    // 3.8: reads still running long after their deadline are logged.
     drop(isolate::spawn_overrun_watchdog(shutdown_rx.clone()));
     // 3.8: the elastic cache budget (lending between cache tiers, idle
     // ageing, superseded node-view generations). One thread per process.
@@ -1895,7 +1895,7 @@ pub async fn run_with_memory_limits(
             }
             None => store,
         };
-        // 3.8 W4: the L0 depth at which compaction puts the merges first.
+        // 3.8: the L0 depth at which compaction puts the merges first.
         maintenance::configure_write_pressure_l0(
             config.write_stall_l0,
             effective_write_hard_stall_l0(
@@ -2051,7 +2051,7 @@ pub async fn run_with_memory_limits(
     };
     let replica_link = replica_link.map(|(link, _)| link);
 
-    // 3.8 W4: the L0 depth at which compaction puts the merges first.
+    // 3.8: the L0 depth at which compaction puts the merges first.
     maintenance::configure_write_pressure_l0(
         config.write_stall_l0,
         effective_write_hard_stall_l0(
@@ -2120,7 +2120,7 @@ pub async fn run_with_memory_limits(
     };
     // 3.6 c-cold: warm the namespace's read metadata and follow what each
     // flush or compaction publishes, as the multi-tenant registry does.
-    // 3.8 W8: `/v0/health` reports its phases; `?ready=warm` waits for it.
+    // 3.8: `/v0/health` reports its phases; `?ready=warm` waits for it.
     let state = state.with_warm_up();
 
     // Periodic flush task — keeps the WAL bounded and L0 SSTs current.
@@ -2189,7 +2189,7 @@ pub async fn run_with_memory_limits(
                 let mut segment_cap = false;
                 let should_compact = 'flush: {
                     // One off-lock flush build at a time (a search index
-                    // DDL's flush waits for this one; review rW3-1).
+                    // DDL's flush waits for this one).
                     let _flush_slot = state_for_flush
                         .compaction_scheduler
                         .flush_build_slot()
@@ -2201,7 +2201,7 @@ pub async fn run_with_memory_limits(
                         lock_started.elapsed(),
                         true,
                     );
-                    // 3.8 W1: each locked section of the flush.
+                    // 3.8: each locked section of the flush.
                     let mut hold = Some(state_for_flush.metrics.writer_hold(WriterLockKind::Flush));
                     // `flush` commits a staged group batch first; settle it
                     // through the group so its waiters are ACKed now. On a
@@ -2483,7 +2483,7 @@ pub async fn run_with_memory_limits(
             // then every `--sweep-every-ticks`.
             let mut tick_index: u64 = 0;
             // A sweep between passes that stopped at its budget resumes on
-            // the next tick (review rW1011-1).
+            // the next tick.
             let mut resume_sweep = false;
             loop {
                 tick.tick().await;
@@ -2661,7 +2661,7 @@ pub async fn run_with_memory_limits(
         }
         None => {
             await_bolt_drain(bolt_task, &bolt_drain_rx).await;
-            // rW1011-3: no request can commit any more; let the last commit
+            // No request can commit any more; let the last commit
             // settle, as multi-tenant eviction does (a replica has no writer).
             settle_writer_on_shutdown(&settle_state, SHUTDOWN_SETTLE_BOUND).await;
         }
@@ -2669,13 +2669,13 @@ pub async fn run_with_memory_limits(
     served
 }
 
-/// rW1011-3: how long a single-tenant shutdown waits for the writer's last
+/// How long a single-tenant shutdown waits for the writer's last
 /// commit to settle, well inside the runtime's own shutdown grace (5 s) and a
 /// supervisor's (30 s). An owed pointer create retries for longer than this
 /// (eight attempts, back-off up to 2 s), so the wait has to be bounded.
 pub const SHUTDOWN_SETTLE_BOUND: Duration = Duration::from_secs(3);
 
-/// rW1011-3: settle the writer of a single-tenant server once the HTTP and
+/// Settle the writer of a single-tenant server once the HTTP and
 /// Bolt drains are over, as the multi-tenant registry's eviction does before
 /// a namespace leaves: answer the group batch's durable waiters, let a sealed
 /// batch still in flight reach its outcome, and wait for the pointer a
@@ -3206,7 +3206,7 @@ fn namespace_open_error(e: crate::registry::RegistryError) -> Response {
     ) {
         return e.into_response();
     }
-    // 3.8 W6: a machine code, retryable (the open is attempted again).
+    // 3.8: a machine code, retryable (the open is attempted again).
     refusal::Refusal::new("namespace_unavailable", e.to_string())
         .detail("reason", "open_failed")
         .into_response()
@@ -3214,7 +3214,7 @@ fn namespace_open_error(e: crate::registry::RegistryError) -> Response {
 
 /// Classify an executor error for the HTTP response: the status code and the
 /// machine-readable `code` ([`refusal::exec_refusal`] without statement
-/// context; 3.8 W6 keeps this shape for the callers and tests that only need
+/// context; 3.8 keeps this shape for the callers and tests that only need
 /// the two). A deliberately-unsupported feature is a 400 with
 /// `code: "unsupported"` (not a 500), so clients can tell "not implemented"
 /// from a genuine server bug.
@@ -3234,7 +3234,7 @@ fn exec_error_classification(
 /// 57014 timeout, 54000 result-limit, 53000 insufficient resources, 50N42
 /// unclassified). Bolt <= 5.4 cannot carry GQLSTATUS on the wire — GQL-aware
 /// drivers polyfill every FAILURE with 50N42 — so the HTTP body is where a
-/// client reads the per-family status today. 3.8 W6: read from the code's
+/// client reads the per-family status today. 3.8: read from the code's
 /// row of [`refusal::CONTRACT`].
 fn exec_error_taxonomy(e: &namidb_query::exec::ExecError) -> (&'static str, &'static str) {
     let refusal = refusal::exec_refusal(e, &refusal::ExecContext::default());
@@ -3429,7 +3429,7 @@ pub(crate) fn scan_needs_permit(
 /// `NAMIDB_MAX_CONCURRENT_QUERIES` overrides the default of
 /// [`default_max_concurrent_queries`]; `0` disables the gate.
 ///
-/// 3.8 W7: this is the gate's base size; the admission controller
+/// 3.8: this is the gate's base size; the admission controller
 /// ([`admission::spawn_controller`]) adds slots above it while reads queue
 /// with the CPUs idle and takes them back.
 pub(crate) fn read_gate_semaphore() -> Option<&'static tokio::sync::Semaphore> {
@@ -3441,7 +3441,7 @@ pub(crate) fn read_gate_semaphore() -> Option<&'static tokio::sync::Semaphore> {
     .as_ref()
 }
 
-/// 3.8 W7: the read gate's base size and whether the operator set it
+/// 3.8: the read gate's base size and whether the operator set it
 /// (`NAMIDB_MAX_CONCURRENT_QUERIES`).
 pub(crate) fn read_gate_base() -> (usize, bool) {
     match std::env::var("NAMIDB_MAX_CONCURRENT_QUERIES")
@@ -3536,7 +3536,7 @@ pub fn default_max_concurrent_queries(cpus: usize) -> usize {
     cpus.saturating_mul(2).max(4)
 }
 
-/// 3.8 W7: the blocking-thread ceiling of the server runtime. Every
+/// 3.8: the blocking-thread ceiling of the server runtime. Every
 /// isolated read holds a blocking thread for its whole run, so tokio's
 /// default of 512 could be the real admission limit (and queue reads where
 /// nothing counts them) once adaptive slots and the lanes add up: at least
@@ -3557,7 +3557,7 @@ pub fn max_blocking_threads() -> usize {
 /// dozen statements to drain on a small server, short enough that a client
 /// hears back well inside the HTTP request ceiling.
 ///
-/// 3.8 W7: 10 s (was 30 s). A read that cannot be admitted in time is now
+/// 3.8: 10 s (was 30 s). A read that cannot be admitted in time is now
 /// refused early from the queue's drain rate ([`admission`]), so the window
 /// only bounds the reads that are expected to make it.
 pub const DEFAULT_QUERY_ADMISSION_WAIT: Duration = Duration::from_secs(10);
@@ -3655,7 +3655,7 @@ tokio::task_local! {
 }
 
 /// `Retry-After` (seconds) of an overload refusal with no better estimate.
-/// 3.8 W6: the admission queue's refusal sizes it from the queue's drain
+/// 3.8: the admission queue's refusal sizes it from the queue's drain
 /// rate ([`refusal::queue_estimate`]) and memory pressure from the average
 /// statement time; this stays the default before a first measurement and
 /// for the L0 write stall without a timed compaction pass.
@@ -3680,28 +3680,28 @@ pub struct ReadAdmission {
     _namespace: Option<tokio::sync::OwnedSemaphorePermit>,
     _admission: Option<tokio::sync::SemaphorePermit<'static>>,
     _scan: Option<tokio::sync::SemaphorePermit<'static>>,
-    /// 3.8 W7: a long statement's permit of the long-read class.
+    /// 3.8: a long statement's permit of the long-read class.
     _long: Option<tokio::sync::SemaphorePermit<'static>>,
     /// A short-read-lane candidate's learning ticket: records how long the
     /// read held its slot when the admission is dropped. Declared after the
     /// permits so it is dropped after them; it only measures.
     _short: Option<short_reads::Ticket>,
-    /// 3.8 W7: records how long the statement held its admission (the
+    /// 3.8: records how long the statement held its admission (the
     /// long-read class learns from it).
     _hold: Option<admission::HoldTicket>,
-    /// 3.8 W6: counts the read as drained from the queue when it ends (the
+    /// 3.8: counts the read as drained from the queue when it ends (the
     /// `overloaded` Retry-After is sized from that rate).
     _drain: Option<refusal::DrainTick>,
 }
 
 impl ReadAdmission {
-    /// 3.8 (Q9): whether this read was admitted as a storage-free trivial
+    /// 3.8: whether this read was admitted as a storage-free trivial
     /// read ([`statement::try_trivial_admission`]).
     pub(crate) fn is_trivial(&self) -> bool {
         self._trivial.is_some()
     }
 
-    /// rQ911-1: whether this trivial read may run inline once it earned it:
+    /// Whether this trivial read may run inline once it earned it:
     /// what it costs follows the size of its parameters, not what they
     /// hold ([`statement::TrivialClass::cost_follows_size`]).
     pub(crate) fn trivial_cost_follows_size(&self) -> bool {
@@ -3716,7 +3716,7 @@ impl ReadAdmission {
         self._scan.is_some()
     }
 
-    /// rW67-4: give every permit back without having run: the learning
+    /// Give every permit back without having run: the learning
     /// tickets (hold time, short-read streak, drain rate) record nothing.
     fn give_back(mut self) {
         if let Some(hold) = self._hold.take() {
@@ -3731,7 +3731,7 @@ impl ReadAdmission {
     }
 }
 
-/// rW67-4: a slot wait at least this long makes the read check memory
+/// A slot wait at least this long makes the read check memory
 /// again once it has the slot (a shorter one keeps the check it passed a
 /// moment before, so the common path takes no second sample).
 const RECHECK_MEMORY_AFTER: Duration = Duration::from_millis(1);
@@ -3787,7 +3787,7 @@ impl AdmissionRefused {
     }
 }
 
-/// [`acquire_read_admission_until`] that also waits (3.8 W7: before it
+/// [`acquire_read_admission_until`] that also waits (3.8: before it
 /// takes a slot) for memory headroom ([`memory::MemoryGovernor::await_query_headroom`]): the
 /// process below its ceiling and room in the query working-memory pool.
 /// Both waits share `deadline` (the request's [`RequestAdmission`]), and a
@@ -3818,9 +3818,9 @@ pub async fn acquire_read_admission_for_statement(
     deadline: tokio::time::Instant,
     catalog: Option<&StatsCatalog>,
 ) -> Result<ReadAdmission, AdmissionRefused> {
-    // 3.8 W7: memory first, so a read waiting for memory headroom does not
+    // 3.8: memory first, so a read waiting for memory headroom does not
     // hold a read slot another read could use meanwhile.
-    // rW67-4: the slot wait can last the whole window, so once the slot is
+    // The slot wait can last the whole window, so once the slot is
     // taken memory is checked again (without waiting); a read that fails it
     // gives every permit back and waits for memory again, slot-less, within
     // the same deadline.
@@ -3865,7 +3865,7 @@ pub async fn acquire_read_admission_for_statement(
     }
 }
 
-/// 3.8 W6: admit one read of a statement whose time limit is `timeout`.
+/// 3.8: admit one read of a statement whose time limit is `timeout`.
 /// The admission deadline is the request's, but never later than half that
 /// limit after arrival (the request's window was sized from the server's
 /// limit before the body, and with it a smaller `timeout_ms`, was read), so
@@ -3953,7 +3953,7 @@ async fn acquire_read_slots(
     // must not pay.
     let mut point_lane_memo = None;
     let mut short = short_reads::Ticket::for_plan(plan, statement_key);
-    // 3.8 W7: a read that will have to queue for a slot (no lane to take
+    // 3.8: a read that will have to queue for a slot (no lane to take
     // instead) is refused now when it cannot be admitted in time, or the
     // queue is at its bound, instead of after waiting out the window.
     let short_lane_eligible = short_reads::short_read_gate().is_some()
@@ -3970,13 +3970,13 @@ async fn acquire_read_slots(
             });
         }
     }
-    // 3.8 W7: the scan permit first. Taken after the read slot (3.7), a scan
+    // 3.8: the scan permit first. Taken after the read slot (3.7), a scan
     // waiting behind the scan gate's few permits held a read slot that
     // other reads could have used for its whole wait.
     let scan = acquire_scan_permit_until(plan, catalog, Some(deadline))
         .await
         .map_err(|()| SCAN_GATE_ENV)?;
-    // 3.8 W7: a statement that recently held its slot long takes a permit of
+    // 3.8: a statement that recently held its slot long takes a permit of
     // the long-read class first, so long statements leave a reserve of read
     // slots to the short ones.
     let long = match (admission::long_gate(), statement_key) {
@@ -4174,7 +4174,7 @@ pub(crate) fn admission_exhausted_observation(
     }
 }
 
-/// 3.8 W6: the gate a knob of [`AdmissionRefused::Queue`] names, for the
+/// 3.8: the gate a knob of [`AdmissionRefused::Queue`] names, for the
 /// refusal's `details.gate`.
 fn admission_gate_name(knob: &str) -> &'static str {
     match knob {
@@ -4186,18 +4186,18 @@ fn admission_gate_name(knob: &str) -> &'static str {
     }
 }
 
-/// 3.8 W7: pseudo-knobs of the early refusals and the live-memory bound
+/// 3.8: pseudo-knobs of the early refusals and the live-memory bound
 /// ([`admission`]).
 pub(crate) const EXPECTED_WAIT_KNOB: &str = "expected_wait";
 pub(crate) const QUEUE_FULL_KNOB: &str = "queue_full";
 pub(crate) const LIVE_MEMORY_KNOB: &str = "live_memory";
-/// 3.8 W7: the knob of the long-read class.
+/// 3.8: the knob of the long-read class.
 pub(crate) const LONG_SLOTS_KNOB: &str = admission::LONG_SLOTS_ENV;
 
-/// 3.8 W6: the `overloaded` refusal of a read that left the admission queue
+/// 3.8: the `overloaded` refusal of a read that left the admission queue
 /// without a slot, with its queue time and a `Retry-After` from the queue's
 /// drain rate (both protocols).
-/// 3.8 W7: also the early refusals (`details.reason` `expected_wait` or
+/// 3.8: also the early refusals (`details.reason` `expected_wait` or
 /// `queue_full`, answered before any wait) and the live-memory bound
 /// (`memory_pressure`, reason `live_memory`).
 pub(crate) fn admission_exhausted_refusal(gate: &str) -> refusal::Refusal {
@@ -4255,21 +4255,21 @@ pub(crate) fn admission_exhausted_refusal(gate: &str) -> refusal::Refusal {
         .with_queue(refusal::queue_estimate())
 }
 
-/// 3.8 W6: the pseudo-knob of a read admitted with less than
+/// 3.8: the pseudo-knob of a read admitted with less than
 /// [`MIN_EXECUTION_LEFT`] of its time limit left: refused as
 /// `overloaded` (`reason: deadline_in_queue`), never run into a 504.
 pub(crate) const DEADLINE_IN_QUEUE: &str = "deadline_in_queue";
 
-/// 3.8 W6: the least time a read must have left when it is admitted.
+/// 3.8: the least time a read must have left when it is admitted.
 pub(crate) const MIN_EXECUTION_LEFT: Duration = Duration::from_millis(20);
 
-/// 3.8 W6: the env knob of the scan gate.
+/// 3.8: the env knob of the scan gate.
 pub(crate) const SCAN_GATE_ENV: &str = "NAMIDB_MAX_CONCURRENT_SCANS";
 
 /// Acquire a scan permit when the plan needs one ([`scan_needs_permit`]).
 /// Holding the returned guard for the duration of execution is the whole
 /// contract.
-/// 3.8 W6: the wait ends at `deadline` when one is given; `Err` when it
+/// 3.8: the wait ends at `deadline` when one is given; `Err` when it
 /// passed first.
 pub(crate) async fn acquire_scan_permit_until(
     plan: &namidb_query::LogicalPlan,
@@ -4359,7 +4359,7 @@ fn exec_failure_response(prefix: &str, e: &namidb_query::exec::ExecError) -> Res
 }
 
 /// [`exec_failure_response`] with what the server knows of the statement
-/// (3.8 W6): a read's admission timing for the 504's details, and whether its
+/// (3.8): a read's admission timing for the 504's details, and whether its
 /// deadline passed while it waited (then a retryable `overloaded` or
 /// `warming`, not a 504).
 fn exec_failure_response_in(
@@ -4413,7 +4413,7 @@ fn soft_flush_enabled() -> bool {
 }
 
 /// The memtable size at which a committed write starts a flush (`0` =
-/// never): `--memtable-flush-bytes`, and (3.7 S2) at the latest half of the
+/// never): `--memtable-flush-bytes`, and (3.7 at the latest half of the
 /// hard bound, so a flush is under way well before writes have to wait for
 /// one, also when the byte trigger is off or set above the stall threshold.
 pub(crate) fn memtable_flush_trigger(flush_bytes: usize, stall_bytes: usize, soft: bool) -> usize {
@@ -4520,11 +4520,11 @@ where
     let started = std::time::Instant::now();
     let mut warned = false;
     let mut l0_waited = false;
-    // 3.8 W4 (ingest-stall fix 5): a statement waiting here uses no CPU and
+    // 3.8: a statement waiting here uses no CPU and
     // waits for maintenance (a flush or a compaction pass), so it does not
     // hold maintenance at the foreground duty cycle.
     let _parked = namidb_storage::background::Parked::new();
-    // 3.8 W4 (ingest-stall fix 8): when this write last woke the flush loop
+    // 3.8: when this write last woke the flush loop
     // over L0 debt.
     let mut l0_notified: Option<std::time::Instant> = None;
     loop {
@@ -4606,7 +4606,7 @@ where
 const WRITE_HARD_STALL_POLL: Duration = Duration::from_millis(250);
 
 /// How often a write held back by L0 debt wakes the flush loop again after
-/// its first wake (3.8 W4).
+/// its first wake (3.8).
 const L0_STALL_RENOTIFY: Duration = Duration::from_secs(5);
 
 /// Default L0 SSTs per bucket at which data writes stop being admitted
@@ -4698,10 +4698,10 @@ pub(crate) enum GroupAck {
 pub(crate) const GROUP_ACK_INDETERMINATE: &str = "group commit still in flight past the write \
      timeout; outcome unknown — the write may yet become durable, verify before retrying";
 
-/// 3.6 S1: the HTTP `code` of a write whose outcome is unknown.
+/// 3.6: the HTTP `code` of a write whose outcome is unknown.
 pub(crate) const COMMIT_OUTCOME_UNKNOWN_CODE: &str = "commit_outcome_unknown";
 
-/// Whether `e` reports a write whose outcome is unknown (3.6 S1): a commit
+/// Whether `e` reports a write whose outcome is unknown (3.6: a commit
 /// the store left ambiguous ([`namidb_storage::Error::CommitOutcomeUnknown`])
 /// or a group ACK that timed out with the commit in flight
 /// ([`GROUP_ACK_INDETERMINATE`]). Never a retryable class.
@@ -4724,7 +4724,7 @@ pub(crate) async fn bounded_group_ack(
     ack: tokio::sync::oneshot::Receiver<Result<(), SharedCommitError>>,
     deadline: Option<std::time::Instant>,
 ) -> GroupAck {
-    // 3.8 W1: waiting for the group's commit is the `commit_wait` phase.
+    // 3.8: waiting for the group's commit is the `commit_wait` phase.
     let _commit_wait = namidb_storage::op_timing::PhaseTimer::start(
         namidb_storage::op_timing::WritePhase::CommitWait,
     );
@@ -5249,7 +5249,7 @@ pub(crate) fn persistence_degraded_reason(e: &namidb_storage::Error) -> String {
 /// balancers can tell "stop sending writes, the disk is the problem" apart
 /// from the transient 503 "writer is busy; retry".
 fn persistence_degraded_response(reason: &str) -> Response {
-    // 3.8 W6: `storage_degraded`, not retryable: the same write fails until
+    // 3.8: `storage_degraded`, not retryable: the same write fails until
     // an operator frees the disk.
     refusal::Refusal::new("storage_degraded", format!("namespace degraded: {reason}"))
         .field("applied", false)
@@ -5277,7 +5277,7 @@ fn writer_busy_response() -> Response {
     writer_busy_refusal().into_response()
 }
 
-/// 3.8 W6: the `writer_busy` refusal (both protocols): nothing was applied.
+/// 3.8: the `writer_busy` refusal (both protocols): nothing was applied.
 pub(crate) fn writer_busy_refusal() -> refusal::Refusal {
     refusal::Refusal::new(
         "writer_busy",
@@ -5287,7 +5287,7 @@ pub(crate) fn writer_busy_refusal() -> refusal::Refusal {
 }
 
 /// The refusal of a data write that did not get the writer with memtable and
-/// L0 room within its bound (3.8 W4, ingest-stall fix 8): when the
+/// L0 room within its bound (3.8): when the
 /// namespace's deepest L0 bucket is at the hard bound now, a 503 that says so
 /// (`code: "write_stall_l0"`), with a `Retry-After` from the running
 /// compaction pass's expected time to room; otherwise the writer-busy 503.
@@ -5370,7 +5370,7 @@ struct HealthResponse {
     /// The namespace's storage format stamp (3.7; `null` for a manifest
     /// written before stamps existed).
     namespace_storage_format: Option<StorageFormatStamp>,
-    /// 3.8 W8: the open-time warm-up (state, phases, bytes, time to ready).
+    /// 3.8: the open-time warm-up (state, phases, bytes, time to ready).
     /// `/v0/health?ready=warm` answers 503 `warming` until it is ready.
     warm: namidb_storage::warm_status::WarmReport,
     /// 3.8: present while the namespace's flushes fail: how many in a row,
@@ -5386,7 +5386,7 @@ struct HealthResponse {
     stored_values: Option<String>,
 }
 
-/// 3.8 W8: `GET /v0/health` query. `?ready=warm` also waits for the
+/// 3.8: `GET /v0/health` query. `?ready=warm` also waits for the
 /// namespace's warm-up (503 `warming` until then, bounded by
 /// `NAMIDB_READY_MAX_WAIT`); without it the probe answers as before.
 #[derive(Debug, Default, Deserialize)]
@@ -5402,7 +5402,7 @@ impl HealthQuery {
     }
 }
 
-/// 3.8 W8: the 503 `warming` of `?ready=warm` while the warm-up holds
+/// 3.8: the 503 `warming` of `?ready=warm` while the warm-up holds
 /// readiness, `None` once it does not (or when not asked).
 pub(crate) fn warming_refusal(
     namespace: &str,
@@ -5494,7 +5494,7 @@ fn health_response(
     // 3.8: not while nothing is running (the guard reclaims and admits).
     let memory_pressure = memory.refusing_for_memory();
     let degraded = writer_degraded || memory_pressure;
-    // 3.8 W8: a degraded namespace answers its own 503 first.
+    // 3.8: a degraded namespace answers its own 503 first.
     if !degraded {
         if let Some(warming) = warming_refusal(&namespace, warm, wants_warm) {
             return warming;
@@ -5594,7 +5594,7 @@ struct VersionResponse {
     storage_format: u32,
     /// Deprecated alias of `build_newest_storage_format`.
     newest_storage_format: u32,
-    /// 3.8 W10: where this process acknowledges write commits
+    /// 3.8: where this process acknowledges write commits
     /// (`NAMIDB_COMMIT_ACK`): `pointer` (two round trips) or `body` (one;
     /// namespaces it writes are stamped storage format 5).
     build_commit_ack: &'static str,
@@ -5682,7 +5682,7 @@ struct CypherRequest {
     /// `NAMIDB_QUERY_TIMEOUT_MAX` / `NAMIDB_WRITE_TIMEOUT_MAX`. Absent or `0`
     /// = the server's.
     timeout_ms: Option<u64>,
-    /// 3.8 S10: `"stats": true` on a single read statement adds the
+    /// 3.8: `"stats": true` on a single read statement adds the
     /// [`STATEMENT_STATS_HEADER`] response header.
     stats: bool,
 }
@@ -5747,7 +5747,7 @@ fn memory_pressure_observation(
     }
 }
 
-/// 3.8 W6: below this much projected headroom, "split the request" is no
+/// 3.8: below this much projected headroom, "split the request" is no
 /// advice (the request is not what is large).
 const SPLIT_ADVICE_MIN_HEADROOM: u64 = 1024 * 1024;
 
@@ -5758,7 +5758,7 @@ pub(crate) fn memory_pressure_refusal(pressure: memory::MemoryPressure) -> refus
         .resident_bytes
         .saturating_add(pressure.requested_headroom_bytes);
     let error = if pressure.requested_headroom_bytes == 0 {
-        // 3.8 W9: say which measure reached its limit.
+        // 3.8: say which measure reached its limit.
         match pressure.basis {
             memory::PressureBasis::InUse => format!(
                 "process memory pressure: memory in use {} bytes (resident {}) reached \
@@ -5859,12 +5859,12 @@ fn vector_index_descriptor_from(
 
 /// `NAMIDB_INDEX_DDL_FLUSH_FIRST` (default on): a `CREATE FULLTEXT INDEX` /
 /// `CREATE VECTOR INDEX` that creates an index flushes the memtable before it
-/// commits (3.8 W3).
+/// commits (3.8).
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
 const INDEX_DDL_FLUSH_FIRST_ENV: &str = "NAMIDB_INDEX_DDL_FLUSH_FIRST";
 /// `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES` (default 128 MiB): a memtable larger
 /// than this is not flushed by the DDL; the periodic flush takes it as in
-/// 3.7. The flush runs without the writer (review findings rW3-1/xConc-4),
+/// 3.7. The flush runs without the writer,
 /// so the bound no longer limits how long writes wait: it bounds how long
 /// the DDL statement itself takes, well below the memtable stall bound.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
@@ -5881,7 +5881,7 @@ struct SearchDdlFlush {
     skipped_bytes: usize,
 }
 
-/// A flush built for a search index DDL that creates an index (3.8 W3),
+/// A flush built for a search index DDL that creates an index (3.8),
 /// ready to install under the DDL's own writer lock. See
 /// [`begin_flush_before_search_index_ddl`].
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
@@ -5898,7 +5898,7 @@ pub(crate) struct SearchDdlPreflush {
 /// The flush build slot ([`CompactionScheduler::flush_build_slot`]) for a
 /// search index DDL, taken before its writer lock: it waits for a periodic
 /// flush in flight to install, so the two never build the same memtable
-/// (review rW3-1). Taken only when the published snapshot says the DDL
+/// . Taken only when the published snapshot says the DDL
 /// creates an index and the flush is on, so an `IF NOT EXISTS` no-op never
 /// waits for a flush. Without the slot the DDL does not flush.
 #[cfg(any(feature = "vector-index", feature = "text-index"))]
@@ -5912,7 +5912,7 @@ pub(crate) async fn search_ddl_flush_slot(
     Some(scheduler.flush_build_slot().await)
 }
 
-/// Before a search index DDL that creates an index commits (3.8 W3): flush
+/// Before a search index DDL that creates an index commits (3.8): flush
 /// the memtable so that every existing row is in a Nodes SST. The index's
 /// Building generation then starts at once over a complete corpus and the
 /// base build covers every row; in 3.7 the first flush after the DDL built
@@ -5920,7 +5920,7 @@ pub(crate) async fn search_ddl_flush_slot(
 /// 200,000 passages), which the base then replaced. Best effort: a failed,
 /// superseded or skipped flush leaves the 3.7 behaviour.
 ///
-/// The flush runs WITHOUT the writer (review findings rW3-1 and xConc-4):
+/// The flush runs WITHOUT the writer:
 /// it takes the caller's guard only to cut the off-lock flush
 /// ([`WriterSession::begin_background_flush`]), drops it, and builds the
 /// SSTs and the search deltas of the indexes that already exist with no lock
@@ -6041,7 +6041,7 @@ fn text_index_ddl_creates(
     })
 }
 
-/// After a search index DDL committed (3.8 W3): start the Building
+/// After a search index DDL committed (3.8): start the Building
 /// generation of every index created over existing nodes now, instead of at
 /// the next flush tick, when the memtable is empty (no flush would start it
 /// otherwise). Best effort, like [`begin_flush_before_search_index_ddl`].
@@ -6166,7 +6166,7 @@ async fn run_create_vector_index(
             response: rejection,
         };
     }
-    // The flush before the DDL runs without the writer (rW3-1/xConc-4),
+    // The flush before the DDL runs without the writer,
     // one off-lock flush build of the namespace at a time.
     let may_create = vector_index_ddl_creates(&snapshot.load().arc().manifest().manifest, cvi);
     let slot = search_ddl_flush_slot(compaction_scheduler, may_create).await;
@@ -6193,7 +6193,7 @@ async fn run_create_vector_index(
     }
     drop(w);
     if result.is_ok() {
-        // 3.8 W3: the new index's base build is scheduled now, not at the
+        // 3.8: the new index's base build is scheduled now, not at the
         // next maintenance tick or flush.
         maintenance::schedule_new_search_index_build(
             compaction_scheduler,
@@ -6338,7 +6338,7 @@ async fn run_create_fulltext_index(
             response: rejection,
         };
     }
-    // The flush before the DDL runs without the writer (rW3-1/xConc-4),
+    // The flush before the DDL runs without the writer,
     // one off-lock flush build of the namespace at a time.
     let may_create = text_index_ddl_creates(&snapshot.load().arc().manifest().manifest, cfi);
     let slot = search_ddl_flush_slot(compaction_scheduler, may_create).await;
@@ -6365,7 +6365,7 @@ async fn run_create_fulltext_index(
     }
     drop(w);
     if result.is_ok() {
-        // 3.8 W3: the new index's base build is scheduled now, not at the
+        // 3.8: the new index's base build is scheduled now, not at the
         // next maintenance tick or flush.
         maintenance::schedule_new_search_index_build(
             compaction_scheduler,
@@ -7296,7 +7296,7 @@ async fn run_create_property_ddl(
                 // full-scan speed on already-loaded data (item 38). An
                 // IF NOT EXISTS no-op re-request is harmless: the pass gates on
                 // metadata and answers Noop. The worker belongs to the
-                // incarnation the DDL ran on (review xConc-1).
+                // incarnation the DDL ran on.
                 let _ = maintenance::request_owned_compaction(
                     &compaction_scheduler,
                     CompactionTrigger::Ddl,
@@ -7420,7 +7420,7 @@ async fn cypher_one(
     // 3.7 o-replica: the snapshot a replica read moves to once it has its
     // read slot.
     let repin = replica_answer::RepinSlot::default();
-    // 3.8 W7: boxed, so the extra task-local scope does not grow the
+    // 3.8: boxed, so the extra task-local scope does not grow the
     // caller's frame by a whole statement future (see bolt.rs, 3.6 c-int2).
     let obs = registered
         .scope(Box::pin(namidb_storage::cancel::with_cancel_flag(
@@ -7458,7 +7458,7 @@ async fn cypher_one(
 /// handler was dropped (client disconnect, request timeout) went on waiting
 /// as `Parked` with no `Foreground` behind it and cancelled the count of
 /// another, running statement, so maintenance ran unthrottled beside that
-/// statement (second pass of review rW45-3).
+/// statement.
 pub(crate) fn spawn_write_section<F>(section: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: std::future::Future + Send + 'static,
@@ -7729,7 +7729,7 @@ async fn run_write_section(
 /// parse/plan/execute logic is intentionally parallel.
 async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal) -> ObservedQuery {
     let started = std::time::Instant::now();
-    // 3.8 (Q9): the read's phases, from the request's arrival (rQ911-3: a
+    // 3.8: the read's phases, from the request's arrival (a
     // later statement of a list, from the end of the one before it).
     let mut clock = statement_overhead::Clock::since(statement_overhead::intake_from(
         RequestAdmission::current_or_now(admission_window(state.query_timeout)).arrived,
@@ -8244,9 +8244,9 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         let hints = namidb_query::AutoIndexHints::new();
         // 3.7 (`inline_reads`): a statement whose recent runs were very
         // short runs on this worker; every other read on its own thread.
-        // 3.8 (Q9): so does a trivial read (storage-free, bounded
+        // 3.8: so does a trivial read (storage-free, bounded
         // expressions) with small parameters, once a run of it was short
-        // (rQ911-1: measured, like an anchored read).
+        // (measured, like an anchored read).
         // A trivial read is learned per statement and parameter size class,
         // and one whose cost depends on what its parameters hold (`=~`,
         // `split`, ...) never runs inline.
@@ -8279,7 +8279,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 let timing = inline_reads::Timing::start(&plan, inline_key, trivial);
                 let rows = {
                     let snap = owned.borrow();
-                    // 3.8 (Q9): boxed, so the request's own future stays
+                    // 3.8: boxed, so the request's own future stays
                     // small (it is built, moved and boxed on every request).
                     Box::pin(namidb_query::with_auto_index_hints(
                         hints,
@@ -8319,7 +8319,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         match result {
             Ok(output) => {
                 let mut response = output.into_response(&plan);
-                // 3.8 S10: `"stats": true` asks for the statement's CPU and
+                // 3.8: `"stats": true` asks for the statement's CPU and
                 // waits in a response header.
                 if req.stats {
                     if let Ok(value) = HeaderValue::from_str(&cost.header_value()) {
@@ -8789,7 +8789,7 @@ async fn await_writer_claim(target: &AdminSweepTarget<'_>) -> Result<(), Respons
         namespace = %target.namespace,
         "admin sweep refused: this engine does not hold the writer claim"
     );
-    // 3.8 W6: `code: "writer_unavailable"`; the `error` text stays the
+    // 3.8: `code: "writer_unavailable"`; the `error` text stays the
     // 3.7 marker operators match on.
     Err(
         refusal::Refusal::new("writer_unavailable", "writer_not_claimed")
@@ -9803,7 +9803,7 @@ async fn run_admin_flush(state: AppState) -> Response {
     let Some(mut w) = lock_writer_bounded(&state.writer, bound).await else {
         return writer_busy_response();
     };
-    // 3.8 W1: the admin flush's hold of the writer.
+    // 3.8: the admin flush's hold of the writer.
     let hold = state.metrics.writer_hold(WriterLockKind::Flush);
     // Settle a staged group batch before `flush` commits it (see
     // `commit_group_locked`).
@@ -10085,7 +10085,7 @@ async fn dispatch_cypher_multi(
     // 3.7 o-replica: the snapshot a replica read moves to once it has its
     // read slot.
     let repin = replica_answer::RepinSlot::default();
-    // 3.8 W7: boxed, so the extra task-local scope does not grow the
+    // 3.8: boxed, so the extra task-local scope does not grow the
     // caller's frame by a whole statement future (see bolt.rs, 3.6 c-int2).
     let obs = registered
         .scope(Box::pin(namidb_storage::cancel::with_cancel_flag(
@@ -10974,7 +10974,7 @@ async fn run_cypher_multi(
                 let _admission = admission;
                 let rows = {
                     let snap = owned.borrow();
-                    // 3.8 (Q9): boxed, as on the single-tenant path.
+                    // 3.8: boxed, as on the single-tenant path.
                     Box::pin(namidb_query::with_auto_index_hints(
                         hints,
                         namidb_query::with_query_memory(
@@ -11114,7 +11114,7 @@ async fn run_admin_flush_multi(shared: SharedAppState, namespace: String) -> Res
         drop(w);
         return namespace_retired_response();
     }
-    // 3.8 W1: the admin flush's hold of the writer.
+    // 3.8: the admin flush's hold of the writer.
     let hold = shared.metrics.writer_hold(WriterLockKind::Flush);
     // Settle a staged group batch before `flush` commits it (see
     // `commit_group_locked`).
@@ -11268,7 +11268,7 @@ fn charge_json_rows(
     rows: &Vec<namidb_query::Row>,
 ) -> Result<(), namidb_query::exec::ExecError> {
     if let Some(budget) = budget {
-        // 3.8 (Q2): per holder, whatever the executor charged once: the
+        // 3.8: per holder, whatever the executor charged once: the
         // JSON tree copies a shared node for every row that holds it.
         use namidb_query::exec::memory::{
             estimate_row_vec_bytes_per_holder, estimate_rows_text_bytes,
@@ -12566,7 +12566,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK, "a sane ceiling serves");
     }
 
-    /// Second pass of review rW45-3: a shielded write section that waits
+    /// A shielded write section that waits
     /// for the writer takes a `Parked` guard, which cancels one foreground
     /// statement. Its handler holds the statement's `Foreground`; once the
     /// handler is gone (client disconnect, request timeout) the section goes
@@ -12897,7 +12897,7 @@ mod tests {
         assert_eq!(charge_json_response(None, rows).unwrap().len(), 1000);
     }
 
-    /// 3.8 (Q2): the executor charges a node value shared by many rows
+    /// 3.8: the executor charges a node value shared by many rows
     /// once, but the JSON body copies it for every row, so the response
     /// charge still counts it per holder.
     #[tokio::test]
@@ -12994,13 +12994,13 @@ mod tests {
             "no ceiling and unknown memory: off"
         );
         assert_eq!(resolve_with("0", 0, Some(1000)), Ok(0));
-        // Half of a ceiling above the 3.8 W9 small-plan range ...
+        // Half of a ceiling above the 3.8 small-plan range ...
         let big = 1000usize << 30;
         assert_eq!(resolve_with("auto", big, Some(1 << 50)), Ok(big / 2));
         assert_eq!(resolve("auto", big), Ok(big / 2));
         assert_eq!(resolve(" AUTO ", big), Ok(big / 2));
         assert_eq!(resolve("", big), Ok(big / 2));
-        // ... and of a small plan's (under 8 GiB) too (xDefaults-1: a
+        // ... and of a small plan's (under 8 GiB) too (a
         // quarter on 3.8 before the fix, half on 3.7.0).
         assert_eq!(resolve("auto", 1000), Ok(500));
         assert_eq!(resolve("0", 1000), Ok(0));
@@ -13284,7 +13284,7 @@ mod tests {
         assert_eq!(memtable_thresholds_within(0, 0, max), (0, 0));
     }
 
-    /// 3.7 S2: a flush starts at the latest at half of the hard bound.
+    /// 3.7: a flush starts at the latest at half of the hard bound.
     #[test]
     fn memtable_flush_trigger_is_at_most_half_the_hard_bound() {
         const MIB: usize = 1024 * 1024;
@@ -13373,7 +13373,7 @@ mod tests {
         }
     }
 
-    /// 3.8 W6: a configuration problem, not load: 500, not retryable (3.7:
+    /// 3.8: a configuration problem, not load: 500, not retryable (3.7:
     /// a retryable 503).
     #[test]
     fn search_index_capacity_is_a_non_retryable_http_500() {
@@ -13392,7 +13392,7 @@ mod tests {
         );
     }
 
-    /// 3.8 W6: one search needs more than the whole pool: 413, not
+    /// 3.8: one search needs more than the whole pool: 413, not
     /// retryable (3.7: a retryable 503).
     #[test]
     fn search_workspace_capacity_is_a_non_retryable_http_413() {
@@ -14924,7 +14924,7 @@ mod tests {
         }
     }
 
-    /// S5: `thin_accelerators` on an admin sweep. With the server's flag off
+    /// `thin_accelerators` on an admin sweep. With the server's flag off
     /// a dry run may ask for the thinning report (and writes no mark), a
     /// deleting sweep may not (400, nothing runs); with the flag on the
     /// deleting sweep marks.
@@ -16472,7 +16472,7 @@ mod tests {
         assert!(body.contains("\"c\":0"), "the abandoned write ran: {body}");
     }
 
-    /// 3.8 W4 (ingest-stall fix 8): a write refused at the L0 hard bound
+    /// 3.8: a write refused at the L0 hard bound
     /// says so (`code: "write_stall_l0"`) with a `Retry-After` from the
     /// running pass, and a held write wakes the flush loop once, not every
     /// poll.
@@ -17077,7 +17077,7 @@ mod tests {
         assert_eq!(fresh["build_newest_storage_format"], newest);
         assert_eq!(fresh["build_base_storage_format"], base);
         assert_eq!(fresh["build_writes_storage_format"], writes);
-        // 3.8 W10: the commit acknowledgement point (tests never set it).
+        // 3.8: the commit acknowledgement point (tests never set it).
         assert_eq!(fresh["build_commit_ack"], "pointer");
         // The 3.6 names keep their values.
         assert_eq!(fresh["storage_format"], base);
@@ -18040,7 +18040,7 @@ mod tests {
         assert_eq!(health["writer"], "ok");
     }
 
-    /// 3.8 W8: a multi-tenant namespace's probe reports its warm-up, and
+    /// 3.8: a multi-tenant namespace's probe reports its warm-up, and
     /// `?ready=warm` answers 200 once the warm-up is done (503 `warming`
     /// before that, never another status).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -18075,7 +18075,7 @@ mod tests {
         };
         assert_eq!(health["warm"]["ready"], true, "{health}");
         assert_eq!(health["warm"]["state"], "warm", "{health}");
-        // 3.8 (review rW89-3): the open-time filter partitions are a phase
+        // 3.8: the open-time filter partitions are a phase
         // `?ready=warm` waits for (`filter_sets`, skipped here: no vector
         // index).
         let phases = health["warm"]["phases"].as_array().unwrap();

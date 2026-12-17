@@ -172,7 +172,7 @@ struct StatementScope {
     /// 3.8: an enclosing read-ahead share of the search workspace, if the
     /// caller scoped one, so searches on both threads hold it together.
     search_share: Option<Arc<namidb_storage::search_workspace::StatementSearchShare>>,
-    /// 3.8 S10: the statement's wait account, so the second leg's waits
+    /// 3.8: the statement's wait account, so the second leg's waits
     /// count for the statement too.
     waits: Option<Arc<namidb_storage::statement_waits::StatementWaits>>,
 }

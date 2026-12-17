@@ -1,4 +1,4 @@
-//! 3.8 W3: a `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` over rows that
+//! 3.8: a `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` over rows that
 //! are still in the memtable flushes them first, starts the index's
 //! Building generation at once and schedules its base build: the index goes
 //! ONLINE without waiting for a flush tick or a maintenance pass, and its

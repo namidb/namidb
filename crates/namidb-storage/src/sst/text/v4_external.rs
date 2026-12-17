@@ -1349,7 +1349,7 @@ impl TextV4ExternalBuilder {
     }
 
     /// Add one record to the sort buffer, spilling it first when the record
-    /// would take it past the sort budget. 3.8 W3: the buffer stores each
+    /// would take it past the sort budget. 3.8: the buffer stores each
     /// distinct term once with its records' bodies (an in-memory inversion)
     /// instead of one `TermRecord` with its own `String` per term
     /// occurrence; a spill writes exactly the records, in exactly the order,
@@ -1912,7 +1912,7 @@ impl std::hash::Hasher for TermHasher {
     }
 }
 
-/// The external sort's in-memory buffer (3.8 W3): every distinct term once,
+/// The external sort's in-memory buffer (3.8): every distinct term once,
 /// with the bodies of its records in arrival order.
 #[derive(Default)]
 struct TermBuffer {
@@ -2260,7 +2260,7 @@ impl RunWriter {
         crate::background::pace();
         let term_len = u32::try_from(term.len())
             .map_err(|_| Error::precondition("text v4 run term exceeds u32"))?;
-        // 3.8 W3: one record is one write and one checksum update over the
+        // 3.8: one record is one write and one checksum update over the
         // same bytes (3.7 made six of each per term occurrence); the run
         // bytes are unchanged.
         let (tag, primary, secondary, tertiary, signed): (u8, u64, u32, u32, u8) = match *kind {
@@ -2442,7 +2442,7 @@ impl RunReader {
         self.read_payload_exact(&mut term)?;
         let term = String::from_utf8(term)
             .map_err(|_| Error::invariant("text v4 run term is not UTF-8"))?;
-        // 3.8 W3: the fixed part of a record in one read and one checksum
+        // 3.8: the fixed part of a record in one read and one checksum
         // update (3.7: five of each).
         let mut fixed = [0u8; RECORD_FIXED_BYTES];
         self.read_payload_exact(&mut fixed)?;
@@ -4420,7 +4420,7 @@ mod tests {
         (body, artifact.metrics)
     }
 
-    /// 3.8 W3 measurement, not a check: time an FT4 base build over a real
+    /// 3.8 measurement, not a check: time an FT4 base build over a real
     /// corpus (`NAMIDB_W3_CORPUS`: JSON lines with a `text` field, first
     /// `NAMIDB_W3_DOCS` of them) by phase, with the production build options
     /// and memory budget. Prints the artifact's xxh3 so two builds can be
@@ -4505,7 +4505,7 @@ mod tests {
         );
     }
 
-    /// 3.8 W3: a spill of the term-grouped buffer writes the same run bytes
+    /// 3.8: a spill of the term-grouped buffer writes the same run bytes
     /// as sorting the records one by one (3.7), whatever order the records
     /// of a term arrived in and whatever their kinds.
     #[test]
@@ -4594,7 +4594,7 @@ mod tests {
 
     #[test]
     fn many_tiny_runs_merge_to_the_single_run_artifact() {
-        // 3.8 W3: the term-grouped sort buffer holds about 1.3x the records
+        // 3.8: the term-grouped sort buffer holds about 1.3x the records
         // of this corpus per run that 3.7's did, so it takes more documents
         // to spill past the fan-in.
         const DOCUMENTS: u64 = 16_000;

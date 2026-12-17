@@ -644,7 +644,7 @@ struct CacheStats {
 struct Entry {
     scope: NodeKeyScope,
     view: CachedNodeView,
-    /// 3.8 (Q10): the three sizes are kept in 32 bits (saturated; a view
+    /// 3.8: the three sizes are kept in 32 bits (saturated; a view
     /// past 4 GiB is charged 4 GiB), so the map slot is 16 bytes smaller.
     weight: u32,
     /// [`WeighedView::size`] and [`WeighedView::retained`] of `view`, kept
@@ -1479,7 +1479,7 @@ fn weighed_entry_weight(key: &NodeCacheKey, view: &WeighedView) -> usize {
 }
 
 fn key_weight(key: &NodeCacheKey, view_size: usize) -> usize {
-    // 3.8 (Q10): the layout the shard really keeps per entry, instead of a
+    // 3.8: the layout the shard really keeps per entry, instead of a
     // flat 256-byte allowance on top of payload estimates.
     //
     // The map slot: the key and the entry (the view's inline part, its
@@ -1554,7 +1554,7 @@ mod tests {
         assert_eq!(saturate_u32(usize::MAX), u32::MAX);
     }
 
-    /// 3.8 (Q10): a cached view is weighed by what it holds outside its
+    /// 3.8: a cached view is weighed by what it holds outside its
     /// entry: an interned label set adds nothing, a cached absence nothing,
     /// and a property map its vector, Arc block and values.
     #[test]
