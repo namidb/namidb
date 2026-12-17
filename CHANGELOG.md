@@ -2376,7 +2376,10 @@ the entries under Added, Changed and Fixed have the detail.
   stored text is expanded on a thread of its own and the statement threads
   (64 MiB of stack) walk the tree; a value nested past 65,536 levels,
   deeper than any release acknowledged, reads as null with a warning in
-  the log. Updating another property or a label of a node or relationship
+  the log. The embedded Python client converts a value up to 2,000 levels
+  deep into Python objects and raises `ValueError` for a deeper one (that
+  conversion runs on the caller's thread, whose stack the library does not
+  size); the server reads it back. Updating another property or a label of a node or relationship
   holding such a value (`SET n.x`, `SET n += {..}`, `SET n:Label`,
   `REMOVE`, `MERGE ... ON MATCH SET`) is accepted again, as 3.7.0 accepted
   it (3.8 builds before this refused it with 400): the value rides along
@@ -2384,8 +2387,30 @@ the entries under Added, Changed and Fixed have the detail.
   tests that nest values to 100,000 levels on runtime threads with the
   default 2 MiB stack (open, read, flush, update, compaction, restart,
   delete, for a node and a relationship) and over HTTP at 100 and 3,000
-  levels; and on a build machine with stores the 3.7.0 image wrote (see
-  the release notes of the matrix in the 3.8.0 test record).
+  levels; and on a build machine with stores the `namidb/namidb-server:3.7.0`
+  image wrote and was then killed (`kill -9`) with the value still in its
+  WAL: a node list 100, 10,000, 20,000 and 44,000 levels deep, a node map
+  41,000 levels deep, a relationship list 64, 10,000 and 44,000 levels deep
+  and parallel relationships 60 and 10,000 levels deep. This build opened
+  each store, read the value back equal to what was written, flushed,
+  accepted five updates of other properties and labels, refused a new
+  40-level value with 400, flushed, compacted, was killed again right after
+  an acknowledged update, reopened with every row, and deleted the rows; no
+  process aborted (before this fix the same runs aborted the compaction at
+  10,000 levels and the open at 20,000, failed the relationship flushes and
+  refused the updates). 3.7.0 opened each store this build had written,
+  flushed new writes and answered the deep rows' reads, and a compaction
+  over them, with the same 500 it answered before the upgrade (at 60
+  parallel levels its compaction succeeded); this build then opened that
+  copy again, read, flushed and compacted it. Values past the other page
+  limits, as 3.7.0 wrote them (a list of 50,000,000 elements, a 1 GiB
+  string, a Map key of 10,000,000 bytes), read back byte for byte equal to
+  3.7.0's answer after the open, a flush, an update of another property, a
+  compaction, a restart, a rollback to 3.7.0 and back, and were deleted.
+  Before this fix that update answered 400: an HTTP or Bolt auto-commit
+  statement stages its rows through a concurrent-write fork, and the writer
+  checked the values again when it took them over, where the fork had
+  already checked the ones the statement wrote.
   When a namespace opens, the rows replayed from its WAL that the current
   checks refuse are logged (a warning naming up to 8 nodes or
   relationships and the reason) and reported in `/v0/health` as
