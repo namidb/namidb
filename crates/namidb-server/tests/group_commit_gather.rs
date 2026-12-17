@@ -13,7 +13,18 @@
 //! (nearly) every writer in every batch. The acknowledged increments must
 //! match the stored counters exactly in both runs.
 //!
-//! Single-test binary: it switches an environment knob and reads
+//! The gathered run waits for the writers up to the whole of the last
+//! commit's I/O time (`NAMIDB_GROUP_COMMIT_GATHER_PCT=100`, bound 500 ms)
+//! instead of the default half of it, at most 50 ms. With the default a
+//! loaded test machine (writers scheduled late) let gathers run out of
+//! time, which halves the next bound, and the mean batch fell to about 5 of
+//! 8 although gathering worked (failed in 2 of 3 full-suite runs on a shared
+//! machine, passed alone). What is compared is unchanged: rc3's batches
+//! alternate between halves of the writers whatever the bound, and with
+//! time to come back the gathered batches take nearly all of them. The
+//! default bound itself is covered by the unit tests of `group_gather`.
+//!
+//! Single-test binary: it switches environment knobs and reads
 //! process-wide counters.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -252,6 +263,10 @@ async fn the_pipelined_committer_gathers_the_writers_it_acknowledged() {
     let (rc3_app, _rc3_store) = serve("r3w-gather-rc3").await;
     let rc3 = run(&rc3_app, "off").await;
     std::env::remove_var("NAMIDB_GROUP_COMMIT_ADAPTIVE");
+    // Read on every gather: a bound that scheduling delays on a loaded
+    // machine do not run out (see the module docs).
+    std::env::set_var("NAMIDB_GROUP_COMMIT_GATHER_PCT", "100");
+    std::env::set_var("NAMIDB_GROUP_COMMIT_GATHER_MAX_MS", "500");
     let (app, store) = serve("r3w-gather").await;
     let puts_before = store.puts.load(Ordering::Relaxed);
     let gathered = run(&app, "on").await;

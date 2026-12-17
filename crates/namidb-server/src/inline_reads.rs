@@ -792,18 +792,24 @@ mod tests {
             worst = worst.max(stall(&app, &query, &params).await);
         }
         let ran_inline = trivial_inline_reads() - trivial_before;
+        let control = control_gap(&app, &query, &params, 4).await;
         eprintln!(
-            "rq911: one read took {one:?}, body {} bytes; worst 1 ms-ticker gap {worst:?}; \
-             trivial inline runs of the crate meanwhile {ran_inline}",
+            "rq911: one read took {one:?}, body {} bytes; worst 1 ms-ticker gap {worst:?} \
+             (inline reads off: {control:?}); trivial inline runs of the crate meanwhile \
+             {ran_inline}",
             body.len()
         );
         assert!(
             !trivial_earned(key),
             "a statement whose runs take {one:?} never earns inline runs"
         );
+        // Counted, independent of the machine's load (this test runs alone
+        // in its process): none of the 13 reads ran on a runtime worker.
+        assert_eq!(ran_inline, 0, "the costly statement ran inline");
         assert!(
-            worst < Duration::from_millis(50),
-            "the runtime stalled for {worst:?} (one read takes {one:?})"
+            worst < stall_bound(control),
+            "the runtime stalled for {worst:?} ({control:?} with inline reads off; one read \
+             takes {one:?})"
         );
 
         // A fresh statement text that earns its inline runs with a tiny $s
@@ -829,15 +835,25 @@ mod tests {
             earned_tiny,
             "the statement with a 1-byte $s never ran within the 1 ms budget in 20 runs"
         );
+        let fresh_before = trivial_inline_reads();
         let mut worst_fresh = Duration::ZERO;
         for _ in 0..3 {
             worst_fresh = worst_fresh.max(stall(&app, &fresh, &params).await);
         }
-        eprintln!("rq911: earned with a tiny $s, then a 60 KB $s: worst gap {worst_fresh:?}");
+        let fresh_inline = trivial_inline_reads() - fresh_before;
+        let control_fresh = control_gap(&app, &fresh, &params, 4).await;
+        eprintln!(
+            "rq911: earned with a tiny $s, then a 60 KB $s: worst gap {worst_fresh:?} \
+             (inline reads off: {control_fresh:?}), inline runs {fresh_inline}"
+        );
+        assert_eq!(
+            fresh_inline, 0,
+            "a statement that earned inline runs with a tiny $s ran inline with a 60 KB $s"
+        );
         assert!(
-            worst_fresh < Duration::from_millis(50),
+            worst_fresh < stall_bound(control_fresh),
             "a statement that earned inline runs with a tiny $s stalled the runtime for \
-             {worst_fresh:?} with a 60 KB $s"
+             {worst_fresh:?} with a 60 KB $s ({control_fresh:?} with inline reads off)"
         );
 
         // A cheap trivial statement still runs inline after one short run.
@@ -901,6 +917,33 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         (ticker.await.unwrap(), statuses)
+    }
+
+    /// The worst 1 ms-ticker gap of 3 rounds of `copies` x `query` with
+    /// inline reads off: every read on the blocking pool, so what the
+    /// machine's load alone does to the ticker. The stall checks compare
+    /// against it, so that a loaded test machine (a gap of 50 ms and more
+    /// with nothing inline) does not fail them, while a read that runs
+    /// inline for hundreds of milliseconds still does.
+    async fn control_gap(
+        app: &axum::Router,
+        query: &str,
+        params: &serde_json::Value,
+        copies: usize,
+    ) -> Duration {
+        set_inline_reads_for_tests(Some(false));
+        let mut worst = Duration::ZERO;
+        for _ in 0..3 {
+            worst = worst.max(ticker_gap(app, query, params, copies).await.0);
+        }
+        set_inline_reads_for_tests(None);
+        worst
+    }
+
+    /// The bound a ticker gap is held to: 50 ms, or three times what the
+    /// same reads did to the ticker with inline reads off.
+    fn stall_bound(control: Duration) -> Duration {
+        Duration::from_millis(50).max(control * 3)
     }
 
     /// rQ911-1 (second pass): a trivial statement that earned its inline
@@ -979,6 +1022,7 @@ mod tests {
         }
         assert!(trivial_earned(key.key), "{name}: earned");
 
+        let inline_before = trivial_inline_reads();
         let mut worst = Duration::ZERO;
         for _ in 0..3 {
             let (gap, statuses) = ticker_gap(&app, query, &costly, 4).await;
@@ -988,15 +1032,26 @@ mod tests {
             );
             worst = worst.max(gap);
         }
+        // Counted, so independent of the machine's load: none of the 12
+        // costly reads ran on a runtime worker (this test runs alone in its
+        // process, so nothing else runs a trivial read inline meanwhile).
+        let inline_runs = trivial_inline_reads() - inline_before;
+        let control = control_gap(&app, query, &costly, 4).await;
         eprintln!(
             "rq911 {name}: costly content alone {costly_took:?}; after earning (by its own \
-             runs: {earned_by_runs}), worst 1 ms-ticker gap {worst:?}"
+             runs: {earned_by_runs}), worst 1 ms-ticker gap {worst:?} (inline reads off: \
+             {control:?}), inline runs {inline_runs}"
+        );
+        assert_eq!(
+            inline_runs, 0,
+            "{name}: a statement that earned inline runs with cheap parameters ran inline \
+             with costly ones of the same size class (one costly run takes {costly_took:?})"
         );
         assert!(
-            worst < Duration::from_millis(50),
+            worst < stall_bound(control),
             "{name}: a statement that earned inline runs with cheap parameters stalled the \
-             runtime for {worst:?} with costly ones of the same size class (one costly run \
-             takes {costly_took:?})"
+             runtime for {worst:?} with costly ones of the same size class ({control:?} with \
+             inline reads off; one costly run takes {costly_took:?})"
         );
     }
 
@@ -1124,7 +1179,14 @@ mod tests {
             worst = worst.max(gap);
         }
         let inline = trivial_inline_reads() - before;
-        eprintln!("btrim forced earn: inline runs {inline}, worst 1 ms-ticker gap {worst:?}");
-        assert!(worst < Duration::from_millis(50), "{worst:?}");
+        let control = control_gap(&app, query, &costly, 4).await;
+        eprintln!(
+            "btrim forced earn: inline runs {inline}, worst 1 ms-ticker gap {worst:?} (inline \
+             reads off: {control:?})"
+        );
+        assert!(
+            worst < stall_bound(control),
+            "{worst:?} ({control:?} with inline reads off)"
+        );
     }
 }

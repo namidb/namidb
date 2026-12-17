@@ -1195,8 +1195,6 @@ dependencies = [
 [[package]]
 name = "foyer-memory"
 version = "0.22.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae51f5089f3d9025ae77f17ea66d2489ac0f82fbb1d91462807bea174d486d82"
 dependencies = [
  "anyhow",
  "asyncband",
@@ -2411,6 +2409,7 @@ version = "3.8.0"
 dependencies = [
  "bytes",
  "chrono",
+ "foyer-memory",
  "foyer-storage",
  "namidb-core",
  "namidb-markdown",

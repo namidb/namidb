@@ -3241,6 +3241,7 @@ mod tests {
         );
         std::thread::sleep(std::time::Duration::from_nanos(2 * PROBE_INTERVAL_NANOS));
         let barrier = Arc::new(std::sync::Barrier::new(8));
+        let started = std::time::Instant::now();
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let budget = Arc::clone(&budget);
@@ -3256,10 +3257,19 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        // The 800 checks take far less than an interval (allow a second one
-        // for a slow host crossing a boundary).
+        let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        // At most one probe per interval among all the threads: the 800
+        // checks usually take far less than one interval (one probe; allow a
+        // second for a boundary and a coarse clock). On a loaded machine the
+        // threads can be descheduled for several intervals; each interval
+        // they span may then probe once, but never once per thread or check
+        // (8 or 800 without the shared timestamp).
         let n = calls.load(Ordering::Relaxed);
-        assert!((1..=2).contains(&n), "{n} probes");
+        let allowed = took / PROBE_INTERVAL_NANOS + 2;
+        assert!(
+            n >= 1 && n as u64 <= allowed,
+            "{n} probes in {took} ns (at most {allowed})"
+        );
     }
 
     #[tokio::test]

@@ -2282,6 +2282,20 @@ the entries under Added, Changed and Fixed have the detail.
 
 ### Fixed
 
+- **A thread could deadlock on itself when a runtime shut down during a
+  cache miss (also in 3.7.0).** The in-memory cache under the object-range
+  cache held its lock while it spawned the fetch of a miss; on a runtime
+  that is shutting down the spawn drops the fetch at once, and the fetch's
+  drop takes the same lock. The thread then never ended, and every other
+  user of that cache shard blocked behind it. The server already bounds its
+  runtime shutdown (5 s after the 10 s HTTP drain), so a process still
+  exited; the hang showed in test runs, which wait for their runtimes. The
+  cache (foyer-memory 0.22.6, now vendored with a one-line fix like
+  foyer-storage) releases the lock before it spawns: the miss ends with an
+  error instead. On a test machine, ten SIGTERMs each of the build before
+  this fix and of 3.8.0, with 24 graph reads in flight, all exited after
+  the HTTP drain (6.7-8.9 s and 6.9-8.6 s), none needing the runtime bound.
+
 - **An engine could keep refusing every statement after planning long
   patterns (3.8.0 release candidate).** The statement cache kept every plan
   it built, bounded only by entries and text: the plan of one 1,500-step
@@ -2300,6 +2314,12 @@ the entries under Added, Changed and Fixed have the detail.
   leaves an idle engine refusing everything: over the ceiling with nothing
   running it reclaims, then admits one statement at a time, and the
   readiness probe reports memory pressure only while something is running.
+  An HTTP request takes that one admission only once its body has arrived,
+  so a client slow to send its body does not hold every other statement
+  off (with the probe saying ready meanwhile). Idle admission relies on the
+  per-query budget to stop a statement that grows: with
+  `NAMIDB_QUERY_MEMORY_MAX_BYTES=0` there is none, and an engine over its
+  ceiling refuses as 3.7.0 did.
   Measured on a development machine with a 2 GiB engine: after two rounds
   of four such statements the release candidate held 2.05 GB and refused
   `RETURN 1` for the 40 s it was watched; 3.8.0 holds 14 MB in use and
@@ -2338,7 +2358,10 @@ the entries under Added, Changed and Fixed have the detail.
   cost, read from the parse (about 128 relationship steps in one clause,
   or 512 steps or 256 clauses in all), whatever the text size: on the same
   machine the worst `/v0/livez` over six runs was 0.17 s and the worst
-  health probe 0.17 s.
+  health probe 0.17 s. `/v0/livez` takes no lock and reads no namespace,
+  so it only waits for a free runtime worker; the first health probe of a
+  namespace opens it, which on a 1-CPU engine took up to 0.35 s in one of
+  six runs on a test machine (0.01 s once the namespace is open).
 - **A value an earlier release acknowledged no longer blocks every flush of
   its namespace (also in 3.7.0).** A node property value nested more than
   32 levels, a Map key longer than 1,024 bytes, a value of more than
@@ -2383,11 +2406,16 @@ the entries under Added, Changed and Fixed have the detail.
   that walked the whole pattern once per step are linear too (path-count
   detection, the late
   node binding analysis, which now leaves plans of more than 512 chained
-  operators alone, and the per-hop list of names a row keeps, which stops
-  past 256 names). Peak live heap to plan a `MATCH` of 500 / 1,000 /
+  operators alone, and the liveness analysis that lets a row drop the
+  bindings nothing above it reads, now bounded per plan at 4,096 names plus
+  4 per operator: hops past that bound keep every binding below them, with
+  the same answers; a statement of a few hops trims as 3.7.0 did however
+  many names it reads; a hop reading 260 of 300 or 600 carried names ran
+  4-5% faster than on 3.7.0 and within 1.1% of 3.8.0 before this bound,
+  paired on a test machine). Peak live heap to plan a `MATCH` of 500 / 1,000 /
   1,500 / 2,000 / 4,000 steps on an empty store went from 10 / 40 / 92 /
   157 / 626 MB to 1.0 / 2.0 / 3.1 / 4.0 / 6.5 MB, and to run it from 21 /
-  82 / 187 / 333 / 1,344 MB to 0.4 / 0.6 / 0.9 / 1.0 / 1.9 MB (test build,
+  82 / 187 / 333 / 1,344 MB to 0.7 / 1.0 / 1.4 / 1.7 / 3.0 MB (test build,
   `tests/plan_memory_linear.rs`; 4,000 steps past the parser's limit,
   built for the measurement). Statements the parser accepts are no
   longer refused for planning memory (3.8.0 before this fix refused one

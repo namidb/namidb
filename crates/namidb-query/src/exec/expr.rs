@@ -2884,16 +2884,27 @@ mod tests {
         // The highest ASCII character, past the scan into the bitmap.
         let s = format!("{}1{}", "\u{7f}".repeat(200), "\u{7f}".repeat(200));
         assert_eq!(btrim_chars(&s, &format!("{long_set}\u{7f}")), "1");
+        // A 30,000-character set over a 30,000-character string: a plain
+        // scan per character is 9e8 comparisons a run. Measured against
+        // the same trims with a one-character set on this machine and load
+        // (the quadratic path is about 30,000 times that), not a fixed time.
         let s = "a".repeat(30_000);
         let chars = format!("{}a", "b".repeat(29_999));
+        let control = {
+            let started = std::time::Instant::now();
+            for _ in 0..10 {
+                assert_eq!(btrim_chars(&s, "a"), "");
+            }
+            started.elapsed()
+        };
         let started = std::time::Instant::now();
         for _ in 0..10 {
             assert_eq!(btrim_chars(&s, &chars), "");
         }
+        let took = started.elapsed();
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(500),
-            "10 runs took {:?}",
-            started.elapsed()
+            took < std::time::Duration::from_millis(500).max(control * 100),
+            "10 runs took {took:?}, the one-character control {control:?}"
         );
     }
 

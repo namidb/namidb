@@ -83,6 +83,19 @@ something is running. Before 3.8.0, an engine whose memory stayed over the
 ceiling after its statements ended refused every statement, `RETURN 1`
 included, and its readiness probe for as long as it idled.
 
+An HTTP request takes this one admission only once its body has arrived:
+it reads the body first (up to 4 MiB of bodies for all requests together;
+past that it takes the admission before its body, as the release
+candidate did), so a client slow to send its body does not hold every
+other statement off while the probe, seeing nothing running, says ready.
+A Bolt message is admitted whole, so it never waits on the client.
+
+Idle admission needs the per-query budget: the running-statement stop is
+part of it. With `NAMIDB_QUERY_MEMORY_MAX_BYTES=0` a statement admitted
+this way could grow until the kernel killed the process, so there is no
+idle admission then: an engine over its ceiling refuses, and its
+readiness probe reports the pressure, as in 3.7.0.
+
 ## Statement caches and planning
 
 A statement's parse and plan are kept per namespace for reuse. A plan can
@@ -272,7 +285,8 @@ measures.
 
 All on 2 CPUs, local file store, sequential or closed-loop HTTP clients on
 other cores. Baseline ("before"): the 3.8 build before this guard; "after":
-the guard as released.
+this guard before idle admission (above) was added; the tiny-ceiling rows
+were not measured again since.
 
 Tiny ceilings, 50,000 NQ passages with a full-text index, 60 sequential
 `search.bm25` k=40 then 20 `RETURN 1`, admission window 1 s:
@@ -285,8 +299,21 @@ Tiny ceilings, 50,000 NQ passages with a full-text index, 60 sequential
 
 A 20 MB ceiling is under the process's own footprint: the idle resident set
 stays at 21.3-21.9 MB with the caches cleared, above the 21 MB backstop, so
-the guard refuses every statement where the old one let most `RETURN 1` through
-when RSS dipped under 20 MB. Give the process at least 64 MiB.
+that guard refused every statement where the old one let most `RETURN 1`
+through when RSS dipped under 20 MB. With idle admission an engine kept
+over its ceiling at rest answers one statement at a time instead (checked
+on a test machine with a 4 MiB ceiling, in use 7.6 MB at rest: every
+sequential `RETURN 1` and eight concurrent ones were answered, the
+readiness probe answered 200, and a statement collecting 171 MB was
+stopped by the per-query budget with 413; 3.7.0 answered 503 to all of
+them and to the probe). On the same setup a client that sent its headers
+and held its body for 12 s no longer blocked the others: 12 of 12
+`RETURN 1` sent meanwhile were answered (the build before the body-first
+read refused 2 of 2 with 503 while the probe said 200). With
+`NAMIDB_QUERY_MEMORY_MAX_BYTES=0` the engine refused everything with 503
+and the probe answered 503, as 3.7.0 does, where that build had admitted
+a statement collecting 514 MB and been killed for memory. Give the
+process at least 64 MiB.
 
 The 6 GiB plan (ceiling 4.8 GiB, `NAMIDB_CACHE_MAX_BYTES` 1.5 GiB),
 200,000 passages with embeddings, closed loop for 60 s:

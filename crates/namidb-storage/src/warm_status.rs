@@ -1005,12 +1005,17 @@ mod tests {
 
     #[test]
     fn the_bound_ends_the_wait() {
-        let status = WarmStatus::started(Duration::from_millis(30));
+        // A 1 s bound (it was 30 ms, which a loaded machine could pass
+        // before the first readiness check).
+        let bound = Duration::from_secs(1);
+        let status = WarmStatus::started(bound);
         status.begin(PHASE_METADATA);
-        assert!(!status.readiness().ready);
-        let retry = status.readiness().retry_after;
-        assert!(retry <= Duration::from_millis(100), "{retry:?}");
-        std::thread::sleep(Duration::from_millis(40));
+        let first = status.readiness();
+        assert!(!first.ready);
+        // The hint never points past the bound.
+        let retry = first.retry_after;
+        assert!(retry <= bound, "{retry:?}");
+        std::thread::sleep(bound + Duration::from_millis(100));
         let verdict = status.readiness();
         assert!(verdict.ready);
         assert_eq!(verdict.state, "timed_out");
