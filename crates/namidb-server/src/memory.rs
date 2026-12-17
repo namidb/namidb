@@ -82,48 +82,44 @@ pub const SMALL_PLAN_MAX_BYTES: usize = 8 << 30;
 const SMALL_PLAN_RECLAIM_PERCENT: usize = 85;
 const SMALL_PLAN_POOL_FLOOR_MAX_BYTES: usize = 64 << 20;
 const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
-/// `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT` (default 30 under an 8 GiB
+/// `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT` (default 40 under an 8 GiB
 /// ceiling, off at 8 GiB and above or with [`SMALL_PLAN_ENV`] `=0`; `0` =
 /// off): the allocator's prompt-return mode (freed memory goes back to the
 /// operating system at once, see [`note_allocator_pressure`]) also starts
-/// when the memory in use reaches this share of the ceiling while resident
-/// memory is at [`PROMPT_IN_USE_RESIDENT_ON_PERCENT`] of it (3.7.0's rule
-/// alone waits for 80% resident). It then lasts while the memory in use
-/// stays within [`PROMPT_IN_USE_HYSTERESIS_PERCENT`] points of this share
-/// and resident memory reached [`PROMPT_STAY_RESIDENT_PERCENT`] of the
-/// ceiling within the last [`PROMPT_STAY_WINDOW`] (or while it is over the
-/// 75% the resident rule ends at). Needs the `in_use` basis.
+/// when the memory in use reaches this share of the ceiling (3.7.0's rule
+/// alone waits for 80% of the ceiling resident). Started that way, it lasts
+/// while the memory in use stays within [`PROMPT_IN_USE_HYSTERESIS_PERCENT`]
+/// points of this share and resident memory reached
+/// [`PROMPT_STAY_RESIDENT_PERCENT`] of the ceiling within the last
+/// [`PROMPT_STAY_WINDOW`] (or while it is over the 75% the resident rule
+/// ends at). Needs the `in_use` basis.
 ///
 /// The allocator keeps freed memory committed for its purge delay (10 s,
 /// as in 3.7.0) so that a statement that runs again soon finds its pages
 /// still mapped; in prompt-return mode a read that reuses its working
 /// memory faults it in again on every statement (a blob-scanning read took
-/// 1.7-2x 3.7.0's time). Whether that is worth it depends on how close
-/// resident memory is to the ceiling, not on the memory in use alone: a
-/// 1 GiB engine under sustained 768-dimensional vector writes holds 26-75%
-/// of its ceiling in use, frees 30-60 MB a second and, with freed memory
-/// kept for any delay, reached its resident backstop; a small engine that
-/// mostly reads with its cache full holds as much as 30% in use (the
-/// cache budget of a hosted plan is about 31% of its ceiling) but sits at
-/// a steady 60-65% resident. 3.8.0 release candidates switched at 30% in
-/// use alone, and that read cost 1.6-1.8x 3.7.0's time on a 410 MiB
-/// ceiling with its cache full.
+/// 1.7-2x 3.7.0's time). A 1 GiB engine under sustained 768-dimensional
+/// vector writes holds 26-75% of its ceiling in use, frees 30-60 MB a
+/// second and, with freed memory kept for any delay, reached its resident
+/// backstop; it needs the mode for as long as the load lasts, while its
+/// resident set swings between about 45% and 95% of the ceiling. A small
+/// engine that mostly reads with its cache full holds about 30% in use
+/// (the cache budget of a hosted plan is about 31% of its ceiling) and,
+/// in prompt-return mode, under 55% resident: 3.8.0 release candidates
+/// kept the mode from 30% in use alone, and that read took 1.6-1.8x
+/// 3.7.0's time on a 410 MiB ceiling with its cache full.
 pub const PROMPT_IN_USE_ENV: &str = "NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT";
-const DEFAULT_PROMPT_IN_USE_PERCENT: usize = 30;
-/// How far under [`PROMPT_IN_USE_ENV`] the memory in use must fall before
-/// prompt return ends (so a load that hovers at the threshold does not
-/// switch the allocator at every sample).
-const PROMPT_IN_USE_HYSTERESIS_PERCENT: usize = 5;
-/// Resident share of the ceiling at which the memory-in-use rule
-/// ([`PROMPT_IN_USE_ENV`]) starts prompt return (the resident rule of 3.7.0
-/// ends at this share and starts at 80%).
-pub const PROMPT_IN_USE_RESIDENT_ON_PERCENT: usize = 75;
-/// Once on by the memory in use, prompt return lasts while resident memory
+const DEFAULT_PROMPT_IN_USE_PERCENT: usize = 40;
+/// How far under [`PROMPT_IN_USE_ENV`] the memory in use may fall while
+/// prompt return started by it lasts.
+const PROMPT_IN_USE_HYSTERESIS_PERCENT: usize = 15;
+/// Prompt return started by the memory in use lasts while resident memory
 /// reached this share of the ceiling within [`PROMPT_STAY_WINDOW`]: in
-/// prompt-return mode a write load's resident memory swings between about
-/// 45% and 95% of the ceiling from one second to the next, so the current
-/// sample alone would switch the mode back and forth.
-pub const PROMPT_STAY_RESIDENT_PERCENT: usize = 55;
+/// prompt-return mode a write load's resident memory swings from one
+/// second to the next, so the current sample alone would switch the mode
+/// back and forth, and an engine that has stayed under this share for the
+/// window has room for the allocator's delay.
+pub const PROMPT_STAY_RESIDENT_PERCENT: usize = 60;
 /// See [`PROMPT_STAY_RESIDENT_PERCENT`].
 pub const PROMPT_STAY_WINDOW: Duration = Duration::from_secs(60);
 /// `NAMIDB_MEMORY_PURGE_IDLE_MS` (default 2000 under an 8 GiB ceiling, off
@@ -2959,6 +2955,8 @@ static ALLOCATOR_PRESSURE_HOOK: std::sync::OnceLock<fn(bool)> = std::sync::OnceL
 
 /// Whether the allocator is in its prompt-return mode.
 static ALLOCATOR_PRESSURE: AtomicBool = AtomicBool::new(false);
+/// What started the prompt-return mode ([`Prompt::as_u8`]).
+static ALLOCATOR_PROMPT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// `NAMIDB_ALLOCATOR_PRESSURE_RETURN` (default on; `0` = 3.6 behaviour):
 /// near the memory ceiling the allocator returns freed memory at once, and
@@ -2986,42 +2984,77 @@ const ALLOCATOR_PRESSURE_ON_PERCENT: usize = RESUME_PERCENT;
 /// ... and ends below this one.
 const ALLOCATOR_PRESSURE_OFF_PERCENT: usize = 75;
 
+/// The allocator's prompt-return mode and what started it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prompt {
+    Off,
+    /// 3.7.0's rule: from 80% of the ceiling resident, until under 75%.
+    Resident,
+    /// From [`PROMPT_IN_USE_ENV`] of the ceiling in use (see there).
+    InUse,
+}
+
+impl Prompt {
+    fn on(self) -> bool {
+        self != Prompt::Off
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Prompt::Off => 0,
+            Prompt::Resident => 1,
+            Prompt::InUse => 2,
+        }
+    }
+
+    fn from_u8(value: u8) -> Prompt {
+        match value {
+            1 => Prompt::Resident,
+            2 => Prompt::InUse,
+            _ => Prompt::Off,
+        }
+    }
+}
+
 /// Next prompt-return state from the current one, a resident sample, the
 /// memory in use (`None` on the `rss` basis), the share of the ceiling in
 /// use that starts prompt return (`in_use_percent`, [`PROMPT_IN_USE_ENV`];
 /// `0`: off) and whether resident memory reached
 /// [`PROMPT_STAY_RESIDENT_PERCENT`] of the ceiling within
 /// [`PROMPT_STAY_WINDOW`] (`recently_near`).
-///
-/// - 3.7.0's rule: on from 80% of the ceiling resident, off under 75%.
-/// - With much in use: on from `in_use_percent` in use with 75% resident,
-///   on while in use stays within the hysteresis and `recently_near`.
 fn allocator_pressure_next_with(
-    current: bool,
+    current: Prompt,
     max_bytes: usize,
     resident: usize,
     in_use: Option<usize>,
     in_use_percent: usize,
     recently_near: bool,
-) -> bool {
+) -> Prompt {
     if max_bytes == 0 {
-        return false;
+        return Prompt::Off;
     }
     let in_use_at = |share: usize| {
         in_use_percent > 0 && in_use.is_some_and(|in_use| in_use >= percent(max_bytes, share))
     };
-    if current {
-        resident >= percent(max_bytes, ALLOCATOR_PRESSURE_OFF_PERCENT)
-            || (recently_near
-                && in_use_at(
-                    in_use_percent
-                        .saturating_sub(PROMPT_IN_USE_HYSTERESIS_PERCENT)
-                        .max(1),
-                ))
+    let resident_at = |share: usize| resident >= percent(max_bytes, share);
+    if in_use_at(in_use_percent) {
+        return Prompt::InUse;
+    }
+    let stays_by_in_use = current == Prompt::InUse
+        && recently_near
+        && in_use_at(
+            in_use_percent
+                .saturating_sub(PROMPT_IN_USE_HYSTERESIS_PERCENT)
+                .max(1),
+        );
+    if stays_by_in_use {
+        Prompt::InUse
+    } else if resident_at(ALLOCATOR_PRESSURE_ON_PERCENT)
+        || (current.on() && resident_at(ALLOCATOR_PRESSURE_OFF_PERCENT))
+    {
+        Prompt::Resident
     } else {
-        resident >= percent(max_bytes, ALLOCATOR_PRESSURE_ON_PERCENT)
-            || (resident >= percent(max_bytes, PROMPT_IN_USE_RESIDENT_ON_PERCENT)
-                && in_use_at(in_use_percent))
+        Prompt::Off
     }
 }
 
@@ -3082,8 +3115,8 @@ pub(crate) fn note_allocator_pressure(max_bytes: usize, resident: usize, in_use:
     }
     let in_use_percent = prompt_in_use_percent(max_bytes);
     let recently_near = in_use_percent > 0 && note_prompt_near(max_bytes, resident);
-    // Fast path: no crossing for this sample.
-    let current = ALLOCATOR_PRESSURE.load(Ordering::Relaxed);
+    // Fast path: no change for this sample.
+    let current = Prompt::from_u8(ALLOCATOR_PROMPT.load(Ordering::Relaxed));
     if allocator_pressure_next_with(
         current,
         max_bytes,
@@ -3104,7 +3137,7 @@ pub(crate) fn note_allocator_pressure(max_bytes: usize, resident: usize, in_use:
     let _transition = TRANSITION
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let current = ALLOCATOR_PRESSURE.load(Ordering::Relaxed);
+    let current = Prompt::from_u8(ALLOCATOR_PROMPT.load(Ordering::Relaxed));
     let next = allocator_pressure_next_with(
         current,
         max_bytes,
@@ -3113,19 +3146,20 @@ pub(crate) fn note_allocator_pressure(max_bytes: usize, resident: usize, in_use:
         in_use_percent,
         recently_near,
     );
-    if next != current {
+    if next.on() != current.on() {
         if let Some(hook) = ALLOCATOR_PRESSURE_HOOK.get() {
-            hook(next);
+            hook(next.on());
         }
-        ALLOCATOR_PRESSURE.store(next, Ordering::Release);
+        ALLOCATOR_PRESSURE.store(next.on(), Ordering::Release);
         tracing::debug!(
-            prompt_return = next,
+            prompt_return = next.on(),
             resident,
             ?in_use,
             max_bytes,
             "allocator mode"
         );
     }
+    ALLOCATOR_PROMPT.store(next.as_u8(), Ordering::Release);
 }
 
 /// Whether the allocator is in prompt-return mode now.
@@ -3637,8 +3671,13 @@ mod tests {
 
     #[test]
     fn allocator_prompt_return_starts_at_80_percent_and_ends_below_75() {
-        let next = |current, max, resident| {
-            allocator_pressure_next_with(current, max, resident, None, 0, false)
+        let next = |current: bool, max, resident| {
+            let current = if current {
+                Prompt::Resident
+            } else {
+                Prompt::Off
+            };
+            allocator_pressure_next_with(current, max, resident, None, 0, false).on()
         };
         assert!(!next(false, 0, usize::MAX), "no ceiling");
         assert!(!next(false, 1_000, 799));
@@ -4960,7 +4999,7 @@ mod tests {
             // 3.7.0's keep-alive on every plan.
             assert_eq!(runtime_thread_keep_alive(6 * gib), Duration::from_secs(60));
             assert_eq!(runtime_thread_keep_alive(64 * gib), Duration::from_secs(60));
-            assert_eq!(prompt_in_use_percent_with(None, 6 * gib), 30);
+            assert_eq!(prompt_in_use_percent_with(None, 6 * gib), 40);
             assert_eq!(prompt_in_use_percent_with(None, 64 * gib), 0);
             // Huge pages off from the start under a 2 GiB ceiling, off in
             // prompt-return mode from 2 GiB to 8 GiB, and never over an
@@ -5003,89 +5042,77 @@ mod tests {
         assert_eq!(pool_admission_floor(64 << 20, 64 << 20, true), 4 << 20);
     }
 
-    /// Small plans return freed memory at once by the memory in use only
-    /// while resident memory is near the ceiling. A 410 MiB engine that
-    /// reads with its cache full holds 29-31% in use at a steady 60-65%
-    /// resident: before, 30% in use alone switched it to prompt return and
-    /// a blob-scanning read took 1.6-1.8x 3.7.0's time. A 1 GiB engine under
-    /// a sustained vector write load reaches 75% resident with 30% or more
-    /// in use and keeps returning memory at once while its resident set
-    /// swings, until less is in use or it stayed under 55% for a minute.
+    /// Prompt return by the memory in use: from 40% of the ceiling in use,
+    /// then while 25% is in use and resident memory reached 60% of the
+    /// ceiling within the last minute. A 410 MiB engine reading with its
+    /// cache full (31% in use; in prompt-return mode 45-55% resident,
+    /// 75-80% without) entered the mode while its cache filled and, with
+    /// 3.8.0 release candidates (30% in use, until under 25%), never left
+    /// it: a blob-scanning read took 1.6-1.8x 3.7.0's time. It now leaves
+    /// a minute after its resident set settles, and only 3.7.0's rule (80%
+    /// resident, until under 75%) takes it back. A 1 GiB engine under a
+    /// sustained vector write load (36-70% in use, its resident set
+    /// swinging between 45% and 95%) stays in the mode.
     #[test]
-    fn the_memory_in_use_starts_prompt_return_only_near_the_ceiling() {
-        let mib = 1usize << 20;
+    fn prompt_return_by_the_memory_in_use_ends_once_resident_memory_settles() {
         let max = 429_496_728usize;
         let pct = prompt_in_use_percent_with(None, max);
         if small_plan_enabled() {
-            assert_eq!(pct, 30);
+            assert_eq!(pct, 40);
         }
         assert_eq!(prompt_in_use_percent_with(Some(0), max), 0, "0 = off");
-        assert_eq!(prompt_in_use_percent_with(Some(40), 64 << 30), 40);
+        assert_eq!(prompt_in_use_percent_with(Some(30), 64 << 30), 30);
         assert_eq!(prompt_in_use_percent_with(None, 0), 0, "no ceiling");
-        let rule = 30;
+        let rule = 40;
         let next = allocator_pressure_next_with;
-        // The full cache of a read load: 31% in use, 63% resident (and
-        // resident memory recently over 55%): the normal delay.
-        let in_use = percent(max, 31);
-        assert!(!next(
-            false,
-            max,
-            percent(max, 63),
-            Some(in_use),
-            rule,
-            true
-        ));
-        assert!(!next(
-            false,
-            max,
-            percent(max, 74),
-            Some(in_use),
-            rule,
-            true
-        ));
-        // 75% resident with 30% in use: prompt return.
-        assert!(next(
-            false,
-            max,
-            percent(max, 75),
-            Some(percent(max, 30)),
-            rule,
-            true
-        ));
-        assert!(!next(
-            false,
-            max,
-            percent(max, 75),
-            Some(percent(max, 30) - 1),
-            rule,
-            true
-        ));
-        // Once on: lasts while 25% is in use and resident memory was over
-        // 55% within the window, whatever the current sample...
-        let off = percent(max, 25);
-        assert!(next(true, max, percent(max, 45), Some(off), rule, true));
-        assert!(!next(
-            true,
-            max,
-            percent(max, 45),
-            Some(off - 1),
-            rule,
-            true
-        ));
-        assert!(!next(true, max, percent(max, 45), Some(off), rule, false));
-        // ...and while resident memory is over 75%, as in 3.7.0.
-        assert!(next(true, max, percent(max, 76), Some(0), rule, false));
+        let at = |share| percent(max, share);
+        use Prompt::{InUse, Off, Resident};
+        // The cache fill: 70% in use.
+        assert_eq!(next(Off, max, at(83), Some(at(70)), rule, true), InUse);
+        // Steady reads: 31% in use, resident 46% in the mode; it lasts
+        // while a sample reached 60% within the minute...
+        assert_eq!(next(InUse, max, at(46), Some(at(31)), rule, true), InUse);
+        // ...and ends after a minute without one.
+        assert_eq!(next(InUse, max, at(46), Some(at(31)), rule, false), Off);
+        // Without the mode the same engine holds 75-80% resident: 31% in
+        // use does not start it, 80% resident does (3.7.0's rule), and
+        // that ends under 75% whatever is in use.
+        assert_eq!(next(Off, max, at(79), Some(at(31)), rule, true), Off);
+        assert_eq!(next(Off, max, at(80), Some(at(31)), rule, true), Resident);
+        assert_eq!(
+            next(Resident, max, at(75), Some(at(31)), rule, true),
+            Resident
+        );
+        assert_eq!(next(Resident, max, at(46), Some(at(31)), rule, true), Off);
+        // In use under the hysteresis ends it; resident memory still over
+        // 75% keeps it under 3.7.0's rule.
+        assert_eq!(next(InUse, max, at(46), Some(at(25) - 1), rule, true), Off);
+        assert_eq!(next(InUse, max, at(46), Some(at(25)), rule, true), InUse);
+        assert_eq!(
+            next(InUse, max, at(76), Some(at(25) - 1), rule, false),
+            Resident
+        );
+        // 40% in use starts it from any mode.
+        assert_eq!(
+            next(Resident, max, at(76), Some(at(40)), rule, false),
+            InUse
+        );
+        assert_eq!(next(Off, max, at(30), Some(at(40) - 1), rule, false), Off);
         // Without the memory in use (rss basis) or with the rule off: the
         // resident rule alone, as 3.7.0.
-        assert!(!next(false, max, percent(max, 79), None, rule, true));
-        assert!(!next(false, max, percent(max, 79), Some(max), 0, true));
-        assert!(next(false, max, percent(max, 80), None, 0, false));
-        assert!(!next(true, max, percent(max, 74), Some(max), 0, true));
-        // A 1 GiB engine's write load (W1g samples: 47% in use, 65%
-        // resident once on; 38% in use at 77% when it starts).
+        assert_eq!(next(Off, max, at(79), None, rule, true), Off);
+        assert_eq!(next(Off, max, at(79), Some(max), 0, true), Off);
+        assert_eq!(next(Off, max, at(80), None, 0, false), Resident);
+        assert_eq!(next(InUse, max, at(74), Some(max), 0, true), Off);
+        // A 1 GiB engine's write load (samples: 47% in use at 65%
+        // resident, 36% at 57%).
         let w = 858_993_459usize;
-        assert!(next(false, w, 632 * mib, Some(326 * mib), rule, true));
-        assert!(next(true, w, 532 * mib, Some(385 * mib), rule, true));
+        let mib = 1usize << 20;
+        assert_eq!(next(Off, w, 532 * mib, Some(385 * mib), rule, true), InUse);
+        assert_eq!(
+            next(InUse, w, 465 * mib, Some(295 * mib), rule, true),
+            InUse
+        );
         // The window: 60 s after the last sample near the ceiling.
         assert!(near_within_window(1_000, 61_000));
         assert!(!near_within_window(1_000, 61_001));
@@ -5185,7 +5212,7 @@ mod tests {
         let max = 921usize << 20;
         for pct in [1usize, 3, 5] {
             assert!(
-                !allocator_pressure_next_with(true, max, 0, Some(0), pct, true),
+                !allocator_pressure_next_with(Prompt::InUse, max, 0, Some(0), pct, true).on(),
                 "prompt return never ends with NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT={pct}"
             );
         }

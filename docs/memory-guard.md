@@ -176,7 +176,9 @@ Purges run:
 - from the watchdog, when retained memory (RSS minus in use) is more than
   `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` of the ceiling (10%), at most once
   every 5 s, while the allocator returns freed memory at once (from 80% of
-  the ceiling resident, or on a small plan from 30% of it in use; far from
+  the ceiling resident, or on a small plan from 75% resident with 30% of
+  it in use; then it also reaches the idle blocking threads, with fewer
+  tasks than there are idle threads; far from
   the ceiling such a purge made the next reads fault their memory in again,
   and on a large engine whose retained memory sat in huge pages it returned
   nothing every 5 s for as long as the engine was idle),
@@ -199,12 +201,12 @@ A ceiling under 8 GiB is a small plan. Unless `NAMIDB_MEMORY_SMALL_PLAN=0`:
 
 | setting | small plan | otherwise |
 |---|---|---|
-| freed memory returned at once (purge delay 0) | from 30% of the ceiling in use (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`) until under 25%, or from 80% resident until under 75% | from 80% resident until under 75% |
+| freed memory returned at once (purge delay 0) | from 75% of the ceiling resident with 30% of it in use (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`), until under 25% in use or no sample at 55% resident for 60 s; or from 80% resident until under 75% | from 80% resident until under 75% |
 | mimalloc purge delay otherwise (`MIMALLOC_PURGE_DELAY` still wins) | 10 s | 10 s |
 | a statement's guaranteed share of the shared query pool | min(per-query budget / 8, pool / 16, 64 MiB) | min(per-query budget / 8, pool / 8) |
 | cache reclaim threshold | 85% of the ceiling | 90% |
-| idle runtime thread kept for (`NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`) | 10 s | 60 s |
-| transparent huge pages (`MIMALLOC_ALLOW_THP` still wins) | off for the process | the kernel's setting |
+| idle runtime thread kept for (`NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`) | 60 s | 60 s |
+| transparent huge pages (`MIMALLOC_ALLOW_THP` still wins) | under a 2 GiB ceiling off for the process; from 2 GiB off while freed memory is returned at once, the kernel's setting otherwise | the kernel's setting |
 
 Huge pages are off because, where the kernel's mode is `always`, the
 allocator's heap is backed by 2 MiB pages: a 64 KiB stretch it gives back
