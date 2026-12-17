@@ -345,8 +345,7 @@ pub fn write_checks_refuse(name: &str, value: &Value, relationship: bool) -> boo
     ) {
         return false;
     }
-    let single = BTreeMap::from([(name.to_string(), value.clone())]);
-    crate::sst::nodes::property_pages::check_node_property_values(&single).is_err()
+    crate::sst::nodes::property_pages::check_node_property_value(name, value).is_err()
 }
 
 /// Whether `value` is or holds a [`Value::Stored`]: a value decoded from a

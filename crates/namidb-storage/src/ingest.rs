@@ -2934,6 +2934,25 @@ impl WriterSession {
         self.stage_node_upsert(labels, id, record)
     }
 
+    /// Stage a node record a concurrent-write fork staged (and so value
+    /// checked, in [`Self::upsert_node_with_labels`]) at statement time.
+    /// The fork hands its rows over as their encoded payloads, and the decoded
+    /// copy no longer marks a value an earlier release acknowledged
+    /// ([`Value::Stored`]) that the statement carried unchanged next to the
+    /// properties it wrote: checking the values again would refuse the update
+    /// of a node holding a value past the page limits (a 1 GiB string, a list
+    /// of 50,000,000 elements, a Map key of 10,000,000 bytes) that 3.7.0
+    /// accepted. The names are counted against this writer's own budget.
+    pub(crate) fn upsert_fork_checked_node(
+        &mut self,
+        labels: &[String],
+        id: NodeId,
+        record: &NodeWriteRecord,
+    ) -> Result<u64> {
+        self.node_keys.check(&record.properties)?;
+        self.stage_node_upsert(labels.iter().cloned(), id, record)
+    }
+
     /// [`Self::upsert_node_with_labels`] without the value checks: stages a
     /// record as a release before 3.8 acknowledged it (a value nested past
     /// 32 levels, a Map key past 1,024 bytes, more than 1,000,000 elements

@@ -218,3 +218,123 @@ async fn updates_carry_values() {
         assert!(rels.contains(r#""c":0"#), "{rels}");
     }
 }
+
+/// Values past the property page limits that 3.7.0 acknowledged (more
+/// than 1,000,000 elements, a string past 64 MiB, a Map key past 1,024
+/// bytes): updates of the node's other properties and labels are accepted
+/// over HTTP (whose auto-commit statements stage through a concurrent-write
+/// fork), the values read back unchanged through the flush, the compaction
+/// and a restart, and a new value past a limit is still refused.
+#[test]
+fn updates_of_nodes_holding_values_past_the_page_limits_are_accepted() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(namidb_query::STATEMENT_THREAD_STACK_BYTES)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(runtime.spawn(updates_carry_large_values()))
+        .unwrap()
+}
+
+async fn updates_carry_large_values() {
+    const ELEMENTS: i64 = 1_000_001;
+    const BYTES: usize = 64 * 1024 * 1024 + 1;
+    const KEY: usize = 1_025;
+    let name = "acknowledged-large-updates";
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (_discard, paths) = namidb_storage::parse_uri(&format!("memory://{name}")).unwrap();
+    {
+        let mut writer = namidb_storage::WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let values = [
+            (1, Value::List((0..ELEMENTS).map(Value::I64).collect())),
+            (2, Value::Str("x".repeat(BYTES))),
+            (
+                3,
+                Value::Map(BTreeMap::from([("k".repeat(KEY), Value::I64(1))])),
+            ),
+        ];
+        for (id, value) in values {
+            let record = NodeWriteRecord {
+                properties: BTreeMap::from([
+                    ("id".to_string(), Value::I64(id)),
+                    ("k".to_string(), Value::I64(1)),
+                    ("v".to_string(), value),
+                ]),
+                schema_version: 1,
+                ..Default::default()
+            };
+            // Staged as 3.7.0 staged them: no page limits.
+            writer
+                .upsert_node_unchecked_for_tests(["B".to_string()], NodeId::new(), &record)
+                .unwrap();
+        }
+        writer.commit_batch().await.unwrap();
+    }
+    async fn check(app: &axum::Router, stage: &str) {
+        let body = ok(
+            app,
+            "MATCH (n:B) RETURN n.id AS id, CASE n.id WHEN 3 THEN size(keys(n.v)[0]) \
+             ELSE size(n.v) END AS s ORDER BY id",
+        )
+        .await;
+        let want = format!(
+            r#""rows":[{{"id":1,"s":{ELEMENTS}}},{{"id":2,"s":{BYTES}}},{{"id":3,"s":{KEY}}}]"#
+        );
+        assert!(body.contains(&want), "{stage}: {body}");
+    }
+    let app = open(&store, name).await;
+    check(&app, "open").await;
+    for query in [
+        "MATCH (n:B) SET n.g = 1",
+        "MATCH (n:B) SET n:Extra",
+        "MATCH (n:B) REMOVE n.k",
+        "MATCH (n:B) SET n += {h: 2}",
+        "MATCH (n:B {id: 2}) SET n.g = 5, n.h = 6",
+        "MATCH (n:B) REMOVE n:Extra",
+    ] {
+        ok(&app, query).await;
+    }
+    for query in [
+        &"MATCH (n:B {id: 1}) SET n.w = range(1, 1000001)".to_string(),
+        &format!(
+            "MATCH (n:B {{id: 1}}) SET n.w = {{`{}`: 1}}",
+            "k".repeat(KEY)
+        ),
+    ] {
+        let (status, body) = cypher(&app, query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}: {body}", &query[..60]);
+    }
+    let other = ok(
+        &app,
+        "MATCH (n:B) RETURN n.id AS id, n.g AS g, n.h AS h, n.k AS k, \
+         'Extra' IN labels(n) AS extra ORDER BY id",
+    )
+    .await;
+    assert!(
+        other.contains(r#"{"id":1,"g":1,"h":2,"k":null,"extra":false}"#)
+            && other.contains(r#"{"id":2,"g":5,"h":6,"k":null,"extra":false}"#),
+        "{other}"
+    );
+    check(&app, "updated").await;
+    let (status, body) = call(&app, "/v0/admin/flush", None).await;
+    assert_eq!(status, StatusCode::OK, "flush: {body}");
+    ok(&app, "MATCH (n:B) SET n.g = 7").await;
+    let (status, body) = call(&app, "/v0/admin/flush", None).await;
+    assert_eq!(status, StatusCode::OK, "second flush: {body}");
+    let (status, body) = call(&app, "/v0/admin/compact", None).await;
+    assert_eq!(status, StatusCode::OK, "compaction: {body}");
+    check(&app, "compacted").await;
+    drop(app);
+    let app = open(&store, name).await;
+    check(&app, "restarted").await;
+    ok(&app, "MATCH (n:B) SET n.g = 8").await;
+    ok(&app, "MATCH (n:B) DETACH DELETE n").await;
+    let (status, body) = call(&app, "/v0/admin/flush", None).await;
+    assert_eq!(status, StatusCode::OK, "flush after delete: {body}");
+    let count = ok(&app, "MATCH (n:B) RETURN count(n) AS c").await;
+    assert!(count.contains(r#""c":0"#), "{count}");
+}
