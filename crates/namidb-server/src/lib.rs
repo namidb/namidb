@@ -970,6 +970,11 @@ pub(crate) fn spawn_replay_scan_report(
             {
                 let mut w = writer.lock().await;
                 if !w.replay_scan_pending() {
+                    // Merged already (a write or a flush came first), or
+                    // there was no walk.
+                    if health.stored_values().is_none() {
+                        health.set_stored_values(w.stored_value_report().map(|r| r.to_string()));
+                    }
                     return;
                 }
                 if w.replay_scan_finished() {
