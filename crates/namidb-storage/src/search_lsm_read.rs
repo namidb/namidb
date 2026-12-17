@@ -2684,17 +2684,30 @@ impl FreshTextPart {
                         .as_ref()
                         .is_none_or(|allowed| allowed.binary_search(ordinal).is_ok())
                 })
-                .filter(|ordinal| {
-                    segment
-                        .doc_tokens(*ordinal)
-                        .windows(numbers.len())
-                        .any(|window| window == numbers.as_slice())
-                })
+                .filter(|ordinal| tokens_contain_run(segment.doc_tokens(*ordinal), &numbers))
                 .collect::<Vec<_>>();
             allowed = Some(matching);
         }
         allowed
     }
+}
+
+/// Whether `run` (non-empty) occurs in `tokens` at adjacent positions:
+/// exactly `tokens.windows(run.len()).any(|w| w == run)`, but it compares a
+/// window only where its first token matches (a slice comparison per window
+/// was most of a fresh phrase check's time).
+#[cfg(feature = "text-index")]
+fn tokens_contain_run(tokens: &[u32], run: &[u32]) -> bool {
+    let Some((&first, rest)) = run.split_first() else {
+        return true;
+    };
+    let Some(last_start) = tokens.len().checked_sub(run.len()) else {
+        return false;
+    };
+    tokens[..=last_start]
+        .iter()
+        .enumerate()
+        .any(|(start, &token)| token == first && tokens[start + 1..start + run.len()] == *rest)
 }
 
 /// Unflushed documents tokenized once, in [`NodeId`] order (3.8).
@@ -5184,6 +5197,20 @@ async fn search_text_generation_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "text-index")]
+    proptest::proptest! {
+        /// The fresh phrase check answers what the window comparison it
+        /// replaced answered, for every token list and run.
+        #[test]
+        fn tokens_contain_run_equals_the_window_comparison(
+            tokens in proptest::collection::vec(0u32..4, 0..40),
+            run in proptest::collection::vec(0u32..4, 1..5),
+        ) {
+            let windows = tokens.windows(run.len()).any(|window| window == run.as_slice());
+            proptest::prop_assert_eq!(tokens_contain_run(&tokens, &run), windows);
+        }
+    }
 
     #[cfg(any(feature = "text-index", feature = "vector-index"))]
     use object_store::memory::InMemory;
