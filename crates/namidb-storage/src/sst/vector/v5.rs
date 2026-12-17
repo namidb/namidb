@@ -556,8 +556,10 @@ thread_local! {
 /// (`|r|·sqrt(1-α²)/α · |q - c|`, see `rabitq::exact_member_widening`)
 /// instead of twice the statistical bound, and keeps every candidate that
 /// bound admits (no count cap), so it is the exact top-`k` of its members.
-/// Off by default (as 3.7.0): at 16-64 dimensions it re-ranks 2-10 times
-/// the rows and took 1.1-4.6 times as long.
+/// Off by default (as 3.7.0): on synthetic sets it re-ranked 2-10 times the
+/// rows at 16-64 dimensions (3.9 times at 384) and took 1.8-5.1 times as
+/// long warm (2.8 times at 384, 1.5-2.3 times cold), and its uncapped
+/// candidate list is not charged to the search workspace plan.
 pub(crate) fn member_scan_exact_enabled() -> bool {
     #[cfg(test)]
     if let Some(enabled) = MEMBER_SCAN_EXACT_OVERRIDE.with(|cell| cell.get()) {

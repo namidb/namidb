@@ -1318,9 +1318,15 @@ the entries under Added, Changed and Fixed have the detail.
   error bound, can still reach the `k`-th best, and that bound now and
   then misses a true top-`k` member (see **Known limits**). With the
   setting the bound is the code's worst-case error, and every row inside
-  it is re-ranked with no cap on their count: 2-10 times as many rows
-  read and scored exactly at 16-64 dimensions, 1.1-4.6 times the member
-  scan's latency on synthetic sets. The default stays 3.7's.
+  it is re-ranked with no cap on their count. Measured on synthetic sets
+  (300,000 rows, 200 queries, one machine, default and exact runs
+  alternated): 2-10 times as many rows read and scored exactly at 16-64
+  dimensions and 1.8-5.1 times the member scan's warm latency (5.1 times
+  at 32 dimensions, 1.5-2.3 times cold); at 384 dimensions 3.9 times the
+  rows and 2.8 times the latency, most members being re-ranked. The
+  uncapped candidate list (one entry per admitted row) is not charged to
+  the search workspace's plan, so for a large tight member cluster it can
+  grow past the search's planned share. The default stays 3.7's.
 - Vector search: `NAMIDB_VECTOR_EF_NARROWS_PROBE=1` (opt-in) lets an `ef`
   below the default 64 narrow the probe in proportion (`ef: 16` probes a
   quarter of the 128-leaf floor), as the procedure documentation always
@@ -2707,8 +2713,10 @@ affects 3.7.0 unless it says otherwise.
 - **Filtered vector search, member scan.** A filtered search whose members
   are spread over the corpus can miss a true top-`k` member: 21 of 57,600
   searches over 1,800 index builds at 16 dimensions (the widening route was
-  exact every time). A bound that cannot fail cost 1.1-4.6 times the member
-  scan's latency at 16-64 dimensions, so it is not the default:
+  exact every time). A bound that cannot fail cost 1.8-5.1 times the
+  member scan's warm latency at 16-64 dimensions (2.8 times at 384) and
+  its candidate list is held outside the search workspace's plan, so it is
+  not the default:
   `NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1` turns it on (see **Added**).
 - **LDBC Interactive 1 and 2, and short reads 3-5, are slower than on
   3.7.0.** On one LDBC SF1 store, the final 3.8.0 build paired with two

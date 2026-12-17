@@ -1470,7 +1470,9 @@ impl Selector {
 
     /// Keep every candidate whose upper bound reaches the threshold, however
     /// many (the exact member scan: a count cap would drop rows its bound
-    /// cannot rule out).
+    /// cannot rule out). The workspace plan still charges only
+    /// [`Selector::workspace_bytes`] (`4 * cap` candidates), so a larger set
+    /// is held outside the plan.
     fn uncapped(mut self) -> Self {
         self.capped = false;
         self
@@ -2584,8 +2586,13 @@ impl VectorV5Reader {
     ///
     /// `uncut` (the member scan, whose result is the exact top-`k` of its
     /// members) never cuts: it re-ranks every candidate whose bound still
-    /// reaches the `k`-th score, as 3.5.4 did. Its candidates are already
-    /// capped at [`MEMBER_CANDIDATE_CAP`], so this bounds nothing new.
+    /// reaches the `k`-th score, as 3.5.4 did. By default its candidates are
+    /// already capped at [`MEMBER_CANDIDATE_CAP`], so this bounds nothing
+    /// new. With `NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1` the candidate list has
+    /// no count cap ([`Selector::uncapped`]): every row the exact bound
+    /// admits is re-ranked, and the list (one [`Candidate`] per admitted
+    /// row, up to the member count) is not charged to the search workspace
+    /// beyond the `4 * MEMBER_CANDIDATE_CAP` rows [`rabitq_plan`] reserves.
     #[allow(clippy::too_many_arguments)]
     async fn rerank_in_waves(
         &self,
