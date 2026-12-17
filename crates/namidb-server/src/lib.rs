@@ -3073,6 +3073,7 @@ async fn read_body_within(
 ) -> Result<axum::body::Bytes, BodyReadError> {
     use axum::body::HttpBody;
     let mut buf: Vec<u8> = Vec::new();
+    let mut charged = false;
     loop {
         let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx));
         let Ok(frame) = tokio::time::timeout_at(deadline, next).await else {
@@ -3089,7 +3090,12 @@ async fn read_body_within(
                     if observed > max_bytes {
                         return Err(BodyReadError::TooLarge { observed });
                     }
-                    while !preread.try_charge(data.len()) {
+                    // The whole read limit is taken at the first byte, all
+                    // or nothing: a read that has started can always finish
+                    // (or end at its deadline), and reads waiting for room
+                    // hold nothing, so bodies that each fit never hold the
+                    // read-ahead between them half read.
+                    while !charged && !preread.try_charge(max_bytes) {
                         let now = tokio::time::Instant::now();
                         if now >= deadline {
                             return Err(BodyReadError::Late {
@@ -3098,6 +3104,7 @@ async fn read_body_within(
                         }
                         tokio::time::sleep_until(deadline.min(now + PREREAD_ROOM_POLL)).await;
                     }
+                    charged = true;
                     buf.extend_from_slice(data);
                 }
             }
@@ -14212,6 +14219,79 @@ mod tests {
         }
         assert_eq!(governor.idle_preread_bytes(), 0, "every byte given back");
         assert_eq!(governor.idle_grants(), 1, "only RETURN 1 took the grant");
+    }
+
+    /// Several clients that send whole bodies at once, each inside the
+    /// read-ahead but together over it, must all be answered: one whose
+    /// body has arrived takes the grant and gives its bytes back, so the
+    /// others get room. Counting bytes as they arrive must not let
+    /// half-read bodies hold the whole read-ahead between them until every
+    /// one of them is refused at its deadline.
+    #[tokio::test]
+    async fn concurrent_whole_bodies_over_the_read_ahead_are_all_answered() {
+        use futures::StreamExt;
+        let label = "idle-concurrent-whole-bodies";
+        let (store, paths) = namidb_storage::parse_uri(&format!("memory://{label}")).unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        // The default admission wait (10 s); the request's own window is 2 s.
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .with_admission_wait(std::time::Duration::from_secs(10)),
+        );
+        let state = AppState::new(writer, None, label.into())
+            .with_memory_governor(Arc::clone(&governor))
+            .with_query_timeout(std::time::Duration::from_secs(4));
+        let app = build_router(state.clone());
+        const BODY: usize = 1_000_000;
+        let json = serde_json::json!({ "query": "RETURN 1 AS one" }).to_string();
+        let mut whole = vec![b' '; BODY - json.len()];
+        whole.extend_from_slice(json.as_bytes());
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let app = app.clone();
+            let chunks: Vec<bytes::Bytes> = whole
+                .chunks(64 << 10)
+                .map(bytes::Bytes::copy_from_slice)
+                .collect();
+            tasks.push(tokio::spawn(async move {
+                // Each chunk arrives after the others had a turn, as frames
+                // of concurrent connections do.
+                let body = futures::stream::iter(chunks).then(|chunk| async move {
+                    tokio::task::yield_now().await;
+                    Ok::<_, std::io::Error>(chunk)
+                });
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v0/cypher")
+                        .header("content-type", "application/json")
+                        .header("content-length", BODY.to_string())
+                        .body(Body::from_stream(body))
+                        .unwrap(),
+                )
+                .await
+            }));
+        }
+        let mut statuses = Vec::new();
+        for task in tasks {
+            let response = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                .await
+                .expect("answered")
+                .unwrap()
+                .unwrap();
+            let status = response.status();
+            let text = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            statuses.push((status, String::from_utf8_lossy(&text).into_owned()));
+        }
+        assert!(
+            statuses.iter().all(|(status, _)| *status == StatusCode::OK),
+            "whole bodies refused (grants {}): {statuses:#?}",
+            governor.idle_grants()
+        );
     }
 
     /// Idle admission (3.8) with a body that does arrive: read first, then
