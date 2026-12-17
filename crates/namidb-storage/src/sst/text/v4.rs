@@ -1583,18 +1583,20 @@ impl TextV4Reader {
         block_cache::ObjectBlocks::for_object(self.block_object)
     }
 
-    /// The cached decoded postings (no positions) of `reference`, when the
-    /// cache holds that exact block and it agrees with its directory entry.
+    /// The cached decoded postings of `reference` (with positions when
+    /// `keep_positions`), when the cache holds that exact block and it
+    /// agrees with its directory entry.
     fn cached_postings(
         &self,
         blocks: Option<&block_cache::ObjectBlocks>,
         reference: &PostingBlockRef,
         keep_positions: bool,
     ) -> Option<Arc<PostingBlock>> {
-        if keep_positions {
-            return None;
-        }
-        let postings = blocks?.postings(reference.wire.offset, reference.wire.raw_xxh3)?;
+        let postings = blocks?.postings(
+            reference.wire.offset,
+            reference.wire.raw_xxh3,
+            keep_positions,
+        )?;
         (postings.len() == reference.posting_count as usize
             && postings.first_doc() == Some(reference.first_doc)
             && postings.last_doc() == Some(reference.last_doc))
@@ -1602,7 +1604,8 @@ impl TextV4Reader {
     }
 
     /// Authenticate, decompress and decode one posting block, keeping it in
-    /// the decoded-block cache when it carries no positions.
+    /// the decoded-block cache (3.8: with its positions too, when a phrase
+    /// read them).
     fn decode_postings(
         &self,
         blocks: Option<&block_cache::ObjectBlocks>,
@@ -1612,10 +1615,8 @@ impl TextV4Reader {
     ) -> Result<(Arc<PostingBlock>, usize)> {
         let raw = decode_block(compressed, &reference.wire, "posting block")?;
         let decoded = Arc::new(decode_posting_columns(&raw, reference, keep_positions)?);
-        if !keep_positions {
-            if let Some(blocks) = blocks {
-                blocks.keep_postings(reference.wire.offset, reference.wire.raw_xxh3, &decoded);
-            }
+        if let Some(blocks) = blocks {
+            blocks.keep_postings(reference.wire.offset, reference.wire.raw_xxh3, &decoded);
         }
         Ok((decoded, raw.capacity()))
     }
@@ -3802,8 +3803,11 @@ impl TextV4Reader {
             plan.blocks.retain(|(cursor, block)| {
                 let cursor = &cursors[*cursor];
                 let reference = &cursor.blocks[*block];
-                cursor.keep_positions
-                    || !blocks.holds_postings(reference.wire.offset, reference.wire.raw_xxh3)
+                !blocks.holds_postings(
+                    reference.wire.offset,
+                    reference.wire.raw_xxh3,
+                    cursor.keep_positions,
+                )
             });
         }
         if plan.blocks.is_empty() {
@@ -4627,11 +4631,13 @@ impl TextV4Reader {
             let Some(reference) = cursor.blocks.get(first) else {
                 continue;
             };
-            if !cursor.keep_positions
-                && blocks.is_some_and(|blocks| {
-                    blocks.holds_postings(reference.wire.offset, reference.wire.raw_xxh3)
-                })
-            {
+            if blocks.is_some_and(|blocks| {
+                blocks.holds_postings(
+                    reference.wire.offset,
+                    reference.wire.raw_xxh3,
+                    cursor.keep_positions,
+                )
+            }) {
                 continue;
             }
             let room = window - held;
@@ -10640,6 +10646,52 @@ mod tests {
                 walked.postings_decoded
             );
             assert!(skipped.posting_blocks_skipped > walked.posting_blocks_skipped);
+        }
+
+        /// A phrase term's blocks decoded with their positions are kept in
+        /// the decoded-block cache (3.8): a repeated phrase search reads no
+        /// posting block from the store and answers the same, bit for bit.
+        #[tokio::test]
+        async fn phrase_blocks_are_served_from_the_decoded_block_cache() {
+            if !crate::test_process::run_in_own_process(
+                module_path!(),
+                "phrase_blocks_are_served_from_the_decoded_block_cache",
+            ) {
+                return;
+            }
+            set_text_block_cache_for_tests(Some(64 << 20));
+            let (source, reader) = reader(4_000, None).await;
+            for text in ["\"c1 c2\"", "\"w0 c1\" w7", "\"c3 c4 c5\""] {
+                let query = parse_query(text);
+                track_postings(&source, &reader, &query).await;
+                let global = base_global_stats(&reader, &query).await;
+                let exhaustive = reader
+                    .search_query_exact(&query, &global, 10, &[])
+                    .await
+                    .unwrap();
+                source.take();
+                let first = block_max(&reader, &query, &global, 10, Default::default())
+                    .await
+                    .unwrap();
+                let (first_rounds, _) = source.take();
+                let second = block_max(&reader, &query, &global, 10, Default::default())
+                    .await
+                    .unwrap();
+                let (second_rounds, second_bytes) = source.take();
+                assert_search_parity(&exhaustive, &first);
+                assert_search_parity(&exhaustive, &second);
+                assert!(
+                    first_rounds > 0,
+                    "{text}: the first search reads its blocks"
+                );
+                assert_eq!(
+                    (second_rounds, second_bytes),
+                    (0, 0),
+                    "{text}: the repeat reads no posting block"
+                );
+            }
+            clear_text_block_cache();
+            set_text_block_cache_for_tests(None);
         }
 
         /// The read-ahead windows share 8 MiB in proportion to each list's
