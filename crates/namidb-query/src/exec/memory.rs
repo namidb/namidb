@@ -779,89 +779,14 @@ pub async fn with_query_memory<F: Future>(
         Some(budget) => {
             let hook: Arc<dyn namidb_storage::cancel::MemoryHook> =
                 Arc::new(StorageHook(budget.clone()));
-            let mirror = budget
-                .nodes
-                .ticket()
-                .map_or(LEDGER_MIRROR_NO_TICKET, |ticket| ticket.0.get());
             BUDGET
                 .scope(
                     budget,
-                    LedgerMirror {
-                        mirror,
-                        inner: namidb_storage::cancel::with_memory_hook(Some(hook), fut),
-                    },
+                    namidb_storage::cancel::with_memory_hook(Some(hook), fut),
                 )
                 .await
         }
         None => fut.await,
-    }
-}
-
-thread_local! {
-    /// The node ledger of the budget whose statement this thread is polling
-    /// now (3.8): [`LEDGER_MIRROR_NONE`] outside every [`with_query_memory`]
-    /// scope, [`LEDGER_MIRROR_NO_TICKET`] for a budget without a ledger
-    /// slot, else the raw [`NodeLedgerTicket`]. It mirrors what
-    /// `BUDGET.try_with(|budget| budget.nodes.ticket())` answers, set and
-    /// restored around every poll of the scoped future exactly as the
-    /// task-local itself is, but as one plain thread-local word: every node
-    /// value built reads it ([`ambient_node_ledger`]), and the task-local's
-    /// lookup (a lazily registered thread-local and a `RefCell` borrow) cost
-    /// about 20 instructions per node on node-heavy reads.
-    static LEDGER_MIRROR: std::cell::Cell<u64> = const { std::cell::Cell::new(LEDGER_MIRROR_NONE) };
-}
-
-/// [`LEDGER_MIRROR`] outside every budget scope.
-const LEDGER_MIRROR_NONE: u64 = 0;
-/// [`LEDGER_MIRROR`] inside the scope of a budget that has no ledger slot
-/// (a raw ticket is never 1: its slot index is stored plus one in the high
-/// half).
-const LEDGER_MIRROR_NO_TICKET: u64 = 1;
-
-/// The ledger a node value built on this thread now charges, as the budget
-/// scope in force says: `Err(())` outside every scope, `Ok(None)` for a
-/// budget without a ledger slot.
-#[inline]
-fn mirrored_ledger() -> Result<Option<NodeLedgerTicket>, ()> {
-    match LEDGER_MIRROR.with(std::cell::Cell::get) {
-        LEDGER_MIRROR_NONE => Err(()),
-        raw => Ok(std::num::NonZeroU64::new(raw)
-            .filter(|_| raw != LEDGER_MIRROR_NO_TICKET)
-            .map(NodeLedgerTicket)),
-    }
-}
-
-/// The future [`with_query_memory`] scopes: sets [`LEDGER_MIRROR`] for
-/// the duration of each poll of `inner` and restores the previous value
-/// after it (nested scopes, and a panic unwinding out of the poll, leave
-/// the outer value in place). The inner future is dropped with the mirror
-/// unset: a node value built while it drops carries no ledger and is
-/// charged to every holder, the 3.7 rule.
-struct LedgerMirror<F> {
-    mirror: u64,
-    inner: F,
-}
-
-impl<F: Future> Future for LedgerMirror<F> {
-    type Output = F::Output;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<F::Output> {
-        struct Restore(u64);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = LEDGER_MIRROR.try_with(|cell| cell.set(self.0));
-            }
-        }
-        // SAFETY: `inner` is structurally pinned: it is never moved out of
-        // `self` nor handed out unpinned, and `LedgerMirror` has no `Drop`
-        // impl of its own.
-        let this = unsafe { self.get_unchecked_mut() };
-        let _restore = Restore(LEDGER_MIRROR.with(|cell| cell.replace(this.mirror)));
-        // SAFETY: see above; `this` came from a pinned reference.
-        unsafe { std::pin::Pin::new_unchecked(&mut this.inner) }.poll(cx)
     }
 }
 
@@ -2137,7 +2062,10 @@ pub(crate) fn ambient_node_ledger() -> Option<NodeLedgerTicket> {
     if !node_charge_once() {
         return None;
     }
-    mirrored_ledger().ok().flatten()
+    BUDGET
+        .try_with(|budget| budget.nodes.ticket())
+        .ok()
+        .flatten()
 }
 
 /// The ledger of a copy of a node that charges `original`: the budget in
@@ -2148,9 +2076,9 @@ pub(crate) fn copy_node_ledger(original: Option<NodeLedgerTicket>) -> Option<Nod
     if !node_charge_once() {
         return None;
     }
-    match mirrored_ledger() {
+    match BUDGET.try_with(|budget| budget.nodes.ticket()) {
         Ok(scoped) => scoped,
-        Err(()) => original,
+        Err(_) => original,
     }
 }
 
@@ -4408,85 +4336,5 @@ mod tests {
         // A late charge of the ended statement is dropped.
         flush_node_ledger(last, 1 << 20);
         assert_eq!(word_bytes(slot.0.load(Ordering::Acquire)), 0);
-    }
-
-    /// The thread-local mirror node values read answers what the budget
-    /// task-local answers: the innermost scope's ledger while its future is
-    /// polled (across yields, and restored after a nested scope ends), no
-    /// ledger outside every scope and on a task spawned without one, and
-    /// the original's ledger for a copy made outside every scope.
-    #[test]
-    fn the_ledger_mirror_follows_the_budget_scope() {
-        let task_local = || {
-            BUDGET
-                .try_with(|budget| budget.nodes.ticket())
-                .ok()
-                .flatten()
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            assert_eq!(ambient_node_ledger(), None, "outside every scope");
-            let outer = Arc::new(QueryMemoryBudget::new(usize::MAX));
-            let inner = Arc::new(QueryMemoryBudget::new(usize::MAX));
-            let (outer_ticket, inner_ticket) = (outer.nodes.ticket(), inner.nodes.ticket());
-            assert!(outer_ticket.is_some() && inner_ticket.is_some());
-            assert_ne!(outer_ticket, inner_ticket);
-            with_query_memory(Some(Arc::clone(&outer)), async {
-                assert_eq!(ambient_node_ledger(), outer_ticket);
-                assert_eq!(ambient_node_ledger(), task_local());
-                tokio::task::yield_now().await;
-                assert_eq!(ambient_node_ledger(), outer_ticket, "after a yield");
-                with_query_memory(Some(Arc::clone(&inner)), async {
-                    assert_eq!(ambient_node_ledger(), inner_ticket);
-                    tokio::task::yield_now().await;
-                    assert_eq!(ambient_node_ledger(), inner_ticket);
-                    assert_eq!(ambient_node_ledger(), task_local());
-                    // A copy made inside a scope charges that scope.
-                    assert_eq!(copy_node_ledger(outer_ticket), inner_ticket);
-                })
-                .await;
-                assert_eq!(ambient_node_ledger(), outer_ticket, "restored");
-                // A task spawned without a scope of its own has none.
-                let spawned =
-                    tokio::spawn(async { (ambient_node_ledger(), copy_node_ledger(None)) })
-                        .await
-                        .unwrap();
-                assert_eq!(spawned, (None, None));
-            })
-            .await;
-            assert_eq!(ambient_node_ledger(), None, "after the scope");
-            // A copy made outside every scope keeps the original's ledger.
-            assert_eq!(copy_node_ledger(outer_ticket), outer_ticket);
-            // A node built in the scope carries the ledger: it charges it.
-            let node =
-                with_query_memory(Some(Arc::clone(&outer)), async { big_node(10_000) }).await;
-            assert!(node.heap.charged_once());
-            let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&node)));
-            assert!(outer.node_bytes() >= 10_000);
-            drop(node);
-            assert_eq!(outer.node_bytes(), 0);
-        });
-    }
-
-    /// A poll that panics leaves the mirror as it found it: a statement
-    /// that panicked does not leave its ledger for the next node values
-    /// built on the thread.
-    #[test]
-    fn a_panicking_poll_restores_the_ledger_mirror() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.block_on(with_query_memory(Some(budget), async {
-                assert!(ambient_node_ledger().is_some());
-                panic!("statement panicked");
-            }))
-        }));
-        assert!(caught.is_err());
-        assert_eq!(ambient_node_ledger(), None);
-        assert_eq!(LEDGER_MIRROR.with(std::cell::Cell::get), LEDGER_MIRROR_NONE);
     }
 }
