@@ -2859,6 +2859,49 @@ the entries under Added, Changed and Fixed have the detail.
   `MIMALLOC_PURGE_DELAY=1000` gives a 1 GiB engine that mostly reads the
   faster setting.
 
+- **Opening a namespace with a large unflushed WAL took about twice as long
+  as on 3.7.0 (3.8.0 release candidates only).** To count the property
+  names of the rows replayed from the WAL, and to check their values
+  against the limits, the open decoded every replayed node whose
+  properties are stored in the binary form (any node with a list of
+  numbers, a vector or bytes) into a full property map. It now walks the
+  stored bytes: it reads each name and skips each value while checking its
+  depth, size and nested key lengths, so the same names are counted and
+  the same values reported, without building the values. A test counts the
+  decodes of 200 replayed binary nodes (200 before, 0 now). Measured on a
+  test machine (2,000,000 nodes with a list each, written by 3.7.0 and
+  killed before a flush; the time from start to a healthy `/v0/health`,
+  median of four paired rounds on the same cores, with a second copy of
+  each build as control): 3.7.0 1.93 s (its copy 1.93 s), the build
+  before this fix 3.83 s, this build 2.02 s (its copy 2.02 s). The
+  remaining 0.09 s (about 5 %) is the walk itself, which 3.7.0 does not do.
+
+- **Bulk updates, updates by an unindexed match and reads of wide list
+  values were 8-13 % slower than 3.7.0 (3.8.0 release candidates
+  only).** Two costs were found with a profiler. The byte readers of the
+  node property decoder had stopped being inlined, so every value read
+  made several extra calls; they are inline again. And the HTTP response's
+  size estimate, which counts a node once for every row that returns it
+  (see the node ledger above), walked every value of every row again,
+  where 3.7.0 reused the size each row had already remembered. A row now
+  also remembers whether its estimate met a node charged once to the
+  statement's ledger; a row that met none has the same size either way,
+  so the response reuses it, and only rows that hold such a node (or may,
+  after a binding was added) are walked. A test checks that remembered
+  rows without such a node are not walked again, and that rows holding
+  one, their copies and a row a node was bound into still count the node
+  for every row. Measured on a test machine (20,000 nodes of 20
+  properties, one of them a list of 1,000 integers and one a map; two
+  runs on separate cores, three rounds each, binaries rotated, a second
+  3.7.0 copy as control, within 1.1 % of 3.7.0 at the median), against
+  3.7.0: `MATCH (n:B) RETURN n.l, n.m` 1.2-2.4 % faster (the build before
+  these fixes, in the second run: 9.6 % slower), 20 updates matched by an
+  unindexed property 7.5 % faster in both runs (before: 10.1 % slower),
+  and `MATCH (n:B) SET n.g = ...` 2.4-3.0 % slower (before: 13.4 %
+  slower; see **Known limits**). Relationship and node writes (200,000
+  nodes, 400,000 relationships, three rounds) with the decoder fix were
+  level with the build before it.
+
 ### Known limits
 
 Found in the release verification and not fixed in 3.8.0; each one also
@@ -2878,6 +2921,24 @@ affects 3.7.0 unless it says otherwise.
   were level. `NAMIDB_MEMORY_SMALL_PLAN=0` or `MIMALLOC_PURGE_DELAY` give
   latency back for memory headroom; the 1 GiB vector-load figures above
   are what the defaults buy.
+  Flushes also pay for it: with 40,000 distinct node property names in
+  the namespace and a 4 GiB ceiling, a flush of 1,000 nodes took 5-14 %
+  longer than on 3.7.0 and a compaction about 7 % longer (median 8 % and
+  7 %, four paired rounds, a second 3.7.0 copy within 1 %); a profile
+  puts most of the extra time in page faults. In one paired run `MIMALLOC_PURGE_DELAY=10000` with
+  transparent huge pages allowed brought the flush to 3 % longer and
+  `NAMIDB_MEMORY_SMALL_PLAN=0` to 6 % longer, so part of the gap is not
+  the small plan and is not explained.
+
+- **Allocation-heavy work pays about 2 % for the memory guard's
+  allocation counter (3.8.0 only).** The `in_use` basis of the memory
+  guard (see **Added**) counts every allocation and free in a per-thread
+  counter. On a test machine (the 20,000-node workload of the update
+  entry in **Fixed**, two paired rounds), a build with the counter
+  removed was about 2 % faster on `MATCH (n:B) SET n.g = ...` and on the
+  wide list read, and about 5 % on the updates matched by an unindexed
+  property, than the same build with it; the bulk update stays 2.4-3.0 %
+  slower than 3.7.0.
 
 - **A 1 GiB engine under a sustained vector load runs close to 75 % of
   its container.** With freed memory returned at once (see **Fixed**),
