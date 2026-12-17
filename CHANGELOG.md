@@ -2714,9 +2714,26 @@ affects 3.7.0 unless it says otherwise.
   SST object younger than the step plus 15 minutes, so with a
   `--sweep-min-age` below that, orphans of failed uploads wait longer; it
   leaves `build/` and restore point thinning to a sweep that gets the
-  gate. The replica soak that measures this change under sustained ingest
-  (sweep starts, store size, ingest rate, data safety against the build
-  before) was not run for 3.8.0 on a quiet machine.
+  gate. It also costs a little write throughput under sustained ingest.
+  Measured in a replica soak: a 21-minute load of 8 writers with a
+  replica reading every 5 s, the engine on 3 CPUs,
+  `NAMIDB_COMPACTION_INTERVAL=30s` and
+  `NAMIDB_SWEEP_SUPERSEDED_MIN_AGE=60s`, two runs at the same time on
+  separate CPUs, the CPU sets swapped between rounds. With sweeps beside
+  steps on (the default) against the same build with
+  `NAMIDB_SWEEP_BESIDE_STEPS=0`, in five rounds: every sweep started
+  within 30 s of being due (off: waits of up to 4.4 minutes), the store at
+  the end of the load held 3.9-7.4 GB instead of 11.5-15.4 GB (32-59 % of
+  it), and the rows written were 0.5 % fewer on average (+0.04 % to
+  -0.91 %, fewer in four of five rounds), while two runs of the same
+  setting differed by 0.06 % and 0.26 %; in one round the sweeps ran for
+  69 s in all during the load, against 26 s with them off. Earlier paired
+  rounds against 3.7.0 read 0.4 % and 0.7 % fewer rows, with a store of
+  4.8 and 10.1 GB instead of 14.8 and 21.3 GB. During machine-wide stalls
+  sweeps started up to 69 s late. Nothing was lost in any run: every
+  acknowledged row read back on the primary, on the replica, after a
+  restart, and from 3.7.0 opening the store. `NAMIDB_SWEEP_BESIDE_STEPS=0`
+  gives the throughput back and keeps the larger store.
 - **Filtered vector search, member scan.** A filtered search whose members
   are spread over the corpus can miss a true top-`k` member: 21 of 57,600
   searches over 1,800 index builds at 16 dimensions (the widening route was
