@@ -306,7 +306,14 @@ on a test machine with a 4 MiB ceiling, in use 7.6 MB at rest: every
 sequential `RETURN 1` and eight concurrent ones were answered, the
 readiness probe answered 200, and a statement collecting 171 MB was
 stopped by the per-query budget with 413; 3.7.0 answered 503 to all of
-them and to the probe). Give the process at least 64 MiB.
+them and to the probe). On the same setup a client that sent its headers
+and held its body for 12 s no longer blocked the others: 12 of 12
+`RETURN 1` sent meanwhile were answered (the build before the body-first
+read refused 2 of 2 with 503 while the probe said 200). With
+`NAMIDB_QUERY_MEMORY_MAX_BYTES=0` the engine refused everything with 503
+and the probe answered 503, as 3.7.0 does, where that build had admitted
+a statement collecting 514 MB and been killed for memory. Give the
+process at least 64 MiB.
 
 The 6 GiB plan (ceiling 4.8 GiB, `NAMIDB_CACHE_MAX_BYTES` 1.5 GiB),
 200,000 passages with embeddings, closed loop for 60 s:
