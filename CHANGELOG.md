@@ -2359,22 +2359,27 @@ the entries under Added, Changed and Fixed have the detail.
   now costs one comparison); the value check before staging allocated a
   walk for every string property; an ordinary `CREATE` pattern hashed every
   node it created into a per-row set (a short list again below 64 parts);
-  and staging a node copied its whole record to set its labels (it is now
-  encoded from the borrowed record, same bytes). Measured as user-space
-  instructions and CPU cycles of the server process (`perf stat`) during
-  the statement, both versions built with the same compiler, server on 4
-  pinned cores, fresh store per run, 5 runs each: the 300,000-row string
-  `CREATE` ran 11.30 billion instructions against 3.7.0's 11.20 (+0.9 %;
-  the earlier 3.8.0 build 12.12, +8.2 %) and 3.89-3.96 billion cycles
-  against 3.87-3.96 for two copies of 3.7.0 (earlier build 4.18-4.24);
-  the integer-only `CREATE` 10.18 against 9.89 billion instructions
-  (+2.9 %; earlier build 10.70, +8.2 %) and 3.67-3.76 against 3.60-3.66
-  billion cycles (see **Known limits**). A scan `SET` over the 300,000
-  nodes (`MATCH (n:P) SET n.w = n.v + 1`) went from 15.37 to 14.50 billion
-  instructions (3.7.0: 13.53). Wall-clock rounds on the shared measurement
-  machine were too noisy that day to resolve differences of this size
-  (two 3.7.0 copies differed by up to 15 % within a round), so no time
-  ratio is claimed.
+  staging a node copied its whole record to set its labels (it is now
+  encoded from the borrowed record, same bytes); and a staged record was
+  decoded through a generic wrapper that serde_json inlined less well than
+  its own `from_slice`. Measured as user-space instructions and CPU cycles
+  of the server process (`perf stat`) during each statement, both versions
+  built with the same compiler, server on 4 pinned cores, fresh store, 8
+  paired rounds with a second 3.7.0 copy: the 300,000-row string `CREATE`
+  ran 0.8 % more instructions and 0.7 % more cycles than 3.7.0 (per-round
+  cycle ratio 0.994-1.018; the second 3.7.0 copy 0.992-1.009; the earlier
+  3.8.0 build +8.3 %), a second such statement into the same store +0.6 %
+  and +0.8 % (copy 0.999-1.009; earlier build +8.1 %), and the integer-only
+  `CREATE` +2.8 % and +3.2 % (earlier build +8.8 %; see **Known limits**).
+  On the same build without the decode change: a scan `SET` over the
+  300,000 nodes (`MATCH (n:P) SET n.w = n.v + 1`) went from +13.7 % to
+  +7.9 % instructions (+9.1 % to +3.9 % cycles); a bulk `SET` of 20,000
+  wide nodes was unchanged by this work (within the rounds' spread); an
+  LDBC SF1 load took 1,227 s against the earlier build's 1,231 s (one load
+  each, side by side). Wall-clock rounds on the shared measurement machine
+  were too noisy that day to resolve differences of this size (two 3.7.0
+  copies differed by up to 15 % within a round), so no time ratio is
+  claimed.
 
 ### Fixed
 
@@ -3064,18 +3069,22 @@ affects 3.7.0 unless it says otherwise.
   been measured on this workload.
 
 - **A bulk `CREATE` of nodes with one integer property runs about 3 % more
-  instructions than on 3.7.0 (3.8.0 only).** After the fixes listed under
-  **Changed**, the integer-only `CREATE` of 300,000 nodes ran 2.9 % more
-  user-space instructions and about 2-3 % more CPU cycles than 3.7.0 (two
-  3.7.0 copies differed by up to 1.6 % in cycles); the string `CREATE` is
-  level. What is left is spread thin: decoding each staged row in the
-  writer costs about 12 % more instructions than in 3.7.0, and the counter
-  still adds its add and compare per allocation.
+  CPU than on 3.7.0 (3.8.0 only).** After the fixes listed under
+  **Changed**, the integer-only `CREATE` of 300,000 nodes ran 2.8 % more
+  user-space instructions and 3.2 % more CPU cycles than 3.7.0 (per-round
+  cycle ratio 1.024-1.041; a second 3.7.0 copy 0.987-1.008); the string
+  `CREATE` is level. What is left is about 900 instructions per row, spread
+  thin (the counter's add and compare at each allocation and free, the
+  per-row value and name checks before staging); not traced further in
+  3.8.0.
 
-- **A scan `SET` over many nodes runs about 7 % more instructions than on
-  3.7.0 (3.8.0 only).** `MATCH (n:P) SET n.w = n.v + 1` over 300,000 nodes
-  ran 14.50 billion user-space instructions against 13.53 for 3.7.0 (the
-  earlier 3.8.0 build 15.37). Not traced further in 3.8.0.
+- **A scan `SET` or a bulk `SET` runs about 4 % more CPU than on 3.7.0
+  (3.8.0 only).** `MATCH (n:P) SET n.w = n.v + 1` over 300,000 nodes ran
+  7.9 % more user-space instructions and 3.9 % more cycles than 3.7.0 (8
+  paired rounds; the earlier 3.8.0 build +13.7 % and +9.1 %), and
+  `MATCH (n:B) SET n.g = $v` over 20,000 nodes of 20 properties about 7 %
+  more instructions and 3-4 % more cycles (6 rounds, overlapping a second
+  3.7.0 copy in some). Not traced further in 3.8.0.
 
 - **An open that replays a large WAL takes a little longer than on 3.7.0
   (3.8.0 only).** The open counts the property names of every replayed
