@@ -88,7 +88,8 @@ const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
 /// off): the allocator's prompt-return mode (freed memory goes back to the
 /// operating system at once, see [`note_allocator_pressure`]) also starts
 /// when the memory in use reaches this share of the ceiling, and ends when
-/// it is [`PROMPT_IN_USE_HYSTERESIS_PERCENT`] points under it (and resident
+/// it is [`PROMPT_IN_USE_HYSTERESIS_PERCENT`] points under it, at least
+/// 1% of the ceiling (and resident
 /// memory is under the 75% the resident rule ends at). Needs the `in_use`
 /// basis.
 ///
@@ -2962,7 +2963,11 @@ fn allocator_pressure_next_with(
     };
     if current {
         resident >= percent(max_bytes, ALLOCATOR_PRESSURE_OFF_PERCENT)
-            || in_use_at(in_use_percent.saturating_sub(PROMPT_IN_USE_HYSTERESIS_PERCENT))
+            || in_use_at(
+                in_use_percent
+                    .saturating_sub(PROMPT_IN_USE_HYSTERESIS_PERCENT)
+                    .max(1),
+            )
     } else {
         resident >= percent(max_bytes, ALLOCATOR_PRESSURE_ON_PERCENT) || in_use_at(in_use_percent)
     }
@@ -4920,6 +4925,19 @@ mod tests {
             None,
             0
         ));
+    }
+
+    /// A threshold of 5 % or less still ends prompt return once nothing is
+    /// in use and resident memory is low (the hysteresis must not reach 0).
+    #[test]
+    fn a_low_in_use_threshold_still_ends_prompt_return() {
+        let max = 921usize << 20;
+        for pct in [1usize, 3, 5] {
+            assert!(
+                !allocator_pressure_next_with(true, max, 0, Some(0), pct),
+                "prompt return never ends with NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT={pct}"
+            );
+        }
     }
 
     /// A 9 GiB engine holding 2 GiB resident with 0.5 GiB in use (the rest

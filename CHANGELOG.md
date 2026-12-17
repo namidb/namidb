@@ -2869,7 +2869,7 @@ the entries under Added, Changed and Fixed have the detail.
   the ceiling is in use, so the engine stays in that mode. Same load, 60
   minutes, on the final 3.8.0 code: 360,100 rows written, none refused, no
   errors, resident memory at most 737 MiB (10-minute medians 454-610 MiB,
-  no growth). The release candidates got there with a fixed purge delay of
+  no growth); a second run peaked at 760 MiB. The release candidates got there with a fixed purge delay of
   0 at a ceiling of 1 GiB or less (four runs: 757-776 MiB, one of them
   8 MiB over 75 % of the container) and of 1 s up to 8 GiB (the same build
   with 1 s at 1 GiB reached 864 MiB and refused 24 queries and 1 write in
@@ -2987,6 +2987,16 @@ affects 3.7.0 unless it says otherwise.
   not found. Point reads in the same runs took 0.26-0.27 ms at the median
   against 3.7.0's 0.23-0.24 ms, the same with the release candidates and
   with `NAMIDB_MEMORY_SMALL_PLAN=0`; not found either.
+  All of this holds while less than 30 % of the ceiling is in use. An
+  engine that holds more, for example a small engine whose cache has
+  filled (hosted plans give the cache about 31 % of the ceiling), stays in
+  prompt-return mode and reads as the release candidates did: with a
+  512 MiB container (ceiling 410 MiB, cache 128 MiB) warmed by 50,000
+  values of 4 KB, the same read took 166 ms on average against 3.7.0's
+  85-95 ms (1.7-1.9x, one run), and 2.0x at 921 MiB with the mode forced
+  on. Entering the mode only when resident memory is also near the
+  ceiling would avoid it; that needs the 60-minute 1 GiB write run
+  repeated and is not in 3.8.0.
 
 - **Flushes and compactions with very many property names are slower on
   a small plan than on 3.7.0 (3.8.0 only).** With 40,000 distinct node
@@ -3021,7 +3031,8 @@ affects 3.7.0 unless it says otherwise.
 - **A 1 GiB engine under a sustained vector load runs close to 75 % of
   its container.** With freed memory returned at once (see **Fixed**),
   768 dimensions at 100 rows a second for 60 minutes peaked at 737 MiB
-  resident on the final code (757-776 MiB in four runs of a release
+  and 760 MiB resident in two runs of the final code (766 MiB anonymous
+  in the second, 2 MiB under 75 % of the container; 757-776 MiB in four runs of a release
   candidate, one of which crossed 75 % of the container) and refused
   nothing, but the peaks are memory in use: about
   315 MiB of caches and vector tail tiers, each base build's work, and
