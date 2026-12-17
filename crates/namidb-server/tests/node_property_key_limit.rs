@@ -300,8 +300,13 @@ async fn node_property_names_past_the_catalog_limit_are_refused_before_staging()
     drop(app);
     set_limit(64);
     let app = open(&store, poisoned).await;
-    // Reported once the open's walk over the replayed rows ends (its own
-    // thread; here within milliseconds).
+    // A write sent as soon as the server answers is checked against every
+    // name the replayed rows hold, though the open counts them on a thread
+    // of its own: staging waits for that count.
+    let (status, body) = send(&app, "CREATE (:P {fresh: 1})", json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Reported once the open's walk over the replayed rows ends (also when
+    // a write merged it first).
     let mut health = health(&app).await;
     for _ in 0..1000 {
         if health.get("stored_values").is_some_and(|v| !v.is_null()) {
