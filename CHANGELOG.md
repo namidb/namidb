@@ -2282,6 +2282,20 @@ the entries under Added, Changed and Fixed have the detail.
 
 ### Fixed
 
+- **A thread could deadlock on itself when a runtime shut down during a
+  cache miss (also in 3.7.0).** The in-memory cache under the object-range
+  cache held its lock while it spawned the fetch of a miss; on a runtime
+  that is shutting down the spawn drops the fetch at once, and the fetch's
+  drop takes the same lock. The thread then never ended, and every other
+  user of that cache shard blocked behind it. The server already bounds its
+  runtime shutdown (5 s after the 10 s HTTP drain), so a process still
+  exited; the hang showed in test runs, which wait for their runtimes. The
+  cache (foyer-memory 0.22.6, now vendored with a one-line fix like
+  foyer-storage) releases the lock before it spawns: the miss ends with an
+  error instead. On a test machine, ten SIGTERMs each of the build before
+  this fix and of 3.8.0, with 24 graph reads in flight, all exited after
+  the HTTP drain (6.7-8.9 s and 6.9-8.6 s), none needing the runtime bound.
+
 - **An engine could keep refusing every statement after planning long
   patterns (3.8.0 release candidate).** The statement cache kept every plan
   it built, bounded only by entries and text: the plan of one 1,500-step
