@@ -6269,6 +6269,16 @@ mod tests {
             superseded_min_age: Duration::ZERO,
             ..SweepSettings::default()
         };
+        periodic_sweep_with(state, manifest_store, idle_wait, settings).await
+    }
+
+    /// [`periodic_sweep`] with these settings.
+    async fn periodic_sweep_with(
+        state: &AppState,
+        manifest_store: &namidb_storage::ManifestStore,
+        idle_wait: Duration,
+        settings: SweepSettings,
+    ) -> (bool, Duration, JanitorReport) {
         let entry = state
             .compaction_scheduler
             .periodic_sweep_guard(idle_wait)
@@ -6489,6 +6499,90 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_crash_while_a_merge_publishes_its_commit_loses_nothing() {
         sweep_in_the_middle_of_a_merge(StepStage::AboutToCommit, true).await;
+    }
+
+    /// The host clock two hours ahead of the one that stamped every object
+    /// so far: a forward wall-clock step after they were written.
+    fn two_hours_ahead() -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + chrono::Duration::hours(2)
+    }
+
+    /// On a local-disk store object ages follow the host's wall clock. A
+    /// forward wall-clock step of two hours while a merge is between its
+    /// upload and its commit makes its uploads look two hours old, while
+    /// the step's monotonic age does not grow. A periodic sweep beside the
+    /// step, with a minimum age below that (zero here), keeps the uploads:
+    /// the step's age counts the wall-clock step too. The merge then
+    /// installs and the data reads back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forward_clock_step_does_not_expose_the_uploads_of_a_step_in_flight() {
+        let name = "maintenance-beside-forward-clock-step".to_owned();
+        let (_unused, paths) = namidb_storage::parse_uri(&format!("memory://{name}")).unwrap();
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let pausing = Arc::new(PausingStore::new(inner.clone()));
+        let store: Arc<dyn ObjectStore> = pausing.clone();
+        let writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let state = Arc::new(AppState::new(writer, None, name.clone()));
+        let manifest_store = namidb_storage::ManifestStore::new(store.clone(), paths.clone());
+        let ids = [NodeId::new(), NodeId::new(), NodeId::new()];
+        for (id, label) in ids.iter().zip(["first", "second", "third"]) {
+            commit_and_flush(&state, *id, label).await;
+        }
+        let inputs = referenced_objects(&store, &paths).await;
+
+        pausing.arm(StepStage::BetweenUploadAndCommit);
+        let step = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _gate = state.compaction_scheduler.compaction_guard().await;
+                run_nodes_pass(&state).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), pausing.paused.notified())
+            .await
+            .expect("the merge never reached its commit");
+        let uploaded = pausing.uploads();
+        assert!(uploaded.len() >= 2, "{uploaded:?}");
+
+        // The host clock jumps two hours forward. On a local-disk store the
+        // store's time is the host's, so the clock probe sees no skew: the
+        // in-memory store's stamps stay where they were, so the probe is
+        // off here (`--sweep-max-clock-skew 0`, local time).
+        let settings = SweepSettings {
+            min_age: Duration::ZERO,
+            superseded_min_age: Duration::ZERO,
+            guards: SweepGuards {
+                max_clock_skew: Duration::ZERO,
+                ..sweep_guards()
+            },
+            clock: LocalClock(two_hours_ahead),
+            ..SweepSettings::default()
+        };
+        let (beside, _, report) = tokio::time::timeout(
+            Duration::from_secs(60),
+            periodic_sweep_with(&state, &manifest_store, Duration::ZERO, settings),
+        )
+        .await
+        .expect("the sweep waited for the step in flight");
+        assert!(beside, "the step holds the gate: the sweep runs beside it");
+        assert_all_exist(&store, &inputs, "an input of the step in flight").await;
+        assert_all_exist(&store, &uploaded, "an upload of the step in flight").await;
+        assert!(report.skipped_in_flight >= uploaded.len(), "{report:?}");
+
+        pausing.release.notify_one();
+        let pass = tokio::time::timeout(Duration::from_secs(60), step)
+            .await
+            .expect("the step ends")
+            .unwrap();
+        assert!(
+            matches!(pass, Ok(CompactionPass::Applied { .. })),
+            "{pass:?}"
+        );
+        let referenced = referenced_objects(&store, &paths).await;
+        assert_all_exist(&store, &referenced, "a manifest reference after the step").await;
+        assert_rows_readable(&state, &ids).await;
     }
 
     /// The sweep starts within its idle wait (30 s by default) of being
