@@ -178,6 +178,18 @@ async fn values_an_earlier_release_acknowledged_flush_and_read_back() {
     assert_eq!(writer.memtable_bytes(), 0);
     assert_eq!(refused_node_ssts(&writer), (1, 1));
     check_all(&writer, &rows, "flushed").await;
+    // `namidb migrate` counts that SST as current (a rewrite would leave the
+    // pages out again), so a migrate finishes instead of rewriting it on
+    // every run.
+    assert!(
+        writer
+            .compaction_basis()
+            .rewrite_node_ssts()
+            .await
+            .unwrap()
+            .is_empty(),
+        "an SST without pages for an acknowledged value is not left to rewrite"
+    );
 
     // A second SST with pages, then a compaction of both.
     let later = NodeId::new();
