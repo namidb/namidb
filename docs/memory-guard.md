@@ -196,7 +196,7 @@ refused nothing in one 60-minute run. On a 1 GiB container the default
 is still faster than 3.7.0 (3.7.0 took 27-32% longer at `k` = 10 and
 1-9% longer at `k` = 100). It is the delay the server already switches to from 80% of any
 ceiling (`NAMIDB_ALLOCATOR_PRESSURE_RETURN`). Above 1 GiB (a 2 GiB
-container's ceiling is 1.6 GiB) the same amount of freed memory is a
+container's ceiling is 1.6-1.8 GiB) the same amount of freed memory is a
 small share of the ceiling, and reads keep the 1 s delay that saves them
 those faults. `MIMALLOC_PURGE_DELAY=0` gives a larger engine under
 sustained writes the small engine's setting; `MIMALLOC_PURGE_DELAY=1000`
