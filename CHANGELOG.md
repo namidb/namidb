@@ -2347,6 +2347,34 @@ the entries under Added, Changed and Fixed have the detail.
   computed alias 0.91, `CASE` 0.94, list building and `size` 0.87,
   grouping 0.62, `ORDER BY ... LIMIT` 0.88, a property read over 300,000
   nodes 0.93-0.98.
+- **A bulk `CREATE` costs about what it cost in 3.7.0 again.** Earlier 3.8
+  builds made a large single-statement `CREATE` 6-9 % slower than 3.7.0
+  (`UNWIND range(1, 300000) AS i CREATE (:P {v: i, s: 'x' + toString(i)})`
+  on a fresh store). The cost was spread over several per-row additions,
+  now removed while what they were for stays: the memory guard's
+  allocation counter kept a stack frame on every allocation (small blocks
+  are now counted before the allocator is called; see
+  `docs/memory-guard.md`, "Cost"); the property-name budget looked up every
+  name of every staged row four times (a row with the previous row's names
+  now costs one comparison); the value check before staging allocated a
+  walk for every string property; an ordinary `CREATE` pattern hashed every
+  node it created into a per-row set (a short list again below 64 parts);
+  and staging a node copied its whole record to set its labels (it is now
+  encoded from the borrowed record, same bytes). Measured as user-space
+  instructions and CPU cycles of the server process (`perf stat`) during
+  the statement, both versions built with the same compiler, server on 4
+  pinned cores, fresh store per run, 5 runs each: the 300,000-row string
+  `CREATE` ran 11.30 billion instructions against 3.7.0's 11.20 (+0.9 %;
+  the earlier 3.8.0 build 12.12, +8.2 %) and 3.89-3.96 billion cycles
+  against 3.87-3.96 for two copies of 3.7.0 (earlier build 4.18-4.24);
+  the integer-only `CREATE` 10.18 against 9.89 billion instructions
+  (+2.9 %; earlier build 10.70, +8.2 %) and 3.67-3.76 against 3.60-3.66
+  billion cycles (see **Known limits**). A scan `SET` over the 300,000
+  nodes (`MATCH (n:P) SET n.w = n.v + 1`) went from 15.37 to 14.50 billion
+  instructions (3.7.0: 13.53). Wall-clock rounds on the shared measurement
+  machine were too noisy that day to resolve differences of this size
+  (two 3.7.0 copies differed by up to 15 % within a round), so no time
+  ratio is claimed.
 
 ### Fixed
 
@@ -3030,6 +3058,24 @@ affects 3.7.0 unless it says otherwise.
   property, than the same build with it. Against 3.7.0 the bulk update
   measured 0-3 % slower across five paired runs (within or at the edge of
   a second 3.7.0 copy's spread in three of them).
+  Those figures predate the change that counts small blocks before the
+  allocator is called (see **Changed**, bulk `CREATE`): that change removed
+  about half of the counter's instructions on a bulk `CREATE` and has not
+  been measured on this workload.
+
+- **A bulk `CREATE` of nodes with one integer property runs about 3 % more
+  instructions than on 3.7.0 (3.8.0 only).** After the fixes listed under
+  **Changed**, the integer-only `CREATE` of 300,000 nodes ran 2.9 % more
+  user-space instructions and about 2-3 % more CPU cycles than 3.7.0 (two
+  3.7.0 copies differed by up to 1.6 % in cycles); the string `CREATE` is
+  level. What is left is spread thin: decoding each staged row in the
+  writer costs about 12 % more instructions than in 3.7.0, and the counter
+  still adds its add and compare per allocation.
+
+- **A scan `SET` over many nodes runs about 7 % more instructions than on
+  3.7.0 (3.8.0 only).** `MATCH (n:P) SET n.w = n.v + 1` over 300,000 nodes
+  ran 14.50 billion user-space instructions against 13.53 for 3.7.0 (the
+  earlier 3.8.0 build 15.37). Not traced further in 3.8.0.
 
 - **An open that replays a large WAL takes a little longer than on 3.7.0
   (3.8.0 only).** The open counts the property names of every replayed
