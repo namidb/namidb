@@ -2979,9 +2979,18 @@ affects 3.7.0 unless it says otherwise.
   four, beyond the 3.7.0 copies' spread (0.0-1.2%) each time, with
   `NAMIDB_NODE_CHARGE=holder` about half a point faster than the default,
   so most of it is outside the node ledger; IC14 took 0.4% to 1.9% longer
-  and IC12 run on its own was level (-0.2% to +0.8%). The causes of these
-  remainders are not found; they were larger before the last round of
-  fixes. A store that 3.7.0 left with an L0 backlog is
+  and IC12 run on its own was level (-0.2% to +0.8%). In the rounds of
+  the release build itself, on the same store as an upgrade leaves it
+  (four short rounds and two complex, test builds running on other cores
+  of the host), the short reads averaged -2.0% to +1.4% against 3.7.0:
+  IS3 took 1.4% longer (beyond the 3.7.0 copies' spread in two rounds of
+  four), IS1 0.6% (beyond it in one), IS4, IS5 and IS7 were level and IS2
+  and IS6 2.0% faster; IC14 took 0.8% and 0.9% longer, IC13 3.0% longer
+  in one round and 1.1% less in the other, IC6 2.0% and 1.0% less, IC8
+  was level, IC1 and IC2 0.4% and 2.5% faster on average, and IC3, IC4,
+  IC5, IC7, IC9, IC10, IC11 and IC12 5% to 68% faster.
+  The causes of these remainders are not found; they were larger before
+  the last round of fixes. A store that 3.7.0 left with an L0 backlog is
   compacted at open by 3.7.0 and by 3.8.0 alike, into the same SSTs (byte
   for byte but for file ids and timestamps); a server that opens a store
   an earlier process compacted (an upgrade of a store 3.7.0 already
