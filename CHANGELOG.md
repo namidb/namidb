@@ -2779,7 +2779,14 @@ the entries under Added, Changed and Fixed have the detail.
   control 0.998, 0.998 and 0.999), with identical answers. 3.7.0 took 18-20
   s per query on the 40,000 store, and on the 3,500 store its median plain
   and phrase queries took 1.35 and 1.61 times as long and its prefix
-  queries 18 s.
+  queries 18 s. Scoring only the unflushed documents that can reach the
+  top `k` was paired the same way against the build before it (stores
+  written by 3.7.0, 200 statements per mode, identical answers): on the
+  40,000 store the earlier build's median plain and prefix queries took
+  1.150 and 1.116 times as long (control 0.996 and 0.992) and phrase
+  queries 0.990 (control 0.996, its 10th-90th percentile 0.946-1.035); on
+  the 3,500 store all three stayed inside the control's spread (1.008,
+  0.988 and 1.006, control 0.996, 0.999 and 1.001).
 - **A full-text search that outgrew its memory model fell back to the
   exact scan (also in 3.7.0).** When a search of a full-text index segment
   finished having used more working memory than it had reserved, the read
@@ -2922,7 +2929,7 @@ affects 3.7.0 unless it says otherwise.
   8 engine CPUs, three runs each of plain, phrase and prefix reads had no
   failed request and no read over 2 s (slowest 1.2, 1.6 and 1.3 s); the
   3.8 build before the change, in one run each, had 38 prefix reads over
-  2 s (slowest 2.9 s) and served 19-42 % fewer plain and prefix reads.
+  2 s (slowest 2.9 s) and served 26-42 % fewer plain and prefix reads.
   With 5 engine CPUs, 10, 29 and 5 of 61,439, 32,550 and 85,223 plain,
   phrase and prefix reads took longer than 2 s (slowest 2.3, 2.6 and 2.1
   s), against 473 of 56,787 plain reads (slowest 4.6 s) before the
