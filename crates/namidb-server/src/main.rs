@@ -659,14 +659,15 @@ fn mimalloc_pressure(prompt: bool) {
 
 /// Apply [`DEFAULT_PURGE_DELAY_MS`] unless the operator set
 /// `MIMALLOC_PURGE_DELAY` (mimalloc reads that itself; `1000` restores the
-/// allocator's own default). 3.8: a small plan (a ceiling under 8 GiB,
-/// `memory_max_bytes`) keeps mimalloc's one second: there, freed memory
-/// held for ten seconds is a large share of the ceiling. A ceiling of 1 GiB
-/// or less purges at once (delay 0, what the prompt-return mode sets near
-/// any ceiling): under sustained writes even one second of freed memory
-/// took a 1 GiB engine to its backstop
-/// ([`namidb_server::memory::PROMPT_PURGE_MAX_BYTES`]).
-fn tune_allocator(memory_max_bytes: usize) {
+/// allocator's own default). The same on every plan, as in 3.7.0: a small
+/// plan (a ceiling under 8 GiB) returns freed memory at once only while
+/// much of its ceiling is in use or resident
+/// ([`namidb_server::memory::PROMPT_IN_USE_ENV`], the prompt-return mode
+/// set by [`mimalloc_pressure`]). The 3.8 release candidates purged at
+/// once at a ceiling of 1 GiB or less and after 1 s under 8 GiB whatever
+/// was in use, and reads that reuse their working memory paid page faults
+/// for it on every statement.
+fn tune_allocator() {
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
         // SAFETY: `mi_option_get` only reads the option (mimalloc parses the
         // environment variable on first read).
@@ -674,8 +675,7 @@ fn tune_allocator(memory_max_bytes: usize) {
         NORMAL_PURGE_DELAY_MS.store(delay as isize, std::sync::atomic::Ordering::Relaxed);
         return;
     }
-    let delay = namidb_server::memory::allocator_purge_delay_ms(memory_max_bytes)
-        .map_or(DEFAULT_PURGE_DELAY_MS, |ms| ms as std::os::raw::c_long);
+    let delay = DEFAULT_PURGE_DELAY_MS;
     NORMAL_PURGE_DELAY_MS.store(delay as isize, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: `mi_option_set` only stores the option's value; it is read on
     // the next purge decision.
@@ -892,7 +892,7 @@ fn main() -> anyhow::Result<()> {
 
     let memory_max_bytes = namidb_server::memory::resolve_memory_max_bytes(&cli.memory_max_bytes)
         .map_err(anyhow::Error::msg)?;
-    tune_allocator(memory_max_bytes);
+    tune_allocator();
     limit_transparent_huge_pages(memory_max_bytes);
     // 3.7: an unset NAMIDB_CACHE_MAX_BYTES is derived from the ceiling.
     namidb_storage::set_memory_ceiling_bytes(memory_max_bytes);
@@ -995,18 +995,12 @@ mod tests {
             before == 1000 || before == DEFAULT_PURGE_DELAY_MS,
             "option 15 is not the purge delay: {before}"
         );
-        tune_allocator(0);
+        tune_allocator();
         // SAFETY: as above.
         let after = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
         assert_eq!(after, DEFAULT_PURGE_DELAY_MS);
-        // 3.8: a small plan keeps mimalloc's own second.
-        if namidb_server::memory::small_plan(4 << 30) {
-            tune_allocator(4 << 30);
-            // SAFETY: as above.
-            let small = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
-            assert_eq!(small, 1_000);
-            tune_allocator(0);
-        }
+        // A small plan keeps the same delay (3.7.0's); it purges at once
+        // only in prompt-return mode (below).
         // 3.7: near the ceiling the delay is zero, then back to normal.
         mimalloc_pressure(true);
         // SAFETY: as above.
@@ -1016,6 +1010,24 @@ mod tests {
         // SAFETY: as above.
         let normal = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
         assert_eq!(normal, DEFAULT_PURGE_DELAY_MS);
+    }
+
+    /// A small plan keeps 3.7.0's purge delay: a read on a 921 MiB engine
+    /// that reuses its working memory took 2.1x 3.7.0's time when the
+    /// allocator returned freed memory at once whatever was in use. Freed
+    /// memory goes back at once only in prompt-return mode.
+    #[test]
+    fn a_small_plan_keeps_the_purge_delay_of_3_7_0() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+            return;
+        }
+        // Whatever the ceiling (a 921 MiB engine here): the ceiling only
+        // decides when prompt-return mode starts.
+        tune_allocator();
+        // SAFETY: reading an option has no preconditions.
+        let delay = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        assert_eq!(delay, DEFAULT_PURGE_DELAY_MS);
     }
 
     /// A small plan turns transparent huge pages off for the process; no
