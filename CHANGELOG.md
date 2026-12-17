@@ -2410,7 +2410,9 @@ the entries under Added, Changed and Fixed have the detail.
   bindings nothing above it reads, now bounded per plan at 4,096 names plus
   4 per operator: hops past that bound keep every binding below them, with
   the same answers; a statement of a few hops trims as 3.7.0 did however
-  many names it reads). Peak live heap to plan a `MATCH` of 500 / 1,000 /
+  many names it reads; a hop reading 260 of 300 or 600 carried names ran
+  4-5% faster than on 3.7.0 and within 1.1% of 3.8.0 before this bound,
+  paired on a test machine). Peak live heap to plan a `MATCH` of 500 / 1,000 /
   1,500 / 2,000 / 4,000 steps on an empty store went from 10 / 40 / 92 /
   157 / 626 MB to 1.0 / 2.0 / 3.1 / 4.0 / 6.5 MB, and to run it from 21 /
   82 / 187 / 333 / 1,344 MB to 0.7 / 1.0 / 1.4 / 1.7 / 3.0 MB (test build,
