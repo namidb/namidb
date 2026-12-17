@@ -2377,7 +2377,7 @@ the entries under Added, Changed and Fixed have the detail.
   refused (503 `memory_pressure`, connection closed) and gives its bytes
   back. A chunked body, or one declared larger than 4 MiB, may read 1 MiB
   and is refused for memory if longer, as 3.7.0 refused every statement
-  over its ceiling. Tests: slow clients declaring 1 MiB each, five slow
+  over its ceiling. Tests: four slow clients declaring 1 MiB each, five slow
   chunked clients, five declaring 8 MiB and two hundred declaring 32 KiB
   each left `RETURN 1` answered (each spent the shared allowance and had
   it refused before), and stalled bodies are refused at their deadline.
