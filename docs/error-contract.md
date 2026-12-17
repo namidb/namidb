@@ -178,7 +178,7 @@ and `namidb_read_live_memory_bytes{kind}`. A read whose client left stays in
   retryable, Bolt `DatabaseError` (a configuration problem).
 - `query_too_expensive` (422) is new: a full-text search whose cost, known
   before any posting is read, exceeds `NAMIDB_SEARCH_TEXT_MAX_TERMS` or
-  `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES`.
+  `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (both opt-in, off by default).
 - A deadline that passed in a queue or on a warm-up build is a retryable 503
   (`overloaded` or `warming`), not a 504.
 - The scan permit's wait is bounded by the admission window.

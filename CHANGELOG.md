@@ -297,12 +297,16 @@ the entries under Added, Changed and Fixed have the detail.
 
 **Search**
 
-- Full-text: a search above `NAMIDB_SEARCH_TEXT_MAX_TERMS` (1024) distinct
-  terms, or one that would walk more than
-  `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB) of one segment's postings,
-  fails before any posting is read with 422 `query_too_expensive` (`0`
-  removes each limit); so does a query whose term statistics do not fit
-  the search workspace (3.7 ran the exact flat scan of the whole label).
+- Full-text: two new opt-in limits, both off by default (`0`), so every
+  search 3.7.0 answered is still answered: with
+  `NAMIDB_SEARCH_TEXT_MAX_TERMS` set, a search above that many distinct
+  terms, and with `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` set, one that would
+  walk more than that many bytes of one segment's postings, fails before
+  any posting is read with 422 `query_too_expensive`. (The 3.8.0 release
+  candidates set them to 1024 terms and 1 GiB and refused searches 3.7.0
+  answered, for example one of 1,100 distinct terms.) A query whose term
+  statistics do not fit the search workspace runs the exact flat scan of
+  the whole label, as in 3.7.
   MaxScore takes up to `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` (256; 3.7: 64)
   terms. Hits and scores are unchanged.
 - Vector, with RaBitQ codes: by default the probe width and the first exact
@@ -1049,8 +1053,8 @@ the entries under Added, Changed and Fixed have the detail.
   is a retryable 503 `warming` (with `eta_ms`) instead of a 504. A 504
   `timeout` now says how the time was spent (`queued_ms`, `executed_ms`,
   `timeout_ms`). New `query_too_expensive` (422, gql 54000, Bolt
-  `ResourceLimitExceeded`) for a full-text search refused by its cost bound
-  before any read. Codes on answers that had none: `writer_busy`
+  `ResourceLimitExceeded`) for a full-text search refused by an opt-in cost
+  bound before any read. Codes on answers that had none: `writer_busy`
   (`applied: false`), `writer_unavailable`, `namespace_unavailable`,
   `storage_degraded` (the persistence-degraded 507; Bolt no longer
   `TransientError`), `storage_error` (retryable store or file-system
@@ -1435,16 +1439,17 @@ the entries under Added, Changed and Fixed have the detail.
   cursor twice per scored document to find the next due block.
 - Full-text search: new storage error `SearchQueryTooExpensive`
   (deterministic; change the query, do not retry), raised before any posting
-  is read when a query has more distinct analysed terms than
-  `NAMIDB_SEARCH_TEXT_MAX_TERMS` (default 1024; `0` = no limit; phrase words
-  count, and each prefix `foo*` counts once, not its up to 64 expansions,
-  so a statement answers or fails the same way with or without the
-  full-text index), when a multi-term window-scorer search would
-  walk more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB; `0` = no limit)
-  of one segment's postings, or when the query's term statistics do not fit
-  the search workspace (3.7 sent that last case to the exact flat scan of the
-  whole label). It answers 422 `query_too_expensive` over HTTP (Bolt
-  `ResourceLimitExceeded`; see the error contract above). Every
+  is read only when an operator opts in: when a query has more distinct
+  analysed terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS` (default `0`, no limit;
+  phrase words count, and each prefix `foo*` counts once, not its up to 64
+  expansions, so a statement answers or fails the same way with or without
+  the full-text index), or when a multi-term window-scorer search would walk
+  more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (default `0`, no limit) of
+  one segment's postings. A query whose term statistics do not fit the
+  search workspace goes to the exact flat scan of the whole label, as in
+  3.7 (the release candidates refused it). It answers 422
+  `query_too_expensive` over HTTP (Bolt `ResourceLimitExceeded`; see the
+  error contract above). Every
   posting store round now checks the statement deadline and cancel flag
   first.
 - Full-text search: the decoded-block cache takes read locks for
@@ -2349,6 +2354,15 @@ the entries under Added, Changed and Fixed have the detail.
   nodes 0.93-0.98.
 
 ### Fixed
+
+- **A clean shutdown during an index build logged an error (3.8.0 release
+  candidates).** Stopping a server while it created an index (an automatic
+  one after filtered reads, for example) could log `ERROR background
+  compaction failed ... Error joining spawned task: task N was cancelled`:
+  the stopping runtime cancelled the store task the index's compaction pass
+  waited for. Nothing was lost (the pass never installed, and the next
+  start redoes it); such a pass is now logged at INFO as cancelled by the
+  shutdown. Any other compaction failure is still an ERROR.
 
 - **A thread could deadlock on itself when a runtime shut down during a
   cache miss (also in 3.7.0).** The in-memory cache under the object-range
