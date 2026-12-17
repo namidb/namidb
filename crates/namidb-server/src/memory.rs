@@ -2414,9 +2414,13 @@ impl MemoryGovernor {
                         // 3.8: give retained allocator memory back once
                         // the process is idle, or when it grows large.
                         if let Some(trigger) = self.background_purge_due(&mut idle, Instant::now()) {
-                            let sweep = sweeps_idle_threads(trigger, allocator_pressure_mode());
+                            let sweep = sweep_for(trigger, allocator_pressure_mode());
+                            let running = self.running_statements();
                             let _ = tokio::task::spawn_blocking(move || {
-                                global_purge(trigger, sweep);
+                                global_purge(trigger, sweep == Sweep::Idle);
+                                if sweep == Sweep::Busy {
+                                    sweep_idle_runtime_threads_while_busy(running);
+                                }
                             })
                             .await;
                         }
@@ -2429,6 +2433,14 @@ impl MemoryGovernor {
                 namidb_storage::background::MemoryPressure::Normal,
             );
         })
+    }
+
+    /// Statements running now (the registry's count, or admitted reads).
+    fn running_statements(&self) -> usize {
+        match self.query_registry.get() {
+            Some(registry) => registry.running_count(),
+            None => namidb_storage::load::admitted_reads(),
+        }
     }
 
     /// 3.8: whether the watchdog should purge now (see
@@ -3276,18 +3288,65 @@ pub(crate) fn global_purge(trigger: PurgeTrigger, sweep_idle_threads: bool) {
     }
 }
 
-/// Whether a watchdog purge (`trigger`) also reaches the idle blocking
-/// threads: when idle, and (3.8.0) for a busy retained purge in
-/// prompt-return mode (`prompt`). A blocking thread that ran nothing since
-/// the last purge keeps its free pages, including memory other threads
-/// freed for it, until it runs again or exits; under a sustained load near
-/// the ceiling some pool threads are always idle, and with 3.7.0's 60 s
-/// keep-alive they would hold that memory for up to a minute.
-fn sweeps_idle_threads(trigger: PurgeTrigger, prompt: bool) -> bool {
+/// How a watchdog purge reaches the idle blocking threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    /// It does not.
+    None,
+    /// No statement runs: one task per blocking thread, each held until
+    /// all started ([`sweep_idle_runtime_threads`]).
+    Idle,
+    /// Statements run: fewer tasks than idle threads, none held
+    /// ([`sweep_idle_runtime_threads_while_busy`]).
+    Busy,
+}
+
+/// How a watchdog purge (`trigger`) reaches the idle blocking threads:
+/// when idle, and (3.8.0) for a busy retained purge in prompt-return mode
+/// (`prompt`). A blocking thread that ran nothing since the last purge
+/// keeps its free pages, including memory other threads freed for it,
+/// until it runs again or exits; under a sustained load near the ceiling
+/// some pool threads are always idle, and with 3.7.0's 60 s keep-alive
+/// they would hold that memory for up to a minute.
+fn sweep_for(trigger: PurgeTrigger, prompt: bool) -> Sweep {
     match trigger {
-        PurgeTrigger::Idle => true,
-        PurgeTrigger::Retained => prompt,
-        PurgeTrigger::Reclaim | PurgeTrigger::Probe => false,
+        PurgeTrigger::Idle => Sweep::Idle,
+        PurgeTrigger::Retained if prompt => Sweep::Busy,
+        PurgeTrigger::Retained | PurgeTrigger::Reclaim | PurgeTrigger::Probe => Sweep::None,
+    }
+}
+
+/// Blocking threads a sweep while statements run leaves alone, besides
+/// the purging thread and one per running statement (flushes, merges and
+/// file reads also run on the pool).
+const BUSY_SWEEP_SPARE_THREADS: usize = 4;
+
+/// How many tasks a sweep while `running` statements run starts with
+/// `alive` blocking threads: fewer than the threads that are likely idle,
+/// so that it never makes the runtime start a thread. (A task the runtime
+/// cannot hand to an idle thread starts a new one, and a sweep every 5 s
+/// also keeps every thread it reaches from reaching its keep-alive: a
+/// sweep of every thread while statements ran grew a 1 GiB engine's pool
+/// from 36 to 129 threads in ten minutes.)
+fn busy_sweep_tasks(alive: usize, running: usize) -> usize {
+    alive
+        .saturating_sub(1 + running + BUSY_SWEEP_SPARE_THREADS)
+        .min(SWEEP_MAX_THREADS)
+}
+
+/// Reach idle blocking threads while statements run (prompt-return mode):
+/// short tasks that only collect, not held, fewer than the idle threads
+/// ([`busy_sweep_tasks`]). A thread may take more than one; it collects
+/// once per purge.
+fn sweep_idle_runtime_threads_while_busy(running: usize) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    for _ in 0..busy_sweep_tasks(blocking_threads_alive(), running) {
+        SWEEP_TASKS.fetch_add(1, Ordering::Relaxed);
+        drop(handle.spawn_blocking(|| {
+            collect_if_purged();
+        }));
     }
 }
 
@@ -3315,10 +3374,9 @@ fn collect_if_purged() -> bool {
 
 /// Reach the idle blocking threads: one short task per blocking thread
 /// alive, each collecting and then waiting (up to [`SWEEP_WAIT`]) for the
-/// others to start, so one thread does not take two. Called when no
-/// statement is running, so nearly every blocking thread is idle, and in
-/// prompt-return mode while statements run ([`sweeps_idle_threads`]); a
-/// task that finds none idle makes the runtime start a thread, which has
+/// others to start, so one thread does not take two. Called only when no
+/// statement is running, so nearly every blocking thread is idle; a task
+/// that finds none idle makes the runtime start a thread, which has
 /// nothing to collect and leaves after its keep-alive.
 fn sweep_idle_runtime_threads() {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -5036,16 +5094,88 @@ mod tests {
 
     /// In prompt-return mode a busy retained purge also reaches the idle
     /// blocking threads (they keep the pages they and other threads freed
-    /// for them until they run again or exit, up to the 60 s keep-alive);
+    /// for them until they run again or exit, up to the 60 s keep-alive),
+    /// with fewer tasks than idle threads so that the runtime starts none;
     /// outside it only the idle purge does, as before.
     #[test]
     fn a_busy_purge_sweeps_idle_threads_only_in_prompt_return_mode() {
-        assert!(sweeps_idle_threads(PurgeTrigger::Idle, false));
-        assert!(sweeps_idle_threads(PurgeTrigger::Idle, true));
-        assert!(sweeps_idle_threads(PurgeTrigger::Retained, true));
-        assert!(!sweeps_idle_threads(PurgeTrigger::Retained, false));
-        assert!(!sweeps_idle_threads(PurgeTrigger::Reclaim, true));
-        assert!(!sweeps_idle_threads(PurgeTrigger::Probe, true));
+        assert_eq!(sweep_for(PurgeTrigger::Idle, false), Sweep::Idle);
+        assert_eq!(sweep_for(PurgeTrigger::Idle, true), Sweep::Idle);
+        assert_eq!(sweep_for(PurgeTrigger::Retained, true), Sweep::Busy);
+        assert_eq!(sweep_for(PurgeTrigger::Retained, false), Sweep::None);
+        assert_eq!(sweep_for(PurgeTrigger::Reclaim, true), Sweep::None);
+        assert_eq!(sweep_for(PurgeTrigger::Probe, true), Sweep::None);
+        // 36 threads, 3 statements running: the purging thread, 3 and 4
+        // spare are left alone.
+        assert_eq!(busy_sweep_tasks(36, 3), 28);
+        assert_eq!(busy_sweep_tasks(6, 3), 0);
+        assert_eq!(busy_sweep_tasks(0, 0), 0);
+    }
+
+    /// A sweep while statements run starts no runtime thread: a pool of
+    /// idle blocking threads keeps its size across many sweeps.
+    #[test]
+    fn a_busy_sweep_does_not_grow_the_blocking_pool() {
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "a_busy_sweep_does_not_grow_the_blocking_pool",
+        ) {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_keep_alive(Duration::from_secs(60))
+            .on_thread_start(on_runtime_thread_start)
+            .on_thread_stop(on_runtime_thread_stop)
+            .enable_all()
+            .build()
+            .unwrap();
+        set_runtime_workers(1);
+        rt.block_on(async {
+            // Sixteen blocking threads; then four of them stay busy (four
+            // running statements) while the others are idle.
+            let start = Arc::new(std::sync::Barrier::new(16));
+            let (release, busy_until) = std::sync::mpsc::channel::<()>();
+            let busy_until = Arc::new(Mutex::new(busy_until));
+            let mut busy = Vec::new();
+            let mut done = Vec::new();
+            for i in 0..16 {
+                let start = Arc::clone(&start);
+                let busy_until = Arc::clone(&busy_until);
+                let task = tokio::task::spawn_blocking(move || {
+                    start.wait();
+                    if i < 4 {
+                        let _ = busy_until.lock().unwrap().recv();
+                    }
+                });
+                if i < 4 {
+                    busy.push(task);
+                } else {
+                    done.push(task);
+                }
+            }
+            for task in done {
+                task.await.unwrap();
+            }
+            let before = blocking_threads_alive();
+            assert!(before >= 16, "{before}");
+            for _ in 0..50 {
+                tokio::task::spawn_blocking(|| {
+                    global_purge(PurgeTrigger::Retained, false);
+                    sweep_idle_runtime_threads_while_busy(4);
+                })
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(blocking_threads_alive(), before, "the pool grew");
+            for _ in 0..4 {
+                release.send(()).unwrap();
+            }
+            for task in busy {
+                task.await.unwrap();
+            }
+        });
     }
 
     /// A threshold of 5 % or less still ends prompt return once nothing is
