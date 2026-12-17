@@ -24965,11 +24965,22 @@ fn plan_result_names_its_columns(plan: &LogicalPlan) -> bool {
 /// bindings propagate a set; every other operator hands its children `None`,
 /// so the analysis is conservative by construction.
 fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
-    /// Largest set of live names a hop records for its input (see the
-    /// Expand arm below): far above any written pattern's, small enough
-    /// that a pattern of thousands of steps does not copy its whole
-    /// binding list once per hop.
-    const MAX_HOP_KEEP_NAMES: usize = 256;
+    /// Names all hops of one plan may record together (see the Expand arm
+    /// below): this many, plus `KEEP_NAMES_PER_OPERATOR` per operator of
+    /// the plan. Each hop keeps its own copy of its set, and the set grows
+    /// down a chain, so without a bound a pattern of thousands of steps
+    /// copies its binding list once per hop (quadratic). With it the
+    /// analysis stays linear in the plan and, like the plan, is kept with
+    /// it in the statement cache. A statement of a few hops trims its rows
+    /// as 3.7.0 did even when it reads hundreds of names (3.8.0 before this
+    /// stopped trimming below a hop whose own set passed 256 names); past
+    /// the bound the hops below keep every binding (no trimming, the same
+    /// answers).
+    const KEEP_NAMES_BASE: usize = 4096;
+    const KEEP_NAMES_PER_OPERATOR: usize = 4;
+    fn operators(plan: &LogicalPlan) -> usize {
+        1 + plan.children().into_iter().map(operators).sum::<usize>()
+    }
     fn read(expr: &Expression, live: &mut Option<BTreeSet<String>>) {
         let Some(set) = live else {
             return;
@@ -25012,6 +25023,7 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
         plan: &LogicalPlan,
         live: Option<BTreeSet<String>>,
         out: &mut HashMap<usize, BTreeSet<String>>,
+        budget: &mut usize,
     ) {
         match plan {
             LogicalPlan::Project {
@@ -25031,7 +25043,7 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
                 for item in items {
                     read(&item.expression, &mut child);
                 }
-                walk(input, child, out);
+                walk(input, child, out, budget);
             }
             LogicalPlan::Aggregate {
                 input,
@@ -25045,19 +25057,19 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
                 for (_, agg) in aggregations {
                     aggregate_reads(agg, &mut child);
                 }
-                walk(input, child, out);
+                walk(input, child, out, budget);
             }
             LogicalPlan::Filter { input, predicate } => {
                 let mut child = live;
                 read(predicate, &mut child);
-                walk(input, child, out);
+                walk(input, child, out, budget);
             }
             LogicalPlan::TopN { input, keys, .. } => {
                 let mut child = live;
                 for key in keys {
                     read(&key.expression, &mut child);
                 }
-                walk(input, child, out);
+                walk(input, child, out, budget);
             }
             LogicalPlan::Unwind { input, list, alias } => {
                 if let Some(keep) = &live {
@@ -25068,15 +25080,15 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
                     set
                 });
                 read(list, &mut child);
-                walk(input, child, out);
+                walk(input, child, out, budget);
             }
             LogicalPlan::Union {
                 left,
                 right,
                 all: true,
             } => {
-                walk(left, live.clone(), out);
-                walk(right, live, out);
+                walk(left, live.clone(), out, budget);
+                walk(right, live, out, budget);
             }
             // 3.7: `[NOT] EXISTS` keeps or drops its input rows whole; the
             // input must also keep what the subplan imports from each row.
@@ -25089,8 +25101,8 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
                     }
                     _ => None,
                 };
-                walk(input, child, out);
-                walk(subplan, None, out);
+                walk(input, child, out, budget);
+                walk(subplan, None, out, budget);
             }
             // 3.7: a hop adds its target (and relationship) to each row and
             // passes every other binding through; it reads its source, a
@@ -25117,13 +25129,20 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
                         set
                     })
                     // Each hop keeps its own copy of the set, which grows
-                    // down a chain: past a bound, keep everything below (no
-                    // trimming), so a long pattern's analysis stays linear.
-                    .filter(|set| set.len() <= MAX_HOP_KEEP_NAMES);
+                    // down a chain: past the plan's bound, keep everything
+                    // below (no trimming), so a long pattern's analysis
+                    // stays linear.
+                    .filter(|set| match budget.checked_sub(set.len()) {
+                        Some(left) => {
+                            *budget = left;
+                            true
+                        }
+                        None => false,
+                    });
                 if let Some(keep) = &child {
                     out.insert(plan as *const LogicalPlan as usize, keep.clone());
                 }
-                walk(input, child, out);
+                walk(input, child, out, budget);
             }
             // 3.7: a correlated subquery adds its subplan's bindings to each
             // input row; the input must also keep what the subplan imports.
@@ -25142,8 +25161,8 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
                     }
                     _ => None,
                 };
-                walk(input, child, out);
-                walk(subplan, None, out);
+                walk(input, child, out, budget);
+                walk(subplan, None, out, budget);
             }
             // 3.6 c-plan: a per-row node lookup (`UNWIND ... MATCH (b:L {k:
             // x})`) reads its key expressions and adds its alias to each
@@ -25152,23 +25171,23 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
             LogicalPlan::NodeById { input, id, .. } if lookups_pass_liveness() => {
                 let mut child = live;
                 read(id, &mut child);
-                walk(input, child, out);
+                walk(input, child, out, budget);
             }
             LogicalPlan::NodeByPropertyValue { input, value, .. } if lookups_pass_liveness() => {
                 let mut child = live;
                 read(value, &mut child);
-                walk(input, child, out);
+                walk(input, child, out, budget);
             }
             LogicalPlan::NodeByPropertyTuple { input, values, .. } if lookups_pass_liveness() => {
                 let mut child = live;
                 for value in values {
                     read(value, &mut child);
                 }
-                walk(input, child, out);
+                walk(input, child, out, budget);
             }
             other => {
                 for child in other.children() {
-                    walk(child, None, out);
+                    walk(child, None, out, budget);
                 }
             }
         }
@@ -25178,7 +25197,9 @@ fn collect_unwind_keep(plan: &LogicalPlan) -> HashMap<usize, BTreeSet<String>> {
     }
     let mut out = HashMap::new();
     let root = plan_result_names_its_columns(plan).then(BTreeSet::new);
-    walk(plan, root, &mut out);
+    let mut budget =
+        KEEP_NAMES_BASE.saturating_add(KEEP_NAMES_PER_OPERATOR.saturating_mul(operators(plan)));
+    walk(plan, root, &mut out, &mut budget);
     out
 }
 
@@ -25576,6 +25597,63 @@ mod tests {
         let query = crate::parser::parse(query).unwrap();
         let plan = crate::plan::lower(&query).unwrap();
         PlanRouting::analyze(&plan)
+    }
+
+    /// 3.8: a hop whose live set passes 256 names still records it, so the
+    /// rows below drop the bindings nothing above reads, as in 3.7.0 (the
+    /// first 3.8.0 build stopped recording past 256 names and carried them
+    /// all).
+    #[test]
+    fn a_hop_reading_hundreds_of_names_still_trims_what_is_dead_below_it() {
+        let mut q = String::from("MATCH (n:L) WITH n");
+        for i in 0..300 {
+            q.push_str(&format!(", {i} AS x{i}"));
+        }
+        q.push_str(" MATCH (n)-[r:T]->(m) RETURN m");
+        for i in 0..260 {
+            q.push_str(&format!(", x{i}"));
+        }
+        let query = crate::parser::parse(&q).unwrap();
+        let plan = crate::plan::lower(&query).unwrap();
+        let keep = collect_unwind_keep(&plan);
+        let hop = keep
+            .values()
+            .find(|set| set.contains("m") && set.contains("x259"))
+            .expect("the hop records what its rows keep");
+        assert!(hop.len() > 256, "{} names", hop.len());
+        assert!(
+            !hop.contains("x260") && !hop.contains("x299"),
+            "dead below the hop"
+        );
+    }
+
+    /// 3.8: the analysis of a long chain stays bounded (linear in the plan):
+    /// each hop copies its growing set, so recording every hop of a
+    /// 2,000-step chain would copy about three million names.
+    #[test]
+    fn a_long_chain_records_a_bounded_liveness_analysis() {
+        std::thread::Builder::new()
+            .stack_size(crate::STATEMENT_THREAD_STACK_BYTES)
+            .spawn(|| {
+                let mut q = String::from("MATCH (a0)");
+                for i in 1..=2000 {
+                    q.push_str(&format!("-[r{i}]->(a{i})"));
+                }
+                q.push_str(" RETURN a0, a2000");
+                let query = crate::parser::parse(&q).unwrap();
+                let plan = crate::plan::lower(&query).unwrap();
+                fn operators(plan: &LogicalPlan) -> usize {
+                    1 + plan.children().into_iter().map(operators).sum::<usize>()
+                }
+                let keep = collect_unwind_keep(&plan);
+                let recorded: usize = keep.values().map(BTreeSet::len).sum();
+                let bound = 4096 + 4 * operators(&plan);
+                assert!(recorded <= bound, "{recorded} names over {bound}");
+                assert!(recorded > 4096, "the top hops are recorded: {recorded}");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
