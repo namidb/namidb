@@ -79,9 +79,13 @@ fn a_miss_on_a_closed_runtime_ends_and_leaves_no_inflight(eviction: EvictionConf
         .build()
         .unwrap();
     let entry = live
-        .block_on(cache.get_or_fetch("k", || async {
-            Ok::<_, anyhow::Error>(Bytes::from_static(b"value"))
-        }))
+        .block_on(async {
+            cache
+                .get_or_fetch("k", || async {
+                    Ok::<_, anyhow::Error>(Bytes::from_static(b"value"))
+                })
+                .await
+        })
         .expect("the key is fetched on a live runtime");
     assert_eq!(entry.value().as_ref(), b"value");
 }
