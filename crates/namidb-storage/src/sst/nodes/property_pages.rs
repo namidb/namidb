@@ -790,53 +790,68 @@ fn append_canonical_value(
 /// the namespace. The same bounded measure the flush runs (it stops at the
 /// first ceiling crossed, and encodes nothing), under the same settings.
 pub fn check_node_property_values(properties: &BTreeMap<String, Value>) -> Result<()> {
-    static CONFIG: std::sync::OnceLock<NodePropertyPageConfig> = std::sync::OnceLock::new();
-    let config = CONFIG.get_or_init(|| NodePropertyPageConfig::from_env().unwrap_or_default());
     for (name, value) in properties {
-        if matches!(
-            value,
-            Value::Null
-                | Value::Bool(_)
-                | Value::I64(_)
-                | Value::F64(_)
-                | Value::Date(_)
-                | Value::DateTime(_)
-        ) {
-            continue;
-        }
-        let mut elements = 0u64;
-        let Err(error) = measure_value(value, 0, &mut elements, config) else {
-            continue;
-        };
-        let text = error.to_string();
-        let (setting, limit) = if text.contains("Map key") {
-            (
-                "NAMIDB_NODE_PROPERTY_MAX_NAME_BYTES",
-                config.max_property_name_bytes as u64,
-            )
-        } else if text.contains("elements exceed") {
-            (
-                "NAMIDB_NODE_PROPERTY_MAX_VALUE_ELEMENTS",
-                config.max_value_elements,
-            )
-        } else if text.contains("depth exceeds") {
-            (
-                "NAMIDB_NODE_PROPERTY_MAX_VALUE_DEPTH",
-                u64::from(config.max_value_depth),
-            )
-        } else {
-            (
-                "NAMIDB_NODE_PROPERTY_MAX_VALUE_BYTES",
-                config.max_value_bytes as u64,
-            )
-        };
-        return Err(Error::PropertyKeyLimit {
-            detail: format!("node property `{name}` cannot be stored: {text}"),
-            limit,
-            setting,
-        });
+        check_node_property_value(name, value)?;
     }
     Ok(())
+}
+
+/// [`check_node_property_values`] for one property.
+pub fn check_node_property_value(name: &str, value: &Value) -> Result<()> {
+    static CONFIG: std::sync::OnceLock<NodePropertyPageConfig> = std::sync::OnceLock::new();
+    let config = CONFIG.get_or_init(|| NodePropertyPageConfig::from_env().unwrap_or_default());
+    // `Value::Stored` is a value an earlier release acknowledged, carried
+    // unchanged by an update of the node's other properties or labels
+    // (see `crate::flush::check_value_depth`); it never comes from a
+    // statement.
+    if matches!(
+        value,
+        Value::Stored(_)
+            | Value::Null
+            | Value::Bool(_)
+            | Value::I64(_)
+            | Value::F64(_)
+            | Value::Date(_)
+            | Value::DateTime(_)
+    ) {
+        return Ok(());
+    }
+    // A value decoded from a stored record nested past the decode cut
+    // holds one below its top: acknowledged too, and carried as is.
+    if crate::flush::holds_stored(value) {
+        return Ok(());
+    }
+    let mut elements = 0u64;
+    let Err(error) = measure_value(value, 0, &mut elements, config) else {
+        return Ok(());
+    };
+    let text = error.to_string();
+    let (setting, limit) = if text.contains("Map key") {
+        (
+            "NAMIDB_NODE_PROPERTY_MAX_NAME_BYTES",
+            config.max_property_name_bytes as u64,
+        )
+    } else if text.contains("elements exceed") {
+        (
+            "NAMIDB_NODE_PROPERTY_MAX_VALUE_ELEMENTS",
+            config.max_value_elements,
+        )
+    } else if text.contains("depth exceeds") {
+        (
+            "NAMIDB_NODE_PROPERTY_MAX_VALUE_DEPTH",
+            u64::from(config.max_value_depth),
+        )
+    } else {
+        (
+            "NAMIDB_NODE_PROPERTY_MAX_VALUE_BYTES",
+            config.max_value_bytes as u64,
+        )
+    };
+    Err(Error::PropertyKeyLimit {
+        detail: format!("node property `{name}` cannot be stored: {text}"),
+        limit,
+        setting,
+    })
 }
 
 /// Why the property pages cannot store `properties` (a name or a value past
@@ -893,6 +908,14 @@ fn measure_value(
         )));
     }
     let len = match value {
+        // Kept as its stored text because it nests past the decode cut, so
+        // deeper than the pages keep.
+        Value::Stored(_) => {
+            return Err(Error::precondition(format!(
+                "node property Value depth exceeds {}",
+                config.max_value_depth
+            )))
+        }
         Value::Null => 1,
         Value::Bool(_) => 2,
         Value::I64(_) | Value::F64(_) | Value::DateTime(_) => 9,
@@ -1019,6 +1042,11 @@ fn encode_value_streaming<W: Write>(
     output: &mut CanonicalValueWriter<'_, W>,
 ) -> Result<()> {
     match value {
+        Value::Stored(_) => {
+            return Err(Error::precondition(
+                "node property Value depth exceeds what the pages keep",
+            ))
+        }
         Value::Null => output.write(&[0])?,
         Value::Bool(value) => output.write(&[1, u8::from(*value)])?,
         Value::I64(value) => {

@@ -393,12 +393,12 @@ impl ParallelMetaCollector {
             return Ok(());
         }
         let mut properties: BTreeMap<String, Value> = match &record.overflow_json {
-            Some(json) => serde_json::from_str(json)?,
+            Some(json) => crate::flush::json_from_str_deep(json)?,
             None => BTreeMap::new(),
         };
         for (name, encoded) in self.declared.iter().zip(&record.declared_properties) {
             if let Some(encoded) = encoded {
-                properties.insert(name.clone(), serde_json::from_str(encoded)?);
+                properties.insert(name.clone(), crate::flush::json_from_str_deep(encoded)?);
             }
         }
         let Some(ordinals) = live_ordinals(properties)? else {

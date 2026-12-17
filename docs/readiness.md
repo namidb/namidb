@@ -43,10 +43,12 @@ readable, and durable in the WAL.
   1,000,000 elements or 64 MiB), relationship rows nested past 127 JSON
   levels, more distinct node property names than the catalog holds. It
   names up to 8 rows of each kind and why; the same text is logged as a
-  warning at open. Such rows are kept: the flush writes the node SST that
-  holds them without property pages (its reads use the SST body), and
-  rewriting the values or deleting the nodes brings the pages back at the
-  next merge.
+  warning at open. Such rows are kept at any depth an earlier release
+  acknowledged, read back as written, flush and compact (a relationship
+  row too), and updates of their other properties or labels are accepted;
+  the flush writes the node SST that holds them without property pages
+  (its reads use the SST body), and rewriting the values or deleting the
+  nodes brings the pages back at the next merge.
 
 ## The `warm` object
 

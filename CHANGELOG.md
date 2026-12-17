@@ -189,7 +189,15 @@ the entries under Added, Changed and Fixed have the detail.
   60, 61 and 62 levels (58 for a second relationship) wrote, read,
   flushed, compacted and read back after a restart; at 63 levels (59)
   every read and flush failed. A record that 3.7.0 wrote past these
-  depths is readable, deletable and flushed again (see **Fixed**).
+  depths is readable, updatable, deletable and flushed again (see
+  **Fixed**). How deep 3.7.0 itself went (`namidb/namidb-server:3.7.0`,
+  one value built with `reduce` per fresh 2-core container on a build
+  machine): it acknowledged a list nested 44,765 levels and a map nested
+  41,194 levels, on a node and on a relationship alike, and aborted the
+  whole process (stack overflow) on its own write of a list 44,843 levels
+  or a map 41,289 levels deep; such a write was never acknowledged and
+  left nothing in the WAL. The values it acknowledged at 64 levels and
+  more, it could not read back or flush itself.
 - A node write that would give a namespace more distinct node property
   names than its property pages hold (65,536,
   `NAMIDB_NODE_PROPERTY_MAX_PROPERTIES`, or 16 MiB of names,
@@ -2387,9 +2395,63 @@ the entries under Added, Changed and Fixed have the detail.
   flush now writes that node SST without them and marks it in the manifest
   (`property_pages_refused`, which 3.7.0 ignores): the SST body and the
   exact records keep every value, and they read back identically after the
-  flush, a restart and a compaction (a node value nested deeper than about
-  62 levels too: the SST body's decoder no longer stops at 128 JSON
-  levels). New writes of such values are still refused at statement time.
+  flush, a restart and a compaction. New writes of such values are still
+  refused at statement time.
+
+  Any depth 3.7.0 acknowledged (up to 44,765 levels, see **Cypher and
+  schema**) is kept, on nodes and on relationships. A stored record nested
+  past serde_json's default recursion limit (128 JSON levels, a value about
+  62 levels deep) is decoded with its values cut at 32 levels: the lists
+  and maps below are kept as their exact stored JSON text, which is skipped
+  without recursion and written back byte for byte by the flush, the
+  compaction and an update. No storage path builds or walks a deeper tree,
+  so no thread's stack size decides whether a stored row opens, flushes or
+  compacts (before this, 3.8 builds aborted the process in the compaction
+  of a node value about 10,000 levels deep and in the open from about
+  15,000 levels, and every flush failed while a relationship row nested
+  past 127 JSON levels was in the memtable; 3.7.0 itself failed every read
+  and flush of such rows). A read returns the value as it was written: the
+  stored text is expanded on a thread of its own and the statement threads
+  (64 MiB of stack) walk the tree; a value nested past 65,536 levels,
+  deeper than any release acknowledged, reads as null with a warning in
+  the log. The embedded Python client converts a value up to 2,000 levels
+  deep into Python objects and raises `ValueError` for a deeper one (that
+  conversion runs on the caller's thread, whose stack the library does not
+  size); the server reads it back. Updating another property or a label of a node or relationship
+  holding such a value (`SET n.x`, `SET n += {..}`, `SET n:Label`,
+  `REMOVE`, `MERGE ... ON MATCH SET`) is accepted again, as 3.7.0 accepted
+  it (3.8 builds before this refused it with 400): the value rides along
+  unchanged, and only values the statement writes are checked. Checked by
+  tests that nest values to 100,000 levels on runtime threads with the
+  default 2 MiB stack (open, read, flush, update, compaction, restart,
+  delete, for a node and a relationship) and over HTTP at 100 and 3,000
+  levels; and on a build machine with stores the `namidb/namidb-server:3.7.0`
+  image wrote and was then killed (`kill -9`) with the value still in its
+  WAL: a node list 100, 10,000, 20,000 and 44,000 levels deep, a node map
+  41,000 levels deep, a relationship list 64, 10,000 and 44,000 levels deep
+  and parallel relationships 60 and 10,000 levels deep. This build opened
+  each store, read the value back equal to what was written, flushed,
+  accepted the updates of other properties and labels (five on the node,
+  two on the relationship; a further relationship between the same two
+  nodes holding a value 59 to 62 levels deep was refused with 400 before
+  this fix), refused a new
+  40-level value with 400, flushed, compacted, was killed again right after
+  an acknowledged update, reopened with every row, and deleted the rows; no
+  process aborted (before this fix the same runs aborted the compaction at
+  10,000 levels and the open at 20,000, failed the relationship flushes and
+  refused the updates). 3.7.0 opened each store this build had written,
+  flushed new writes and answered the deep rows' reads, and a compaction
+  that merged them, with the same 500 it answered before the upgrade; this
+  build then opened that
+  copy again, read, flushed and compacted it. Values past the other page
+  limits, as 3.7.0 wrote them (a list of 50,000,000 elements, a 1 GiB
+  string, a Map key of 10,000,000 bytes), read back byte for byte equal to
+  3.7.0's answer after the open, a flush, an update of another property, a
+  compaction, a restart, a rollback to 3.7.0 and back, and were deleted.
+  Before this fix that update answered 400: an HTTP or Bolt auto-commit
+  statement stages its rows through a concurrent-write fork, and the writer
+  checked the values again when it took them over, where the fork had
+  already checked the ones the statement wrote.
   When a namespace opens, the rows replayed from its WAL that the current
   checks refuse are logged (a warning naming up to 8 nodes or
   relationships and the reason) and reported in `/v0/health` as
@@ -2402,7 +2464,10 @@ the entries under Added, Changed and Fixed have the detail.
   reported the four nodes, flushed, flushed again and compacted, and every
   value read back equal to what 3.7.0 returned, also after a restart. A
   value 100 levels deep (which 3.7.0 itself could no longer read) did the
-  same.
+  same. `namidb migrate` counts a node SST written without property pages
+  for this reason as being in the current layout (rewriting it would leave
+  the pages out again) and lists such SSTs separately, so it finishes;
+  before, every run rewrote the SST and reported it as left to rewrite.
 - **Long patterns could get a small engine OOM-killed (also in 3.7.0).**
   Planning a pattern of 2,048 relationship steps took about 620 MB and was
   not counted by the query memory budget, so a 1 GiB, 2-core engine was
@@ -2458,15 +2523,20 @@ the entries under Added, Changed and Fixed have the detail.
   13.6 / 57 s and 65,536 nodes (a 1.4 MB statement) gave no answer within
   150 s, past the write timeout, on 3.7.0 as on 3.8.0 before this fix; now
   0.09 / 0.25 / 0.49 / 0.88 s. The same `CREATE` with one relationship per
-  part (2.5 MB at 65,536) took 0.27 / 0.58 / 1.17 / 5.6 s in a 3.8 build
-  (3.7.0: 13.7 s at 8,192, 58 s at 16,384); from 32,768 parts it still grew
+  part (2.1 MB at 65,536) took 3.35 / 13.8 / 58.9 / 246 s on 3.7.0 at
+  8,192 / 16,384 / 32,768 / 65,536 parts and 0.14 / 0.32 / 0.71 / 1.39 s
+  (6.1 s at 131,072) in the 3.8 build before this fix; from 32,768 parts it still grew
   faster than linear, because each part's name was inserted into the
   row's sorted bindings one at a time, shifting every name after it. A
   pattern of 64 parts or more now binds its new nodes and relationships
   in one sorted merge (before any part that reads one of them, and at the
   end): a test counts the binding entries moved and finds the same work
   per part at 8,192, 32,768 and 131,072 relationship parts (at most two
-  moves per part). Timings of this build are not measured yet. Such a `CREATE` now
+  moves per part). This build: 0.14 / 0.24 / 0.50 / 0.98 / 2.05 s at 8,192 to
+  131,072 relationship parts (median of 3 rounds, one 2-core 3 GiB container
+  per binary on a build machine, fresh store, the same toolchain for every
+  binary; an identical copy of the binary, run as a control, came within
+  10 %). Such a `CREATE` now
   honours the statement's timeout and cancellation between its parts:
   with a 2 s write timeout a 65,536-relationship `CREATE` stopped after
   2.3 s with nothing written (before, 9 s; parse and plan are not under the

@@ -1235,7 +1235,7 @@ fn encode_point_properties(
     overflow_json: Option<&str>,
 ) -> Result<Bytes> {
     let mut properties: BTreeMap<String, Value> = match overflow_json {
-        Some(json) => serde_json::from_str(json)
+        Some(json) => crate::flush::json_from_str_deep(json)
             .map_err(|error| Error::invariant(format!("edge overflow decode: {error}")))?,
         None => BTreeMap::new(),
     };
@@ -1243,7 +1243,7 @@ fn encode_point_properties(
         let Some(encoded) = encoded else {
             continue;
         };
-        let value: Value = serde_json::from_str(encoded).map_err(|error| {
+        let value: Value = crate::flush::json_from_str_deep(encoded).map_err(|error| {
             Error::invariant(format!("edge declared property '{name}' decode: {error}"))
         })?;
         properties.insert(name.clone(), value);

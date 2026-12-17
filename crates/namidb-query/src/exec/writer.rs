@@ -3753,6 +3753,7 @@ async fn apply_node_property_run(
         .iter()
         .map(|(name, value)| (name.clone(), RuntimeValue::from(value.clone())))
         .collect();
+    carry_acknowledged(&mut core_props, &keys, false)?;
     let record = NodeWriteRecord {
         properties: core_props,
         schema_version: 1,
@@ -3910,6 +3911,7 @@ async fn apply_set(
                         .iter()
                         .map(|(name, value)| (name.clone(), RuntimeValue::from(value.clone())))
                         .collect();
+                    carry_acknowledged(&mut core_props, &[key.as_str()], false)?;
                     let record = NodeWriteRecord {
                         properties: core_props,
                         schema_version: 1,
@@ -3933,6 +3935,7 @@ async fn apply_set(
                 Some(RuntimeValue::Rel(mut r)) => {
                     let mut core_props = node_runtime_props_to_core(&r.properties)?;
                     core_props.insert(key.clone(), core);
+                    carry_acknowledged(&mut core_props, &[key.as_str()], true)?;
                     let record = EdgeWriteRecord {
                         properties: core_props,
                         schema_version: 1,
@@ -4013,6 +4016,7 @@ async fn apply_set(
                     .iter()
                     .map(|(name, value)| (name.clone(), RuntimeValue::from(value.clone())))
                     .collect();
+                carry_acknowledged(&mut core_props, &[], false)?;
                 let record = NodeWriteRecord {
                     properties: core_props,
                     schema_version: 1,
@@ -4128,6 +4132,7 @@ async fn apply_set_map(
                 .iter()
                 .map(|(name, value)| (name.clone(), RuntimeValue::from(value.clone())))
                 .collect();
+            carry_acknowledged(&mut final_core, &changed, false)?;
             let record = NodeWriteRecord {
                 properties: final_core,
                 schema_version: 1,
@@ -4147,7 +4152,9 @@ async fn apply_set_map(
         }
         Some(RuntimeValue::Rel(mut r)) => {
             let final_runtime = merged_props(replace, &r.properties, &incoming);
-            let final_core = node_runtime_props_to_core(&final_runtime)?;
+            let mut final_core = node_runtime_props_to_core(&final_runtime)?;
+            let changed: Vec<&str> = incoming.iter().map(|(k, _)| k.as_str()).collect();
+            carry_acknowledged(&mut final_core, &changed, true)?;
             let record = EdgeWriteRecord {
                 properties: final_core,
                 schema_version: 1,
@@ -4215,6 +4222,7 @@ async fn apply_remove(
                 }
                 let mut core_props = node_runtime_props_to_core(&n.properties)?;
                 core_props.remove(key);
+                carry_acknowledged(&mut core_props, &[], false)?;
                 let record = NodeWriteRecord {
                     properties: core_props,
                     schema_version: 1,
@@ -4232,6 +4240,7 @@ async fn apply_remove(
             Some(RuntimeValue::Rel(mut r)) => {
                 let mut core_props = node_runtime_props_to_core(&r.properties)?;
                 core_props.remove(key);
+                carry_acknowledged(&mut core_props, &[], true)?;
                 let record = EdgeWriteRecord {
                     properties: core_props,
                     schema_version: 1,
@@ -4264,8 +4273,10 @@ async fn apply_remove(
                     .iter()
                     .filter(|l| namidb_storage::LabelSet::make_mut(&mut n.labels).remove(*l))
                     .count();
+                let mut core_props = node_runtime_props_to_core(&n.properties)?;
+                carry_acknowledged(&mut core_props, &[], false)?;
                 let record = NodeWriteRecord {
-                    properties: node_runtime_props_to_core(&n.properties)?,
+                    properties: core_props,
                     schema_version: 1,
                     ..Default::default()
                 };
@@ -5983,6 +5994,26 @@ pub(crate) fn runtime_to_core(v: &RuntimeValue, expr: &Expression) -> Result<Cor
             other.type_name()
         )),
     }
+}
+
+/// The node's or relationship's existing properties a full-record rewrite
+/// carries unchanged (every name not in `written`): one the write checks
+/// would refuse, which an earlier release acknowledged, is kept as its stored
+/// text so the update of the other properties or labels is accepted, as
+/// 3.7.0 accepted it ([`namidb_storage::flush::carry_acknowledged_value`]).
+fn carry_acknowledged(
+    props: &mut BTreeMap<String, CoreValue>,
+    written: &[&str],
+    relationship: bool,
+) -> Result<(), ExecError> {
+    for (name, value) in props.iter_mut() {
+        if written.contains(&name.as_str()) {
+            continue;
+        }
+        namidb_storage::flush::carry_acknowledged_value(name, value, relationship)
+            .map_err(|error| ExecError::Runtime(format!("property `{name}`: {error}")))?;
+    }
+    Ok(())
 }
 
 fn node_runtime_props_to_core<'a, K: AsRef<str>>(

@@ -457,7 +457,7 @@ impl WriterSession {
         for op in &set.ops {
             match op {
                 StagedOp::Node { id, labels, record } => {
-                    self.upsert_node_with_labels(labels.iter().cloned(), *id, record)?;
+                    self.upsert_fork_checked_node(labels, *id, record)?;
                 }
                 StagedOp::NodeTombstone { id } => {
                     self.tombstone_node("", *id)?;

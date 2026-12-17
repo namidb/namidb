@@ -2934,6 +2934,25 @@ impl WriterSession {
         self.stage_node_upsert(labels, id, record)
     }
 
+    /// Stage a node record a concurrent-write fork staged (and so value
+    /// checked, in [`Self::upsert_node_with_labels`]) at statement time.
+    /// The fork hands its rows over as their encoded payloads, and the decoded
+    /// copy no longer marks a value an earlier release acknowledged
+    /// ([`Value::Stored`]) that the statement carried unchanged next to the
+    /// properties it wrote: checking the values again would refuse the update
+    /// of a node holding a value past the page limits (a 1 GiB string, a list
+    /// of 50,000,000 elements, a Map key of 10,000,000 bytes) that 3.7.0
+    /// accepted. The names are counted against this writer's own budget.
+    pub(crate) fn upsert_fork_checked_node(
+        &mut self,
+        labels: &[String],
+        id: NodeId,
+        record: &NodeWriteRecord,
+    ) -> Result<u64> {
+        self.node_keys.check(&record.properties)?;
+        self.stage_node_upsert(labels.iter().cloned(), id, record)
+    }
+
     /// [`Self::upsert_node_with_labels`] without the value checks: stages a
     /// record as a release before 3.8 acknowledged it (a value nested past
     /// 32 levels, a Map key past 1,024 bytes, more than 1,000,000 elements
@@ -4903,15 +4922,25 @@ impl WriterSession {
                 continue;
             };
             match key {
+                // The names alone, without decoding the values, for a JSON row
+                // that cannot hold a value the pages refuse (most of them).
+                MemKey::Node { .. }
+                    if !may_hold_unstorable_value(payload)
+                        && json_node_property_names(payload, |name| {
+                            self.node_keys.extend_known([name])
+                        })
+                        .is_ok() => {}
                 MemKey::Node { id, .. } => match NodeWriteRecord::decode(payload) {
                     Ok(record) => {
                         self.node_keys.extend_known(record.properties.keys());
-                        if let Some(reason) =
-                            crate::sst::nodes::property_pages::node_properties_unstorable(
-                                &record.properties,
-                            )
-                        {
-                            report.note_node(*id, reason);
+                        if may_hold_unstorable_value(payload) {
+                            if let Some(reason) =
+                                crate::sst::nodes::property_pages::node_properties_unstorable(
+                                    &record.properties,
+                                )
+                            {
+                                report.note_node(*id, reason);
+                            }
                         }
                     }
                     Err(error) => {
@@ -4923,8 +4952,14 @@ impl WriterSession {
                     src,
                     dst,
                 } => {
-                    // Only a row that 3.7.0 could not decode: a byte scan.
-                    let nesting = crate::flush::json_nesting(payload);
+                    // Only a row that 3.7.0 could not decode: a byte scan, of
+                    // a row long enough to nest that deep.
+                    let nesting = if payload.len() > 2 * crate::flush::EDGE_RECORD_MAX_JSON_NESTING
+                    {
+                        crate::flush::json_nesting(payload)
+                    } else {
+                        0
+                    };
                     if nesting > crate::flush::EDGE_RECORD_MAX_JSON_NESTING {
                         report.note_relationship(edge_type, *src, *dst, nesting);
                     }
@@ -5693,7 +5728,12 @@ fn value_datatype(v: &Value) -> Option<DataType> {
         Value::Bytes(_) => Some(DataType::Binary),
         Value::Date(_) => Some(DataType::Date32),
         Value::DateTime(_) => Some(DataType::TimestampMicrosUtc),
-        Value::Null | Value::Vec(_) | Value::VecI8 { .. } | Value::List(_) | Value::Map(_) => None,
+        Value::Null
+        | Value::Vec(_)
+        | Value::VecI8 { .. }
+        | Value::List(_)
+        | Value::Map(_)
+        | Value::Stored(_) => None,
     }
 }
 
@@ -6181,6 +6221,92 @@ pub struct StoredValueReport {
     pub node_property_names: Option<(usize, usize)>,
 }
 
+/// Call `name` with each property name of the JSON node payload `payload`
+/// (a [`NodeWriteRecord`]), without decoding the values: serde_json skips
+/// them without recursion or allocation. A binary payload is an error, as is
+/// anything that is not such a record (the caller then decodes it whole).
+fn json_node_property_names(payload: &[u8], name: impl FnMut(&str)) -> Result<()> {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+    if payload.first() == Some(&0) {
+        return Err(Error::invariant("binary node payload"));
+    }
+    struct Key<'n, F>(&'n mut F);
+    impl<'de, F: FnMut(&str)> DeserializeSeed<'de> for Key<'_, F> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<(), D::Error> {
+            de.deserialize_str(self)
+        }
+    }
+    impl<'de, F: FnMut(&str)> Visitor<'de> for Key<'_, F> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a property name")
+        }
+        fn visit_str<E>(self, v: &str) -> std::result::Result<(), E> {
+            (self.0)(v);
+            Ok(())
+        }
+    }
+    struct Names<'n, F>(&'n mut F);
+    impl<'de, F: FnMut(&str)> Visitor<'de> for Names<'_, F> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a property map")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            while map.next_key_seed(Key(&mut *self.0))?.is_some() {
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+    impl<'de, F: FnMut(&str)> DeserializeSeed<'de> for Names<'_, F> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<(), D::Error> {
+            de.deserialize_map(self)
+        }
+    }
+    struct Record<F>(F);
+    impl<'de, F: FnMut(&str)> Visitor<'de> for Record<F> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a node record")
+        }
+        fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> std::result::Result<(), A::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == "properties" {
+                    map.next_value_seed(Names(&mut self.0))?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(payload);
+    de.deserialize_map(Record(name))?;
+    de.end()?;
+    Ok(())
+}
+
+/// Whether a node payload replayed from the WAL can hold a value the
+/// property pages refuse, by its length and nesting alone: a value nested
+/// past [`crate::flush::MAX_PROPERTY_VALUE_DEPTH`] levels takes more than
+/// ten bytes a level (`{"$list":[`) and nests the record past twice that,
+/// and a Map key, an element count or a byte size past the page limits
+/// takes more than 1,024 bytes. The open checks the rest without decoding
+/// their values again (the scan cost 16 % of a large replay's open).
+fn may_hold_unstorable_value(payload: &[u8]) -> bool {
+    let depth_bytes = 10 * crate::flush::MAX_PROPERTY_VALUE_DEPTH;
+    if payload.len() <= depth_bytes {
+        return false;
+    }
+    if payload.len() > 1024 || payload.first() == Some(&0) {
+        return true;
+    }
+    crate::flush::json_nesting(payload) > 2 + 2 * crate::flush::MAX_PROPERTY_VALUE_DEPTH
+}
+
 impl StoredValueReport {
     /// Rows of each kind named in the report.
     pub const SAMPLE: usize = 8;
@@ -6246,6 +6372,43 @@ impl std::fmt::Display for StoredValueReport {
 
 #[cfg(test)]
 mod tests {
+    /// The open counts replayed property names without decoding values:
+    /// the same names as a full decode, escaped names too, at any depth.
+    #[test]
+    fn replayed_property_names_without_decoding_values() {
+        let record = NodeWriteRecord {
+            properties: BTreeMap::from([
+                ("plain".to_string(), Value::I64(1)),
+                ("with \"quote\"".to_string(), Value::Str("x".into())),
+                (
+                    "nested".to_string(),
+                    Value::Map(BTreeMap::from([("inner".to_string(), Value::Null)])),
+                ),
+            ]),
+            schema_version: 1,
+            labels: vec![2],
+        };
+        let payload = record.encode().unwrap();
+        let mut names = Vec::new();
+        super::json_node_property_names(&payload, |name| names.push(name.to_string())).unwrap();
+        names.sort();
+        let mut want: Vec<String> = record.properties.keys().cloned().collect();
+        want.sort();
+        assert_eq!(names, want);
+        let deep = format!(
+            r#"{{"properties":{{"v":{}1{},"w":2}},"schema_version":1}}"#,
+            r#"{"$list":["#.repeat(50_000),
+            "]}".repeat(50_000)
+        );
+        let mut names = Vec::new();
+        super::json_node_property_names(deep.as_bytes(), |name| names.push(name.to_string()))
+            .unwrap();
+        assert_eq!(names, ["v", "w"]);
+        assert!(super::json_node_property_names(&[0, 1, 2], |_| {}).is_err());
+        assert!(!super::may_hold_unstorable_value(&payload));
+        assert!(super::may_hold_unstorable_value(deep.as_bytes()));
+    }
+
     use std::collections::BTreeMap;
     use std::sync::Arc;
 

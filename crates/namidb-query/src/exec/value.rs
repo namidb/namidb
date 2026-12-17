@@ -486,6 +486,18 @@ impl From<CoreValue> for RuntimeValue {
                     .map(|(k, v)| (k, RuntimeValue::from(v)))
                     .collect(),
             ),
+            // A value a release before 3.8 stored nested past the storage
+            // decode cut: read back as the tree it was written as. Only a
+            // value deeper than any release could acknowledge (past
+            // `STORED_JSON_EXPAND_MAX_NESTING`) is not expanded; it reads
+            // as null and the server logs it.
+            CoreValue::Stored(stored) => match stored.expand() {
+                Ok(value) => RuntimeValue::from(value),
+                Err(error) => {
+                    tracing::warn!(%error, "a stored value could not be read back");
+                    RuntimeValue::Null
+                }
+            },
         }
     }
 }
