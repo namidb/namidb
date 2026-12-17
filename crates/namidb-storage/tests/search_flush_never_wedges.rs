@@ -161,10 +161,7 @@ async fn bulk_load_with_indexed_ids_and_an_oversized_document_flushes_and_compac
             .upsert_node(
                 "Section",
                 NodeId::new(),
-                &article(
-                    ordinal,
-                    format!("articulo {ordinal} del reglamento general"),
-                ),
+                &article(ordinal, format!("seccion {ordinal} del reglamento general")),
             )
             .unwrap();
     }

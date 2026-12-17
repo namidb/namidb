@@ -4118,7 +4118,7 @@ async fn correlated_unique_match_set_batches_existing_node_updates() {
                 ),
                 (
                     "titulo".into(),
-                    RuntimeValue::String(format!("articulo-{i}")),
+                    RuntimeValue::String(format!("section-{i}")),
                 ),
             ]))
         })
@@ -4150,7 +4150,7 @@ async fn correlated_unique_match_set_batches_existing_node_updates() {
         .expect("updated article");
     assert_eq!(
         updated.properties.get("titulo"),
-        Some(&namidb_core::Value::Str("articulo-200".into()))
+        Some(&namidb_core::Value::Str("section-200".into()))
     );
     assert_eq!(
         updated.properties.get("embedding"),
@@ -4239,7 +4239,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
                 ("embedding".into(), RuntimeValue::Vector(embedding)),
                 (
                     "titulo".into(),
-                    RuntimeValue::String(format!("articulo-{i}")),
+                    RuntimeValue::String(format!("section-{i}")),
                 ),
             ]))
         })
@@ -4255,7 +4255,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
         ),
         (
             "titulo".into(),
-            RuntimeValue::String("articulo-1-final".into()),
+            RuntimeValue::String("section-1-final".into()),
         ),
     ])));
     // A miss must stay a miss without forcing the staged-aware fallback or
@@ -4348,7 +4348,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
     );
     assert_eq!(
         updated.properties.get("titulo"),
-        Some(&namidb_core::Value::Str(format!("articulo-{ROWS}")))
+        Some(&namidb_core::Value::Str(format!("section-{ROWS}")))
     );
 
     let duplicate = snapshot
@@ -4363,7 +4363,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
     );
     assert_eq!(
         duplicate.properties.get("titulo"),
-        Some(&namidb_core::Value::Str("articulo-1-final".into()))
+        Some(&namidb_core::Value::Str("section-1-final".into()))
     );
     drop(snapshot);
 
@@ -4452,7 +4452,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
     );
     assert_eq!(
         rolled_back.properties.get("titulo"),
-        Some(&namidb_core::Value::Str("articulo-2".into()))
+        Some(&namidb_core::Value::Str("section-2".into()))
     );
 }
 

@@ -982,7 +982,7 @@ async fn run_text(config: &ObjectNativeConfig) -> Result<TextReport> {
     let reader_metadata_bytes = reader.estimated_resident_bytes();
 
     let specs = [
-        ("bm25", "plain", "reforma articulo"),
+        ("bm25", "plain", "reforma seccion"),
         ("phrase", "phrase", "\"derecho laboral\""),
         ("prefix", "prefix", "constitu*"),
         (
@@ -1342,7 +1342,7 @@ fn legal_document(row: usize, seed: u64) -> String {
         _ => "normativa",
     };
     format!(
-        "articulo codigo{:04} {domain} {action} {authority} {phrase} \
+        "seccion codigo{:04} {domain} {action} {authority} {phrase} \
          {constitution} disposicion legal expediente{:03}",
         row % 4096,
         row % 997

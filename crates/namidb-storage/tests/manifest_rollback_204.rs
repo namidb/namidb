@@ -129,8 +129,8 @@ fn manifest_205_round_trips_through_the_204_wire_prefix() {
     let node_body = "sst/level1/nodes-articles.parquet";
     let edge_body = "sst/level1/cita.ep.csr";
     let inverse_edge_body = "sst/level1/cita-inverse.csr";
-    let vector_body = "sst/level1/articulo-embedding.vg";
-    let text_body = "sst/level1/articulo-texto.ft";
+    let vector_body = "sst/level1/section-embedding.vg";
+    let text_body = "sst/level1/section-text.ft";
     let legacy_unique = "sst/level1/nodes-articles-key.uidx.bin";
     let legacy_equality = "sst/level1/nodes-articles-vigente.eqidx.bin";
 

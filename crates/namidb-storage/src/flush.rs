@@ -5395,7 +5395,7 @@ mod tests {
     fn exact_node_record_round_trips_vector_and_tombstone() {
         let record = NodeWriteRecord {
             properties: BTreeMap::from([
-                ("key".into(), Value::Str("articulo-1".into())),
+                ("key".into(), Value::Str("section-1".into())),
                 (
                     "embedding".into(),
                     Value::Vec((0..1024).map(|i| (i % 17) as f32 / 17.0).collect()),
