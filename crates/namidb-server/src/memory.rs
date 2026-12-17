@@ -751,6 +751,9 @@ pub struct MemoryGovernor {
     /// 3.8: body bytes that arrived ahead of the idle grant and are held
     /// until their request takes it or ends ([`IDLE_PREREAD_MAX_BYTES`]).
     idle_preread_bytes: AtomicUsize,
+    /// Whether a running statement probes the process ceiling (always,
+    /// outside tests of admission alone; [`Self::without_running_probe`]).
+    running_probe: bool,
 }
 
 /// Default for [`MemoryGovernor`]'s admission sample reuse window, and the
@@ -934,6 +937,7 @@ impl MemoryGovernor {
             idle_grant: Arc::new(tokio::sync::Semaphore::new(1)),
             idle_grants: AtomicU64::new(0),
             idle_preread_bytes: AtomicUsize::new(0),
+            running_probe: true,
         }
         .with_query_memory_max_bytes(percent(max_bytes, auto_query_memory_percent(max_bytes)))
     }
@@ -1200,6 +1204,16 @@ impl MemoryGovernor {
         self
     }
 
+    /// Tests of admission alone (builder style): a running statement does
+    /// not probe the process ceiling, so a test sampler that keeps the
+    /// process over it decides admission only, not how long the admitted
+    /// statement may run before a probe stops it.
+    #[doc(hidden)]
+    pub fn without_running_probe(mut self) -> Self {
+        self.running_probe = false;
+        self
+    }
+
     /// Reuse admission samples for up to `reuse` (builder style; zero
     /// samples on every admission).
     #[doc(hidden)]
@@ -1348,7 +1362,10 @@ impl MemoryGovernor {
         if self.max_bytes > 0 {
             let governor = Arc::clone(self);
             let probe_me = Arc::clone(&me);
-            budget = budget.with_probe(Arc::new(move || governor.probe_running_query(&probe_me)));
+            if self.running_probe {
+                budget =
+                    budget.with_probe(Arc::new(move || governor.probe_running_query(&probe_me)));
+            }
             if fork_pressure_gate() {
                 let governor = Arc::clone(self);
                 budget = budget

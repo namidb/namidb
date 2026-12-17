@@ -13908,7 +13908,11 @@ mod tests {
         fn over() -> Option<usize> {
             Some(2 << 30)
         }
-        let governor = Arc::new(memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over));
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .without_running_probe(),
+        );
         let state = AppState::new(writer, None, "idle-grant-slow-body".into())
             .with_memory_governor(Arc::clone(&governor));
         let app = build_router(state.clone());
@@ -13982,6 +13986,51 @@ mod tests {
         );
     }
 
+    /// Why the admission tests above turn the running probe off: with a
+    /// sampler that keeps the process over its ceiling, a statement admitted
+    /// by the idle grant is stopped by the running probe once it runs past
+    /// the probe's 10 ms interval. A quick `RETURN 1` kept that long by a
+    /// loaded host failed that way (1 in 61 suite runs); here a statement
+    /// that always runs longer shows it deterministically, and that
+    /// `without_running_probe` leaves only admission to the sampler.
+    #[tokio::test]
+    async fn the_running_probe_stops_an_idle_grant_statement_unless_turned_off() {
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        const LONG: &str = "UNWIND range(1, 3000000) AS x RETURN count(x) AS c";
+        for probe in [true, false] {
+            let label = format!("idle-running-probe-{probe}");
+            let (store, paths) = namidb_storage::parse_uri(&format!("memory://{label}")).unwrap();
+            let writer = WriterSession::open(store, paths).await.unwrap();
+            let mut governor = memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over);
+            if !probe {
+                governor = governor.without_running_probe();
+            }
+            let governor = Arc::new(governor);
+            let state = AppState::new(writer, None, label)
+                .with_memory_governor(Arc::clone(&governor))
+                .with_query_timeout(std::time::Duration::from_secs(60));
+            let app = build_router(state);
+            let response = post_cypher(&app, None, LONG).await;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(
+                governor.idle_grants(),
+                1,
+                "admitted by the idle grant: {body}"
+            );
+            if probe {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+                assert!(body.contains("while the query was running"), "{body}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(body.contains("3000000"), "{body}");
+            }
+        }
+    }
+
     /// The slow-body case of the idle grant with bodies the read-ahead
     /// allowance does not cover: `slow_requests` requests (with
     /// `content_length`, or chunked when `None`) send nothing of their body,
@@ -13996,7 +14045,17 @@ mod tests {
         fn over() -> Option<usize> {
             Some(2 << 30)
         }
-        let governor = Arc::new(memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over));
+        // Over the ceiling at every sample: what is tested is admission (the
+        // quick statement takes the idle grant while the slow requests
+        // wait for their bodies). Without the running probe, an admitted
+        // statement that a loaded host keeps past the probe's 10 ms
+        // interval is not stopped by the same fixed sample (it failed once
+        // in 61 suite runs that way: 503 'while the query was running').
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .without_running_probe(),
+        );
         let state =
             AppState::new(writer, None, label.into()).with_memory_governor(Arc::clone(&governor));
         let app = build_router(state.clone());
@@ -14158,7 +14217,11 @@ mod tests {
         fn over() -> Option<usize> {
             Some(2 << 30)
         }
-        let governor = Arc::new(memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over));
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .without_running_probe(),
+        );
         // An admission window of 500 ms (half the read timeout).
         let state = AppState::new(writer, None, label.into())
             .with_memory_governor(Arc::clone(&governor))
@@ -14240,6 +14303,7 @@ mod tests {
         let governor = Arc::new(
             memory::MemoryGovernor::new(1 << 30)
                 .with_resident_sampler(over)
+                .without_running_probe()
                 .with_admission_wait(std::time::Duration::from_secs(10)),
         );
         let state = AppState::new(writer, None, label.into())
@@ -14303,7 +14367,11 @@ mod tests {
         fn over() -> Option<usize> {
             Some(2 << 30)
         }
-        let governor = Arc::new(memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over));
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .without_running_probe(),
+        );
         let state = AppState::new(writer, None, "idle-grant-body-read".into())
             .with_memory_governor(Arc::clone(&governor));
         let app = build_router(state.clone());
@@ -14342,7 +14410,11 @@ mod tests {
         fn over() -> Option<usize> {
             Some(2 << 30)
         }
-        let governor = Arc::new(memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over));
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .without_running_probe(),
+        );
         let state = AppState::new(writer, None, "idle-grant-long-chunked".into())
             .with_memory_governor(Arc::clone(&governor));
         let app = build_router(state.clone());
