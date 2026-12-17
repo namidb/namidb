@@ -4373,9 +4373,7 @@ mod tests {
         too_long.resize(5 + config.max_value_bytes, b's');
         let mut too_many = vec![10];
         too_many.extend_from_slice(&(config.max_value_elements as u32).to_le_bytes());
-        for _ in 0..config.max_value_elements {
-            too_many.push(0);
-        }
+        too_many.resize(too_many.len() + config.max_value_elements as usize, 0);
         let plain = cell_of(&[(b"a", int(1))]);
         assert!(walk(&plain).0);
         for (case, cell) in [
