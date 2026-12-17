@@ -219,8 +219,8 @@ Measured on one machine against two copies of 3.7.0 built by the same
 toolchain (every engine on its own core, at the same time; CHANGELOG,
 Fixed and Known limits): the blob-scanning read averaged 2-13% more than
 3.7.0 at 921 MiB, 2-8% more at 1.6 GiB and about the same at 512 MiB and
-6.4 GiB (the release candidate: 2.1x at 921 MiB); vector search at `k` = 100 was 19-44% faster
-than 3.7.0 at the median and 15-35% faster at p99 in 1 GiB, 2 GiB and 8 GiB
+6.4 GiB (the release candidate: 2.1x at 921 MiB); vector search at `k` = 100 was 15-44% faster
+than 3.7.0 at the median and 10-35% faster at p99 in 1 GiB, 2 GiB and 8 GiB
 containers. The sustained vector write load on a 1 GiB container
 (60 minutes, 100 rows a second) stayed in prompt-return mode: 360,100 rows,
 none refused, resident memory at most 737 MiB.

@@ -2869,18 +2869,18 @@ the entries under Added, Changed and Fixed have the detail.
   engine on its own core of one machine at the same time, two copies of
   3.7.0 built by the same toolchain as the control (they differed by up to
   7 %), 59 reads per engine per run: the read now takes 2-13 % longer than
-  3.7.0 on average at 921 MiB (six runs: mean 79.6-87.2 ms against
-  71.8-81.2 ms), 2-8 % at 1.6 GiB (three runs), and is level at 512 MiB
+  3.7.0 on average at 921 MiB (seven runs: mean 79.6-87.2 ms against
+  71.8-81.2 ms), 2-8 % at 1.6 GiB (five runs), and is level at 512 MiB
   (-4 % to +5 %, three runs) and 6.4 GiB (-2 % and +1 % in two runs, +12 %
-  in a third); its p90 is at or below 3.7.0's in every run (see **Known
+  in a third); its p90 is within 1 % of 3.7.0's or below in every run (see **Known
   limits** for what is left). Vector search on a 200,000 x 768 store (16
   connections, 2 CPUs per engine, three rounds of 30 s per `k`, the
   second 3.7.0 copy within 7 %) is now faster than 3.7.0 in the tail as
-  well: in a 1 GiB container `k` = 100 took 19-21 % less time at the
-  median and 15-17 % less at p99 (the candidate's p99 was 20-31 % above
-  3.7.0's in earlier runs), 28-30 % and 21-25 % less in a 2 GiB container,
-  44 % and 33-35 % less in an 8 GiB one; `k` = 10 26-27 %, 57 % and 62 %
-  less at the median. The busy retained purge
+  well: in a 1 GiB container `k` = 100 took 15-21 % less time at the
+  median and 10-17 % less at p99 (three runs; the candidate's p99 was
+  20-31 % above 3.7.0's in earlier runs), 28-30 % and 21-25 % less in a
+  2 GiB container (two runs), 44 % and 33-35 % less in an 8 GiB one (one
+  run); `k` = 10 24-27 %, 57-60 % and 62 % less at the median. The busy retained purge
   also no longer fires every 5 s on an idle large engine whose retained
   memory sits in huge pages and cannot be returned (118 purges in 600 s
   idle on a 9 GiB engine before).
@@ -2891,21 +2891,25 @@ Found in the release verification and not fixed in 3.8.0; each one also
 affects 3.7.0 unless it says otherwise.
 
 - **A read that reuses much working memory is still slower on a small
-  plan than on 3.7.0 (3.8.0 only).** Small plans let idle runtime threads
-  go after 10 s (3.7.0: 60 s), so a read load that keeps starting threads
-  faults their heaps in again. The read of 400 values of 4 KB described
-  under **Fixed** takes 2-13 % longer on average than on 3.7.0 at 921 MiB
-  and 2-8 % at 1.6 GiB, and its median up to 28 % longer in a single run
-  at any ceiling from 512 MiB to 6.4 GiB, while its p90 is at or below
-  3.7.0's (the release candidates: 2.1x).
-  With `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS=60000` the same read was level
-  with 3.7.0 (921 MiB: mean 75.6-77.5 ms against 71.8-76.5 ms; 1.6 GiB:
-  72.2-72.4 ms against 72.6-78.2 ms; a quarter fewer page faults), but a
-  1 GiB engine under the sustained 768-dimensional write load then reached
-  780 MiB resident after 24 minutes and refused one statement (one run,
-  stopped there), where 10 s holds it at 737 MiB with none refused. So
-  10 s stays the default; an engine that mostly reads and stays far from
-  its ceiling can set 60000.
+  plan than on 3.7.0 (3.8.0 only).** The read of 400 values of 4 KB
+  described under **Fixed** takes 2-13 % longer on average than on 3.7.0
+  at 921 MiB (seven runs) and 2-8 % at 1.6 GiB (five runs), with 50-100 %
+  more page faults per read, and its median up to 28 % longer in a single
+  run at any ceiling from 512 MiB to 6.4 GiB, while its p90 stays within
+  1 % of 3.7.0's or below (the release candidates: 2.1x). Part of it is
+  that small plans let idle runtime threads go after 10 s (3.7.0: 60 s),
+  so a read load keeps starting threads that fault their heaps in again:
+  with `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS=60000` the read was level
+  with 3.7.0 in two of three runs at 921 MiB (mean 75.6-77.5 ms against
+  71.8-76.5 ms; in the third 81.8-82.7 ms against 74.2-77.8 ms) and in
+  two at 1.6 GiB. But a 1 GiB engine under the sustained 768-dimensional
+  write load with 60000 reached 780 MiB resident after 24 minutes and
+  refused one statement (one run, stopped there), where 10 s holds it at
+  737 MiB with none refused, so 10 s stays the default; an engine that
+  mostly reads and stays far from its ceiling can set 60000. The rest is
+  not found. Point reads in the same runs took 0.26-0.27 ms at the median
+  against 3.7.0's 0.23-0.24 ms, the same with the release candidates and
+  with `NAMIDB_MEMORY_SMALL_PLAN=0`; not found either.
 
 - **A 1 GiB engine under a sustained vector load runs close to 75 % of
   its container.** With freed memory returned at once (see **Fixed**),
