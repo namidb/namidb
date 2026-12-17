@@ -2939,9 +2939,20 @@ impl FreshTextSegment {
     }
 }
 
-/// Parts at most an analysis keeps: past it every part is merged into one.
+/// Parts at most the index-side statistics of an analysis's shadowed ids
+/// keep: past it they are merged into one.
 #[cfg(feature = "text-index")]
 const MAX_FRESH_TEXT_PARTS: usize = 24;
+
+/// Parts at most a carried analysis keeps: past it the adjacent parts that
+/// hold the fewest documents together are merged.
+#[cfg(feature = "text-index")]
+const MAX_FRESH_TEXT_CARRIED_PARTS: usize = 64;
+
+/// A part holding at least this many live documents is not merged with the
+/// newer parts after it (see `SharedFreshText::compact_parts`).
+#[cfg(feature = "text-index")]
+const FRESH_TEXT_PART_MERGE_MAX_DOCS: usize = 32_768;
 
 /// A part whose superseded documents outnumber its live ones (and at least
 /// this many) is rewritten without them.
@@ -3178,9 +3189,17 @@ impl SharedFreshText {
     }
 
     /// Merge parts of similar size (the newest into the one before while it
-    /// is at least as large), rewrite parts mostly superseded, and merge
-    /// everything past [`MAX_FRESH_TEXT_PARTS`]. `false` when a merge that
-    /// must happen does not fit the memory bound.
+    /// is at least as large, up to [`FRESH_TEXT_PART_MERGE_MAX_DOCS`]),
+    /// rewrite parts mostly superseded, and past
+    /// [`MAX_FRESH_TEXT_CARRIED_PARTS`] merge the adjacent parts that hold
+    /// the fewest documents together. `false` when a merge that must happen
+    /// does not fit the memory bound.
+    ///
+    /// The cap keeps each carry's merge work small: without it, the merges
+    /// cascaded into one part whenever the part sizes lined up (every
+    /// doubling of the unflushed documents), and the read that carried the
+    /// analysis then, with every read of a later memtable waiting for it,
+    /// re-merged all of them (seconds for a few hundred thousand passages).
     fn compact_parts(parts: &mut Vec<FreshTextPart>) -> Result<bool> {
         parts.retain(|part| part.live > 0);
         let merged = |inputs: &[FreshTextPart]| -> Result<Option<FreshTextPart>> {
@@ -3188,7 +3207,10 @@ impl SharedFreshText {
             let columns = FreshTextSegment::merge(&refs)?;
             Ok(columns.charge().map(FreshTextPart::new))
         };
-        while parts.len() >= 2 && parts[parts.len() - 1].live >= parts[parts.len() - 2].live {
+        while parts.len() >= 2
+            && parts[parts.len() - 1].live >= parts[parts.len() - 2].live
+            && parts[parts.len() - 2].live < FRESH_TEXT_PART_MERGE_MAX_DOCS
+        {
             let tail = parts.split_off(parts.len() - 2);
             match merged(&tail)? {
                 Some(part) => parts.push(part),
@@ -3205,14 +3227,19 @@ impl SharedFreshText {
                 }
             }
         }
-        if parts.len() > MAX_FRESH_TEXT_PARTS {
-            let all = std::mem::take(parts);
-            match merged(&all)? {
-                Some(part) => parts.push(part),
+        parts.retain(|part| part.live > 0);
+        while parts.len() > MAX_FRESH_TEXT_CARRIED_PARTS {
+            let Some(at) = (0..parts.len() - 1)
+                .min_by_key(|at| parts[*at].live.saturating_add(parts[*at + 1].live))
+            else {
+                break;
+            };
+            let pair = parts.drain(at..at + 2).collect::<Vec<_>>();
+            match merged(&pair)? {
+                Some(part) => parts.insert(at, part),
                 None => return Ok(false),
             }
         }
-        parts.retain(|part| part.live > 0);
         Ok(true)
     }
 
@@ -7574,6 +7601,63 @@ mod fresh_text_carry_tests {
             assert_same(&carried, &scratch, &format!("commit {commit}"));
         }
         assert!(most_parts <= 16, "{most_parts} parts");
+    }
+
+    /// A bulk load carried one commit at a time: no carry merges parts that
+    /// hold more than the cap (before, the merges cascaded into one part at
+    /// every doubling, 128,000 documents re-merged by one carry here), the
+    /// part count stays bounded, and the analysis equals one built from
+    /// scratch.
+    #[test]
+    fn carried_parts_stop_merging_at_the_cap() {
+        let analyzer = crate::text::TextAnalyzer::default();
+        let properties = vec!["body".to_string()];
+        let memtable = crate::memtable::MemtableSnapshot::empty();
+        let mut carried = SharedFreshText::build(
+            analyzer,
+            "Doc",
+            &properties,
+            memtable.clone(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .unwrap();
+        let mut live: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
+        for commit in 0..130u64 {
+            let carry = (0..1_000u64)
+                .map(|offset| {
+                    let value = 1_000_000 + commit * 1_000 + offset;
+                    let fields = vec![format!("w{} graph", value % 97)];
+                    live.insert(id(value), fields.clone());
+                    (id(value), Some(fields))
+                })
+                .collect::<Vec<_>>();
+            carried = carried.advance(memtable.clone(), carry).unwrap().unwrap();
+            assert!(
+                carried.part_count() <= MAX_FRESH_TEXT_CARRIED_PARTS,
+                "commit {commit}: {} parts",
+                carried.part_count()
+            );
+            for part in &carried.parts {
+                assert!(
+                    part.live < 2 * FRESH_TEXT_PART_MERGE_MAX_DOCS,
+                    "commit {commit}: a part of {} documents",
+                    part.live
+                );
+            }
+        }
+        let scratch = SharedFreshText::build(
+            analyzer,
+            "Doc",
+            &properties,
+            memtable,
+            live.keys().copied(),
+            live.iter().map(|(id, f)| (*id, f.clone())).collect(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_same(&carried, &scratch, "after 130 commits");
     }
 
     /// The analyses are charged while they live, and one that would pass
