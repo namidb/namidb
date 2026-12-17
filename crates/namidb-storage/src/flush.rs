@@ -410,7 +410,27 @@ fn decode_json_record<T>(bytes: &[u8]) -> Result<T>
 where
     T: serde::de::DeserializeOwned + Send,
 {
-    parse_json_deep(bytes, |de| T::deserialize(de))
+    // The common case is `serde_json::from_slice` itself, as in 3.7.0:
+    // decoding through the generic closure of [`parse_json_deep`] cost
+    // about 12 % more instructions per record (serde_json's map and key
+    // access no longer inlined), on every staged and committed node of a
+    // bulk write. The same parse, the same errors; only a record past the
+    // recursion limit takes the cut.
+    match serde_json::from_slice(bytes) {
+        Ok(value) => Ok(value),
+        Err(error) if is_recursion_limit(&error) => {
+            namidb_core::value::with_stored_cut(STORED_VALUE_CUT_LEVELS, || {
+                serde_json::from_slice(bytes)
+            })
+            .map_err(Error::Json)
+        }
+        Err(error) => Err(Error::Json(error)),
+    }
+}
+
+/// Whether serde_json stopped at its recursion limit.
+fn is_recursion_limit(error: &serde_json::Error) -> bool {
+    error.to_string().starts_with("recursion limit exceeded")
 }
 
 /// [`parse_json_deep`] of one JSON text into `T`.
@@ -448,7 +468,7 @@ where
     };
     match once() {
         Ok(value) => Ok(value),
-        Err(error) if error.to_string().starts_with("recursion limit exceeded") => {
+        Err(error) if is_recursion_limit(&error) => {
             namidb_core::value::with_stored_cut(STORED_VALUE_CUT_LEVELS, once).map_err(Error::Json)
         }
         Err(error) => Err(Error::Json(error)),
