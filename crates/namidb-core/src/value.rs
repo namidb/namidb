@@ -722,7 +722,7 @@ mod tests {
         ] {
             let value = deep_text(levels, seed);
             let record = format!(r#"{{"v":{value},"w":7}}"#);
-            assert!(json_nesting(record.as_bytes()) >= 1 + 2 * levels);
+            assert!(json_nesting(record.as_bytes()) > 2 * levels);
             let decoded: BTreeMap<String, Value> =
                 with_stored_cut(32, || serde_json::from_str(&record)).unwrap();
             assert!(tree_levels(&decoded["v"]) <= 32, "{levels}: cut tree");
