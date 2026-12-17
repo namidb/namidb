@@ -8916,6 +8916,12 @@ fn hydrate_mode_for(
     if ratio == 0 || hits == 0 {
         return HydrateMode::Point;
     }
+    // Below the fixed minimum the label's size cannot change the answer, and
+    // estimating it walks every unflushed node row when the node SSTs
+    // overlap (during a bulk load, most of a read's own CPU).
+    if hits < search_hydrate_column_min() {
+        return HydrateMode::Point;
+    }
     let label_rows =
         usize::try_from(snapshot.label_population_estimate(label)).unwrap_or(usize::MAX);
     let threshold = search_hydrate_column_min().max(label_rows / ratio);
