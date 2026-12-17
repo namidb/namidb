@@ -15595,16 +15595,30 @@ impl<'mt> Snapshot<'mt> {
                 link.cut();
                 cell.fresh_latest().offer(index_name, version, &carried);
                 crate::route_telemetry::record_text_fresh_analysis(true);
-                tracing::debug!(
-                    namespace = self.paths.namespace().as_str(),
-                    index = index_name,
-                    changed,
-                    released,
-                    fresh_documents = carried.len(),
-                    parts = carried.part_count(),
-                    build_us = started.elapsed().as_micros() as u64,
-                    "full-text analysis of unflushed documents carried over a commit"
-                );
+                let build_us = started.elapsed().as_micros() as u64;
+                if build_us >= 1_000_000 {
+                    tracing::info!(
+                        namespace = self.paths.namespace().as_str(),
+                        index = index_name,
+                        changed,
+                        released,
+                        fresh_documents = carried.len(),
+                        parts = carried.part_count(),
+                        build_us,
+                        "slow carry of the full-text analysis of unflushed documents"
+                    );
+                } else {
+                    tracing::debug!(
+                        namespace = self.paths.namespace().as_str(),
+                        index = index_name,
+                        changed,
+                        released,
+                        fresh_documents = carried.len(),
+                        parts = carried.part_count(),
+                        build_us,
+                        "full-text analysis of unflushed documents carried over a commit"
+                    );
+                }
                 Some(carried)
             }
             None => {

@@ -3509,6 +3509,7 @@ async fn shared_shadowed_corpus(
         }
     }
     let start = seed.as_ref().map_or(0, |seed| seed.resolved);
+    let resolving = std::time::Instant::now();
     let mut live = seed.as_ref().map_or(0, |seed| seed.live);
     let mut total_len = seed.as_ref().map_or(0, |seed| seed.total_len);
     let mut parts = seed
@@ -3593,6 +3594,27 @@ async fn shared_shadowed_corpus(
                 _charge: charge,
             })];
         }
+    }
+    let resolve_us = resolving.elapsed().as_micros() as u64;
+    if resolve_us >= 1_000_000 {
+        tracing::info!(
+            index = index_name,
+            seeded = start,
+            resolved = shared.shadow_log.len() - start,
+            live_in_index = live,
+            resolve_us,
+            "slow resolution of the shadowed ids of a shared full-text analysis against the \
+             index generation"
+        );
+    } else {
+        tracing::debug!(
+            index = index_name,
+            seeded = start,
+            resolved = shared.shadow_log.len() - start,
+            live_in_index = live,
+            resolve_us,
+            "shadowed ids of a shared full-text analysis resolved against the index generation"
+        );
     }
     let corpus = Arc::new(ShadowedCorpus {
         key,
