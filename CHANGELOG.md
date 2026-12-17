@@ -2373,10 +2373,13 @@ the entries under Added, Changed and Fixed have the detail.
   `CREATE` +2.8 % and +3.2 % (earlier build +8.8 %), and 200,000 nodes
   created under a property index in batches of 10,000 +3.5 % and +2.9 %
   (earlier build +8.9 % and +8.7 %; see **Known limits**).
-  On the same build without the decode change: a scan `SET` over the
-  300,000 nodes (`MATCH (n:P) SET n.w = n.v + 1`) went from +13.7 % to
-  +7.9 % instructions (+9.1 % to +3.9 % cycles); a bulk `SET` of 20,000
-  wide nodes was unchanged by this work (within the rounds' spread); an
+  A scan `SET` over the 300,000 nodes (`MATCH (n:P) SET n.w = n.v + 1`)
+  went from +13.8 % to +8.1 % instructions (+9.6 % to +5.4 % cycles, 4
+  rounds); a bulk `SET` of 20,000 wide nodes ran the same instructions as
+  the earlier build (+6.8 % against 3.7.0) and 1.4 % more cycles than it
+  (+4.4 % against +3.0 %, 4 rounds; see **Known limits**); 100,000
+  relationships created between indexed nodes were unchanged (+6.1 %
+  instructions for both builds). On the build before the decode change an
   LDBC SF1 load took 1,227 s against the earlier build's 1,231 s (one load
   each, side by side). Wall-clock rounds on the shared measurement machine
   were too noisy that day to resolve differences of this size (two 3.7.0
@@ -3081,13 +3084,15 @@ affects 3.7.0 unless it says otherwise.
   (no function accounts for more than about 2 % of the statement's
   instructions in a profile diff); not traced further in 3.8.0.
 
-- **A scan `SET` or a bulk `SET` runs about 4 % more CPU than on 3.7.0
+- **A scan `SET` or a bulk `SET` runs about 4-5 % more CPU than on 3.7.0
   (3.8.0 only).** `MATCH (n:P) SET n.w = n.v + 1` over 300,000 nodes ran
-  7.9 % more user-space instructions and 3.9 % more cycles than 3.7.0 (8
-  paired rounds; the earlier 3.8.0 build +13.7 % and +9.1 %), and
-  `MATCH (n:B) SET n.g = $v` over 20,000 nodes of 20 properties about 7 %
-  more instructions and 3-4 % more cycles (6 rounds, overlapping a second
-  3.7.0 copy in some). Not traced further in 3.8.0.
+  8.1 % more user-space instructions and 5.4 % more cycles than 3.7.0 (4
+  paired rounds; the earlier 3.8.0 build +13.8 % and +9.6 %), and
+  `MATCH (n:B) SET n.g = $v` over 20,000 nodes of 20 properties 6.8 % more
+  instructions and 4.4 % more cycles (the earlier 3.8.0 build 7.0 % and
+  3.0 %: the same instructions, 1.4 % more cycles, in 4 rounds and in 6
+  rounds of the build before the decode change). Not traced further in
+  3.8.0.
 
 - **An open that replays a large WAL takes a little longer than on 3.7.0
   (3.8.0 only).** The open counts the property names of every replayed
