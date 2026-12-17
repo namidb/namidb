@@ -4874,6 +4874,62 @@ mod tests {
         ));
     }
 
+    /// A 9 GiB engine holding 2 GiB resident with 0.5 GiB in use (the rest
+    /// in huge pages no purge returns) is far from its ceiling: the watchdog
+    /// starts no busy purge. Before, it purged every 5 s for as long as it
+    /// stayed in that state (118 purges in 600 s idle), each returning
+    /// nothing.
+    #[test]
+    fn a_large_engine_far_from_its_ceiling_starts_no_busy_purge() {
+        // Reads process-global state (the purge clock, the allocator mode):
+        // runs alone in a process of its own.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "a_large_engine_far_from_its_ceiling_starts_no_busy_purge",
+        ) {
+            return;
+        }
+        fn rss() -> Option<usize> {
+            Some(2 << 30)
+        }
+        fn in_use() -> Option<usize> {
+            Some(512 << 20)
+        }
+        // A 921 MiB engine serving reads: 260 MiB resident, 130 MiB in use
+        // (the retained 130 MiB is what the next read reuses).
+        fn small_rss() -> Option<usize> {
+            Some(260 << 20)
+        }
+        fn small_in_use() -> Option<usize> {
+            Some(130 << 20)
+        }
+        // (Ticks inside the small plan's 2 s idle delay: the once-per-idle
+        // purge is not what this checks.)
+        for (governor, ticks) in [
+            (
+                MemoryGovernor::new(9 << 30).with_samplers(rss, in_use),
+                30u64,
+            ),
+            (
+                MemoryGovernor::new(921 << 20).with_samplers(small_rss, small_in_use),
+                4,
+            ),
+        ] {
+            let mut idle = IdlePurge::default();
+            let t0 = Instant::now();
+            for tick in 0..ticks {
+                governor.sample_guard();
+                let now = t0 + Duration::from_millis(500 * tick);
+                assert_eq!(
+                    governor.background_purge_due(&mut idle, now),
+                    None,
+                    "ceiling {} tick {tick}",
+                    governor.max_bytes
+                );
+            }
+        }
+    }
+
     /// The busy retained purge runs only in prompt-return mode: far from the
     /// ceiling it made reads fault their memory in again, and on a large
     /// idle plan with huge-page-backed retained memory it fired every 5 s

@@ -1014,6 +1014,24 @@ mod tests {
         assert_eq!(normal, DEFAULT_PURGE_DELAY_MS);
     }
 
+    /// A small plan keeps 3.7.0's purge delay: a read on a 921 MiB engine
+    /// that reuses its working memory took 2.1x 3.7.0's time when the
+    /// allocator returned freed memory at once whatever was in use. Freed
+    /// memory goes back at once only in prompt-return mode.
+    #[test]
+    fn a_small_plan_keeps_the_purge_delay_of_3_7_0() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+            return;
+        }
+        // The 921 MiB engine (the ceiling only decides the mode now).
+        let _ceiling = 966_367_641usize;
+        tune_allocator();
+        // SAFETY: reading an option has no preconditions.
+        let delay = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        assert_eq!(delay, DEFAULT_PURGE_DELAY_MS);
+    }
+
     /// A small plan turns transparent huge pages off for the process; no
     /// ceiling leaves the kernel's setting alone.
     #[test]
