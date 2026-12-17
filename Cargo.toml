@@ -16,7 +16,7 @@ members = [
     "crates/namidb-bolt",
 ]
 # Vendored dependency patched through [patch.crates-io]; not a member.
-exclude = ["crates/vendor/foyer-storage"]
+exclude = ["crates/vendor/foyer-storage", "crates/vendor/foyer-memory"]
 
 [workspace.package]
 version = "3.8.0"
@@ -162,4 +162,8 @@ opt-level = 1
 # crates/vendor/foyer-storage/Cargo.toml.
 [patch.crates-io]
 foyer-storage = { path = "crates/vendor/foyer-storage" }
+# foyer-memory 0.22.6 with one fix: a cache miss no longer holds the inflight
+# lock while it spawns its fetch, which deadlocked a thread on itself when the
+# runtime was shutting down. See crates/vendor/foyer-memory/Cargo.toml.
+foyer-memory = { path = "crates/vendor/foyer-memory" }
 

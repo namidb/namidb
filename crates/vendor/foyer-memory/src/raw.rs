@@ -1088,30 +1088,40 @@ where
                     source: Source::Memory,
                 }))
             })
-            .unwrap_or_else(|| match inflights.lock().enqueue(hash, key, fr()) {
-                Enqueue::Lead {
-                    id,
-                    close,
-                    waiter,
-                    required_fetch_builder,
-                } => {
-                    let fetch = RawFetch {
-                        state: RawFetchState::Init {
-                            optional_fetch_builder: fo(),
-                            required_fetch_builder,
-                        },
+            .unwrap_or_else(|| {
+                // namidb patch: enqueue under the inflight lock and release it
+                // before spawning. Upstream matched on `inflights.lock().enqueue(..)`
+                // directly, so the guard lived through the whole match, across
+                // `spawner.spawn(fetch)`. On a runtime that is shutting down, spawn
+                // drops the future at once and `RawFetch`'s drop locks the same
+                // (non-reentrant) mutex: the thread deadlocked on itself, holding
+                // the shard lock.
+                let enqueued = inflights.lock().enqueue(hash, key, fr());
+                match enqueued {
+                    Enqueue::Lead {
                         id,
-                        hash,
-                        key: Some(key.to_owned()),
-                        ctx,
-                        cache: self.clone(),
-                        inflights: inflights.clone(),
                         close,
-                    };
-                    spawner.spawn(fetch);
-                    RawGetOrFetch::Miss(RawWait { waiter })
+                        waiter,
+                        required_fetch_builder,
+                    } => {
+                        let fetch = RawFetch {
+                            state: RawFetchState::Init {
+                                optional_fetch_builder: fo(),
+                                required_fetch_builder,
+                            },
+                            id,
+                            hash,
+                            key: Some(key.to_owned()),
+                            ctx,
+                            cache: self.clone(),
+                            inflights: inflights.clone(),
+                            close,
+                        };
+                        spawner.spawn(fetch);
+                        RawGetOrFetch::Miss(RawWait { waiter })
+                    }
+                    Enqueue::Wait(waiter) => RawGetOrFetch::Miss(RawWait { waiter }),
                 }
-                Enqueue::Wait(waiter) => RawGetOrFetch::Miss(RawWait { waiter }),
             })
         };
 
