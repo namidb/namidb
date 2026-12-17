@@ -2969,8 +2969,22 @@ async fn admit_http_cypher_request(
     if let Some(preread) = reservation.take_idle_preread() {
         drop(reservation);
         let (parts, body) = req.into_parts();
-        let bytes = match read_body_within(body, wire_bytes).await {
+        // A body the read-ahead allowance covers only in part (a chunked
+        // one, or one declared larger than the whole allowance) is read up
+        // to the allowance; a longer one is refused for memory, as every
+        // statement over the ceiling was before idle admission.
+        let read_limit = preread.bytes().min(wire_bytes);
+        let bytes = match read_body_within(body, read_limit).await {
             Ok(bytes) => bytes,
+            Err(BodyReadError::TooLarge { observed }) if read_limit < wire_bytes => {
+                let pressure = memory.refuse_unread_body(observed);
+                let mut response = memory_pressure_observation(started, pressure).response;
+                response.headers_mut().insert(
+                    axum::http::header::CONNECTION,
+                    axum::http::HeaderValue::from_static("close"),
+                );
+                return response;
+            }
             Err(BodyReadError::TooLarge { observed }) => {
                 let mut response = (
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -14066,6 +14080,54 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&text));
         assert!(String::from_utf8_lossy(&text).contains("42"));
         assert_eq!(governor.idle_grants(), 1);
+    }
+
+    /// Idle admission with a chunked body longer than the read-ahead a
+    /// request of unknown size may take ([`memory::IDLE_PREREAD_UNSIZED_BYTES`]):
+    /// refused for memory, as before idle admission, without the grant.
+    #[tokio::test]
+    async fn an_idle_engine_over_its_ceiling_refuses_a_long_chunked_body() {
+        let (store, paths) = namidb_storage::parse_uri("memory://idle-grant-long-chunked").unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over));
+        let state = AppState::new(writer, None, "idle-grant-long-chunked".into())
+            .with_memory_governor(Arc::clone(&governor));
+        let app = build_router(state.clone());
+        let padding = " ".repeat(memory::IDLE_PREREAD_UNSIZED_BYTES);
+        let body = format!("{{\"query\": \"RETURN 1 AS one\"{padding}}}");
+        let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = body
+            .as_bytes()
+            .chunks(64 << 10)
+            .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+            .collect();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v0/cypher")
+                    .header("content-type", "application/json")
+                    .body(Body::from_stream(futures::stream::iter(chunks)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&text)
+        );
+        assert!(String::from_utf8_lossy(&text).contains("memory_pressure"));
+        assert_eq!(governor.idle_grants(), 0, "no grant before the body");
+        // A short request is still admitted on the grant afterwards.
+        let quick = post_cypher(&app, None, "RETURN 1 AS one").await;
+        assert_eq!(quick.status(), StatusCode::OK);
     }
 
     const ROLE_TOKENS: &str = r#"{ "tokens": [

@@ -87,11 +87,12 @@ An HTTP request takes this one admission only once its body has arrived:
 it reads the body first, so a client slow to send its body does not hold
 every other statement off while the probe, seeing nothing running, says
 ready. Bodies read this way share 4 MiB in all, counted by their declared
-size (a chunked body, which declares none, counts at the body limit). A
-request whose body does not fit what is left waits for room and is
-refused with `503 memory_pressure` at the end of its admission wait, as
-every statement over the ceiling was before 3.8.0; it never takes the
-admission before its body.
+size; a request with no declared size (chunked) or a larger one may read
+1 MiB of its body this way and is refused with `503 memory_pressure` if
+the body is longer. A request that does not fit what is left of the 4 MiB
+waits for room and is refused at the end of its admission wait. Either
+refusal is what every statement over the ceiling got before 3.8.0; no
+request takes the admission before its body.
 A Bolt message is admitted whole, so it never waits on the client.
 
 Idle admission needs the per-query budget: the running-statement stop is
