@@ -30,7 +30,7 @@ const ARTICLES: u64 = 5_000;
 fn schema() -> Schema {
     SchemaBuilder::new()
         .label(LabelDef {
-            name: "Articulo".into(),
+            name: "Section".into(),
             properties: vec![
                 PropertyDef::new("embedding", DataType::FloatVector { dim: 4 }, true).unwrap(),
                 PropertyDef::new("texto", DataType::Utf8, true).unwrap(),
@@ -76,7 +76,7 @@ async fn assert_search_serves(writer: &WriterSession, phase: &str) {
     let snapshot = writer.snapshot();
     let query = namidb_storage::text::parse_query("reglamento");
     let hits = snapshot
-        .text_search("articulo_ft", "Articulo", &query, None)
+        .text_search("section_ft", "Section", &query, None)
         .await
         .unwrap()
         .unwrap_or_else(|| panic!("{phase}: unfiltered text search must serve natively"));
@@ -85,8 +85,8 @@ async fn assert_search_serves(writer: &WriterSession, phase: &str) {
     // The low-cardinality filter stays a native filter.
     let vigente = snapshot
         .text_search_filter_groups(
-            "articulo_ft",
-            "Articulo",
+            "section_ft",
+            "Section",
             &query,
             None,
             &[("estado".into(), vec![CoreValue::Str("vigente".into())])],
@@ -100,8 +100,8 @@ async fn assert_search_serves(writer: &WriterSession, phase: &str) {
     // node-scan fallback instead of trusting an incomplete posting.
     let by_id = snapshot
         .text_search_filter_groups(
-            "articulo_ft",
-            "Articulo",
+            "section_ft",
+            "Section",
             &query,
             None,
             &[("id".into(), vec![CoreValue::Str("art-000007".into())])],
@@ -111,7 +111,7 @@ async fn assert_search_serves(writer: &WriterSession, phase: &str) {
     assert!(by_id.is_none(), "{phase}: id must fall back, got {by_id:?}");
 
     let nearest = snapshot
-        .vector_search("articulo_emb", &[1.0, 1.0, 0.0, 0.0], 5, 64)
+        .vector_search("section_emb", &[1.0, 1.0, 0.0, 0.0], 5, 64)
         .await
         .unwrap();
     assert_eq!(nearest.len(), 5, "{phase}");
@@ -125,8 +125,8 @@ async fn bulk_load_with_indexed_ids_and_an_oversized_document_flushes_and_compac
     writer
         .register_vector_index(
             VectorIndexDescriptor {
-                name: "articulo_emb".into(),
-                label: "Articulo".into(),
+                name: "section_emb".into(),
+                label: "Section".into(),
                 property: "embedding".into(),
                 dim: 4,
                 metric: VectorMetric::Cosine,
@@ -142,8 +142,8 @@ async fn bulk_load_with_indexed_ids_and_an_oversized_document_flushes_and_compac
     writer
         .register_text_index(
             TextIndexDescriptor::new(
-                "articulo_ft".into(),
-                "Articulo".into(),
+                "section_ft".into(),
+                "Section".into(),
                 vec!["texto".into()],
             ),
             false,
@@ -153,7 +153,7 @@ async fn bulk_load_with_indexed_ids_and_an_oversized_document_flushes_and_compac
     // First flush makes both generations exist.
     writer
         .upsert_node(
-            "Articulo",
+            "Section",
             NodeId::new(),
             &article(ARTICLES, "reglamento inicial".into()),
         )
@@ -163,7 +163,7 @@ async fn bulk_load_with_indexed_ids_and_an_oversized_document_flushes_and_compac
     for ordinal in 0..ARTICLES {
         writer
             .upsert_node(
-                "Articulo",
+                "Section",
                 NodeId::new(),
                 &article(
                     ordinal,
@@ -181,7 +181,7 @@ async fn bulk_load_with_indexed_ids_and_an_oversized_document_flushes_and_compac
     let mut big = article(ARTICLES + 1, oversized);
     big.properties
         .insert("estado".into(), CoreValue::Str("derogado".into()));
-    writer.upsert_node("Articulo", NodeId::new(), &big).unwrap();
+    writer.upsert_node("Section", NodeId::new(), &big).unwrap();
 
     writer
         .flush(schema())

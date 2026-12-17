@@ -4422,7 +4422,7 @@ mod tests {
                     "embedding".into(),
                     Value::Vec((0..1024).map(|value| value as f32 + row as f32).collect()),
                 ),
-                ("title".into(), Value::Str(format!("Articulo {row}"))),
+                ("title".into(), Value::Str(format!("Section {row}"))),
             ]);
             builder
                 .push_sorted(node_id(row + 1), row, &properties)
@@ -4437,7 +4437,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows[0].properties["title"],
-            PropertyCell::Value(Value::Str("Articulo 49".into()))
+            PropertyCell::Value(Value::Str("Section 49".into()))
         );
         assert_eq!(stats.payload_pages, 1);
         assert!(
@@ -4529,7 +4529,7 @@ mod tests {
             .push_sorted(
                 node_id(1),
                 1,
-                &BTreeMap::from([("title".into(), Value::Str("Ley".into()))]),
+                &BTreeMap::from([("title".into(), Value::Str("Doc".into()))]),
             )
             .unwrap();
         let (sst_id, body, _) = collect_upload(builder.finish().unwrap());
@@ -4572,7 +4572,7 @@ mod tests {
                     &BTreeMap::from([
                         ("embedding".into(), Value::Vec(vec![row as f32; 64])),
                         ("flag".into(), Value::Bool(row % 2 == 0)),
-                        ("title".into(), Value::Str(format!("Articulo {row}"))),
+                        ("title".into(), Value::Str(format!("Section {row}"))),
                     ]),
                 )
                 .unwrap();

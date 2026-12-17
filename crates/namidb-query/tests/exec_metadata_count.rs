@@ -16,7 +16,7 @@ use namidb_query::{execute, execute_write, lower, parse, Params, RuntimeValue};
 fn schema() -> Schema {
     SchemaBuilder::new()
         .label(LabelDef {
-            name: "Articulo".into(),
+            name: "Section".into(),
             properties: vec![
                 PropertyDef::new("n", DataType::Int64, true).unwrap(),
                 PropertyDef::new("texto", DataType::Utf8, true).unwrap(),
@@ -42,9 +42,9 @@ async fn count(writer: &WriterSession, text: &str) -> i64 {
     }
 }
 
-const ALL: &str = "MATCH (a:Articulo) RETURN count(a)";
-const EMBEDDED: &str = "MATCH (a:Articulo) WHERE a.embedding IS NOT NULL RETURN count(a)";
-const EMBEDDED_PROPERTY: &str = "MATCH (a:Articulo) RETURN count(a.embedding)";
+const ALL: &str = "MATCH (a:Section) RETURN count(a)";
+const EMBEDDED: &str = "MATCH (a:Section) WHERE a.embedding IS NOT NULL RETURN count(a)";
+const EMBEDDED_PROPERTY: &str = "MATCH (a:Section) RETURN count(a.embedding)";
 
 async fn assert_counts(writer: &WriterSession, total: i64, embedded: i64, at: &str) {
     assert_eq!(count(writer, ALL).await, total, "{at}: count(a)");
@@ -68,7 +68,7 @@ async fn presence_counts_follow_embedding_batches_removals_and_deletes() {
         .unwrap();
     write(
         &mut writer,
-        "UNWIND range(0, 599) AS i CREATE (:Articulo {n: i, texto: 'art ' + toString(i)})",
+        "UNWIND range(0, 599) AS i CREATE (:Section {n: i, texto: 'art ' + toString(i)})",
     )
     .await;
     writer.flush(schema()).await.unwrap();
@@ -77,14 +77,14 @@ async fn presence_counts_follow_embedding_batches_removals_and_deletes() {
     // The 300-row embedding batch shape, in two batches with a flush between.
     write(
         &mut writer,
-        "UNWIND range(0, 299) AS i MATCH (a:Articulo {n: i}) SET a.embedding = [1.0, 0.0, toFloat(i)]",
+        "UNWIND range(0, 299) AS i MATCH (a:Section {n: i}) SET a.embedding = [1.0, 0.0, toFloat(i)]",
     )
     .await;
     assert_counts(&writer, 600, 300, "first batch in the memtable").await;
     writer.flush(schema()).await.unwrap();
     write(
         &mut writer,
-        "UNWIND range(300, 599) AS i MATCH (a:Articulo {n: i}) SET a.embedding = [0.0, 1.0, toFloat(i)]",
+        "UNWIND range(300, 599) AS i MATCH (a:Section {n: i}) SET a.embedding = [0.0, 1.0, toFloat(i)]",
     )
     .await;
     assert_counts(&writer, 600, 600, "second batch").await;
@@ -92,31 +92,31 @@ async fn presence_counts_follow_embedding_batches_removals_and_deletes() {
     // Re-embedding a row does not change presence.
     write(
         &mut writer,
-        "MATCH (a:Articulo) WHERE a.n < 50 SET a.embedding = [0.5, 0.5, 0.5]",
+        "MATCH (a:Section) WHERE a.n < 50 SET a.embedding = [0.5, 0.5, 0.5]",
     )
     .await;
     assert_counts(&writer, 600, 600, "re-embedded").await;
 
     write(
         &mut writer,
-        "MATCH (a:Articulo) WHERE a.n < 10 REMOVE a.embedding",
+        "MATCH (a:Section) WHERE a.n < 10 REMOVE a.embedding",
     )
     .await;
     write(
         &mut writer,
-        "MATCH (a:Articulo) WHERE a.n >= 10 AND a.n < 15 SET a.embedding = null",
+        "MATCH (a:Section) WHERE a.n >= 10 AND a.n < 15 SET a.embedding = null",
     )
     .await;
     assert_counts(&writer, 600, 585, "removed").await;
 
     write(
         &mut writer,
-        "MATCH (a:Articulo) WHERE a.n >= 590 DETACH DELETE a",
+        "MATCH (a:Section) WHERE a.n >= 590 DETACH DELETE a",
     )
     .await;
     write(
         &mut writer,
-        "MATCH (a:Articulo) WHERE a.n < 3 DETACH DELETE a",
+        "MATCH (a:Section) WHERE a.n < 3 DETACH DELETE a",
     )
     .await;
     assert_counts(&writer, 587, 575, "deleted").await;
@@ -125,7 +125,7 @@ async fn presence_counts_follow_embedding_batches_removals_and_deletes() {
     assert_counts(&writer, 587, 575, "flushed").await;
     write(
         &mut writer,
-        "CREATE (:Articulo {n: 1000, embedding: [1.0, 1.0, 1.0]})",
+        "CREATE (:Section {n: 1000, embedding: [1.0, 1.0, 1.0]})",
     )
     .await;
     assert_counts(&writer, 588, 576, "created with an embedding").await;

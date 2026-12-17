@@ -4177,7 +4177,7 @@ mod tests {
     #[test]
     fn write_without_return_lowers_to_explicit_result_sink() {
         let p = lp("UNWIND $rows AS row \
-             MATCH (a:Articulo {key: row.key}) \
+             MATCH (a:Section {key: row.key}) \
              SET a.embedding = row.embedding, a.titulo = row.titulo");
         match p {
             LogicalPlan::DiscardResult { input } => {
@@ -4193,7 +4193,7 @@ mod tests {
     #[test]
     fn return_query_does_not_get_a_result_sink() {
         let p = lp("UNWIND $rows AS row \
-             MATCH (a:Articulo {key: row.key}) \
+             MATCH (a:Section {key: row.key}) \
              SET a.embedding = row.embedding \
              RETURN a.key AS key");
         assert!(

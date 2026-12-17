@@ -2230,7 +2230,7 @@ mod tests {
     fn descriptor(metric: VectorMetric) -> VectorIndexDescriptor {
         VectorIndexDescriptor {
             name: "law_vec".into(),
-            label: "Articulo".into(),
+            label: "Section".into(),
             property: "embedding".into(),
             dim: 3,
             metric,
