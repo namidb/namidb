@@ -356,6 +356,12 @@ pub fn write_checks_refuse(name: &str, value: &Value, relationship: bool) -> boo
 /// Whether `value` is or holds a [`Value::Stored`]: a value decoded from a
 /// stored record nested past the decode cut. Iterative.
 pub fn holds_stored(value: &Value) -> bool {
+    // Only a list or a map holds anything: answer the rest without the
+    // walk's stack allocation (this runs for every string property a write
+    // stages).
+    if !matches!(value, Value::List(_) | Value::Map(_)) {
+        return matches!(value, Value::Stored(_));
+    }
     let mut stack = vec![value];
     while let Some(value) = stack.pop() {
         match value {
