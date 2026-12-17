@@ -503,26 +503,30 @@ impl TextQuery {
     }
 }
 
-/// `NAMIDB_SEARCH_TEXT_MAX_TERMS`: the most distinct analysed terms one
-/// full-text search may name: plain terms, phrase words, and each distinct
-/// prefix pattern (`foo*`) once, as typed, not its expansions (each prefix
-/// expands to at most [`PREFIX_EXPANSION_LIMIT`] terms); `0` removes the
-/// limit. Above it the search fails with
-/// [`crate::Error::SearchQueryTooExpensive`] before any posting is read, on
-/// every route (exact scan or index), so a statement either answers or fails
-/// the same way whether the full-text index is active or not (before,
-/// the index routes counted the expansions, the scan did not).
+/// `NAMIDB_SEARCH_TEXT_MAX_TERMS`: an opt-in limit on the distinct analysed
+/// terms one full-text search may name: plain terms, phrase words, and each
+/// distinct prefix pattern (`foo*`) once, as typed, not its expansions (each
+/// prefix expands to at most [`PREFIX_EXPANSION_LIMIT`] terms). Off by
+/// default (`0`): 3.7 answered every such query, and the search is bounded
+/// by cost instead (the statement deadline and cancel flag on every posting
+/// round, the search workspace, and the exact scan when the query's term
+/// statistics do not fit the workspace). When set, a search above it fails
+/// with [`crate::Error::SearchQueryTooExpensive`] before any posting is read,
+/// on every route (exact scan or index), so a statement either answers or
+/// fails the same way whether the full-text index is active or not.
 pub const SEARCH_TEXT_MAX_TERMS_ENV: &str = "NAMIDB_SEARCH_TEXT_MAX_TERMS";
-/// Default of [`SEARCH_TEXT_MAX_TERMS_ENV`].
-pub const SEARCH_TEXT_MAX_TERMS_DEFAULT: u64 = 1024;
-/// `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES`: the most compressed posting bytes
-/// of one index segment that a search scored by the block-max window scorer
-/// (a phrase query, more terms than MaxScore takes, or
-/// `NAMIDB_TEXT_MAXSCORE=0`) may walk; `0` removes the limit. MaxScore
-/// searches are not bounded by it: they skip the lists of common terms.
+/// Default of [`SEARCH_TEXT_MAX_TERMS_ENV`]: `0`, no limit.
+pub const SEARCH_TEXT_MAX_TERMS_DEFAULT: u64 = 0;
+/// `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES`: an opt-in limit on the compressed
+/// posting bytes of one index segment that a search scored by the
+/// block-max window scorer (a phrase query, more terms than MaxScore takes,
+/// or `NAMIDB_TEXT_MAXSCORE=0`) may walk. Off by default (`0`): 3.7 walked
+/// such lists to the end, and the walk reads them window by window under the
+/// statement deadline. MaxScore searches are not bounded by it: they skip
+/// the lists of common terms.
 pub const SEARCH_TEXT_MAX_WALK_BYTES_ENV: &str = "NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES";
-/// Default of [`SEARCH_TEXT_MAX_WALK_BYTES_ENV`]: 1 GiB.
-pub const SEARCH_TEXT_MAX_WALK_BYTES_DEFAULT: u64 = 1 << 30;
+/// Default of [`SEARCH_TEXT_MAX_WALK_BYTES_ENV`]: `0`, no limit.
+pub const SEARCH_TEXT_MAX_WALK_BYTES_DEFAULT: u64 = 0;
 
 /// A non-negative integer setting: `None` for `0` (no limit), the default
 /// when unset or not a number.

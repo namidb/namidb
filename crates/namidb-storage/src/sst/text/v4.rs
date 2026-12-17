@@ -10695,9 +10695,11 @@ mod tests {
                 .values()
                 .map(|entry| posting_list_bytes(&entry.blocks))
                 .sum::<u64>();
-            assert!(walk > 0 && walk < crate::text::SEARCH_TEXT_MAX_WALK_BYTES_DEFAULT);
+            assert!(walk > 0);
+            // The limit is off by default (3.7 walked every list): unset,
+            // the window scorer answers.
+            assert_eq!(crate::text::SEARCH_TEXT_MAX_WALK_BYTES_DEFAULT, 0);
             source.take();
-            // The default limit (1 GiB) never refuses this corpus.
             let window = test_knobs::Knobs {
                 maxscore_max_terms: Some(64),
                 ..Default::default()
