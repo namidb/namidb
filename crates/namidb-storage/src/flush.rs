@@ -328,7 +328,12 @@ pub fn write_checks_refuse(name: &str, value: &Value, relationship: bool) -> boo
         return true;
     }
     if relationship {
-        let budget = EDGE_RECORD_MAX_JSON_NESTING - EDGE_RECORD_JSON_WRAP;
+        // Measured against the budget of a further relationship between the
+        // same two nodes, the stricter one: whether the row is such a
+        // relationship is not known here, and a value carried as its stored
+        // text is written back byte for byte in either position.
+        let budget =
+            EDGE_RECORD_MAX_JSON_NESTING - EDGE_RECORD_JSON_WRAP - PARALLEL_ENTRY_JSON_WRAP;
         return value_json_nesting(value, budget) > budget;
     }
     if check_value_depth(name, value, MAX_PROPERTY_VALUE_DEPTH).is_err() {
@@ -4668,6 +4673,40 @@ pub mod builder {
 
 #[cfg(test)]
 mod tests {
+    /// An update of a further relationship between the same two nodes
+    /// carries a value 3.7.0 acknowledged there (59 to 62 levels: within a
+    /// relationship's own budget, past a further relationship's) instead of
+    /// refusing it; shallower values are left as they are.
+    #[test]
+    fn a_relationship_value_past_the_parallel_budget_is_carried() {
+        use super::*;
+        fn nested(levels: usize) -> Value {
+            let mut value = Value::Str("x".into());
+            for _ in 0..levels {
+                value = Value::List(vec![value]);
+            }
+            value
+        }
+        for levels in [
+            MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH + 1,
+            MAX_RELATIONSHIP_VALUE_DEPTH,
+            MAX_RELATIONSHIP_VALUE_DEPTH + 1,
+        ] {
+            let mut value = nested(levels);
+            assert!(write_checks_refuse("v", &value, true), "{levels}");
+            let text = serde_json::to_string(&value).unwrap();
+            carry_acknowledged_value("v", &mut value, true).unwrap();
+            assert!(matches!(value, Value::Stored(_)), "{levels}");
+            assert_eq!(serde_json::to_string(&value).unwrap(), text);
+            let row = std::collections::BTreeMap::from([("v".to_string(), value)]);
+            check_edge_record_nesting(&row).unwrap();
+        }
+        let mut value = nested(MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH);
+        assert!(!write_checks_refuse("v", &value, true));
+        carry_acknowledged_value("v", &mut value, true).unwrap();
+        assert!(matches!(value, Value::List(_)));
+    }
+
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
