@@ -1,4 +1,4 @@
-//! 3.6 gate round 3 (r3-replica, v3-F2): whether a read replica's object
+//! 3.6: whether a read replica's object
 //! store still answers, and failing the replica's store requests fast once it
 //! does not.
 //!
@@ -537,7 +537,7 @@ mod tests {
         (blockable, live, store)
     }
 
-    /// v3-F2: a statement's read issued just before the store goes silent
+    /// A statement's read issued just before the store goes silent
     /// fails once the silence is declared (not at the client's own timeout),
     /// and every later statement read fails within the grace, while the
     /// store answering again clears the declaration at once.

@@ -645,7 +645,7 @@ impl NamespaceRegistry {
             let guard = Arc::clone(&state.writer)
                 .try_lock_owned()
                 .expect("a new namespace's writer mutex is free");
-            // 3.6 c-write (SRV-8): reads asking for a newer version wait for
+            // 3.6: reads asking for a newer version wait for
             // the claim; the marker is released when the claim task ends.
             let pending = crate::claim_wait::register(&state.snapshot);
             let claim_state = Arc::clone(&state);
@@ -1455,7 +1455,7 @@ impl NamespaceState {
                     // or not a batch is still in flight: a DDL, a flush or a
                     // maintenance install may have installed the batch the
                     // aborted committer sealed without acknowledging it
-                    // (rv-commit CP-7).
+                    //.
                     if let Some(group) = &self.group_commit {
                         if self.snapshot.manifest_version() != writer.manifest_version() {
                             self.snapshot.store(writer.owned_snapshot());

@@ -2557,7 +2557,7 @@ async fn integer_unique_checks_probe_index_conflict_and_non_conflict() {
     let scans_before = writer.unique_index().populate_scans();
     let probes_before = writer.unique_index().probes();
     write_q(&mut writer, "CREATE (:Account {account_no: 2})").await;
-    // 3.6 c-write: an integer key is point-seeded from the sidecars, so no
+    // 3.6: an integer key is point-seeded from the sidecars, so no
     // populating scan at all (one with NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE=0).
     assert!(writer.unique_index().populate_scans() - scans_before <= 1);
     assert!(writer.unique_index().probes() > probes_before);
@@ -2682,7 +2682,7 @@ async fn bulk_create_under_unique_constraint_pays_one_scan_not_one_per_row() {
     .await;
     let elapsed = started.elapsed();
     assert_eq!(outcome.nodes_created, 2000);
-    // 3.6 c-write: the batch is point-seeded up front (no scan), or with
+    // 3.6: the batch is point-seeded up front (no scan), or with
     // NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE=0 populated by one scan.
     assert!(
         writer.unique_index().populate_scans() - scans_before <= 1,
@@ -3212,7 +3212,7 @@ async fn merge_unique_unwind_500_uses_one_index_population_across_commit_and_flu
         .await
         .unwrap();
     assert_eq!(first.nodes_created, 500);
-    // 3.6 c-write: point-seeded up front (no scan), or one scan with
+    // 3.6: point-seeded up front (no scan), or one scan with
     // NAMIDB_UNIQUE_POINT_SEED_ANY_TYPE=0.
     assert!(
         writer.unique_index().populate_scans() - scans_before <= 1,
@@ -3784,7 +3784,7 @@ async fn unique_indexed_match_unwind_uses_numeric_transactional_probes() {
     numeric_unique_match_ryow(false).await;
 }
 
-/// The 3.6 gate r3 write-key batch (default): the whole UNWIND's float keys
+/// The 3.6 write-key batch (default): the whole UNWIND's float keys
 /// seed the writer's unique index in one batched sidecar probe, so the RYOW
 /// tuple map needs no label scan at all, and every key still probes both
 /// strict variants against the staged overlay.
@@ -6166,7 +6166,7 @@ async fn set_items_on_one_node_write_it_once() {
     }
 }
 
-/// 3.6 gatefix2 (FIELD2-2): a numeric equality lookup of an indexed key
+/// 3.6: a numeric equality lookup of an indexed key
 /// inside a write statement (the transactional overlay is attached) probes
 /// the overlay's map once per Cypher-equal numeric variant instead of
 /// scanning the whole label per row, and still finds rows stored as the

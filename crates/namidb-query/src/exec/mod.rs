@@ -66,7 +66,7 @@ pub mod value;
 pub(crate) mod value_type; // 3.7
 pub mod vector_routes;
 pub mod walker;
-pub mod write_key_batch; // 3.6 gate r3 (FIELD2-2, F5)
+pub mod write_key_batch; // 3.6
 pub(crate) mod write_preseed;
 pub mod writer;
 

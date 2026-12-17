@@ -448,7 +448,7 @@ impl QueryMemoryBudget {
         self.limit
     }
 
-    /// 3.6 c-write (SRV-6): whether the shared pool this budget draws from
+    /// 3.6: whether the shared pool this budget draws from
     /// can take another statement: an eighth of this budget's limit (never
     /// more than an eighth of the pool) must be unreserved, the same rule
     /// the server's admission applies. `true` without a pool.
@@ -760,7 +760,7 @@ impl namidb_storage::cancel::MemoryHook for StorageHook {
         self.0.release_storage(bytes);
     }
 
-    // 3.6 c-write: a concurrent-write fork's staged rows and read set stay
+    // 3.6: a concurrent-write fork's staged rows and read set stay
     // charged until the statement ends.
     fn hold(&self, bytes: usize) -> bool {
         self.0.charge(bytes).is_ok()
@@ -1197,7 +1197,7 @@ thread_local! {
 }
 
 /// Whether a consuming projection credits its dropped input rows only after
-/// each check, as 3.6 rc3 did (`NAMIDB_PROJECT_CREDIT=legacy`; FIELD2-6).
+/// each check, as 3.6 rc3 did (`NAMIDB_PROJECT_CREDIT=legacy`).
 pub(crate) fn project_credit_legacy() -> bool {
     if let Some(forced) = PROJECT_CREDIT_LEGACY.with(std::cell::Cell::get) {
         return forced;
@@ -1338,7 +1338,7 @@ impl GrowthMeter {
     }
 
     /// [`Self::observe`] for a producer that consumes its input as it goes
-    /// (3.6 gate 3, FIELD2-6): `credit` holds the bytes of input rows it has
+    /// (3.6): `credit` holds the bytes of input rows it has
     /// already dropped, which are still charged on the budget. They offset
     /// the new rows before the check, so a row moved from the input to the
     /// output (a `collect()` list carried by `WITH`) is not counted twice;

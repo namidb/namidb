@@ -1,7 +1,7 @@
 //! The durable zone of a commit (WAL PUT, manifest body PUT, pointer CAS)
 //! is never stopped part way by the process store limiter: a statement's
 //! deadline that fires while the WAL PUT waits for a write permit must not
-//! leave the manifest body behind at `base + 1` (rv-commit CP-4).
+//! leave the manifest body behind at `base + 1`.
 
 use std::collections::BTreeMap;
 use std::fmt;

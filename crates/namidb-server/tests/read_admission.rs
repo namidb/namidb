@@ -109,7 +109,7 @@ async fn read_admission_bounds_concurrency_and_rejects_retryably() {
     assert!(namidb_server::statement::trivial_reads_bypassed() > bypassed);
     std::env::set_var("NAMIDB_QUERY_ADMISSION_WAIT_MS", "100");
 
-    // 3.6 review (SRV-3): storage-free is not cheap. A loop over a large
+    // 3.6: storage-free is not cheap. A loop over a large
     // list queues like any read (3.5.5) instead of taking a bypass permit.
     let (status, body) = post(
         app.clone(),

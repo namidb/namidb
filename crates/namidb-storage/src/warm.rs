@@ -104,8 +104,8 @@ static OPEN_YIELD_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
 /// Whether the OPEN-TIME warm-up's bulk tiers run inside
 /// [`background_scope`] and so yield to statements
-/// (`NAMIDB_WARM_OPEN_YIELD=1`, 3.6.0-rc3). Off by default since 3.6 r3
-/// (ab2-01): the bulk tiers (vector codes, full-text metadata) are exactly
+/// (`NAMIDB_WARM_OPEN_YIELD=1`, 3.6.0-rc3). Off by default since 3.6:
+/// the bulk tiers (vector codes, full-text metadata) are exactly
 /// what the first search statements after an open read, so deferring them
 /// while statements run made each of those statements fetch its blocks
 /// itself, one dependent round at a time. On a 386k-row test store the

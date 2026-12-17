@@ -1,4 +1,4 @@
-//! 3.6 r3-write (FIELD2-4): the pipelined group committer gathers the
+//! 3.6: the pipelined group committer gathers the
 //! writers it just acknowledged before it seals the next batch.
 //!
 //! With the 3.6 fw1 pipeline the committer seals the next batch the moment

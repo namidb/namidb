@@ -1685,7 +1685,7 @@ fn plan_fwd_edge_bucket<'a>(
     })
 }
 
-/// 3.6 r3-write (FIELD2-5): `NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME` (default
+/// 3.6: `NAMIDB_COMPACTION_SIDECARS_OFF_RUNTIME` (default
 /// on): a merged SST's sidecars are finished on the maintenance pool, not on
 /// the async runtime. `0` finishes them inline (3.6.0-rc3, 3.5.5).
 /// Read per merged SST (cheap), so a test can switch it.
@@ -5001,7 +5001,7 @@ pub async fn install_prepared(
     let mut installed_activation_count = 0usize;
     let mut next = current.manifest.next_version(fence.writer_id);
     let removed_set: HashSet<Uuid> = prepared.removed_ids.into_iter().collect();
-    // 3.6 c-write (stress-5): a removed level-0 sketch holder hands its
+    // 3.6: a removed level-0 sketch holder hands its
     // union to a surviving descriptor its markers name.
     crate::ndv_fold::rehome_before_remove(&mut next, &removed_set);
     next.ssts.retain(|d| !removed_set.contains(&d.id));
@@ -5286,7 +5286,7 @@ async fn compact_and_write_edges(
     let putting = std::time::Instant::now();
     let (mut descriptor, wrote_bloom) =
         put_edge_sst_leveled(store.clone(), paths, level, edge_type, direction, finish).await?;
-    // 3.6 r3-write (FIELD2-5): the sidecar finishes run off the runtime, as
+    // 3.6: the sidecar finishes run off the runtime, as
     // for nodes (`put_node_sst_leveled`).
     let finish_sidecars = {
         let paths = paths.clone();
@@ -6815,7 +6815,7 @@ async fn put_node_sst_leveled(
     )
     .await?;
 
-    // 3.6 r3-write (FIELD2-5): finishing the sidecars is CPU and spool-file
+    // 3.6: finishing the sidecars is CPU and spool-file
     // work (external postings are sorted and written through temp files) that
     // takes seconds on a large merge. Run inline in this async prepare it held
     // a runtime worker that long, and with two workers the whole server (a

@@ -1,5 +1,5 @@
-//! 3.6 gate r3 (r3-replica): answer-time staleness of replica reads, fast
-//! failure of statement reads on a silent store (v3-F2), lease release at
+//! 3.6: answer-time staleness of replica reads, fast
+//! failure of statement reads on a silent store, lease release at
 //! the shutdown signal (F4) and the Bolt write refusal's text (F6).
 //! Synthetic data only.
 
@@ -184,7 +184,7 @@ async fn flush(primary: &AppState) {
     primary.snapshot.store(w.owned_snapshot());
 }
 
-/// v3-F2: a read admitted on a fresh head whose version the follower has
+/// A read admitted on a fresh head whose version the follower has
 /// since moved past is judged by its own snapshot's age when it answers,
 /// not by the (fresh) head's: the answer that rc3 served as 200 under a lag
 /// header of a few hundred ms is refused, and the lag reported is the
@@ -419,7 +419,7 @@ async fn a_re_planned_replica_read_passes_the_authorization_hook_again() {
     assert_eq!(rows.len(), 1, "{:?}", read.body);
 }
 
-/// v3-F2: a replica read whose store request hangs (the store drops
+/// A replica read whose store request hangs (the store drops
 /// packets) answers 503 `replica_stale` once the silence is declared, not
 /// at the statement timeout; while the declaration holds, every further
 /// statement read fails within the grace with one store request each; when
@@ -491,7 +491,7 @@ async fn a_read_hung_on_a_silent_store_answers_replica_stale_fast() {
     assert!(!link.liveness.as_ref().unwrap().unreachable());
 }
 
-/// v3-F2: the same hung read with the watch off (`NAMIDB_REPLICA_STORE_SILENCE=0`)
+/// The same hung read with the watch off (`NAMIDB_REPLICA_STORE_SILENCE=0`)
 /// waits for as long as the store does (the 3.6.0-rc3 behaviour this
 /// replaces).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -521,7 +521,7 @@ async fn without_the_watch_a_hung_read_waits_for_the_store() {
     *blocking.blocked.lock().unwrap() = None;
 }
 
-/// v3-F2: an admission-queue refusal (503 `overloaded`) or a statement
+/// An admission-queue refusal (503 `overloaded`) or a statement
 /// timeout of a read that overlapped a declared outage is answered 503
 /// `replica_stale`; the same errors on a healthy replica stay as they are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -580,7 +580,7 @@ async fn server_errors_during_an_outage_answer_replica_stale() {
     let _ = hung.await;
 }
 
-/// F4: the shutdown signal deletes the replica's lease at once, before
+/// The shutdown signal deletes the replica's lease at once, before
 /// (and regardless of) any drain; without a signal nothing is released.
 #[tokio::test]
 async fn the_shutdown_signal_releases_the_lease_before_the_drains() {
@@ -623,7 +623,7 @@ async fn the_shutdown_signal_releases_the_lease_before_the_drains() {
     handle.await.unwrap();
 }
 
-/// F6: a Bolt write refused by a replica keeps its routing code and tells
+/// A Bolt write refused by a replica keeps its routing code and tells
 /// the user where writes go.
 #[test]
 fn the_bolt_write_refusal_names_the_primary_endpoint() {

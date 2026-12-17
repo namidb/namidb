@@ -1,4 +1,4 @@
-//! 3.6 c-write (fw2 leftover): `/v0/cypher` parameters parsed without a
+//! 3.6: `/v0/cypher` parameters parsed without a
 //! `serde_json::Value` tree for number arrays.
 //!
 //! An embedding parameter (`"v": [0.12, -0.5, ...]`, often thousands of

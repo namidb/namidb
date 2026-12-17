@@ -1,4 +1,4 @@
-//! 3.6 c-write (stress-5): keep the level-0 NDV sketches out of every
+//! 3.6: keep the level-0 NDV sketches out of every
 //! commit's manifest body.
 //!
 //! Every node SST descriptor carries, per `(label, property)`, an HLL sketch
@@ -21,7 +21,7 @@
 //! marker as an HLL, fails its magic check and, as for any undecodable
 //! sketch, reports that `(label, property)` without an NDV (its planner
 //! falls back to the default selectivity); nothing else reads the sketches.
-//! 3.6 cf-writes (WP-4): note the scope after a rollback to 3.5.5: one
+//! 3.6: note the scope after a rollback to 3.5.5: one
 //! marker makes the WHOLE `(label, property)` NDV unknown there (3.5.5
 //! merges every descriptor's sketch and gives up at the first one it cannot
 //! decode), across every SST, level 1 and up included, until compactions

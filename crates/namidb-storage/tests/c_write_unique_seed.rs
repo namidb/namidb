@@ -1,4 +1,4 @@
-//! 3.6 c-write (stress-4 / FMW-6): unique checks on integer and float keys
+//! 3.6: unique checks on integer and float keys
 //! are answered by point seeds from the equality sidecars and the memtable,
 //! never by a label scan, with the exact answers of the strict unique-key
 //! semantics (an integer and a float are distinct keys) and with staged

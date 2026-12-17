@@ -198,7 +198,7 @@ impl Snapshot<'_> {
             }
         }
         let per_key = scan_edges_per_key();
-        // 3.6 review: charge and fold each SST's rows as it finishes rather
+        // 3.6: charge and fold each SST's rows as it finishes rather
         // than collecting every SST's rows before the first charge.
         let mut results = stream::iter(by_sst)
             .map(|(idx, sst_keys)| self.incident_rows_in_sst(idx, sst_keys, per_key))

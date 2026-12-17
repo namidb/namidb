@@ -304,7 +304,7 @@ pub async fn execute_write_checked_prepared(
             return Err(e);
         }
     };
-    // The deadline covers the durability tail too (item 59): commit_batch
+    // The deadline covers the durability tail too: commit_batch
     // probes it at its determinate boundaries, so a deadline that expired
     // during staging fails the commit before any object write instead of
     // riding an unbounded PUT/CAS/retry sequence.
@@ -2110,7 +2110,7 @@ async fn node_by_property_value_rows(
             }
 
             let mut batch_results = batch_results.map(IntoIterator::into_iter);
-            // 3.6 gate r3 (FIELD2-2): the non-String keys take the
+            // 3.6: the non-String keys take the
             // same batched route (see `write_key_batch`); a value
             // it does not answer keeps the per-row lookup below.
             let resolved;
@@ -2183,8 +2183,8 @@ async fn node_by_property_value_rows(
             break 'lookup out;
         }
 
-        // Same statement-level batching as the read walker's multi arm
-        // (item 63); the transactional overlay is handled inside the
+        // Same statement-level batching as the read walker's multi arm;
+        // the transactional overlay is handled inside the
         // batched storage call.
         // String keys the sibling batch answered.
         let shared_multi_strings = match (multi, shared) {
@@ -2218,7 +2218,7 @@ async fn node_by_property_value_rows(
                 None
             };
         let mut batched_multi = batched_multi.map(|groups| groups.into_iter());
-        // 3.6 gate r3 (F5): the non-String values of a non-unique
+        // 3.6: the non-String values of a non-unique
         // indexed lookup in one batch (see `write_key_batch`).
         let multi_resolved;
         let multi_non_string =
@@ -4562,7 +4562,7 @@ async fn prepare_single_node_merge_batch(
         }
     }
 
-    // 3.6 c-write (stress-4): the keys that are not one String (integer,
+    // 3.6: the keys that are not one String (integer,
     // float, composite tuples) are seeded the same way, one batched sidecar
     // probe per (label, key), so the per-row probes below hit the index
     // instead of populating it with a label scan.

@@ -850,7 +850,7 @@ fn execute_operator<'a>(
 
                 // Labeled non-unique String lookups batch the WHOLE input:
                 // one claimant pass + one multi-value probe per SST + one
-                // batched confirm, mirroring the unique arm (item 63 — the
+                // batched confirm, mirroring the unique arm (the
                 // per-row loop was 70x slower on identical data). Non-String
                 // values keep the per-row exact route below.
                 let batched_multi: Option<Vec<Vec<namidb_storage::NodeView>>> =
@@ -1319,7 +1319,7 @@ fn execute_operator<'a>(
                                     crate::exec::limits::check_deadline()?;
                                     // Incremental: the cap must bound MEMORY,
                                     // not merely veto the result after the
-                                    // full expansion materialised (item 60 —
+                                    // full expansion materialised (
                                     // the post-loop check let a 4 GB
                                     // container OOM between 3M and 5M rows).
                                     crate::exec::limits::check_row_cap(out.len())?;
@@ -4487,7 +4487,7 @@ pub(crate) async fn execute_expand_projected_into(
 
     let mut out = Vec::new();
     // Partner-list memo shared across ALL input rows of this operator
-    // invocation (item 62): a workload whose rows repeatedly bind the same
+    // invocation: a workload whose rows repeatedly bind the same
     // high-degree tail used to re-fetch and re-materialise the full partner
     // list per row — 159,804 rows x degree 53,473 never terminated. Edge
     // types, direction, and read mode are constant per operator, so the
@@ -16377,7 +16377,7 @@ async fn try_index_search(
         let sized = (1.5 / membership.selectivity().max(f64::MIN_POSITIVE)).ceil();
         let floor = int8_pool;
         let applied_natively = !filter_groups.is_empty() && groups_native != Some(false);
-        // 3.6 r3 (ab2-01/03): where a member route (the 3.5.5 member scan,
+        // 3.6: where a member route (the 3.5.5 member scan,
         // or the member probe in its place) stands behind an under-filled
         // round, the first round keeps 3.5.5's x8. Sizing assumes members
         // spread like the selectivity, but members cluster near their own
@@ -16445,7 +16445,7 @@ async fn try_index_search(
     // are provably every admitted persisted vector, and the route.
     #[allow(clippy::type_complexity)]
     let mut prepared_round: Option<(Vec<(NodeId, f32)>, bool, bool, Route)> = None;
-    // 3.6 r3 (ab2-03): by default the member probe does not run at all;
+    // 3.6: by default the member probe does not run at all;
     // the 3.5.5 route answers. The 3.5.5 first round (native groups or the
     // diluted over-fetch, a probe of about the unfiltered width) runs
     // first, and the 3.5.5 member scan follows a round that under-fills.
@@ -16923,7 +16923,7 @@ async fn try_index_search(
         // of widening towards the exact scan of every node.
         underfilled_rounds += 1;
         let scan_after = vector_member_scan_after_rounds();
-        // 3.6 r3 (ab2-03): a deferred member probe answers where the member
+        // 3.6: a deferred member probe answers where the member
         // scan would (see `member_probe_deferred`); a probe that under-fills
         // still gets the member scan below on its own round.
         if member_probe_deferred
@@ -18093,7 +18093,7 @@ async fn neighbours_of_rel(
         };
     }
     // Topology mode: CSR when attached, else the SLIM identity fallback —
-    // never the property-hydrating SST path (item 62: an O(deg) property
+    // never the property-hydrating SST path (an O(deg) property
     // decode per probe on a 53k-degree node, for edges whose properties
     // this mode is guaranteed never to read).
     match direction {
@@ -19009,7 +19009,7 @@ fn project_rows_owned_tallied(
     let mut guard = crate::exec::limits::DeadlineProbe::new();
     // Input bytes freed and not yet credited: they offset the output's
     // growth, since the inputs' charge is still on the budget. Credited
-    // before each check (3.6 gate 3, FIELD2-6): a few wide rows (a carried
+    // before each check (3.6): a few wide rows (a carried
     // `collect()` list) never reached a stride, and the final check counted
     // each list twice.
     let mut freed = 0usize;
@@ -22645,7 +22645,7 @@ fn execute_factor_operator<'a>(
                                     crate::exec::limits::check_deadline()?;
                                     // Incremental: the cap must bound MEMORY,
                                     // not merely veto the result after the
-                                    // full expansion materialised (item 60 —
+                                    // full expansion materialised (
                                     // the post-loop check let a 4 GB
                                     // container OOM between 3M and 5M rows).
                                     crate::exec::limits::check_row_cap(out.len())?;

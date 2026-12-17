@@ -27,7 +27,7 @@ pub mod commit_ack; // 3.8
 pub mod compact;
 // 3.6 fmw
 pub mod concurrent;
-pub mod deferred_counters; // 3.6 c-write
+pub mod deferred_counters; // 3.6
 pub mod deferred_drop;
 pub mod edge_property_pages; // 3.7
 pub mod error;
@@ -48,7 +48,7 @@ pub mod manifest;
 pub mod manifest_slim; // 3.7
 pub mod mem_estimate;
 pub mod memtable;
-pub mod ndv_fold; // 3.6 c-write
+pub mod ndv_fold; // 3.6
 pub mod node_cache;
 pub(crate) mod node_key_budget; // 3.8
 pub mod node_properties; // 3.8
@@ -64,7 +64,7 @@ pub mod read;
 pub mod reader;
 pub mod recovery;
 pub mod rel_index;
-pub mod replica_liveness; // 3.6 gate r3 (v3-F2)
+pub mod replica_liveness; // 3.6
 pub mod replica_store; // 3.6 c-replica
 pub mod restore_point;
 pub mod route_telemetry;
@@ -114,7 +114,7 @@ pub mod search_tiers;
     allow(dead_code)
 )]
 pub mod search_build;
-// 3.6 gate 3 (C2)
+// 3.6
 #[cfg_attr(
     not(any(feature = "vector-index", feature = "text-index")),
     allow(dead_code)
@@ -169,7 +169,7 @@ pub use ingest::{
     group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
     records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
 };
-// 3.6 c-write: any-type unique point seeds and the staging backlog bound.
+// 3.6: any-type unique point seeds and the staging backlog bound.
 pub use ingest::{
     set_staging_during_commit_cap_for_tests, staged_during_commit_bytes, staging_backlog_refusals,
     staging_during_commit_cap_bytes, staging_during_commit_total_cap_bytes,
@@ -183,7 +183,7 @@ pub use ingest::{
 pub use unique_index::{
     unique_complete_maps_kept, unique_deferred_resets, unique_keep_complete_max_bytes,
 };
-// 3.6 cf-writes: staging-cap test hook and counters.
+// 3.6: staging-cap test hook and counters.
 pub use ingest::{
     flush_parallel_seq_tolerated, set_staging_during_commit_total_cap_for_tests,
     staging_request_exemptions,

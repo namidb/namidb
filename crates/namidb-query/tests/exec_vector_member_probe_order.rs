@@ -1,4 +1,4 @@
-//! 3.6 r3 (ab2-03): a filter with a known member set takes the 3.5.5 route
+//! 3.6: a filter with a known member set takes the 3.5.5 route
 //! by default (the x8 first round, then the member scan after an
 //! under-filled one); the member probe runs only behind its knobs.
 //!

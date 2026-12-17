@@ -326,7 +326,7 @@ pub async fn run_in_fork(
 }
 
 /// [`run_in_fork`], also returning how far the statement got when the fork
-/// stopped on an error it hands to the writer (3.6 r3-write: a fork that ran
+/// stopped on an error it hands to the writer (3.6: a fork that ran
 /// out of the statement's one deadline answers the timeout with it).
 pub async fn run_in_fork_reporting(
     plan: &LogicalPlan,
@@ -334,7 +334,7 @@ pub async fn run_in_fork_reporting(
     params: &Params,
     deadline: Option<Instant>,
 ) -> (ConcurrentRun, Option<WriteProgress>) {
-    // 3.6 c-write (FMW-7): route counters bumped by this attempt are
+    // 3.6: route counters bumped by this attempt are
     // buffered with its write set and count only if the writer applies it.
     let deferred = std::sync::Arc::new(namidb_storage::deferred_counters::Deferred::default());
     // 3.8: the plan run on a fork is the statement's `execute` phase.

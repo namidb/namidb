@@ -107,7 +107,7 @@ pub(crate) async fn apply_delete_rows(
     params: &Params,
     outcome: &mut WriteOutcome,
 ) -> Result<(), ExecError> {
-    namidb_storage::deferred_counters::add(&STATEMENTS, 1); // 3.6 c-write: FMW-7
+    namidb_storage::deferred_counters::add(&STATEMENTS, 1); // 3.6
                                                             // 1. Evaluate every target. Relationships are staged at once (a memtable
                                                             // insert each); nodes are collected, distinct, in first-seen order.
     let mut nodes: Vec<NodeId> = Vec::new();

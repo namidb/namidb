@@ -1,6 +1,6 @@
 //! A compaction whose prepare overlaps a flush still installs (3.6 c-int2).
 //!
-//! Since 3.6 c-write a flush folds the NDV sketches of the older level-0
+//! Since 3.6 a flush folds the NDV sketches of the older level-0
 //! node descriptors into the one it adds (their sketches become markers).
 //! A compaction prepared before that flush then saw its inputs "changed"
 //! and was abandoned as stale, so under steady ingest the periodic

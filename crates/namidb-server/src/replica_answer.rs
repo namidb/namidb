@@ -1,5 +1,5 @@
-//! 3.6 gate round 3 (r3-replica): a replica read is bound by the staleness
-//! contract when it answers, not only when it is admitted (v3-F2), and a
+//! 3.6: a replica read is bound by the staleness
+//! contract when it answers, not only when it is admitted, and a
 //! replica lets go of its leases as soon as it is asked to stop (F4).
 //!
 //! * A read takes a [`ReadTicket`] when it is admitted: the published version

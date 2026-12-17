@@ -1,4 +1,4 @@
-//! FIELD2-8 (3.6 gate 3): the open-time warm-up read the navigation of every
+//! The open-time warm-up read the navigation of every
 //! paged node sidecar (a HEAD and two or three reads per tree: on a deep L0,
 //! hundreds of requests) in its first phase, at full speed beside the search
 //! and node metadata the first statement after a start waits for. The first

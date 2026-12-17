@@ -611,7 +611,7 @@ pub struct Follower {
     /// Unix ms of the last head check that confirmed the published version
     /// (or published a newer one).
     head_confirmed_ms: AtomicU64,
-    // 3.6 gate r3 (v3-F2)
+    // 3.6
     /// The last confirmation of the published version and of the one it
     /// replaced, so a read can tell how old its snapshot is when it answers.
     confirmations: std::sync::Mutex<Confirmations>,
@@ -633,7 +633,7 @@ impl std::fmt::Debug for Follower {
     }
 }
 
-/// 3.6 gatefix2 (F1): `NAMIDB_REPLICA_CONFIRM_AT_LOOKUP=0` stamps a head
+/// 3.6: `NAMIDB_REPLICA_CONFIRM_AT_LOOKUP=0` stamps a head
 /// confirmed when its refresh finishes (3.6.0-rc2) instead of when the head
 /// was looked up.
 fn confirm_at_lookup_enabled() -> bool {
@@ -641,7 +641,7 @@ fn confirm_at_lookup_enabled() -> bool {
     *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_REPLICA_CONFIRM_AT_LOOKUP"))
 }
 
-// 3.6 gate r3 (v3-F2)
+// 3.6
 /// When the published version and the one before it were last confirmed as
 /// the head (Unix ms).
 #[derive(Debug, Clone, Copy)]
@@ -672,7 +672,7 @@ impl Follower {
         paths: NamespacePaths,
         options: FollowerOptions,
     ) -> Result<Self> {
-        // 3.6 gate r3 (v3-F2): the follower's own store work.
+        // 3.6: the follower's own store work.
         crate::replica_liveness::as_probe(Self::open_inner(store, paths, options)).await
     }
 
@@ -802,7 +802,7 @@ impl Follower {
         };
         self.head_confirmed_ms
             .fetch_max(observed, Ordering::Relaxed);
-        // 3.6 gate r3 (v3-F2): only this follower publishes into the cell,
+        // 3.6: only this follower publishes into the cell,
         // so its version is the one just confirmed.
         let version = self.cell.manifest_version();
         let mut log = self.confirmations.lock().unwrap_or_else(|e| e.into_inner());
@@ -815,7 +815,7 @@ impl Follower {
         }
     }
 
-    // 3.6 gate r3 (v3-F2)
+    // 3.6
     /// The published version and when it was last confirmed as the head
     /// (Unix ms), read together.
     pub fn confirmation(&self) -> (u64, u64) {
@@ -823,7 +823,7 @@ impl Follower {
         (log.version, log.confirmed_ms)
     }
 
-    // 3.6 gate r3 (v3-F2)
+    // 3.6
     /// When `version` was last confirmed as the head (Unix ms): known for
     /// the published version and the one it replaced, `None` for older ones.
     pub fn version_confirmed_ms(&self, version: u64) -> Option<u64> {
@@ -865,7 +865,7 @@ impl Follower {
     /// await that builds it, so a refresh dropped part way leaves the
     /// published version (and the follower's state) as it was.
     pub async fn refresh(&self) -> Result<RefreshOutcome> {
-        // 3.6 gate r3 (v3-F2): the follower's own store work.
+        // 3.6: the follower's own store work.
         crate::replica_liveness::as_probe(async {
             let mut state = self.state.lock().await;
             self.refresh_locked(&mut state).await
@@ -1054,7 +1054,7 @@ impl Follower {
         let identity_due =
             relock || state.last_identity_check.elapsed() >= self.options.identity_check_interval;
 
-        // 3.6 gatefix2 (F1): the head is confirmed as of when it was looked
+        // 3.6: the head is confirmed as of when it was looked
         // up, not when the apply that follows finishes. An apply that hung
         // on the store (an outage) publishes a version that was the head
         // before the outage; stamping it "confirmed now" served it under a
@@ -1570,7 +1570,7 @@ fn same_parallel_meta(
     if crate::background::env_flag_off(FOLLOWER_PARALLEL_META_KEYS_ONLY_ENV) {
         return prev == next;
     }
-    // 3.6 cf-writes (WP-3) added the same key-set rule behind its own knob
+    // 3.6 added the same key-set rule behind its own knob
     // (NAMIDB_REPLICA_CARRY_TOLERATES_PARALLEL_SEQ); either knob at 0 asks
     // for the full comparison.
     crate::parallel_meta::same_maintained_types(prev, next)
@@ -2269,7 +2269,7 @@ mod tests {
         assert_eq!(follower.snapshot().memtable.len(), 1);
     }
 
-    /// 3.6 gatefix2 (F1): a refresh whose apply is slow (a store outage)
+    /// 3.6: a refresh whose apply is slow (a store outage)
     /// confirms the head as of its lookup, so the published version carries
     /// its true age, not a fresh one.
     #[tokio::test]

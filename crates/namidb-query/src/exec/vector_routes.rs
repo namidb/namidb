@@ -261,7 +261,7 @@ pub fn member_probe_max_selectivity() -> f64 {
     })
 }
 
-/// 3.6 r3 (ab2-03): whether an eligible member probe runs as the first
+/// 3.6: whether an eligible member probe runs as the first
 /// round (`NAMIDB_VECTOR_MEMBER_PROBE_FIRST=1`, 3.6.0-rc3). By default the
 /// 3.5.5 first round runs first and the 3.5.5 member scan follows an
 /// under-filled one (see [`member_probe_deferred`]).
@@ -277,7 +277,7 @@ pub fn member_probe_first() -> bool {
     })
 }
 
-/// 3.6 r3 (ab2-03, second pass): whether an eligible member probe takes the
+/// 3.6: whether an eligible member probe takes the
 /// member scan's place after an under-filled first round
 /// (`NAMIDB_VECTOR_MEMBER_PROBE_DEFERRED=1`). Off by default: the 3.5.5
 /// member scan answers there. On a large test store (~386k rows, filters of

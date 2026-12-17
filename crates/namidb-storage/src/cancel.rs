@@ -60,7 +60,7 @@ pub trait MemoryHook: Send + Sync {
         let _ = bytes;
     }
 
-    /// 3.6 c-write: charge `bytes` the query keeps until it ends (a
+    /// 3.6: charge `bytes` the query keeps until it ends (a
     /// concurrent-write fork's staged rows and read set), unlike the
     /// transient [`Self::retain`]. Returns `false` when the query may not
     /// grow by that much. The default charges nothing (accepts).

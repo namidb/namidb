@@ -102,7 +102,7 @@ pub enum CompactionTrigger {
     Reactive = 1,
     /// Requested by a successful property DDL so a new index materializes
     /// on already-flushed SSTs immediately instead of waiting for the next
-    /// periodic tick (item 38 of the 25 TB readiness plan).
+    /// periodic tick.
     Ddl = 2,
     /// Requested by an operator through `POST /v0/admin/compact`, which
     /// drains L0 and blocks until it is done — the "catch up before you
@@ -1711,7 +1711,7 @@ impl Metrics {
         render_c_edges_counters(&mut out); // 3.6 c-edges
         render_c_int2_counters(&mut out); // 3.6 c-int2
         render_cf_edges_counters(&mut out); // 3.6 cf-edges
-        render_cf_writes_counters(&mut out); // 3.6 cf-writes
+        render_cf_writes_counters(&mut out); // 3.6
         render_flush_build_counters(&mut out); // 3.7
         let probes = namidb_storage::equality_sidecar_probe_stats();
         let _ = writeln!(
@@ -1898,7 +1898,7 @@ impl Metrics {
         // 3.6 c-replica
         crate::replica::render_metrics(&mut out);
         crate::replica_answer::render_metrics(&mut out);
-        // 3.6 c-write
+        // 3.6
         render_c_write(&mut out);
         out
     }
@@ -6371,7 +6371,7 @@ fn render_statement_lifecycle(out: &mut String) {
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {value}");
     }
-    // 3.6 r3-write (FIELD2-4): group-commit gathering.
+    // 3.6: group-commit gathering.
     let (gathers, complete, wait_us, windows_skipped) = crate::group_gather::gather_stats();
     for (name, help, value) in [
         (
@@ -6816,7 +6816,7 @@ fn render_procedure_writes(out: &mut String) {
     }
 }
 
-// 3.6 c-write: concurrent-write memory and retake bounds, the staging
+// 3.6: concurrent-write memory and retake bounds, the staging
 // backlog bound, any-type unique point seeds, the level-0 NDV fold, the
 // min-version wait on a pending claim, oversized-body drains and compact
 // JSON parameters.
@@ -7155,7 +7155,7 @@ fn render_flush_build_counters(out: &mut String) {
     }
 }
 
-// 3.6 cf-writes
+// 3.6
 fn render_cf_writes_counters(out: &mut String) {
     use std::fmt::Write as _;
     for (name, help, value) in [

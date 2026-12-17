@@ -2548,7 +2548,7 @@ impl ManifestStore {
                                     return Err(Error::OrphanManifestBody { version: next });
                                 }
                                 repair_passes += 1;
-                                // 3.6 gatefix2 (stress-r2-1): an adopted
+                                // 3.6: an adopted
                                 // orphan is the next base as published (its
                                 // pointer and body are in hand), so the
                                 // claim does not pay a LIST of the pointer
@@ -2671,7 +2671,7 @@ impl ManifestStore {
     ///   any in-flight commit window.
     ///
     /// Returns the adopted manifest, as loaded from its new pointer, when
-    /// this call published it (3.6 gatefix2: the caller claims on it without
+    /// this call published it (3.6: the caller claims on it without
     /// resolving the pointer again); `None` when the caller must reload.
     async fn repair_stalled_commit(&self, base: &LoadedManifest) -> Result<Option<LoadedManifest>> {
         let version = base.pointer.version.saturating_add(1);
@@ -3307,7 +3307,7 @@ pub fn commit_outcome_check_enabled() -> bool {
     })
 }
 
-/// 3.6 gatefix2 (stress-r2-1): whether a claim that adopted an orphan body
+/// 3.6: whether a claim that adopted an orphan body
 /// claims on it as published instead of resolving the pointer family again
 /// (a LIST that grows with retention). `NAMIDB_CLAIM_ADOPTED_BASE=0`
 /// reloads, as 3.6.0-rc2 did.
@@ -4206,7 +4206,7 @@ mod tests {
         assert!(report.rounds <= 3, "{} claim rounds", report.rounds);
     }
 
-    /// 3.6 gatefix2 (stress-r2-1): the repair hands the adopted manifest
+    /// 3.6: the repair hands the adopted manifest
     /// back exactly as a load of the new pointer returns it, so the claim
     /// builds on it without a LIST of the pointer family.
     #[tokio::test]

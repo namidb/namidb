@@ -3302,7 +3302,7 @@ async fn prepare_search_compactions_with(
     let (base_selections, delta_selections): (Vec<_>, Vec<_>) = selections
         .into_iter()
         .partition(|selection| selection.mode == SearchCompactionMode::BasePrefix);
-    // C2 (3.6 gate 3): a checkpoint describes one builder, so on a large
+    // A checkpoint describes one builder, so on a large
     // corpus a pass scans for one base and leaves the others planned.
     #[cfg(any(feature = "vector-index", feature = "text-index"))]
     let base_selections = one_scanned_base_per_pass(
@@ -5340,7 +5340,7 @@ fn estimated_member_bytes(manifest: &Manifest, selection: &SearchCompactionSelec
         })
 }
 
-/// C2 (3.6 gate 3): the base selections a pass keeps when its checkpoints
+/// The base selections a pass keeps when its checkpoints
 /// are on and the corpus has at least
 /// [`crate::search_build_split::split_min_rows`] Nodes rows: every base
 /// folded from its segments, and of the bases that need a corpus scan only

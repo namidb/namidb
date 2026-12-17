@@ -384,7 +384,7 @@ pub struct UniqueConstraintIndex {
         std::sync::Arc<crate::concurrent::ForkFlags>,
         std::sync::Arc<crate::concurrent::ConcurrentLog>,
     )>,
-    /// 3.6 gatefix2 (FIELD2-2): numeric lookups this fork answered with a
+    /// 3.6: numeric lookups this fork answered with a
     /// label scan.
     fork_numeric_scans: AtomicU64,
     /// 3.7 o-uniq: unique checks in flight, and whether a memory-pressure
@@ -469,7 +469,7 @@ impl UniqueConstraintIndex {
         self.concurrent.is_some()
     }
 
-    /// 3.6 gatefix2 (FIELD2-2): count one numeric lookup this fork answered
+    /// 3.6: count one numeric lookup this fork answered
     /// with a label scan; returns the count so far.
     pub(crate) fn note_fork_numeric_scan(&self) -> usize {
         usize::try_from(self.fork_numeric_scans.fetch_add(1, Ordering::Relaxed) + 1)

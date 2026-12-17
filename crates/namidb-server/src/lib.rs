@@ -22,9 +22,9 @@ mod inline_reads;
 mod drop_constraint;
 // 3.6 fmw: concurrent auto-commit write statements.
 mod concurrent_write;
-// 3.6 r3-write: the pipelined committer gathers returning writers.
+// 3.6: the pipelined committer gathers returning writers.
 pub mod group_gather;
-// 3.6 c-write: min-version waits on a pending claim, oversized-body drains,
+// 3.6: min-version waits on a pending claim, oversized-body drains,
 // compact JSON parameters.
 mod claim_wait;
 mod http_oversize;
@@ -52,9 +52,9 @@ pub mod recovery;
 pub(crate) mod refusal; // 3.8
 pub mod registry;
 pub mod replica; // 3.6 c-replica
-mod replica_answer; // 3.6 gate r3 (v3-F2, F4)
+mod replica_answer; // 3.6
 #[cfg(test)]
-mod replica_answer_tests; // 3.6 gate r3 (v3-F2, F4)
+mod replica_answer_tests; // 3.6
 #[cfg(test)]
 mod replica_tests; // 3.6 c-replica
 #[cfg(test)]
@@ -455,7 +455,7 @@ pub struct AppState {
     /// Sweep settings for `POST /v0/admin/sweep` (the periodic sweep reads
     /// the same values from [`Config`]).
     pub(crate) sweep: Arc<maintenance::SweepSettings>,
-    /// 3.6 review (SRV-5): the registry incarnation a multi-tenant view
+    /// 3.6: the registry incarnation a multi-tenant view
     /// ([`Self::for_namespace`]) was built from; `None` single-tenant. The
     /// view's foreground writer locks refuse it once it is retired (or
     /// gone), as the multi-tenant HTTP path does, so a long Bolt statement
@@ -831,7 +831,7 @@ impl AppState {
         .await;
         self.metrics
             .observe_writer_lock(kind, started.elapsed(), guard.is_some());
-        // A retired incarnation is closed to writes (SRV-5): `None` answers
+        // A retired incarnation is closed to writes: `None` answers
         // like a busy writer, which the client retries on the successor.
         guard.filter(|_| !self.incarnation_retired())
     }
@@ -854,7 +854,7 @@ impl AppState {
         .await;
         self.metrics
             .observe_writer_lock(kind, started.elapsed(), guard.is_some());
-        // A retired incarnation is closed to writes (SRV-5): `None` answers
+        // A retired incarnation is closed to writes: `None` answers
         // like a busy writer, which the client retries on the successor.
         guard.filter(|_| !self.incarnation_retired())
     }
@@ -1060,7 +1060,7 @@ pub(crate) fn resolve_http_request_timeout(config: &Config) -> Duration {
     });
     let resolved = match explicit {
         Some(explicit) => {
-            // 3.6 review (SRV-10): the per-request maxima too, or a request
+            // 3.6: the per-request maxima too, or a request
             // that raised its timeout is cut with a 408 (and its write
             // cancelled) before its own 504.
             for (name, budget) in [
@@ -2005,7 +2005,7 @@ pub async fn run_with_memory_limits(
         });
 
         info!(multi_tenant = true, "starting multi-tenant server");
-        // 3.6 gate r3 (F4): leases go first, the drains after.
+        // 3.6: leases go first, the drains after.
         replica_answer::release_leases_on_shutdown(shutdown_rx.clone());
         let bolt_drain_rx = shutdown_rx.clone();
         let served = serve_http(app, config, tls_config, shutdown_rx).await;
@@ -2628,12 +2628,12 @@ pub async fn run_with_memory_limits(
 
     let settle_state = state.clone();
     let app = build_router(state);
-    // 3.6 gate r3 (F4): leases go first, the drains after.
+    // 3.6: leases go first, the drains after.
     replica_answer::release_leases_on_shutdown(shutdown_rx.clone());
     let bolt_drain_rx = shutdown_rx.clone();
     let served = serve_http(app, config, tls_config, shutdown_rx).await;
     // 3.6 c-replica: let the primary's sweep move on at once.
-    // 3.6 gatefix2 (F4): an idle long-lived Bolt session holds the drain for
+    // 3.6: an idle long-lived Bolt session holds the drain for
     // its whole bound (25 s), and a supervisor's 30 s grace then killed the
     // process before the lease was deleted, pinning the primary's floor for
     // the lease TTL. Release it once the drain has run for
@@ -2947,7 +2947,7 @@ async fn admit_http_cypher_request(
                 }),
             )
                 .into_response();
-            // 3.6 c-write (ab-11): read the body away first so the client
+            // 3.6: read the body away first so the client
             // gets the 413 instead of a broken pipe.
             return http_oversize::respond_after_drain(req, response).await;
         }
@@ -3358,7 +3358,7 @@ fn plan_error_response(e: &namidb_query::LowerError) -> Response {
 /// deliberately-unsupported feature surfaces as 400/`unsupported` instead of
 /// a bare 500. The `code` field is emitted only when classified, so existing
 /// clients that deserialize the body loosely see no change on plain 500s.
-/// Process-wide admission gate for full-scan queries (item 41).
+/// Process-wide admission gate for full-scan queries.
 ///
 /// A `NodeScan` materializes its whole label (and, through the LWW
 /// reconciliation fallback, potentially the whole store) into memory, and
@@ -4817,7 +4817,7 @@ pub(crate) struct GroupCommit {
     pub(crate) window: Duration,
     notify: tokio::sync::Notify,
     waiters: std::sync::Mutex<Vec<GroupWaiter>>,
-    /// 3.6 r3-write (FIELD2-4): arrivals and acknowledgements the
+    /// 3.6: arrivals and acknowledgements the
     /// pipelined committer gathers on ([`group_gather`]).
     pub(crate) gather: Arc<group_gather::GatherState>,
 }
@@ -4869,7 +4869,7 @@ impl GroupCommit {
         }
     }
 
-    /// 3.6 r3-write: a write statement took the writer; it departs (drop)
+    /// 3.6: a write statement took the writer; it departs (drop)
     /// when it registers with the group or fails.
     pub(crate) fn arrive(&self) -> group_gather::Arrival {
         self.gather.arrive()
@@ -4952,7 +4952,7 @@ impl GroupCommit {
             // 3.6 fw1: a drop only removes rows above its floor (a discard
             // with a batch in flight keeps the sealed rows).
             if writer.rows_dropped_since(waiter.dropped_batches, waiter.lsn) {
-                // rv-commit CP-1: rows of a failed in-flight commit that some
+                // Rows of a failed in-flight commit that some
                 // other path (a DDL, a maintenance install, a reopen) settled
                 // get that commit's error, as the committer would have sent:
                 // its outcome may be unknown, so "rolled back" would be a lie.
@@ -5025,7 +5025,7 @@ pub(crate) async fn commit_group_locked(
     // path that installed the in-flight batch (a DDL or maintenance install
     // that then changed nothing) may not have republished: republish first,
     // so an acknowledged write is visible to the next read (RFC-021,
-    // rv-commit CP-2), as `seal_group_locked` does.
+    // ), as `seal_group_locked` does.
     if snapshot.manifest_version() != writer.manifest_version() {
         snapshot.store(writer.owned_snapshot());
     }
@@ -5092,7 +5092,7 @@ pub(crate) async fn install_in_flight_locked(
     }
 }
 
-/// The install half of [`seal_group_locked`] (3.6 r3-write): republish if
+/// The install half of [`seal_group_locked`] (3.6): republish if
 /// another holder installed, answer settled waiters, install the batch in
 /// flight. `Err` when that install failed (its waiters were answered).
 async fn install_group_locked(
@@ -5191,7 +5191,7 @@ pub(crate) async fn group_committer_loop(
         }
         // Coalesce: writes arriving inside the window join this group. The
         // sleep happens OFF the writer lock, so stagers keep making
-        // progress while the group accumulates. 3.6 r3-write: adaptive, it
+        // progress while the group accumulates. 3.6: adaptive, it
         // waits only while some statement is on its way to the group.
         let adaptive = group_gather::adaptive();
         if !handles.group.window.is_zero() {
@@ -5208,7 +5208,7 @@ pub(crate) async fn group_committer_loop(
             // pass is not cancelled midway: eviction waits for it.
             loop {
                 let mut writer = handles.writer.lock().await;
-                // 3.6 r3-write (FIELD2-4): install the batch in flight
+                // 3.6: install the batch in flight
                 // first, then let the writers it acknowledged come back
                 // (bounded, off the writer) before the next seal.
                 if adaptive && writer.in_flight_last_lsn().is_some() {
@@ -5724,10 +5724,10 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
 struct CypherRequest {
     query: String,
     /// Shared, not copied: every statement of a list that uses the
-    /// top-level `params` points at the same parsed tree (3.6 review: a
+    /// top-level `params` points at the same parsed tree (3.6: a
     /// deep copy per statement let one small request ask for statements x
     /// params bytes at once).
-    /// 3.6 c-write: number arrays parsed flat ([`json_params`]).
+    /// 3.6: number arrays parsed flat ([`json_params`]).
     params: Arc<json_params::ParamMap>,
     /// Per-request statement timeout in milliseconds (3.6): lowers the
     /// server's read/write timeout, or raises it up to
@@ -7345,7 +7345,7 @@ async fn run_create_property_ddl(
                 // new index requires. Without this request, materialization
                 // waits for the next periodic tick — or never happens when
                 // periodic compaction is disabled — leaving the "index" at
-                // full-scan speed on already-loaded data (item 38). An
+                // full-scan speed on already-loaded data. An
                 // IF NOT EXISTS no-op re-request is harmless: the pass gates on
                 // metadata and answers Noop. The worker belongs to the
                 // incarnation the DDL ran on.
@@ -7412,7 +7412,7 @@ async fn cypher(
     Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
     let requests = envelope.split();
-    // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+    // 3.6: what a replica read was admitted against.
     let mut ticket = None;
     // 3.6 p2: a primary is at its own head; the token is only counted.
     // 3.6 c-replica: a replica waits for it (bounded) and checks staleness.
@@ -7438,7 +7438,7 @@ async fn cypher(
         }
         ticket = Some(link.ticket());
     } else {
-        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        // 3.6: unless its writer claim is still pending.
         version_token::await_min_version(&headers, &state.snapshot).await;
     }
     let ticket = ticket.as_ref();
@@ -7565,7 +7565,7 @@ async fn run_write_section(
     let Some(writer) = writer else {
         return WriteSection::Busy;
     };
-    // 3.6 r3-write: on its way to the group until it registers or fails.
+    // 3.6: on its way to the group until it registers or fails.
     let arrival = state.group_commit.as_ref().map(|group| group.arrive());
     // 3.6 fmw: an eligible statement first executes against a fork of the
     // writer, without holding it; the writer is held again below either way.
@@ -7601,7 +7601,7 @@ async fn run_write_section(
         }
     };
     // The statement's timeout counts from when it first held the writer
-    // (3.6 r3-write FIELD2-9: one deadline for every attempt; `prepare`
+    // (3.6: one deadline for every attempt; `prepare`
     // hands back what is left of it).
     let deadline = run_deadline;
     let (result, stall, progress) = if let Some(group) = state.group_commit.clone() {
@@ -7616,7 +7616,7 @@ async fn run_write_section(
             &state.namespace,
         )
         .await;
-        // rv-commit CP-5: other requests' inline group commit is not charged
+        // Other requests' inline group commit is not charged
         // to this statement's write timeout.
         let deadline = concurrent_write::after_inline_commit(
             deadline,
@@ -8412,7 +8412,7 @@ struct FlushResponse {
     manifest_version: u64,
 }
 
-/// `GET /v0/admin/queries` — the in-flight query list (item 56). Role-gated
+/// `GET /v0/admin/queries` — the in-flight query list. Role-gated
 /// like the other admin routes, and NEVER on the unauthenticated /v0/metrics:
 /// entries carry statement text.
 async fn admin_queries(
@@ -9156,7 +9156,7 @@ async fn admin_backup(
     }
     // Single-flight with a bounded wait: this route sits outside the request
     // timeout, so unbounded waiters would pin global concurrency slots
-    // (item 40's slot economy).
+    // (the read slot economy).
     let Ok(Ok(_permit)) = tokio::time::timeout(ADMIN_FLUSH_WAIT, backup.permit.acquire()).await
     else {
         return backup_busy_response();
@@ -10124,10 +10124,10 @@ async fn dispatch_cypher_multi(
             return refusal.into_response();
         }
     } else {
-        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        // 3.6: unless its writer claim is still pending.
         version_token::await_min_version(headers, &ns_state.snapshot).await;
     }
-    // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+    // 3.6: what a replica read was admitted against.
     let ticket = ns_state.replica.as_ref().map(|link| link.ticket());
 
     let registered = shared
@@ -10272,7 +10272,7 @@ async fn run_write_section_multi(
         drop(writer);
         return WriteSectionMulti::Retired;
     }
-    // 3.6 r3-write: on its way to the group until it registers or fails.
+    // 3.6: on its way to the group until it registers or fails.
     let arrival = ns_state.group_commit.as_ref().map(|group| group.arrive());
     // 3.6 fmw: an eligible statement first executes against a fork of the
     // writer, without holding it (see the single-tenant section). A retaken
@@ -10318,7 +10318,7 @@ async fn run_write_section_multi(
         }
     };
     // The statement's timeout counts from when it first held the writer
-    // (3.6 r3-write FIELD2-9: one deadline for every attempt).
+    // (3.6: one deadline for every attempt).
     let deadline = run_deadline;
     let (result, stall, progress) = if let Some(group) = ns_state.group_commit.clone() {
         // A group whose window has passed is committed now rather than after
@@ -10332,7 +10332,7 @@ async fn run_write_section_multi(
             &ns_state.namespace,
         )
         .await;
-        // rv-commit CP-5: other requests' inline group commit is not charged
+        // Other requests' inline group commit is not charged
         // to this statement's write timeout.
         let deadline = concurrent_write::after_inline_commit(
             deadline,
@@ -15733,7 +15733,7 @@ mod tests {
     }
 
     /// Keep the committer's group window open, as a statement on its way to
-    /// the group does (3.6 r3-write): the adaptive window
+    /// the group does (3.6): the adaptive window
     /// (`NAMIDB_GROUP_COMMIT_ADAPTIVE`, default on) is only waited out while
     /// some statement is arriving, so a lone test write would otherwise
     /// commit at once and the race under test (a flush, a discard, a BEGIN
@@ -17513,7 +17513,7 @@ mod tests {
     async fn unsupported_function_is_typed_400_not_500() {
         // An unknown function is a deliberately-unsupported feature, not an
         // internal bug — it must surface as 400 with code:"unsupported", not
-        // a bare 500 (item 11: typed "not supported" errors).
+        // a bare 500 (typed "not supported" errors).
         let app = fixture(None).await;
         let resp = app
             .oneshot(
@@ -18593,7 +18593,7 @@ mod tests {
         assert!(none.is_none(), "errors carry no version");
     }
 
-    /// 3.6 review (SRV-7): the inline group commit judges only waiters
+    /// 3.6: the inline group commit judges only waiters
     /// whose rows are not in the batch already being committed.
     #[test]
     fn group_waiter_age_skips_the_in_flight_batch() {

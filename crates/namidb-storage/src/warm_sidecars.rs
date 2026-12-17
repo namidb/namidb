@@ -73,8 +73,7 @@ pub const WARM_SIDECAR_NAV_DEFER_ENV: &str = "NAMIDB_WARM_SIDECAR_NAV_DEFER";
 
 /// Whether the open-time warm-up reads sidecar navigation at the start of
 /// phase 2, each tree waiting for running statements, instead of in phase 1
-/// beside the metadata the first statements wait for (3.6 gate 3,
-/// FIELD2-8).
+/// beside the metadata the first statements wait for (3.6).
 pub fn navigation_deferred() -> bool {
     static DEFERRED: OnceLock<bool> = OnceLock::new();
     *DEFERRED.get_or_init(|| {
