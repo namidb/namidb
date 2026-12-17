@@ -15613,6 +15613,7 @@ impl<'mt> Snapshot<'mt> {
                 link.cut();
                 cell.fresh_latest().offer(index_name, version, &carried);
                 crate::route_telemetry::record_text_fresh_analysis(true);
+                crate::route_telemetry::record_text_fresh_carried_rows(changed + released);
                 let build_us = started.elapsed().as_micros() as u64;
                 if build_us >= 1_000_000 {
                     tracing::info!(
@@ -15786,12 +15787,15 @@ impl<'mt> Snapshot<'mt> {
         query: &crate::text::TextQuery,
         k: Option<usize>,
     ) -> Result<Option<Vec<(NodeId, f64)>>> {
+        // The unflushed documents' analysis (built, carried or waited for).
+        let stage = crate::op_timing::SearchStage::start("freshness");
         let Some(fresh) = self
             .text_freshness(index_name, label, query.analyzer, &[])
             .await?
         else {
             return Ok(None);
         };
+        drop(stage);
         match search_lsm_read::text_search(self, index_name, query, k, &[], &fresh).await? {
             search_lsm_read::ActiveSearch::Ready(hits) => return Ok(Some(hits)),
             search_lsm_read::ActiveSearch::Unavailable => return Ok(None),

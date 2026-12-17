@@ -60,8 +60,15 @@ counted heap).
 The shared analyses of unflushed full-text documents (3.8, see
 `NAMIDB_SEARCH_FRESH_TEXT_SHARED_MAX_BYTES` in the README) are part of the
 memory in use, bounded together by that setting, and the reclaim drops the
-current one with the other memtable caches: the next read past the
-fresh-document bound builds it again.
+current one with the other memtable caches, as well as the newest one the
+writer holds for reads of later memtables: the next read past the
+fresh-document bound builds it again. A held analysis that a background
+flush outlives keeps the memtable it was built over, flushed rows included;
+those rows are charged to the same setting while it is held (with no room
+for them it is not held). A read whose analysis that setting refused takes
+the exact scan without decoding the memtable again only while the analyses
+hold at least what they held when it was refused; once others are dropped,
+the next read tries to build it.
 
 The 503 body keeps `details.reason: "process_ceiling"` and adds
 `details.basis` (`in_use`, `rss` or `rss_backstop`) and

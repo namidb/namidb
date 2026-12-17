@@ -2708,7 +2708,14 @@ the entries under Added, Changed and Fixed have the detail.
   needs it (at most two analyses of a whole memtable are built at a time; a
   read that needs one waits for a slot instead of taking the exact scan),
   and the index serves them merged in, with the same hits
-  and scores as the exact scan. Quoted phrases and `prefix*` queries are
+  and scores as the exact scan. A top-`k` read scores only the unflushed
+  documents that can still rank in its top `k`: the rarest query terms
+  first, then the common ones added only to the documents already found,
+  dropping those that can no longer reach the `k`-th score (during a load
+  a read used to score every unflushed document carrying any query word,
+  hundreds of thousands, and sort them all: about a third of the engine's
+  CPU in the during-load run below). `NAMIDB_SEARCH_FRESH_TEXT_PRUNE=0`
+  scores every one of them, as earlier 3.8 builds did. Quoted phrases and `prefix*` queries are
   served the same way: the shared analysis keeps each document's words in
   order, so a phrase is checked on the documents that carry its rarest
   word, and a prefix expands over the flushed and unflushed words exactly
@@ -2718,14 +2725,18 @@ the entries under Added, Changed and Fixed have the detail.
   commit builds the new memtable's analysis from the previous one, masking
   the earlier versions of the documents the commits changed and appending
   their new versions as one more part (parts of similar size are merged up
-  to 32,768 documents, so there are few and no carry re-merges them all).
+  to 16,384 documents, so there are few and no carry re-merges more than
+  about 32,000 of them).
   A read whose memtable has no analysis to carry on its own chain (after a
   background flush, which starts a new one for the rows written while it
   ran, or after a commit that did not compute its text changes) carries
   the newest analysis the writer built for the index over the rows the two
-  memtables differ in, forgetting the rows the flush moved into the index;
-  only the memtable after a synchronous flush, an index change or a
-  memory-pressure pass starts from scratch. See the during-load figures
+  memtables differ in, forgetting the rows the flush moved into the index
+  (that analysis keeps the memtable it was built over alive, so the rows a
+  background flush released count against the analyses' memory bound below
+  while it is held; with no room for them it is not held); only the
+  memtable after a synchronous flush, an index change or a memory-pressure
+  pass starts from scratch. See the during-load figures
   below and **Known limits** for what remains. The index's
   versions of the documents the commits rewrote or deleted are looked up
   once per analysis, not by every read (before, such a document counted
@@ -2734,7 +2745,8 @@ the entries under Added, Changed and Fixed have the detail.
   `NAMIDB_SEARCH_FRESH_TEXT_SHARED_MAX_BYTES` (an eighth of
   `NAMIDB_MEMORY_MAX_BYTES`, or 1 GiB without it); one that would pass it
   is not built, and its reads take the exact scan past the bound as 3.7.0
-  did. `/metrics` counts the analyses by kind
+  did, without decoding the memtable again, until the analyses hold less
+  than they held when it was refused (then the next read tries again). `/metrics` counts the analyses by kind
   (`namidb_search_text_fresh_analyses_total{kind="full"|"carried"}`) and
   shows the bytes they hold (`namidb_search_text_fresh_analysis_bytes`). A
   read with native filter groups and a read inside a transaction still
@@ -2778,7 +2790,14 @@ the entries under Added, Changed and Fixed have the detail.
   control 0.998, 0.998 and 0.999), with identical answers. 3.7.0 took 18-20
   s per query on the 40,000 store, and on the 3,500 store its median plain
   and phrase queries took 1.35 and 1.61 times as long and its prefix
-  queries 18 s.
+  queries 18 s. Scoring only the unflushed documents that can reach the
+  top `k` was paired the same way against the build before it (stores
+  written by 3.7.0, 200 statements per mode, identical answers): on the
+  40,000 store the earlier build's median plain and prefix queries took
+  1.150 and 1.116 times as long (control 0.996 and 0.992) and phrase
+  queries 0.990 (control 0.996, its 10th-90th percentile 0.946-1.035); on
+  the 3,500 store all three stayed inside the control's spread (1.008,
+  0.988 and 1.006, control 0.996, 0.999 and 1.001).
 - **A full-text search that outgrew its memory model fell back to the
   exact scan (also in 3.7.0).** When a search of a full-text index segment
   finished having used more working memory than it had reserved, the read
@@ -3012,14 +3031,22 @@ affects 3.7.0 unless it says otherwise.
   flush ends it; `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound.
 - **Full-text reads during a large bulk load cost more until the flush
   catches up.** They no longer fail or take the exact scan (see **Fixed**),
-  but each read also scores every unflushed document it merges, so while
-  hundreds of thousands are unflushed reads cost more and compete for CPU
-  with the background flush that folds them into the index. With 5 engine
-  CPUs and 64 connections during a 600,000-passage load, 0.3% to 1.0% of
-  the reads took longer than 2 s (250, 319 and 261 of the plain, phrase
-  and prefix reads), the slowest 3.4 s (4.0 s in a repeat), and the read
-  that carries a large analysis over the commits since the last one took
-  up to about 1.4 s on its own.
+  and a top-`k` read scores only the unflushed documents that can still
+  reach its top `k`, but the reads still compete for CPU with the load and
+  with the background flush that folds the documents into the index.
+  Measured during a 600,000-passage load (1,000-row batches) into an
+  index of 800,000 passages with 40,000 more unflushed, 64 connections
+  querying for 300 s, the loader and the client on CPUs of their own. With
+  8 engine CPUs, three runs each of plain, phrase and prefix reads had no
+  failed request and no read over 2 s (slowest 1.2, 1.6 and 1.3 s); the
+  3.8 build before the change, in one run each, had 38 prefix reads over
+  2 s (slowest 2.9 s) and served 26-42 % fewer plain and prefix reads.
+  With 5 engine CPUs, 10, 29 and 5 of 61,439, 32,550 and 85,223 plain,
+  phrase and prefix reads took longer than 2 s (slowest 2.3, 2.6 and 2.1
+  s), against 473 of 56,787 plain reads (slowest 4.6 s) before the
+  change; phrase reads on 5 CPUs at 64 connections took over 2 s also
+  after every unflushed document had been flushed, so those are the
+  index's own phrase cost at that load, not the unflushed documents.
 - **A row of a long pattern compares each relationship with every earlier
   one.** Planning a pattern is linear in its steps (see **Fixed**), but
   when a hop runs it still checks the relationship it binds against each

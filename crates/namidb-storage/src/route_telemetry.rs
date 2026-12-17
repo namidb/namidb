@@ -26,6 +26,7 @@ static TEXT_FRESH_MERGED: AtomicU64 = AtomicU64::new(0);
 static TEXT_FRESH_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 static TEXT_FRESH_ANALYSIS_FULL: AtomicU64 = AtomicU64::new(0);
 static TEXT_FRESH_ANALYSIS_CARRIED: AtomicU64 = AtomicU64::new(0);
+static TEXT_FRESH_CARRIED_ROWS: AtomicU64 = AtomicU64::new(0);
 
 /// Record one text index search outcome: `native = true` when the index
 /// served the answer, `false` when it declined (freshness gate, missing or
@@ -60,6 +61,14 @@ pub fn record_text_fresh_analysis(carried: bool) {
     } else {
         TEXT_FRESH_ANALYSIS_FULL.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Record the unflushed rows one carried analysis was carried over: the rows
+/// its commits changed (analysed) plus the rows a flush released since its
+/// base (forgotten). A carry from the right base costs about the rows the
+/// commits in between wrote; one from a far base, about a whole memtable.
+pub fn record_text_fresh_carried_rows(rows: usize) {
+    TEXT_FRESH_CARRIED_ROWS.fetch_add(u64::try_from(rows).unwrap_or(u64::MAX), Ordering::Relaxed);
 }
 
 /// Record one vector index search outcome; same contract as [`record_text`].
@@ -121,6 +130,7 @@ pub struct RouteTelemetrySnapshot {
     pub text_fresh_overflow: u64,
     pub text_fresh_analysis_full: u64,
     pub text_fresh_analysis_carried: u64,
+    pub text_fresh_carried_rows: u64,
 }
 
 pub fn snapshot() -> RouteTelemetrySnapshot {
@@ -138,6 +148,7 @@ pub fn snapshot() -> RouteTelemetrySnapshot {
         text_fresh_overflow: TEXT_FRESH_OVERFLOW.load(Ordering::Relaxed),
         text_fresh_analysis_full: TEXT_FRESH_ANALYSIS_FULL.load(Ordering::Relaxed),
         text_fresh_analysis_carried: TEXT_FRESH_ANALYSIS_CARRIED.load(Ordering::Relaxed),
+        text_fresh_carried_rows: TEXT_FRESH_CARRIED_ROWS.load(Ordering::Relaxed),
     }
 }
 

@@ -485,8 +485,11 @@ pub(crate) struct FreshTextLink {
     /// Set when this link's analysis was refused by the memory bound: one
     /// more than the fewest documents it would have held. Later reads of the
     /// same memtable go straight to their fallback instead of decoding every
-    /// unflushed row again.
+    /// unflushed row again, while the analyses' bytes stay at least where
+    /// they were then (`refused_at_bytes`): once others are dropped, the next
+    /// read tries again.
     refused: std::sync::atomic::AtomicUsize,
+    refused_at_bytes: std::sync::atomic::AtomicUsize,
 }
 
 /// 3.8: per full-text index (by name), the newest analysis of unflushed
@@ -495,9 +498,20 @@ pub(crate) struct FreshTextLink {
 #[cfg(feature = "text-index")]
 #[derive(Debug, Default)]
 pub(crate) struct FreshTextLatest {
-    by_index: std::sync::Mutex<
-        HashMap<String, (u64, Arc<crate::read::search_lsm_read::SharedFreshText>)>,
-    >,
+    by_index: std::sync::Mutex<HashMap<String, HeldFreshText>>,
+}
+
+/// One analysis [`FreshTextLatest`] holds, with the manifest version of the
+/// snapshot it was built for, and the charges for the rows of the memtable
+/// it describes that background flushes released since it was offered: the
+/// analysis keeps its own memtable alive, so those rows stay in memory
+/// until a newer analysis takes its place (3.8).
+#[cfg(feature = "text-index")]
+#[derive(Debug)]
+struct HeldFreshText {
+    version: u64,
+    analysis: Arc<crate::read::search_lsm_read::SharedFreshText>,
+    released: Vec<Arc<crate::search_freshness::FreshTextCharge>>,
 }
 
 #[cfg(feature = "text-index")]
@@ -511,7 +525,7 @@ impl FreshTextLatest {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(name)
-            .map(|(_, analysis)| Arc::clone(analysis))
+            .map(|held| Arc::clone(&held.analysis))
     }
 
     /// Keep `analysis` (built for manifest `version`) unless a newer one is
@@ -528,11 +542,47 @@ impl FreshTextLatest {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match by_index.get(name) {
-                Some((kept, _)) if *kept > version => None,
-                _ => by_index.insert(name.to_string(), (version, Arc::clone(analysis))),
+                Some(held) if held.version > version => None,
+                _ => by_index.insert(
+                    name.to_string(),
+                    HeldFreshText {
+                        version,
+                        analysis: Arc::clone(analysis),
+                        released: Vec::new(),
+                    },
+                ),
             }
         };
         drop(retired);
+    }
+
+    /// A background flush released `released_bytes` of memtable rows that
+    /// the held analyses' memtables still hold: charge them to the shared
+    /// analyses' bound for as long as those analyses are held, or, when the
+    /// bound has no room for them, stop holding the analyses (the next read
+    /// then builds its analysis from the memtable). Whether they are kept.
+    pub(crate) fn keep_across_flush(&self, released_bytes: usize) -> bool {
+        let retired = {
+            let mut by_index = self
+                .by_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if by_index.is_empty() || released_bytes == 0 {
+                return true;
+            }
+            match crate::search_freshness::FreshTextCharge::try_new(released_bytes) {
+                Some(charge) => {
+                    let charge = Arc::new(charge);
+                    for held in by_index.values_mut() {
+                        held.released.push(Arc::clone(&charge));
+                    }
+                    return true;
+                }
+                None => std::mem::take(&mut *by_index),
+            }
+        };
+        drop(retired);
+        false
     }
 
     fn clear(&self) {
@@ -562,22 +612,34 @@ impl FreshTextLink {
             prev: std::sync::Mutex::new(None),
             slot: tokio::sync::OnceCell::new(),
             refused: std::sync::atomic::AtomicUsize::new(0),
+            refused_at_bytes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     /// The fewest documents this link's analysis would have held when the
-    /// memory bound refused it.
+    /// memory bound refused it, while the shared analyses still hold at
+    /// least the bytes they held then (`None` once they hold fewer: the
+    /// analysis may fit now).
     pub(crate) fn refused_docs(&self) -> Option<usize> {
-        self.refused
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .checked_sub(1)
+        let docs = self
+            .refused
+            .load(std::sync::atomic::Ordering::Acquire)
+            .checked_sub(1)?;
+        let at = self
+            .refused_at_bytes
+            .load(std::sync::atomic::Ordering::Acquire);
+        (crate::search_freshness::fresh_text_shared_bytes() >= at).then_some(docs)
     }
 
     /// Remember that the memory bound refused this link's analysis, which
     /// would have held at least `docs` documents.
     pub(crate) fn note_refused(&self, docs: usize) {
+        self.refused_at_bytes.store(
+            crate::search_freshness::fresh_text_shared_bytes(),
+            std::sync::atomic::Ordering::Release,
+        );
         self.refused
-            .store(docs.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+            .store(docs.saturating_add(1), std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn prev(&self) -> Option<Arc<FreshTextLink>> {
@@ -863,6 +925,7 @@ impl MemtableClaimantCell {
                     prev: std::sync::Mutex::new(Some(link)),
                     slot: tokio::sync::OnceCell::new(),
                     refused: std::sync::atomic::AtomicUsize::new(0),
+                    refused_at_bytes: std::sync::atomic::AtomicUsize::new(0),
                 }),
             );
         }
@@ -2540,6 +2603,11 @@ impl PropertyIndexCache {
                     .map(|(_, cell)| Arc::clone(cell))
             });
             let new_generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            // The newest full-text analyses go too (the holder is shared by
+            // the cells pinned snapshots still read, which would keep them
+            // and their memtables alive); the next read rebuilds one.
+            #[cfg(feature = "text-index")]
+            self.current_memtable_claimant_cell().fresh_latest.clear();
             let retired_indices = std::mem::take(
                 &mut *self
                     .indices
@@ -2602,6 +2670,8 @@ impl PropertyIndexCache {
                 // The node set changed by an unknown amount (attached SSTs).
                 seed.poisoned = true;
             }
+            #[cfg(feature = "text-index")]
+            self.current_memtable_claimant_cell().fresh_latest.clear();
             let new_generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
             let retired_indices = std::mem::take(
                 &mut *self
@@ -2635,18 +2705,21 @@ impl PropertyIndexCache {
     /// published before the flush retain the old cell; snapshots published
     /// after it start from an empty memtable and immutable sidecars.
     pub(crate) fn reset_memtable_claimants(&self) {
-        self.reset_memtable_claimants_inner(false);
+        self.reset_memtable_claimants_inner(None);
     }
 
     /// [`Self::reset_memtable_claimants`] after a background flush that left
     /// many rows in the memtable: the newest full-text analyses stay, so the
     /// next read carries one over the released and newly written rows
-    /// instead of analysing every remaining document again (3.8).
-    pub(crate) fn reset_memtable_claimants_keeping_fresh_text(&self) {
-        self.reset_memtable_claimants_inner(true);
+    /// instead of analysing every remaining document again (3.8). The
+    /// `released_bytes` of rows the flush released stay alive in the held
+    /// analyses' memtables and are charged to the analyses' bound while
+    /// they are held (not held when the bound has no room for them).
+    pub(crate) fn reset_memtable_claimants_keeping_fresh_text(&self, released_bytes: usize) {
+        self.reset_memtable_claimants_inner(Some(released_bytes));
     }
 
-    fn reset_memtable_claimants_inner(&self, keep_fresh_text: bool) {
+    fn reset_memtable_claimants_inner(&self, keep_fresh_text: Option<usize>) {
         self.drop_claimant_bases();
         let retired = {
             let _transition = self
@@ -2654,6 +2727,11 @@ impl PropertyIndexCache {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let current = self.current_memtable_claimant_cell();
+            #[cfg(feature = "text-index")]
+            let keep_fresh_text = keep_fresh_text
+                .is_some_and(|released| current.fresh_latest.keep_across_flush(released));
+            #[cfg(not(feature = "text-index"))]
+            let keep_fresh_text = keep_fresh_text.is_some();
             let next = if keep_fresh_text {
                 current.successor()
             } else {
