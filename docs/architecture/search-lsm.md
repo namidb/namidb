@@ -673,7 +673,10 @@ about four times as many blocks in the same budget; the search workspace models
 16 bytes per decoded posting (the widest layout). The column widths are chosen
 from the block's directory entry and a posting that does not fit them cannot
 agree with it, so such a block fails closed exactly as before. Nothing on disk
-changed.
+changed. A block a phrase term read, decoded with its positions, is kept too
+(3.8), as a separate entry under the same budget: a read finds only the form it
+asked for, so a phrase read no longer decompresses its phrase terms' blocks
+again on every statement.
 
 Before any posting is read, a search fails with `SearchQueryTooExpensive`
 when it has more distinct analysed terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS`
