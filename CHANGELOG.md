@@ -119,8 +119,9 @@ the entries under Added, Changed and Fixed have the detail.
   largest running query budget is stopped first. The automatic per-query
   budget stays 50 % of the ceiling, as in 3.7.
 - Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0` turns this off): the
-  allocator purges after 1 s (was 10 s; at once at a ceiling of 2 GiB or
-  less), caches are reclaimed at 85 % (was
+  allocator purges after 1 s (was 10 s; at once at a ceiling of 1 GiB or
+  less, which costs 4-15 % on `k` = 100 vector reads there; see
+  **Fixed**), caches are reclaimed at 85 % (was
   90 %), idle runtime threads leave after 10 s (was 60 s), a statement's
   guaranteed share of the query pool is smaller, and transparent huge pages
   are off for the process (`MIMALLOC_ALLOW_THP=1` keeps them; see
@@ -1150,7 +1151,7 @@ the entries under Added, Changed and Fixed have the detail.
   the count, and nothing reads it).
 - **Small plans.** Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0`
   turns it off): mimalloc purge delay 1 s (was 10 s; 0 at a ceiling of
-  2 GiB or less, see **Fixed**), a statement's
+  1 GiB or less, see **Fixed**), a statement's
   guaranteed share of the query pool is min(budget/8, pool/16, 64 MiB),
   caches are reclaimed at 85% (was 90%) and idle runtime threads leave
   after 10 s (was 60 s). For every plan a concurrent write's fork reserves
@@ -2651,7 +2652,7 @@ the entries under Added, Changed and Fixed have the detail.
   What held it: the memory in use (caches, the vector tail tiers and the
   work of each base build) plus 180-290 MiB the allocator kept, about half
   of it memory freed by the writes and not yet returned during the 1 s
-  purge delay of small plans. At a ceiling of 2 GiB or less the
+  purge delay of small plans. At a ceiling of 1 GiB or less the
   allocator now returns freed memory at once (mimalloc purge delay 0, the
   setting the server already used from 80 % of any ceiling;
   `MIMALLOC_PURGE_DELAY` still wins, and `NAMIDB_MEMORY_SMALL_PLAN=0` keeps
@@ -2662,9 +2663,22 @@ the entries under Added, Changed and Fixed have the detail.
   medians 390-644 MiB, no growth). The same build with the 1 s delay
   reached 864 MiB and refused 24 queries and 1 write (retryable 503), and
   796 MiB with 3 refused queries in a second run.
-  Memory freed and used again soon is faulted in again: the process's
-  system CPU time rose 18 % in one pair of runs and 2 % in another (not
-  a speed measurement). Ceilings above 2 GiB keep their delay.
+  Memory freed and used again soon is faulted in again, and reads pay
+  for it: paired on one machine (Cohere 200,000 x 768, 16 connections,
+  2 CPUs per engine, 30 s per engine per round, three rounds in rotating
+  order, a second copy of the default engine as control), `k` = 100
+  vector search took 4-15 % longer at the median than with the 1 s delay
+  on a 1 GiB container (six rounds in two runs; the control moved -2 % to
+  +9 %), with 4-15 % more CPU per query; `k` = 10 took 2-7 % longer
+  (control within 2 %). Against 3.7.0 built by the same toolchain, on the
+  same store and cores, the 1 GiB default is still ahead: 3.7.0 took
+  27-32 % longer at `k` = 10 and 1-9 % longer at `k` = 100 (one run). On a
+  2 GiB container (ceiling 1.6 GiB) delay 0 cost 10-21 % at `k` = 100 in
+  two runs for no measured gain, so ceilings above 1 GiB keep the 1 s
+  delay (an earlier 3.8 build used 0 up to 2 GiB; with delay 0 there
+  3.7.0 still took 22-28 % longer at `k` = 100).
+  `MIMALLOC_PURGE_DELAY=1000` gives a 1 GiB engine that mostly reads the
+  faster setting.
 
 ### Known limits
 

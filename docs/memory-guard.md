@@ -162,7 +162,7 @@ A ceiling under 8 GiB is a small plan. Unless `NAMIDB_MEMORY_SMALL_PLAN=0`:
 
 | setting | small plan | otherwise |
 |---|---|---|
-| mimalloc purge delay (`MIMALLOC_PURGE_DELAY` still wins) | 0 (at once) at a ceiling of 2 GiB or less, 1 s above | 10 s |
+| mimalloc purge delay (`MIMALLOC_PURGE_DELAY` still wins) | 0 (at once) at a ceiling of 1 GiB or less, 1 s above | 10 s |
 | a statement's guaranteed share of the shared query pool | min(per-query budget / 8, pool / 16, 64 MiB) | min(per-query budget / 8, pool / 8) |
 | cache reclaim threshold | 85% of the ceiling | 90% |
 | idle runtime thread kept for | 10 s | 60 s |
@@ -176,7 +176,7 @@ taking 100 vector rows a second that held 826-1,002 MiB resident with
 9-121 MiB in use; the guard refused every statement until the kernel
 killed the process.
 
-The purge delay is 0 at a ceiling of 2 GiB or less because what it keeps
+The purge delay is 0 at a ceiling of 1 GiB or less because what it keeps
 depends on how fast the process frees memory, not on the ceiling. A 1 GiB
 engine taking 768-dimensional vector rows at 100 a second frees 30-60 MB a
 second, and with the 1 s delay the allocator held 50-140 MiB of freed
@@ -185,11 +185,19 @@ memory it had not given back yet. Over 60 minutes resident memory reached
 with no delay the same build peaked at 757-776 MiB in four 60-minute runs
 (one of them 8 MiB over 75% of the container, under heavy machine load)
 and nothing was refused. The cost is page faults: memory freed and used again soon is
-given back and faulted in again (the process's system CPU time rose 18% in
-one pair of runs and 2% in another). It is the delay the server already
-switches to from 80% of any ceiling (`NAMIDB_ALLOCATOR_PRESSURE_RETURN`).
-Above 2 GiB the same amount of freed memory is a small share of the
-ceiling, and long reads keep the 1 s delay that saves them those faults.
+given back and faulted in again. Vector search at `k` = 100 (Cohere
+200,000 x 768, 16 connections, 2 CPUs, paired runs with a control) took
+4-15% longer at the median with delay 0 than with 1 s on a 1 GiB
+container, with 4-15% more CPU per query (`k` = 10: 2-7%); on a 2 GiB
+container it took 10-21% longer. The 1 GiB default is still faster than
+3.7.0 there (3.7.0 took 27-32% longer at `k` = 10 and 1-9% longer at
+`k` = 100). It is the delay the server already switches to from 80% of any
+ceiling (`NAMIDB_ALLOCATOR_PRESSURE_RETURN`). Above 1 GiB (a 2 GiB
+container's ceiling is 1.6 GiB) the same amount of freed memory is a
+small share of the ceiling, and reads keep the 1 s delay that saves them
+those faults. `MIMALLOC_PURGE_DELAY=0` gives a larger engine under
+sustained writes the small engine's setting; `MIMALLOC_PURGE_DELAY=1000`
+gives a 1 GiB engine that mostly reads the faster setting.
 
 For every plan a concurrent write's fork reserves at most 1/16 of the
 ceiling for its projected growth (it reserved up to the whole projection
