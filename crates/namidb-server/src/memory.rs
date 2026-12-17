@@ -2901,14 +2901,10 @@ const ALLOCATOR_PRESSURE_ON_PERCENT: usize = RESUME_PERCENT;
 /// ... and ends below this one.
 const ALLOCATOR_PRESSURE_OFF_PERCENT: usize = 75;
 
-/// Next prompt-return state from the current one and a resident sample.
-fn allocator_pressure_next(current: bool, max_bytes: usize, resident: usize) -> bool {
-    allocator_pressure_next_with(current, max_bytes, resident, None, 0)
-}
-
-/// [`allocator_pressure_next`] with the memory in use (`None` on the `rss`
-/// basis) and the share of the ceiling in use that starts prompt return
-/// (`in_use_percent`, [`PROMPT_IN_USE_ENV`]; `0`: off).
+/// Next prompt-return state from the current one, a resident sample, the
+/// memory in use (`None` on the `rss` basis) and the share of the ceiling
+/// in use that starts prompt return (`in_use_percent`,
+/// [`PROMPT_IN_USE_ENV`]; `0`: off).
 fn allocator_pressure_next_with(
     current: bool,
     max_bytes: usize,
@@ -3443,12 +3439,14 @@ mod tests {
 
     #[test]
     fn allocator_prompt_return_starts_at_80_percent_and_ends_below_75() {
-        assert!(!allocator_pressure_next(false, 0, usize::MAX), "no ceiling");
-        assert!(!allocator_pressure_next(false, 1_000, 799));
-        assert!(allocator_pressure_next(false, 1_000, 800));
-        assert!(allocator_pressure_next(true, 1_000, 760), "hysteresis");
-        assert!(allocator_pressure_next(true, 1_000, 750));
-        assert!(!allocator_pressure_next(true, 1_000, 749));
+        let next =
+            |current, max, resident| allocator_pressure_next_with(current, max, resident, None, 0);
+        assert!(!next(false, 0, usize::MAX), "no ceiling");
+        assert!(!next(false, 1_000, 799));
+        assert!(next(false, 1_000, 800));
+        assert!(next(true, 1_000, 760), "hysteresis");
+        assert!(next(true, 1_000, 750));
+        assert!(!next(true, 1_000, 749));
     }
 
     static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
