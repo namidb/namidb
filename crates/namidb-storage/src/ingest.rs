@@ -5008,6 +5008,7 @@ impl WriterSession {
         let Some(handle) = self.replay_scan.take() else {
             return;
         };
+        let waited = std::time::Instant::now();
         let scan = match handle.join() {
             Ok(scan) => scan,
             // The walk only reads; a panic there is a bug the inline walk
@@ -5015,6 +5016,14 @@ impl WriterSession {
             // a partial count.
             Err(panic) => std::panic::resume_unwind(panic),
         };
+        tracing::info!(
+            namespace = %self.manifest_store.paths().namespace_prefix(),
+            rows = scan.rows,
+            names = scan.names.len(),
+            walk_ms = scan.elapsed.as_millis() as u64,
+            waited_ms = waited.elapsed().as_millis() as u64,
+            "counted the property names of the rows replayed at open"
+        );
         self.apply_replay_scan(scan);
         self.check_node_property_name_count();
     }
@@ -6289,6 +6298,9 @@ pub struct StoredValueReport {
 pub(crate) struct ReplayedRowsScan {
     names: HashSet<String>,
     report: StoredValueReport,
+    /// Rows walked, and how long the walk took.
+    rows: usize,
+    elapsed: std::time::Duration,
 }
 
 #[cfg(test)]
@@ -6302,6 +6314,7 @@ thread_local! {
 /// Reads only; runs on a thread of its own at open
 /// ([`WriterSession::settle_replay_scan`] merges the result).
 pub(crate) fn scan_replayed_rows(rows: &MemtableSnapshot) -> ReplayedRowsScan {
+    let started = std::time::Instant::now();
     let mut names: HashSet<String> = HashSet::new();
     let mut known = |name: &str| {
         if !names.contains(name) {
@@ -6380,7 +6393,12 @@ pub(crate) fn scan_replayed_rows(rows: &MemtableSnapshot) -> ReplayedRowsScan {
             }
         }
     }
-    ReplayedRowsScan { names, report }
+    ReplayedRowsScan {
+        names,
+        report,
+        rows: rows.len(),
+        elapsed: started.elapsed(),
+    }
 }
 
 /// Call `name` with each property name of the JSON node payload `payload`
