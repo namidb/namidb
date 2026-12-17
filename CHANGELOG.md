@@ -2951,12 +2951,28 @@ affects 3.7.0 unless it says otherwise.
   against 3.7.0 read 0.4 % to 1.2 % fewer rows (four rounds, 0.7 % on
   average; two copies of one build differed by 0.0-0.3 %), with a store
   of 4.8 and 10.1 GB instead of 14.8 and 21.3 GB in the two rounds whose
-  stores were measured. These runs used the aggressive settings above;
-  the cost at default settings was not measured. During machine-wide stalls
-  sweeps started up to 69 s late. Nothing was lost in any run: every
-  acknowledged row read back on the primary, on the replica, after a
-  restart, and from 3.7.0 opening the store. `NAMIDB_SWEEP_BESIDE_STEPS=0`
-  gives the throughput back and keeps the larger store.
+  stores were measured. These runs used the aggressive settings above.
+  At the default settings the cost is within run-to-run noise, and so is
+  the saving: a store of 15.3 million rows, 4 writers and the engine
+  sharing one CPU, 20-minute rounds of two runs at once on separate CPUs,
+  the CPUs swapped between rounds. With sweeps beside steps on, the rows
+  written were -0.8 % and +3.2 % against `NAMIDB_SWEEP_BESIDE_STEPS=0`
+  and -0.7 % and -0.8 % against sweeps held off for the whole load (as
+  3.7.0, which never sweeps under ingest), while two runs of the same
+  build differed by 4.3 %; the stores at the end differed by under 1 %.
+  At these settings each sweep beside a step (three per round) stopped at
+  its 5 s budget after loading the 23-27 manifest versions it keeps live
+  and reclaimed almost nothing, while with the setting off the one sweep
+  that got in between two passes, after waiting about 3 minutes,
+  reclaimed 402-741 superseded manifests and their WAL segments: on a
+  large store under sustained ingest, a sweep beside a step does not get
+  through the superseded manifests, and one that gets the gate does.
+  Every acknowledged row was counted in all ten runs. In the replica
+  soak, during machine-wide stalls sweeps started up to 69 s late, and
+  nothing was lost in any run: every acknowledged row read back on the
+  primary, on the replica, after a restart, and from 3.7.0 opening the
+  store. With the aggressive settings, `NAMIDB_SWEEP_BESIDE_STEPS=0` gives
+  the throughput back and keeps the larger store.
 - **Filtered vector search, member scan.** A filtered search whose members
   are spread over the corpus can miss a true top-`k` member: 21 of 57,600
   searches over 1,800 index builds at 16 dimensions (the widening route was
