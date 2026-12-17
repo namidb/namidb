@@ -146,6 +146,7 @@ impl WriterSession {
             // Unchecked: the writer checks the fork's rows as it stages them.
             node_keys: Default::default(),
             stored_value_report: None,
+            replay_scan: None,
             label_dict: self.label_dict.clone(),
             // 3.6 fedge: the writer's staged parallel types (its overlay reads
             // must see those rows as parallel).

@@ -946,12 +946,55 @@ impl AppState {
 /// middleware. `/v0/livez`, `/v0/health`, `/v0/version` and `/v0/metrics` are
 /// intentionally excluded from the auth check (a healthcheck probe or a
 /// Prometheus scraper carries no token).
+/// 3.8: once the open's walk over the rows replayed from the WAL ends (it
+/// runs on a thread of its own so the server listens without waiting for
+/// it, see [`WriterSession::settle_replay_scan`]), merge it and report the
+/// stored values it found in `/v0/health` (`stored_values`). Until then the
+/// field is absent; the first write or flush merges the walk too (waiting
+/// for it), so no write is checked against a partial name count. Polls the
+/// walk every 10 ms without holding the writer while it runs; returns at
+/// once when there is no walk, outside a Tokio runtime, or once the
+/// namespace closes.
+pub(crate) fn spawn_replay_scan_report(
+    writer: std::sync::Weak<Mutex<WriterSession>>,
+    health: Arc<WriterHealth>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    drop(runtime.spawn(async move {
+        loop {
+            let Some(writer) = writer.upgrade() else {
+                return;
+            };
+            {
+                let mut w = writer.lock().await;
+                if !w.replay_scan_pending() {
+                    return;
+                }
+                if w.replay_scan_finished() {
+                    w.settle_replay_scan();
+                    health.set_stored_values(w.stored_value_report().map(|r| r.to_string()));
+                    return;
+                }
+            }
+            drop(writer);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }));
+}
+
 pub fn build_router(state: AppState) -> Router {
     // The governor names the statements holding memory when it refuses an
     // admission; this is the one place where the state is final.
     state
         .memory
         .attach_query_registry(Arc::clone(state.metrics.queries()));
+    // Likewise the writer health handle `/v0/health` reads.
+    spawn_replay_scan_report(
+        Arc::downgrade(&state.writer),
+        Arc::clone(&state.writer_health),
+    );
     let public = Router::new()
         .route("/v0/livez", get(livez))
         .route("/v0/health", get(health))

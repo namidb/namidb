@@ -654,6 +654,13 @@ impl NamespaceRegistry {
                 complete_deferred_claim(claim_state, guard).await;
             });
         }
+        // 3.8: `/v0/health` reports the stored values the open's walk over
+        // the replayed rows finds once it ends (after the claim above, which
+        // holds the writer first).
+        crate::spawn_replay_scan_report(
+            Arc::downgrade(&state.writer),
+            Arc::clone(&state.writer_health),
+        );
 
         // Spawn per-namespace background maintenance (flush / compaction /
         // orphan sweep) so a multi-tenant namespace is as durable and

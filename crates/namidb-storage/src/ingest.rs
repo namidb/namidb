@@ -451,6 +451,9 @@ pub struct WriterSession {
     /// the current write checks would refuse (an earlier release
     /// acknowledged them). `None` when nothing.
     stored_value_report: Option<StoredValueReport>,
+    /// 3.8: the walk over the rows replayed at open, while it runs on a
+    /// thread of its own (see [`Self::settle_replay_scan`]).
+    replay_scan: Option<std::thread::JoinHandle<ReplayedRowsScan>>,
     /// Namespace label dictionary. Seeded from the manifest at `open` and
     /// extended as `upsert_node*` interns new label names; stamped onto every
     /// committed manifest so a node's on-row `LabelId`s always resolve to names.
@@ -1300,7 +1303,10 @@ impl WriterSession {
     }
 
     /// Staging needs the WAL sequence the claim picks; refuse it before.
-    fn ensure_claimed_for_staging(&self) -> Result<()> {
+    fn ensure_claimed_for_staging(&mut self) -> Result<()> {
+        // Nothing is staged before the open's walk over the replayed rows
+        // is merged (names counted, stored values reported).
+        self.settle_replay_scan();
         if self.is_claimed() {
             Ok(())
         } else {
@@ -1542,6 +1548,7 @@ impl WriterSession {
             pending_types: PendingTypes::default(),
             node_keys: crate::node_key_budget::NodeKeyBudget::from_env()?,
             stored_value_report: None,
+            replay_scan: None,
             open_report: report,
             claim,
             fw1: Default::default(),
@@ -1557,7 +1564,7 @@ impl WriterSession {
         session.prune_sst_cache();
         writer_local_cache_registry()
             .register(&session.property_index_cache, &session.unique_index);
-        session.scan_replayed_rows();
+        session.start_replay_scan();
         session.start_indexed_count_seed();
         Ok(session)
     }
@@ -2926,7 +2933,9 @@ impl WriterSession {
             &record.properties,
             crate::flush::MAX_PROPERTY_VALUE_DEPTH,
         )?;
-        // Likewise a name the property page catalog cannot hold.
+        // Likewise a name the property page catalog cannot hold (every name
+        // a durable row holds counted first).
+        self.settle_replay_scan();
         self.node_keys.check(&record.properties)?;
         // Likewise a value the property pages cannot hold (a Map key past
         // the name limit, too many elements, too many encoded bytes).
@@ -2949,6 +2958,7 @@ impl WriterSession {
         id: NodeId,
         record: &NodeWriteRecord,
     ) -> Result<u64> {
+        self.settle_replay_scan();
         self.node_keys.check(&record.properties)?;
         self.stage_node_upsert(labels.iter().cloned(), id, record)
     }
@@ -3515,6 +3525,7 @@ impl WriterSession {
  ))]
     pub async fn flush(&mut self, schema: Schema) -> Result<FlushOutcome> {
         self.ensure_claimed().await?;
+        self.settle_replay_scan();
         match self
             .flush_once(schema.clone(), SearchSegmentLimit::Configured)
             .await
@@ -3729,6 +3740,7 @@ impl WriterSession {
     /// flush, and the orphaned objects are swept by the janitor.
     pub async fn begin_background_flush(&mut self) -> Result<Option<BackgroundFlush>> {
         self.ensure_claimed().await?;
+        self.settle_replay_scan();
         self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         let _ = self.commit_batch().await?;
         if let Err(error) = self.manifest_store.publish_pending_advisory().await {
@@ -4911,6 +4923,16 @@ impl WriterSession {
                 tracing::warn!(%error, "could not read the flushed node property names at open")
             }
         }
+        // With the replayed rows' walk still running, their names are not
+        // counted yet: the check follows when it is merged.
+        if self.replay_scan.is_none() {
+            self.check_node_property_name_count();
+        }
+    }
+
+    /// Note a count of node property names past the property page catalog
+    /// (warning and [`Self::stored_value_report`]).
+    fn check_node_property_name_count(&mut self) {
         let names = self.node_keys.len();
         if let Some(limit) = self.node_keys.max_properties() {
             if names > limit {
@@ -4929,85 +4951,79 @@ impl WriterSession {
         }
     }
 
-    /// Count the property names of the node rows replayed from the WAL, and
-    /// note the rows the current write checks would refuse (an earlier
-    /// release acknowledged them) in [`Self::stored_value_report`], with a
-    /// warning. Runs when a session is assembled from a recovered memtable.
-    fn scan_replayed_rows(&mut self) {
-        let mut report = StoredValueReport::default();
-        // The names of the previous binary row, by position: replayed rows
-        // mostly repeat one layout, so a name equal to the one at its
-        // position there is already counted and skips the name set.
-        let mut previous: Vec<&str> = Vec::new();
-        for (key, entry) in self.memtable.iter() {
-            let MemOp::Upsert(payload) = &entry.op else {
-                continue;
-            };
-            match key {
-                // A binary row (what 3.7.0 and this release write): its names
-                // from a walk over the bytes, decoding no value, when the walk
-                // also shows every value within the page limits (most rows).
-                MemKey::Node { .. }
-                    if crate::flush::binary_node_payload_properties(payload).is_some_and(
-                        |cell| {
-                            crate::sst::nodes::property_pages::canonical_map_names_storable(
-                                cell,
-                                |index, name| {
-                                    if previous.get(index) != Some(&name) {
-                                        self.node_keys.extend_known([name]);
-                                        match previous.get_mut(index) {
-                                            Some(slot) => *slot = name,
-                                            None => previous.push(name),
-                                        }
-                                    }
-                                },
-                            )
-                        },
-                    ) => {}
-                // The names alone, without decoding the values, for a JSON row
-                // that cannot hold a value the pages refuse (most of them).
-                MemKey::Node { .. }
-                    if !may_hold_unstorable_value(payload)
-                        && json_node_property_names(payload, |name| {
-                            self.node_keys.extend_known([name])
-                        })
-                        .is_ok() => {}
-                MemKey::Node { id, .. } => match NodeWriteRecord::decode(payload) {
-                    Ok(record) => {
-                        self.node_keys.extend_known(record.properties.keys());
-                        if may_hold_unstorable_value(payload) {
-                            if let Some(reason) =
-                                crate::sst::nodes::property_pages::node_properties_unstorable(
-                                    &record.properties,
-                                )
-                            {
-                                report.note_node(*id, reason);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "could not count a replayed node's property names");
-                    }
-                },
-                MemKey::Edge {
-                    edge_type,
-                    src,
-                    dst,
-                } => {
-                    // Only a row that 3.7.0 could not decode: a byte scan, of
-                    // a row long enough to nest that deep.
-                    let nesting = if payload.len() > 2 * crate::flush::EDGE_RECORD_MAX_JSON_NESTING
-                    {
-                        crate::flush::json_nesting(payload)
-                    } else {
-                        0
-                    };
-                    if nesting > crate::flush::EDGE_RECORD_MAX_JSON_NESTING {
-                        report.note_relationship(edge_type, *src, *dst, nesting);
-                    }
+    /// Start the walk over the rows replayed from the WAL
+    /// ([`scan_replayed_rows`]) on a thread of its own, so the open does not
+    /// wait for it: it reads the rows the session was assembled from (the
+    /// published memtable, an O(1) clone) and changes nothing.
+    /// [`Self::settle_replay_scan`] merges what it found before the first
+    /// row is staged, the first flush, or when the caller asks. An empty
+    /// memtable has nothing to walk. With `NAMIDB_OPEN_SCAN_INLINE=1` (or
+    /// when no thread can be started) the walk runs here, as before 3.8.0.
+    fn start_replay_scan(&mut self) {
+        self.replay_scan = None;
+        if self.published_memtable.is_empty() {
+            self.apply_replay_scan(ReplayedRowsScan::default());
+            return;
+        }
+        if !std::env::var("NAMIDB_OPEN_SCAN_INLINE").is_ok_and(|value| value == "1") {
+            let rows = Arc::clone(&self.published_memtable);
+            match std::thread::Builder::new()
+                .name("namidb-open-scan".to_string())
+                .spawn(move || scan_replayed_rows(&rows))
+            {
+                Ok(handle) => {
+                    self.replay_scan = Some(handle);
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not start the replayed-rows walk on a thread; walking now");
                 }
             }
         }
+        let scan = scan_replayed_rows(&self.published_memtable);
+        self.apply_replay_scan(scan);
+    }
+
+    /// Whether the walk over the replayed rows started at open is still to
+    /// be merged ([`Self::settle_replay_scan`]).
+    pub fn replay_scan_pending(&self) -> bool {
+        self.replay_scan.is_some()
+    }
+
+    /// Whether [`Self::settle_replay_scan`] would return without waiting.
+    pub fn replay_scan_finished(&self) -> bool {
+        self.replay_scan
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    /// Merge the walk over the replayed rows started at open: its property
+    /// names join the counted ones, the rows the current write checks would
+    /// refuse are reported (with a warning), and the name count is checked
+    /// against the catalog. Waits for the walk if it is still running (it
+    /// started when the session was assembled, so at most what is left of
+    /// it). A no-op once merged. Called before anything is staged and at
+    /// the start of a flush, so every write check sees every durable name.
+    pub fn settle_replay_scan(&mut self) {
+        let Some(handle) = self.replay_scan.take() else {
+            return;
+        };
+        let scan = match handle.join() {
+            Ok(scan) => scan,
+            // The walk only reads; a panic there is a bug the inline walk
+            // had too. Re-raise it here rather than check writes against
+            // a partial count.
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        self.apply_replay_scan(scan);
+        self.check_node_property_name_count();
+    }
+
+    /// Record what a walk over the replayed rows found (see
+    /// [`Self::settle_replay_scan`]); the name count check follows.
+    fn apply_replay_scan(&mut self, scan: ReplayedRowsScan) {
+        let ReplayedRowsScan { names, report } = scan;
+        self.node_keys.extend_known(&names);
         if report.is_empty() {
             self.stored_value_report = None;
         } else {
@@ -5024,7 +5040,9 @@ impl WriterSession {
     }
 
     /// What the open found among the rows replayed from the WAL that the
-    /// current write checks would refuse (see [`StoredValueReport`]).
+    /// current write checks would refuse (see [`StoredValueReport`]). Not
+    /// known until the open's walk over those rows is merged
+    /// ([`Self::settle_replay_scan`]; [`Self::replay_scan_pending`]).
     pub fn stored_value_report(&self) -> Option<&StoredValueReport> {
         self.stored_value_report.as_ref()
     }
@@ -5037,6 +5055,7 @@ impl WriterSession {
     /// ([`crate::node_key_budget::NodeKeyBudget::near_limit`]); a failed read
     /// keeps the count as it was.
     async fn recount_node_property_keys(&mut self) {
+        self.settle_replay_scan();
         if !self.node_keys.near_limit() {
             return;
         }
@@ -6263,6 +6282,107 @@ pub struct StoredValueReport {
     pub node_property_names: Option<(usize, usize)>,
 }
 
+/// What a walk over the rows replayed at open found: the distinct node
+/// property names they hold, and the rows the current write checks would
+/// refuse (an earlier release acknowledged them).
+#[derive(Debug, Default)]
+pub(crate) struct ReplayedRowsScan {
+    names: HashSet<String>,
+    report: StoredValueReport,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows [`scan_replayed_rows`] walked on this thread (tests).
+    static REPLAYED_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count the property names of the node rows of `rows` (a memtable replayed
+/// from the WAL), and note the rows the current write checks would refuse.
+/// Reads only; runs on a thread of its own at open
+/// ([`WriterSession::settle_replay_scan`] merges the result).
+pub(crate) fn scan_replayed_rows(rows: &MemtableSnapshot) -> ReplayedRowsScan {
+    let mut names: HashSet<String> = HashSet::new();
+    let mut known = |name: &str| {
+        if !names.contains(name) {
+            names.insert(name.to_string());
+        }
+    };
+    let mut report = StoredValueReport::default();
+    // The names of the previous binary row, by position: replayed rows
+    // mostly repeat one layout, so a name equal to the one at its position
+    // there is already counted and skips the name set.
+    let mut previous: Vec<&str> = Vec::new();
+    for (key, entry) in rows.iter() {
+        #[cfg(test)]
+        REPLAYED_ROWS_WALKED.with(|n| n.set(n.get() + 1));
+        let MemOp::Upsert(payload) = &entry.op else {
+            continue;
+        };
+        match key {
+            // A binary row (what 3.7.0 and this release write): its names
+            // from a walk over the bytes, decoding no value, when the walk
+            // also shows every value within the page limits (most rows).
+            MemKey::Node { .. }
+                if crate::flush::binary_node_payload_properties(payload).is_some_and(|cell| {
+                    crate::sst::nodes::property_pages::canonical_map_names_storable(
+                        cell,
+                        |index, name| {
+                            if previous.get(index) != Some(&name) {
+                                known(name);
+                                match previous.get_mut(index) {
+                                    Some(slot) => *slot = name,
+                                    None => previous.push(name),
+                                }
+                            }
+                        },
+                    )
+                }) => {}
+            // The names alone, without decoding the values, for a JSON row
+            // that cannot hold a value the pages refuse (most of them).
+            MemKey::Node { .. }
+                if !may_hold_unstorable_value(payload)
+                    && json_node_property_names(payload, &mut known).is_ok() => {}
+            MemKey::Node { id, .. } => match NodeWriteRecord::decode(payload) {
+                Ok(record) => {
+                    for name in record.properties.keys() {
+                        known(name);
+                    }
+                    if may_hold_unstorable_value(payload) {
+                        if let Some(reason) =
+                            crate::sst::nodes::property_pages::node_properties_unstorable(
+                                &record.properties,
+                            )
+                        {
+                            report.note_node(*id, reason);
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not count a replayed node's property names");
+                }
+            },
+            MemKey::Edge {
+                edge_type,
+                src,
+                dst,
+            } => {
+                // Only a row that 3.7.0 could not decode: a byte scan, of a
+                // row long enough to nest that deep.
+                let nesting = if payload.len() > 2 * crate::flush::EDGE_RECORD_MAX_JSON_NESTING {
+                    crate::flush::json_nesting(payload)
+                } else {
+                    0
+                };
+                if nesting > crate::flush::EDGE_RECORD_MAX_JSON_NESTING {
+                    report.note_relationship(edge_type, *src, *dst, nesting);
+                }
+            }
+        }
+    }
+    ReplayedRowsScan { names, report }
+}
+
 /// Call `name` with each property name of the JSON node payload `payload`
 /// (a [`NodeWriteRecord`]), without decoding the values: serde_json skips
 /// them without recursion or allocation. A binary payload is an error, as is
@@ -6460,13 +6580,87 @@ mod tests {
         writer.commit_batch().await.unwrap();
         drop(writer);
 
+        let mut writer = WriterSession::open(store, paths).await.unwrap();
+        // The walk itself, on this thread (the open runs it on its own).
         let before = crate::flush::NODE_RECORD_DECODES.with(|n| n.get());
-        let writer = WriterSession::open(store, paths).await.unwrap();
+        let scan = scan_replayed_rows(&writer.published_memtable);
         let decodes = crate::flush::NODE_RECORD_DECODES.with(|n| n.get()) - before;
-        assert_eq!(decodes, 0, "replayed rows decoded at open");
+        assert_eq!(decodes, 0, "replayed rows decoded by the walk");
         // l, a, s and extra0 / extra50 / extra100 / extra150.
+        assert_eq!(scan.names.len(), 7);
+        assert!(scan.report.is_empty());
+        writer.settle_replay_scan();
         assert_eq!(writer.node_keys.len(), 7);
         assert!(writer.stored_value_report().is_none());
+    }
+
+    /// The open does not walk the replayed rows before it returns (that
+    /// walk made opening a WAL of 2,000,000 unflushed nodes about 0.26 s
+    /// slower to listen than 3.7.0): it runs on a thread of its own, and the
+    /// first staged row, of any kind, merges it before any check, so a
+    /// write never sees a partial name count.
+    #[tokio::test]
+    async fn open_returns_before_walking_the_replayed_rows() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let paths = crate::paths::NamespacePaths::new(
+            "tenants",
+            namidb_core::NamespaceId::new("replay-walk-off-open").unwrap(),
+        );
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        for i in 0..300i64 {
+            let record = NodeWriteRecord {
+                properties: BTreeMap::from([
+                    ("a".to_string(), Value::I64(i)),
+                    (format!("only{}", i % 3), Value::I64(i)),
+                ]),
+                schema_version: 1,
+                labels: Vec::new(),
+            };
+            writer
+                .upsert_node_with_labels(["W".to_string()], NodeId::new(), &record)
+                .unwrap();
+        }
+        writer.commit_batch().await.unwrap();
+        drop(writer);
+
+        for staged_first in ["node", "relationship"] {
+            let before = REPLAYED_ROWS_WALKED.with(|n| n.get());
+            let mut writer = WriterSession::open(store.clone(), paths.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                REPLAYED_ROWS_WALKED.with(|n| n.get()) - before,
+                0,
+                "the open walked the replayed rows before returning"
+            );
+            assert!(writer.replay_scan_pending());
+            match staged_first {
+                "node" => {
+                    let record = NodeWriteRecord {
+                        properties: BTreeMap::from([("fresh".to_string(), Value::I64(1))]),
+                        schema_version: 1,
+                        labels: Vec::new(),
+                    };
+                    writer
+                        .upsert_node_with_labels(["W".to_string()], NodeId::new(), &record)
+                        .unwrap();
+                    assert!(!writer.replay_scan_pending());
+                    // a, only0..only2 from the replayed rows, fresh staged.
+                    assert_eq!(writer.node_keys.len(), 5);
+                }
+                _ => {
+                    writer
+                        .upsert_edge("R", NodeId::new(), NodeId::new(), &EdgeWriteRecord::default())
+                        .unwrap();
+                    assert!(!writer.replay_scan_pending());
+                    assert_eq!(writer.node_keys.len(), 4);
+                }
+            }
+            assert!(writer.stored_value_report().is_none());
+            writer.discard_batch();
+        }
     }
 
     #[test]

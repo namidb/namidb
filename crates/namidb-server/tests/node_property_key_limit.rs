@@ -300,7 +300,16 @@ async fn node_property_names_past_the_catalog_limit_are_refused_before_staging()
     drop(app);
     set_limit(64);
     let app = open(&store, poisoned).await;
-    let health = health(&app).await;
+    // Reported once the open's walk over the replayed rows ends (its own
+    // thread; here within milliseconds).
+    let mut health = health(&app).await;
+    for _ in 0..1000 {
+        if health.get("stored_values").is_some_and(|v| !v.is_null()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        health = self::health(&app).await;
+    }
     let stored = health["stored_values"].as_str().unwrap_or_default();
     assert!(stored.contains("80 distinct property names"), "{health}");
     assert!(health.get("flush").is_none(), "{health}");
