@@ -229,6 +229,14 @@ pub fn auto_query_memory_percent(_max_bytes: usize) -> usize {
 
 /// `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`: how long an idle blocking-pool
 /// thread is kept (default 10 s under an 8 GiB ceiling, 60 s otherwise).
+///
+/// 60 s on a small plan made a read load that keeps starting threads fault
+/// fewer pages in (a blob-scanning read on a 921 MiB engine averaged about
+/// 76 ms against 81-84 ms with 10 s, 3.7.0 72-77 ms), but a 1 GiB engine
+/// under a sustained 768-d vector write load then reached 780 MiB resident
+/// and refused a statement, where 10 s held it at 737 MiB with none
+/// refused. So 10 s stays the small-plan default and this setting is the
+/// choice for read-heavy small plans that stay far from their ceiling.
 pub const THREAD_KEEP_ALIVE_ENV: &str = "NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS";
 
 /// How long an idle runtime thread is kept: an exiting thread gives its
