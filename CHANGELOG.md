@@ -1433,6 +1433,30 @@ the entries under Added, Changed and Fixed have the detail.
   `NAMIDB_TEXT_QUERY_PREFETCH_BYTES` (64 MiB, at most an eighth of the search
   workspace) they are read in the first round. It no longer scans every
   cursor twice per scored document to find the next due block.
+- Full-text search: a phrase query's window scorer jumps to the next
+  document that holds every phrase term. It walked the union of every
+  query term's postings and checked the phrase at each document, so a
+  phrase of a common word and a rarer one decoded, positions included,
+  every block of the common word. A document can match only at or after
+  the largest next document of the phrase terms' cursors, so every cursor
+  now moves there and drops the blocks wholly before it unread. Hits and
+  score bits are unchanged (tests compare with the exhaustive merge and
+  with the walk over every candidate).
+- Full-text search: the decoded-block cache also keeps a phrase term's
+  posting blocks decoded with their positions (3.7 cached only the blocks
+  without positions, so every phrase read decompressed and parsed its
+  phrase terms' blocks again). The two forms are separate entries under
+  the same budget, checksum check and accounting; a read finds only the
+  form it asked for. `NAMIDB_TEXT_BLOCK_CACHE=0` turns both off.
+- Full-text search over unflushed documents: the phrase check compares a
+  document's token window only where its first token matches (one slice
+  comparison per window was about a tenth of a phrase read's CPU during a
+  load).
+- Sizing estimates of a label (how a search loads its hits, how a filter
+  is resolved) read the number of unflushed node rows from a count the
+  memtable keeps up to date with every write, flush and restore, instead
+  of walking every unflushed node row on each read; the number is the
+  same.
 - Full-text search: new storage error `SearchQueryTooExpensive`
   (deterministic; change the query, do not retry), raised before any posting
   is read when a query has more distinct analysed terms than
