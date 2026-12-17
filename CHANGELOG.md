@@ -2370,7 +2370,9 @@ the entries under Added, Changed and Fixed have the detail.
   cycle ratio 0.994-1.018; the second 3.7.0 copy 0.992-1.009; the earlier
   3.8.0 build +8.3 %), a second such statement into the same store +0.6 %
   and +0.8 % (copy 0.999-1.009; earlier build +8.1 %), and the integer-only
-  `CREATE` +2.8 % and +3.2 % (earlier build +8.8 %; see **Known limits**).
+  `CREATE` +2.8 % and +3.2 % (earlier build +8.8 %), and 200,000 nodes
+  created under a property index in batches of 10,000 +3.5 % and +2.9 %
+  (earlier build +8.9 % and +8.7 %; see **Known limits**).
   On the same build without the decode change: a scan `SET` over the
   300,000 nodes (`MATCH (n:P) SET n.w = n.v + 1`) went from +13.7 % to
   +7.9 % instructions (+9.1 % to +3.9 % cycles); a bulk `SET` of 20,000
@@ -3068,15 +3070,16 @@ affects 3.7.0 unless it says otherwise.
   about half of the counter's instructions on a bulk `CREATE` and has not
   been measured on this workload.
 
-- **A bulk `CREATE` of nodes with one integer property runs about 3 % more
-  CPU than on 3.7.0 (3.8.0 only).** After the fixes listed under
-  **Changed**, the integer-only `CREATE` of 300,000 nodes ran 2.8 % more
-  user-space instructions and 3.2 % more CPU cycles than 3.7.0 (per-round
-  cycle ratio 1.024-1.041; a second 3.7.0 copy 0.987-1.008); the string
-  `CREATE` is level. What is left is about 900 instructions per row, spread
-  thin (the counter's add and compare at each allocation and free, the
-  per-row value and name checks before staging); not traced further in
-  3.8.0.
+- **A bulk `CREATE` of nodes with one integer property, or under a property
+  index, runs about 3 % more CPU than on 3.7.0 (3.8.0 only).** After the
+  fixes listed under **Changed**, the integer-only `CREATE` of 300,000
+  nodes ran 2.8 % more user-space instructions and 3.2 % more CPU cycles
+  than 3.7.0 (per-round cycle ratio 1.024-1.041; a second 3.7.0 copy
+  0.987-1.008), and 200,000 indexed nodes created in batches of 10,000
+  3.5 % and 2.9 % more (cycle ratio 1.022-1.034; copy 0.993-1.005); the
+  string `CREATE` is level. What is left is spread thin over the write path
+  (no function accounts for more than about 2 % of the statement's
+  instructions in a profile diff); not traced further in 3.8.0.
 
 - **A scan `SET` or a bulk `SET` runs about 4 % more CPU than on 3.7.0
   (3.8.0 only).** `MATCH (n:P) SET n.w = n.v + 1` over 300,000 nodes ran
