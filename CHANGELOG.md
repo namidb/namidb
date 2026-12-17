@@ -2912,9 +2912,12 @@ affects 3.7.0 unless it says otherwise.
   it), and the rows written were 0.5 % fewer on average (+0.04 % to
   -0.91 %, fewer in four of five rounds), while two runs of the same
   setting differed by 0.06 % and 0.26 %; in one round the sweeps ran for
-  69 s in all during the load, against 26 s with them off. Earlier paired
-  rounds against 3.7.0 read 0.4 % and 0.7 % fewer rows, with a store of
-  4.8 and 10.1 GB instead of 14.8 and 21.3 GB. During machine-wide stalls
+  69 s in all during the load, against 26 s with them off. Paired rounds
+  against 3.7.0 read 0.4 % to 1.2 % fewer rows (four rounds, 0.7 % on
+  average; two copies of one build differed by 0.0-0.3 %), with a store
+  of 4.8 and 10.1 GB instead of 14.8 and 21.3 GB in the two rounds whose
+  stores were measured. These runs used the aggressive settings above;
+  the cost at default settings was not measured. During machine-wide stalls
   sweeps started up to 69 s late. Nothing was lost in any run: every
   acknowledged row read back on the primary, on the replica, after a
   restart, and from 3.7.0 opening the store. `NAMIDB_SWEEP_BESIDE_STEPS=0`

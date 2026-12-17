@@ -6631,6 +6631,51 @@ mod tests {
         assert_rows_readable(&state, &ids).await;
     }
 
+    /// A full-text re-analysis that started before a forward wall-clock step
+    /// raises a sweep's minimum age by that step too (its uploads on a
+    /// local-disk store look that much older); a backward step leaves the
+    /// monotonic age.
+    #[cfg(feature = "text-index")]
+    #[test]
+    fn a_reanalysis_floor_counts_a_forward_wall_clock_step() {
+        let scheduler = CompactionScheduler::new();
+        let floor = |scheduler: &CompactionScheduler| {
+            scheduler
+                .sweep_options(SweepOptions {
+                    min_age: Duration::ZERO,
+                    ..SweepSettings::default().options(0)
+                })
+                .min_age
+        };
+        let started = |wall: chrono::DateTime<chrono::Utc>| StartedAt {
+            monotonic: Instant::now(),
+            wall,
+        };
+        // The host clock moved two hours forward since the re-analysis started.
+        *scheduler.text_reanalysis.lock().unwrap() = Some(TextReanalysisSlot {
+            index: None,
+            prefix: 0,
+            started: started(chrono::Utc::now() - chrono::Duration::hours(2)),
+        });
+        let ahead = floor(&scheduler);
+        assert!(
+            ahead >= Duration::from_secs(2 * 3600) + TEXT_REANALYSIS_SWEEP_MARGIN,
+            "{ahead:?}"
+        );
+        // The host clock moved two hours back: the monotonic age stands.
+        *scheduler.text_reanalysis.lock().unwrap() = Some(TextReanalysisSlot {
+            index: None,
+            prefix: 0,
+            started: started(chrono::Utc::now() + chrono::Duration::hours(2)),
+        });
+        let behind = floor(&scheduler);
+        assert!(behind >= TEXT_REANALYSIS_SWEEP_MARGIN, "{behind:?}");
+        assert!(
+            behind < TEXT_REANALYSIS_SWEEP_MARGIN + Duration::from_secs(60),
+            "{behind:?}"
+        );
+    }
+
     /// The age of a step that started before a forward wall-clock step is at
     /// least that step; a backward one leaves the monotonic age.
     #[test]
