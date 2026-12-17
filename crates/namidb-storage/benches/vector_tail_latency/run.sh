@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vector query latency against the flat (exactly scanned) tail of a vector index (3.8, review rW45-2).
+# Vector query latency against the flat (exactly scanned) tail of a vector index (3.8).
 #
 # Every query scans an index's flat delta tail exactly, from the resident codes and decoded rows while they fit
 # NAMIDB_VECTOR_CODE_CACHE_BYTES / NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES and from pages past them. This script measures

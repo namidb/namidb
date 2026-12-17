@@ -93,14 +93,17 @@ included, and its readiness probe for as long as it idled.
 An HTTP request takes this one admission only once its body has arrived:
 it reads the body first, so a client slow to send its body does not hold
 every other statement off while the probe, seeing nothing running, says
-ready. The body bytes read this way share 4 MiB in all, counted as they
-arrive: a size a client declares counts for nothing until its bytes come,
-so clients slow to send their bodies hold back no one else. The read ends
+ready. The bodies read this way share 4 MiB in all. A body takes its whole
+read limit (its declared size, at most 4 MiB) when its first byte arrives,
+all or nothing: a client that has sent nothing holds nothing, and bodies
+that each fit never hold the 4 MiB between them half read. A client that
+starts its body and stalls holds its share, and may keep other
+over-ceiling HTTP statements waiting, until its admission wait ends. The read ends
 with the request's admission wait (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, at
 most half the read timeout): a body not complete by then is refused with
 `503 memory_pressure`, the connection is closed, and its bytes are given
-back. Bytes that do not fit what is left of the 4 MiB wait for room
-within that same wait. A request with no declared size (chunked) or a
+back. A body whose limit does not fit what is left of the 4 MiB waits for
+room within that same wait, holding nothing. A request with no declared size (chunked) or a
 size over 4 MiB may read 1 MiB of its body this way and is refused with
 `503 memory_pressure` if the body is longer. Each refusal is what every
 statement over the ceiling got before 3.8.0; no request takes the

@@ -174,12 +174,15 @@ the entries under Added, Changed and Fixed have the detail.
   statement at a time after its reclaim, and the readiness probe reports
   memory pressure only while a statement is running (both refused for as
   long as the memory stayed high before). An HTTP request is admitted this
-  way only once its body has arrived. The body bytes that have arrived
-  (not the sizes clients declare) share 4 MiB, and a body still unread at
-  the end of the request's admission wait is refused with 503
-  `memory_pressure` and gives its bytes back, so clients slow to send
-  their bodies hold no other statement off; a chunked body or one declared
-  over 4 MiB that is longer than 1 MiB is refused the same way, as before.
+  way only once its body has arrived. Bodies read this way share 4 MiB: a
+  body takes its whole read limit (its declared size, at most 4 MiB) when
+  its first byte arrives, so a client that has sent nothing holds
+  nothing, and a body still unread at the end of the request's admission
+  wait is refused with 503 `memory_pressure` and gives its room back. A
+  client that has started its body and then stalls can hold its share of
+  the 4 MiB, and keep other over-ceiling HTTP statements waiting, for at
+  most that admission wait. A chunked body or one declared over 4 MiB that
+  is longer than 1 MiB is refused the same way, as before.
 
 **Cypher and schema**
 
@@ -2381,17 +2384,21 @@ the entries under Added, Changed and Fixed have the detail.
   readiness probe reports memory pressure only while something is running.
   An HTTP request takes that one admission only once its body has arrived,
   so a client slow to send its body does not hold every other statement
-  off (with the probe saying ready meanwhile). The body bytes read ahead
-  this way share 4 MiB, counted as they arrive (a declared size counts for
-  nothing until the bytes come), and the read ends with the request's
-  admission wait: a client that has not sent its whole body by then is
-  refused (503 `memory_pressure`, connection closed) and gives its bytes
-  back. A chunked body, or one declared larger than 4 MiB, may read 1 MiB
+  off (with the probe saying ready meanwhile). The bodies read ahead this
+  way share 4 MiB; a body takes its whole read limit, all or nothing, when
+  its first byte arrives (a client that has sent nothing holds nothing,
+  and bodies that each fit never hold the 4 MiB between them half read),
+  and the read ends with the request's admission wait: a client that has
+  not sent its whole body by then is refused (503 `memory_pressure`,
+  connection closed) and gives its room back, so a client that starts and
+  stalls holds its share for at most that wait. A chunked body, or one declared larger than 4 MiB, may read 1 MiB
   and is refused for memory if longer, as 3.7.0 refused every statement
   over its ceiling. Tests: four slow clients declaring 1 MiB each, five slow
   chunked clients, five declaring 8 MiB and two hundred declaring 32 KiB
   each left `RETURN 1` answered (each spent the shared allowance and had
-  it refused before), and stalled bodies are refused at their deadline.
+  it refused before), stalled bodies are refused at their deadline, and
+  six concurrent bodies of 1 MB sent in 64 KiB frames are all answered
+  (counting bytes frame by frame had left all six refused).
   Idle admission relies on the
   per-query budget to stop a statement that grows: with
   `NAMIDB_QUERY_MEMORY_MAX_BYTES=0` there is none, and an engine over its
@@ -3170,17 +3177,18 @@ affects 3.7.0 unless it says otherwise.
   4.0%, IS4 0.0% to 2.0%, IS5 1.1% to 2.9%, IS6 -0.5% to +1.0% and IS7
   0.6% to 1.9%, while IS2 took 0.2% to 1.2% less (three rounds of 600
   passes; beyond the 3.7.0 copies' spread for IS1, IS3, IS5 and IS6 in two
-  of them, IS4 in one); with seven servers sharing the same cores every
-  short read was 1.7% to 3.8% faster than 3.7.0. Each server used the same
-  CPU per short read as 3.7.0. A profile of IS1 and IS3 (each build alone)
+  of them, IS4 in one). An independent check with each server on cores of
+  its own found the same: IS1, IS3 and IS5 1.2% to 3.1% longer (IS3 2.4%
+  to 2.9% on average per copy), and 3.8.0 used about 1-2% more CPU per
+  short read than 3.7.0 in eight of ten balanced rounds. Rounds with an
+  unbalanced mix of builds on shared cores (seven servers, five of one
+  build) showed 3.8.0 faster or slower depending on which build had run
+  the request before, so they are not counted. A profile of IS1 and IS3 (each build alone)
   shows about 10 microseconds more of the server's own work on every short
   read (spread over a dozen 3.8 additions of 0.3 to 1.3 microseconds each:
   the label prefilter of equality lookups, the per-statement metrics, the
   read admission's lanes, the error-contract and memory-admission layers
-  of the HTTP stack) and correspondingly less kernel time; whether it
-  shows as latency depends on how busy the cores are (a fourth round with
-  five servers had every short read inside the 3.7.0 copies' spread or
-  faster but IS3, 0.8% slower). In four rounds of IC6 and IC14 only (IC13
+  of the HTTP stack) and correspondingly less kernel time. In four rounds of IC6 and IC14 only (IC13
   too in three; 10-12 passes), IC6 took 1.4% to 1.8% longer than 3.7.0
   (beyond the 3.7.0 copies' spread in two) and 0.1% less to 0.8% longer
   with `NAMIDB_NODE_CHARGE=holder` (inside that spread in three), so in
@@ -3197,8 +3205,10 @@ affects 3.7.0 unless it says otherwise.
   slower than 3.7.0 while the default build was 1.0% faster to 0.8%
   slower. IC14 took 0.2% to 1.9% longer in those six rounds (beyond the
   3.7.0 copies' spread in four), with `holder` -0.2% to +1.4%, while using
-  no more CPU per read than 3.7.0. IC13 (under half a millisecond) moved
-  by -2.3% to +6.0%, inside the 3.7.0 copies' spread (1.0-7.8%). A round
+  no more CPU per read than 3.7.0 (seven rounds of the independent check:
+  1.5% on average, 1.1% to 1.9%). IC13 (under half a millisecond) took
+  longer in 10 of 11 rounds, about 2% on average (-2.3% to +8.0%; the
+  3.7.0 copies differed by 1.0-7.8%). A round
   on a heavily loaded host (the 3.7.0 copies 2.3% apart on IC6) had IC6
   1.9%, IC14 2.4% and IC13 5-8% longer. The causes of these remainders are
   not found; they were larger before the last round of fixes. A store that
