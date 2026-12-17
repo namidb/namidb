@@ -6623,7 +6623,8 @@ fn render_c_cold(out: &mut String) {
     let _ = writeln!(
         out,
         "# HELP namidb_allocator_prompt_return 1 while the allocator returns freed memory at once \
-         (resident memory at 80% of NAMIDB_MEMORY_MAX_BYTES or more, until below 75%)."
+         (resident memory at 80% of NAMIDB_MEMORY_MAX_BYTES or more, until below 75%; under an \
+         8 GiB ceiling also from NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT of it in use)."
     );
     let _ = writeln!(out, "# TYPE namidb_allocator_prompt_return gauge");
     let _ = writeln!(

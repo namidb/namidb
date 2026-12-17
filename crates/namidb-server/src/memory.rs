@@ -227,13 +227,22 @@ pub fn auto_query_memory_percent(_max_bytes: usize) -> usize {
     AUTO_QUERY_MEMORY_PERCENT
 }
 
+/// `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`: how long an idle blocking-pool
+/// thread is kept (default 10 s under an 8 GiB ceiling, 60 s otherwise).
+pub const THREAD_KEEP_ALIVE_ENV: &str = "NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS";
+
 /// How long an idle runtime thread is kept: an exiting thread gives its
 /// heap back, so small plans let idle threads go sooner.
+/// [`THREAD_KEEP_ALIVE_ENV`] decides when set.
 pub fn runtime_thread_keep_alive(max_bytes: usize) -> Duration {
-    if small_plan(max_bytes) {
+    let default = if small_plan(max_bytes) {
         SMALL_PLAN_THREAD_KEEP_ALIVE
     } else {
         THREAD_KEEP_ALIVE
+    };
+    match std::env::var(THREAD_KEEP_ALIVE_ENV) {
+        Ok(_) => duration_ms_env(THREAD_KEEP_ALIVE_ENV, default),
+        Err(_) => default,
     }
 }
 
