@@ -321,6 +321,11 @@ impl From<Name> for Arc<str> {
 /// of the row starts from the second, so it is charged what it owns, as when
 /// it was estimated from scratch. Packed as two `u32`s; a row over 4 GiB is
 /// never remembered.
+///
+/// 3.8: the top bit of the second `u32` says the estimate counted a node
+/// charged once to its statement's ledger as a reference (see
+/// [`Bindings::cached_heap_without_charged_nodes`]), so a row whose copy
+/// estimate reaches 2 GiB is never remembered.
 struct HeapCell(AtomicU64);
 
 const UNKNOWN: u64 = u64::MAX;
@@ -328,27 +333,43 @@ const UNKNOWN: u64 = u64::MAX;
 /// A row's remembered entry estimate: (as it is, as a copy would be).
 pub(crate) type HeapPair = (usize, usize);
 
+/// The bit of a packed [`HeapCell`] set when the estimate met a node
+/// charged once to its ledger.
+const CHARGED_NODE: u64 = 1 << 31;
+
 impl HeapCell {
     const fn unknown() -> Self {
         HeapCell(AtomicU64::new(UNKNOWN))
     }
     #[inline]
-    fn pack(pair: Option<HeapPair>) -> u64 {
+    fn pack(pair: Option<HeapPair>, charged_node: bool) -> u64 {
         match pair {
-            Some((own, copy)) if own < u32::MAX as usize && copy < u32::MAX as usize => {
-                ((own as u64) << 32) | copy as u64
+            Some((own, copy)) if own < u32::MAX as usize && copy < CHARGED_NODE as usize => {
+                ((own as u64) << 32) | copy as u64 | if charged_node { CHARGED_NODE } else { 0 }
             }
             _ => UNKNOWN,
         }
     }
+    /// The remembered pair, and whether its estimate met a charged-once node.
     #[inline]
-    fn get(&self) -> Option<HeapPair> {
+    fn get_marked(&self) -> Option<(HeapPair, bool)> {
         let packed = self.0.load(Ordering::Relaxed);
-        (packed != UNKNOWN).then_some(((packed >> 32) as usize, (packed & 0xffff_ffff) as usize))
+        (packed != UNKNOWN).then_some((
+            (
+                (packed >> 32) as usize,
+                (packed & (CHARGED_NODE - 1)) as usize,
+            ),
+            packed & CHARGED_NODE != 0,
+        ))
     }
     #[inline]
-    fn set(&self, pair: Option<HeapPair>) {
-        self.0.store(Self::pack(pair), Ordering::Relaxed);
+    fn get(&self) -> Option<HeapPair> {
+        self.get_marked().map(|(pair, _)| pair)
+    }
+    #[inline]
+    fn set(&self, pair: Option<HeapPair>, charged_node: bool) {
+        self.0
+            .store(Self::pack(pair, charged_node), Ordering::Relaxed);
     }
     #[inline]
     fn forget(&mut self) {
@@ -361,8 +382,10 @@ impl Clone for HeapCell {
     /// second number for both.
     #[inline]
     fn clone(&self) -> Self {
+        let marked = self.get_marked();
         HeapCell(AtomicU64::new(Self::pack(
-            self.get().map(|(_, copy)| (copy, copy)),
+            marked.map(|((_, copy), _)| (copy, copy)),
+            marked.is_some_and(|(_, charged_node)| charged_node),
         )))
     }
 }
@@ -450,7 +473,8 @@ impl Bindings {
                 if let Some(heap) = self.heap.get() {
                     let old = super::memory::binding_value_heap(&self.entries[at].1);
                     let new = super::memory::binding_value_heap(&value);
-                    self.heap.set(Some(sub_add(heap, old, new)));
+                    // The new value may hold a charged-once node.
+                    self.heap.set(Some(sub_add(heap, old, new)), true);
                 }
                 Some(std::mem::replace(&mut self.entries[at].1, value))
             }
@@ -458,7 +482,8 @@ impl Bindings {
                 let name: Name = name.into();
                 if let Some(heap) = self.heap.get() {
                     let add = super::memory::binding_entry_heap(&name, &value);
-                    self.heap.set(Some(sub_add(heap, (0, 0), add)));
+                    // The new value may hold a charged-once node.
+                    self.heap.set(Some(sub_add(heap, (0, 0), add)), true);
                 }
                 note_entry_moves(self.entries.len() - at);
                 self.entries.insert(at, (name, value));
@@ -525,9 +550,10 @@ impl Bindings {
     pub fn remove_entry(&mut self, name: &str) -> Option<(Name, RuntimeValue)> {
         let at = self.position(name).ok()?;
         let (name, value) = self.entries.remove(at);
-        if let Some(heap) = self.heap.get() {
+        if let Some((heap, charged_node)) = self.heap.get_marked() {
             let gone = super::memory::binding_entry_heap(&name, &value);
-            self.heap.set(Some(sub_add(heap, gone, (0, 0))));
+            self.heap
+                .set(Some(sub_add(heap, gone, (0, 0))), charged_node);
         }
         Some((name, value))
     }
@@ -625,10 +651,22 @@ impl Bindings {
         self.heap.get()
     }
 
-    /// Remember the heap estimate of the entries (see [`Self::cached_heap`]).
+    /// The remembered estimate of the entries as they are, when the
+    /// estimate met no node charged once to its statement's ledger: the
+    /// row's size counted per holder too (3.8).
     #[inline]
-    pub(crate) fn remember_heap(&self, heap: HeapPair) {
-        self.heap.set(Some(heap));
+    pub(crate) fn cached_heap_without_charged_nodes(&self) -> Option<usize> {
+        match self.heap.get_marked() {
+            Some(((own, _), false)) => Some(own),
+            _ => None,
+        }
+    }
+
+    /// Remember the heap estimate of the entries (see [`Self::cached_heap`]),
+    /// and whether it met a node charged once to its ledger.
+    #[inline]
+    pub(crate) fn remember_heap(&self, heap: HeapPair, charged_node: bool) {
+        self.heap.set(Some(heap), charged_node);
     }
 
     /// Build from entries already sorted by name with no repeats.
