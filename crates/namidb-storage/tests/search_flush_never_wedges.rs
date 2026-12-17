@@ -141,11 +141,7 @@ async fn bulk_load_with_indexed_ids_and_an_oversized_document_flushes_and_compac
         .unwrap();
     writer
         .register_text_index(
-            TextIndexDescriptor::new(
-                "section_ft".into(),
-                "Section".into(),
-                vec!["texto".into()],
-            ),
+            TextIndexDescriptor::new("section_ft".into(), "Section".into(), vec!["texto".into()]),
             false,
         )
         .await
