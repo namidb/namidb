@@ -54,6 +54,15 @@ fn classes() -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// Whether a value read back is the value written: the same stored JSON
+/// text (a value nested past the decode cut reads back as a shallow tree
+/// holding the rest as its stored text, `Value::Stored`).
+fn same(read: Option<&Value>, written: &Value) -> bool {
+    read.is_some_and(|read| {
+        serde_json::to_string(read).unwrap() == serde_json::to_string(written).unwrap()
+    })
+}
+
 fn record(value: Value) -> NodeWriteRecord {
     NodeWriteRecord {
         properties: BTreeMap::from([("v".to_string(), value), ("k".into(), Value::I64(1))]),
@@ -71,7 +80,7 @@ async fn check_all(writer: &WriterSession, rows: &[(NodeId, &str, Value)], stage
             .unwrap_or_else(|e| panic!("{stage}: {class}: {e}"))
             .unwrap_or_else(|| panic!("{stage}: {class}: node missing"));
         assert!(
-            node.properties.get("v") == Some(value),
+            same(node.properties.get("v"), value),
             "{stage}: {class}: value differs"
         );
     }
@@ -83,7 +92,7 @@ async fn check_all(writer: &WriterSession, rows: &[(NodeId, &str, Value)], stage
             .find(|node| node.id == *id)
             .unwrap_or_else(|| panic!("{stage}: {class}: missing from the scan"));
         assert!(
-            node.properties.get("v") == Some(value),
+            same(node.properties.get("v"), value),
             "{stage}: {class}: scanned value differs"
         );
     }
@@ -208,4 +217,193 @@ async fn values_an_earlier_release_acknowledged_flush_and_read_back() {
     writer.flush(Schema::empty()).await.unwrap();
     writer.compact_l0(&Schema::empty()).await.unwrap();
     assert_eq!(refused_node_ssts(&writer), (1, 0));
+}
+
+/// The tagged JSON text of a value `levels` lists and maps deep, built
+/// without recursion; the shape of each level comes from `seed`.
+fn deep_text(levels: usize, mut seed: u64) -> String {
+    let mut open = String::new();
+    let mut close = Vec::new();
+    for _ in 0..levels {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        match (seed >> 33) % 3 {
+            0 => {
+                open.push_str(r#"{"$list":["#);
+                close.push("]}");
+            }
+            1 => {
+                open.push_str(r#"{"$list":[7,"#);
+                close.push("]}");
+            }
+            _ => {
+                open.push_str(r#"{"$map":{"k":"#);
+                close.push("}}");
+            }
+        }
+    }
+    open.push_str(r#""leaf""#);
+    while let Some(part) = close.pop() {
+        open.push_str(part);
+    }
+    open
+}
+
+fn stored_text(value: Option<&Value>) -> String {
+    serde_json::to_string(value.expect("the property reads back")).unwrap()
+}
+
+/// The rule for values an earlier release acknowledged, at depths 3.7.0
+/// wrote (it aborted on its own write past about 45,000 levels) and past
+/// them to 100,000 levels, for a node and a relationship: the namespace
+/// opens (WAL replay), every value reads back as the bytes written, the
+/// flush and the compaction keep them, an update of the record's other
+/// properties carries them, a restart reads them, and a delete removes
+/// them. Everything runs on runtime workers with the default 2 MiB stack:
+/// no stack size decides whether a stored row can be served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn values_acknowledged_at_any_depth_open_read_flush_compact_update_and_delete() {
+    for (levels, seed) in [(100usize, 1u64), (10_000, 2), (45_000, 3), (100_000, 4)] {
+        let value = deep_text(levels, seed);
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let ns = paths(&format!("deep-matrix-{levels}"));
+        let mut writer = WriterSession::open(store.clone(), ns.clone())
+            .await
+            .unwrap();
+        let node_text = format!(r#"{{"properties":{{"k":1,"v":{value}}},"schema_version":1}}"#);
+        let node_record = NodeWriteRecord::decode(node_text.as_bytes())
+            .unwrap_or_else(|e| panic!("{levels}: node record decode: {e}"));
+        let (id, a, b) = (NodeId::new(), NodeId::new(), NodeId::new());
+        writer
+            .upsert_node_unchecked_for_tests(["Old".to_string()], id, &node_record)
+            .unwrap();
+        for end in [a, b] {
+            writer
+                .upsert_node_with_labels(["End".to_string()], end, &record(Value::I64(0)))
+                .unwrap();
+        }
+        let edge_text = format!(r#"{{"properties":{{"k":1,"v":{value}}},"schema_version":1}}"#);
+        let edge_record = namidb_storage::EdgeWriteRecord::decode(edge_text.as_bytes())
+            .unwrap_or_else(|e| panic!("{levels}: edge record decode: {e}"));
+        writer.upsert_edge("R", a, b, &edge_record).unwrap();
+        writer.commit_batch().await.unwrap();
+        drop(writer);
+
+        let check = |writer: &WriterSession, stage: &'static str| {
+            let snapshot = writer.snapshot();
+            let value = value.clone();
+            async move {
+                let node = snapshot
+                    .lookup_node_by_id(id)
+                    .await
+                    .unwrap_or_else(|e| panic!("{levels} {stage}: node read: {e}"))
+                    .unwrap_or_else(|| panic!("{levels} {stage}: node missing"));
+                assert!(
+                    stored_text(node.properties.get("v")) == value,
+                    "{levels} {stage}: node value differs"
+                );
+                let edges = snapshot
+                    .out_edges("R", a)
+                    .await
+                    .unwrap_or_else(|e| panic!("{levels} {stage}: edge read: {e}"));
+                assert_eq!(edges.edges.len(), 1, "{levels} {stage}: edge missing");
+                assert!(
+                    stored_text(edges.edges[0].properties.get("v")) == value,
+                    "{levels} {stage}: edge value differs"
+                );
+                let scanned = snapshot.scan_label("Old").await.unwrap();
+                assert_eq!(scanned.len(), 1, "{levels} {stage}: scan");
+                assert!(
+                    stored_text(scanned[0].properties.get("v")) == value,
+                    "{levels} {stage}: scanned value differs"
+                );
+            }
+        };
+
+        // Open: the WAL replay decodes both rows.
+        let mut writer = WriterSession::open(store.clone(), ns.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{levels}: open: {e}"));
+        check(&writer, "replayed").await;
+        writer
+            .flush(Schema::empty())
+            .await
+            .unwrap_or_else(|e| panic!("{levels}: flush: {e}"));
+        check(&writer, "flushed").await;
+
+        // Update the other properties of both rows, as a statement does: the
+        // acknowledged value rides along unchanged.
+        let snapshot = writer.snapshot();
+        let node = snapshot.lookup_node_by_id(id).await.unwrap().unwrap();
+        let mut properties: BTreeMap<String, Value> = node.properties.into();
+        properties.insert("g".into(), Value::I64(2));
+        for (name, value) in properties.iter_mut() {
+            if name != "g" {
+                namidb_storage::flush::carry_acknowledged_value(name, value, false).unwrap();
+            }
+        }
+        writer
+            .upsert_node_with_labels(
+                ["Old".to_string()],
+                id,
+                &NodeWriteRecord {
+                    properties,
+                    schema_version: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{levels}: update of another node property: {e}"));
+        let mut edge = snapshot.out_edges("R", a).await.unwrap().edges.remove(0);
+        edge.properties.insert("g".into(), Value::I64(2));
+        for (name, value) in edge.properties.iter_mut() {
+            if name != "g" {
+                namidb_storage::flush::carry_acknowledged_value(name, value, true).unwrap();
+            }
+        }
+        writer
+            .upsert_edge(
+                "R",
+                a,
+                b,
+                &namidb_storage::EdgeWriteRecord {
+                    properties: edge.properties,
+                    schema_version: 1,
+                },
+            )
+            .unwrap_or_else(|e| panic!("{levels}: update of another edge property: {e}"));
+        drop(snapshot);
+        writer.commit_batch().await.unwrap();
+        check(&writer, "updated").await;
+        writer.flush(Schema::empty()).await.unwrap();
+        writer
+            .compact_l0(&Schema::empty())
+            .await
+            .unwrap_or_else(|e| panic!("{levels}: compaction: {e}"));
+        check(&writer, "compacted").await;
+        let node = writer
+            .snapshot()
+            .lookup_node_by_id(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(node.properties.get("g"), Some(&Value::I64(2)));
+        drop(writer);
+
+        // Restart.
+        let mut writer = WriterSession::open(store.clone(), ns.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{levels}: reopen: {e}"));
+        check(&writer, "reopened").await;
+
+        // Delete both; the namespace keeps flushing and compacting.
+        writer.tombstone_node("Old", id).unwrap();
+        writer.tombstone_edge("R".to_string(), a, b).unwrap();
+        writer.commit_batch().await.unwrap();
+        writer.flush(Schema::empty()).await.unwrap();
+        writer.compact_l0(&Schema::empty()).await.unwrap();
+        let snapshot = writer.snapshot();
+        assert!(snapshot.lookup_node_by_id(id).await.unwrap().is_none());
+        assert!(snapshot.out_edges("R", a).await.unwrap().edges.is_empty());
+    }
 }

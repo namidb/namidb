@@ -17324,7 +17324,7 @@ fn decode_edge_properties(
     let mut out = decode_overflow_props(overflow_slot)?;
     for (name, stream) in declared_streams {
         if let Some(Some(encoded)) = stream.get(idx) {
-            let value: Value = serde_json::from_str(encoded).map_err(|e| {
+            let value: Value = crate::flush::json_from_str_deep(encoded).map_err(|e| {
                 Error::invariant(format!(
                     "edge declared property '{name}' decode at idx {idx}: {e}"
                 ))
@@ -18712,7 +18712,7 @@ pub(crate) fn arrow_value_to_value(
                 .as_any()
                 .downcast_ref::<StringArray>()
                 .ok_or_else(|| Error::invariant("expected StringArray for Json"))?;
-            serde_json::from_str(a.value(row))?
+            crate::flush::json_from_str_deep(a.value(row))?
         }
     };
     Ok(Some(value))

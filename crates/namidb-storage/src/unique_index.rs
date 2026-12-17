@@ -84,7 +84,8 @@ fn key_part(v: &Value) -> Option<UniqueKeyPart> {
         | Value::Vec(_)
         | Value::VecI8 { .. }
         | Value::List(_)
-        | Value::Map(_) => None,
+        | Value::Map(_)
+        | Value::Stored(_) => None,
     }
 }
 

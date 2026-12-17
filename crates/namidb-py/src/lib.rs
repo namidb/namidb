@@ -2520,6 +2520,14 @@ fn value_to_py(py: Python<'_>, v: &Value) -> PyResult<Py<PyAny>> {
             }
             list.into_any().unbind()
         }
+        // A value a release before 3.8 stored nested past the storage decode
+        // cut: read back as the tree it was written as.
+        Value::Stored(stored) => {
+            let value = stored
+                .expand()
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            return value_to_py(py, &value);
+        }
         Value::VecI8 { codes, scale } => {
             // Dequantize int8 to floats so Python sees a float vector.
             let list = PyList::empty_bound(py);

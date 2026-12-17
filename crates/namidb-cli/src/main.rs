@@ -428,6 +428,18 @@ fn print_format(inspection: &FormatInspection) {
          layout this process writes (NAMIDB_NODE_KEY_COLUMNS): {}",
         inspection.rewrite_node_ssts().count()
     );
+    let refused = inspection
+        .node_ssts
+        .iter()
+        .filter(|sst| sst.property_pages_refused)
+        .count();
+    if refused > 0 {
+        println!(
+            "node SSTs kept without property pages because a row holds a value an earlier \
+             release acknowledged that the pages cannot store: {refused} (current layout; \
+             rewrite or delete those rows to get the pages back)"
+        );
+    }
 }
 
 async fn migrate_cmd(uri: &str, dry_run: bool) -> anyhow::Result<()> {

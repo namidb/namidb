@@ -205,7 +205,8 @@ pub fn encode_equality_property_value(value: &Value) -> Option<String> {
         | Value::Vec(_)
         | Value::VecI8 { .. }
         | Value::List(_)
-        | Value::Map(_) => return None,
+        | Value::Map(_)
+        | Value::Stored(_) => return None,
     }
     Some(out)
 }
@@ -250,7 +251,8 @@ pub fn encode_equality_tuple_key(values: &[&Value]) -> Option<Vec<u8>> {
             | Value::Vec(_)
             | Value::VecI8 { .. }
             | Value::List(_)
-            | Value::Map(_) => return None,
+            | Value::Map(_)
+            | Value::Stored(_) => return None,
         };
         out.push(tag);
         out.extend_from_slice(&(u32::try_from(bytes.len()).ok()?).to_le_bytes());

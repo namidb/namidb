@@ -446,13 +446,25 @@ pub struct NodeSstLayout {
     /// 2 with key columns (3.7).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub property_pages_version: Option<u16>,
+    /// The flush or compaction that wrote it left the property pages out
+    /// because a row holds a value an earlier release acknowledged that the
+    /// pages cannot store (see
+    /// [`crate::manifest::node_property_pages_refused`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub property_pages_refused: bool,
 }
 
 impl NodeSstLayout {
     /// Whether `namidb migrate` rewrites this SST: the 2.x layout, no
     /// property pages, or property pages in a format other than the one this
-    /// process writes (`NAMIDB_NODE_KEY_COLUMNS`), in either direction.
+    /// process writes (`NAMIDB_NODE_KEY_COLUMNS`), in either direction. An
+    /// SST written without pages because a row holds a value the pages cannot
+    /// store is in the current layout: a rewrite would leave the pages out
+    /// again, so `namidb migrate` would never finish.
     pub fn needs_rewrite(&self) -> bool {
+        if self.property_pages_refused && !self.legacy {
+            return false;
+        }
         self.legacy
             || self.property_pages_version
                 != Some(crate::sst::nodes::property_pages::node_property_pages_write_version())
@@ -566,6 +578,7 @@ pub async fn inspect_storage_format(
             property_pages_version: crate::manifest::node_property_pages_sidecar(desc)
                 .filter(|pages| pages.is_bound_to(desc))
                 .map(|pages| pages.format_version),
+            property_pages_refused: crate::manifest::node_property_pages_refused(desc).is_some(),
         });
     }
     let mut legacy_wal_segments = 0;

@@ -267,12 +267,12 @@ impl RelIndexCollector {
 
     fn decode(&self, record: &EdgeRecord) -> Result<BTreeMap<String, Value>> {
         let mut out: BTreeMap<String, Value> = match &record.overflow_json {
-            Some(json) => serde_json::from_str(json)?,
+            Some(json) => crate::flush::json_from_str_deep(json)?,
             None => BTreeMap::new(),
         };
         for (name, encoded) in self.declared.iter().zip(&record.declared_properties) {
             if let Some(encoded) = encoded {
-                let value: Value = serde_json::from_str(encoded)?;
+                let value: Value = crate::flush::json_from_str_deep(encoded)?;
                 out.insert(name.clone(), value);
             }
         }

@@ -153,6 +153,10 @@ pub fn check_property_depth(properties: &BTreeMap<String, Value>, limit: usize) 
 }
 
 /// [`check_property_depth`] for one property `name` holding `value`.
+///
+/// A [`Value::Stored`] passes: it only comes from a stored record (a value an
+/// earlier release acknowledged, carried unchanged by an update of the
+/// node's other properties or labels), never from a statement.
 pub fn check_value_depth(name: &str, value: &Value, limit: usize) -> Result<()> {
     if !matches!(value, Value::List(_) | Value::Map(_)) {
         return Ok(());
@@ -235,6 +239,9 @@ pub fn value_json_nesting(value: &Value, cap: usize) -> usize {
             Value::VecI8 { .. } => 3,
             // `{"$list": [..]}`, `{"$map": {..}}`: the elements add theirs.
             Value::List(_) | Value::Map(_) => 2,
+            // A value an earlier release acknowledged, carried unchanged
+            // (see `check_value_depth`): not counted against new writes.
+            Value::Stored(_) => 0,
         }
     }
     let mut deepest = 0usize;
@@ -305,42 +312,81 @@ pub fn check_edge_record_nesting(properties: &BTreeMap<String, Value>) -> Result
     Ok(())
 }
 
-/// Deepest JSON nesting (arrays and objects) of `bytes`, outside strings.
-pub(crate) fn json_nesting(bytes: &[u8]) -> usize {
-    let (mut depth, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
-    for &b in bytes {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'[' | b'{' => {
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
+/// Whether the write checks would refuse `value` as property `name` of a
+/// node ([`check_property_depth`],
+/// [`crate::sst::nodes::property_pages::check_node_property_values`]) or of a
+/// relationship ([`check_edge_record_nesting`]).
+///
+/// A value read from storage that holds a [`Value::Stored`] below its top
+/// (a stored record nested past the decode cut) counts as refused, so it is
+/// carried whole.
+pub fn write_checks_refuse(name: &str, value: &Value, relationship: bool) -> bool {
+    if matches!(value, Value::Stored(_)) {
+        return false;
+    }
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Stored(_) => return true,
+            Value::List(items) => stack.extend(items),
+            Value::Map(entries) => stack.extend(entries.values()),
             _ => {}
         }
     }
-    deepest
+    if relationship {
+        let budget = EDGE_RECORD_MAX_JSON_NESTING - EDGE_RECORD_JSON_WRAP;
+        return value_json_nesting(value, budget) > budget;
+    }
+    if check_value_depth(name, value, MAX_PROPERTY_VALUE_DEPTH).is_err() {
+        return true;
+    }
+    if !matches!(
+        value,
+        Value::List(_)
+            | Value::Map(_)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::Vec(_)
+            | Value::VecI8 { .. }
+    ) {
+        return false;
+    }
+    let single = BTreeMap::from([(name.to_string(), value.clone())]);
+    crate::sst::nodes::property_pages::check_node_property_values(&single).is_err()
 }
 
-/// JSON nesting a record may have and still be decoded (on a thread with a
-/// 256 MiB stack): far past anything [`check_property_depth`] lets through.
-const DEEP_JSON_MAX_NESTING: usize = 65_536;
+/// `value` (an existing property an update rewrites unchanged) as a
+/// [`Value::Stored`] of its stored JSON text when the write checks would
+/// refuse it ([`write_checks_refuse`]): a value an earlier release
+/// acknowledged rides along with an update of the record's other properties
+/// or labels, as 3.7.0 accepted, while a new value is still refused.
+pub fn carry_acknowledged_value(name: &str, value: &mut Value, relationship: bool) -> Result<()> {
+    if !write_checks_refuse(name, value, relationship) {
+        return Ok(());
+    }
+    let text = serde_json::to_string(&*value)?;
+    *value = Value::Stored(namidb_core::value::StoredJson::from_text(text)?);
+    Ok(())
+}
+
+/// Deepest JSON nesting (arrays and objects) of `bytes`, outside strings.
+pub(crate) fn json_nesting(bytes: &[u8]) -> usize {
+    namidb_core::value::json_nesting(bytes)
+}
+
+/// Lists and maps of a stored record decoded into a [`Value`] tree when the
+/// record nests past serde_json's default recursion limit: anything below is
+/// kept as [`Value::Stored`], its exact stored text. A value this deep is
+/// already refused by the node property pages
+/// ([`MAX_PROPERTY_VALUE_DEPTH`]), and the cut tree (at most this many
+/// levels, about 70 JSON levels with the record around it) decodes within
+/// serde_json's default recursion limit.
+pub const STORED_VALUE_CUT_LEVELS: usize = MAX_PROPERTY_VALUE_DEPTH;
 
 /// Decode a JSON record; a record nested past serde_json's default
 /// recursion limit of 128 (a property value about 62 levels deep, which
-/// 3.7.0 and earlier 3.8 builds acknowledged) is decoded again without that
-/// limit on a thread with a large stack, so the namespace stays readable
-/// and the node or relationship can be deleted.
+/// 3.7.0 and earlier 3.8 builds acknowledged) keeps its deep values as their
+/// stored text ([`parse_json_deep`]).
 fn decode_json_record<T>(bytes: &[u8]) -> Result<T>
 where
     T: serde::de::DeserializeOwned + Send,
@@ -348,13 +394,26 @@ where
     parse_json_deep(bytes, |de| T::deserialize(de))
 }
 
+/// [`parse_json_deep`] of one JSON text into `T`.
+pub(crate) fn json_from_str_deep<T>(json: &str) -> Result<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+{
+    parse_json_deep(json.as_bytes(), |de| T::deserialize(de))
+}
+
 /// Run `parse` over the JSON document `json` (it need not consume it; the
 /// rest must be whitespace). A document nested past serde_json's default
 /// recursion limit of 128 (a stored property value more than about 62 levels
-/// deep, which 3.7.0 acknowledged) is parsed again without the limit on a
-/// thread with a large stack, up to [`DEEP_JSON_MAX_NESTING`]. Every stored
-/// JSON form of a node or relationship goes through here (the WAL record, the
-/// exact record, the SST overflow column), so such a row reads back
+/// deep, which releases before 3.8 acknowledged, up to about 45,000 levels)
+/// is parsed again with every [`Value`] cut at [`STORED_VALUE_CUT_LEVELS`]:
+/// the lists and maps below are kept as [`Value::Stored`], their exact stored
+/// text, which serde_json skips without recursion and writes back unchanged.
+/// No stack size decides whether such a record decodes, and nothing that
+/// later walks the decoded tree (drop, clone, compare, encode) recurses past
+/// the cut. Every stored JSON form of a node or relationship goes through
+/// here (the WAL record, the exact record, the SST overflow and declared
+/// columns, the edge point and parallel rows), so such a row reads back
 /// identically wherever it is.
 pub(crate) fn parse_json_deep<T, F>(json: &[u8], parse: F) -> Result<T>
 where
@@ -362,34 +421,16 @@ where
     F: Fn(&mut serde_json::Deserializer<serde_json::de::SliceRead<'_>>) -> serde_json::Result<T>
         + Sync,
 {
-    let once = |unbounded: bool| -> serde_json::Result<T> {
+    let once = || -> serde_json::Result<T> {
         let mut de = serde_json::Deserializer::from_slice(json);
-        if unbounded {
-            de.disable_recursion_limit();
-        }
         let value = parse(&mut de)?;
         de.end()?;
         Ok(value)
     };
-    match once(false) {
+    match once() {
         Ok(value) => Ok(value),
         Err(error) if error.to_string().starts_with("recursion limit exceeded") => {
-            if json_nesting(json) > DEEP_JSON_MAX_NESTING {
-                return Err(Error::Json(error));
-            }
-            std::thread::scope(|scope| {
-                std::thread::Builder::new()
-                    .name("namidb-deep-record".into())
-                    .stack_size(256 * 1024 * 1024)
-                    // Dropping a deeply nested value recurses too: the caller
-                    // drops it on its own stack only if it keeps it, and the
-                    // depth here is bounded by DEEP_JSON_MAX_NESTING.
-                    .spawn_scoped(scope, || once(true))
-                    .map_err(Error::Io)?
-                    .join()
-                    .map_err(|_| Error::invariant("deep record decode thread panicked"))?
-                    .map_err(Error::Json)
-            })
+            namidb_core::value::with_stored_cut(STORED_VALUE_CUT_LEVELS, once).map_err(Error::Json)
         }
         Err(error) => Err(Error::Json(error)),
     }
@@ -2702,7 +2743,12 @@ fn value_to_stat_scalar(v: &Value) -> Option<StatScalar> {
         Value::Bytes(b) => Some(StatScalar::Binary(b.clone())),
         Value::Date(d) => Some(StatScalar::Date32(*d)),
         Value::DateTime(m) => Some(StatScalar::TimestampMicrosUtc(*m)),
-        Value::Null | Value::Vec(_) | Value::VecI8 { .. } | Value::List(_) | Value::Map(_) => None,
+        Value::Null
+        | Value::Vec(_)
+        | Value::VecI8 { .. }
+        | Value::List(_)
+        | Value::Map(_)
+        | Value::Stored(_) => None,
     }
 }
 

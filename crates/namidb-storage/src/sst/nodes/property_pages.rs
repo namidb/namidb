@@ -793,9 +793,13 @@ pub fn check_node_property_values(properties: &BTreeMap<String, Value>) -> Resul
     static CONFIG: std::sync::OnceLock<NodePropertyPageConfig> = std::sync::OnceLock::new();
     let config = CONFIG.get_or_init(|| NodePropertyPageConfig::from_env().unwrap_or_default());
     for (name, value) in properties {
+        // `Value::Stored` is a value an earlier release acknowledged, carried
+        // unchanged by an update of the node's other properties or labels
+        // (see `crate::flush::check_value_depth`).
         if matches!(
             value,
-            Value::Null
+            Value::Stored(_)
+                | Value::Null
                 | Value::Bool(_)
                 | Value::I64(_)
                 | Value::F64(_)
@@ -893,6 +897,14 @@ fn measure_value(
         )));
     }
     let len = match value {
+        // Kept as its stored text because it nests past the decode cut, so
+        // deeper than the pages keep.
+        Value::Stored(_) => {
+            return Err(Error::precondition(format!(
+                "node property Value depth exceeds {}",
+                config.max_value_depth
+            )))
+        }
         Value::Null => 1,
         Value::Bool(_) => 2,
         Value::I64(_) | Value::F64(_) | Value::DateTime(_) => 9,
@@ -1019,6 +1031,11 @@ fn encode_value_streaming<W: Write>(
     output: &mut CanonicalValueWriter<'_, W>,
 ) -> Result<()> {
     match value {
+        Value::Stored(_) => {
+            return Err(Error::precondition(
+                "node property Value depth exceeds what the pages keep",
+            ))
+        }
         Value::Null => output.write(&[0])?,
         Value::Bool(value) => output.write(&[1, u8::from(*value)])?,
         Value::I64(value) => {

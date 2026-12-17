@@ -71,6 +71,181 @@ pub enum Value {
     /// `{"$map": {"k": v, ...}}` to keep `{}` reserved for the
     /// existing date/datetime tags.
     Map(BTreeMap<String, Value>),
+    /// A list or map that a release before 3.8 stored nested deeper than
+    /// this release builds in memory on its storage paths, kept as the exact
+    /// JSON text it was stored as (see [`StoredJson`]). Only decoding a
+    /// stored record that is nested past serde_json's default recursion
+    /// limit produces it ([`with_stored_cut`]); it serializes back to the
+    /// same bytes, so a flush, a compaction or an update of another
+    /// property keeps it unchanged without walking it. Statements never see
+    /// it: reads expand it ([`StoredJson::expand`]).
+    Stored(StoredJson),
+}
+
+/// The deepest JSON nesting [`StoredJson::expand`] decodes: a list or map
+/// 65,536 levels deep (each level is two JSON levels, `{"$list": [..]}`).
+/// 3.7.0 aborted on its own write of a value about 45,000 levels deep, so
+/// every value a release acknowledged is within it.
+pub const STORED_JSON_EXPAND_MAX_NESTING: usize = 131_072;
+
+/// A stored list or map kept as its exact stored JSON text (the tagged
+/// form, `{"$list":[..]}` or `{"$map":{..}}`), with its JSON nesting.
+pub struct StoredJson {
+    text: Box<serde_json::value::RawValue>,
+    nesting: usize,
+}
+
+impl StoredJson {
+    /// Wrap the stored JSON text of one value. The text is checked to be
+    /// one JSON value (serde_json checks it without recursion).
+    pub fn from_text(text: String) -> Result<Self, serde_json::Error> {
+        let nesting = json_nesting(text.as_bytes());
+        Ok(StoredJson {
+            text: serde_json::value::RawValue::from_string(text)?,
+            nesting,
+        })
+    }
+
+    /// The stored JSON text, exactly as it was stored.
+    pub fn text(&self) -> &str {
+        self.text.get()
+    }
+
+    /// JSON nesting (arrays and objects) of the stored text.
+    pub fn nesting(&self) -> usize {
+        self.nesting
+    }
+
+    /// The value as a [`Value`] tree, or an error when it nests past
+    /// [`STORED_JSON_EXPAND_MAX_NESTING`]. Decoded on a thread of its own
+    /// with a stack sized for that bound, so the caller's stack only holds
+    /// the finished tree. Dropping, cloning or converting the tree recurses
+    /// once per level: the statement threads (64 MiB) are sized for it.
+    pub fn expand(&self) -> Result<Value, String> {
+        if self.nesting > STORED_JSON_EXPAND_MAX_NESTING {
+            return Err(format!(
+                "a stored value nests {} JSON levels deep, past the {} this release reads",
+                self.nesting, STORED_JSON_EXPAND_MAX_NESTING
+            ));
+        }
+        let text = self.text.get();
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("namidb-stored-value".into())
+                .stack_size(512 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let mut de = serde_json::Deserializer::from_str(text);
+                    de.disable_recursion_limit();
+                    let value = Value::deserialize(&mut de).map_err(|e| e.to_string())?;
+                    de.end().map_err(|e| e.to_string())?;
+                    Ok(value)
+                })
+                .map_err(|e| format!("could not start a stored-value decoder: {e}"))?
+                .join()
+                .map_err(|_| "stored-value decoder panicked".to_string())?
+        })
+    }
+}
+
+impl Clone for StoredJson {
+    fn clone(&self) -> Self {
+        StoredJson {
+            text: self.text.clone(),
+            nesting: self.nesting,
+        }
+    }
+}
+
+impl PartialEq for StoredJson {
+    fn eq(&self, other: &Self) -> bool {
+        self.text.get() == other.text.get()
+    }
+}
+
+impl std::fmt::Debug for StoredJson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredJson")
+            .field("bytes", &self.text.get().len())
+            .field("nesting", &self.nesting)
+            .finish()
+    }
+}
+
+/// Deepest JSON nesting (arrays and objects) of `bytes`, outside strings.
+/// Iterative.
+pub fn json_nesting(bytes: &[u8]) -> usize {
+    let (mut depth, mut deepest, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+std::thread_local! {
+    // Lists and maps a `Value` being decoded on this thread may still open
+    // before the rest is kept as `Value::Stored`; `None` (the default)
+    // decodes everything.
+    static STORED_CUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `decode` with every [`Value`] it deserializes on this thread cut at
+/// `levels` levels of lists and maps (counted from the outermost `Value`):
+/// a list or map below that is kept as [`Value::Stored`], its exact JSON
+/// text, which serde_json skips without recursion. The tree built is at
+/// most `levels` deep, whatever the stored depth, so nothing that walks it
+/// later recurses past that.
+pub fn with_stored_cut<T>(levels: usize, decode: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STORED_CUT.with(|cut| cut.set(self.0));
+        }
+    }
+    let _restore = Restore(STORED_CUT.with(|cut| cut.replace(Some(levels))));
+    decode()
+}
+
+/// While cutting: `Some(true)` when the list or map being opened must be
+/// kept as stored text, `Some(false)` when it is decoded (one level is
+/// taken until the returned guard drops), `None` when not cutting.
+fn enter_cut_level() -> (bool, Option<CutLevel>) {
+    STORED_CUT.with(|cut| match cut.get() {
+        None => (false, None),
+        Some(0) => (true, None),
+        Some(left) => {
+            cut.set(Some(left - 1));
+            (false, Some(CutLevel))
+        }
+    })
+}
+
+struct CutLevel;
+impl Drop for CutLevel {
+    fn drop(&mut self) {
+        STORED_CUT.with(|cut| {
+            if let Some(left) = cut.get() {
+                cut.set(Some(left + 1));
+            }
+        });
+    }
 }
 
 impl Value {
@@ -198,6 +373,8 @@ impl Serialize for Value {
                 m.serialize_entry(TAG_MAP, entries)?;
                 m.end()
             }
+            // The stored bytes, unchanged and without walking them.
+            Value::Stored(stored) => stored.text.serialize(s),
         }
     }
 }
@@ -280,7 +457,24 @@ impl<'de> Deserialize<'de> for Value {
                         }
                         Ok(Value::DateTime(us))
                     }
+                    TAG_LIST | TAG_MAP if enter_cut_level().0 => {
+                        let body: Box<serde_json::value::RawValue> = map.next_value()?;
+                        if map.next_key::<String>()?.is_some() {
+                            return Err(de::Error::custom(
+                                "a tagged map must have exactly one key",
+                            ));
+                        }
+                        let text = format!(
+                            "{{{}:{}}}",
+                            serde_json::to_string(key.as_str()).map_err(de::Error::custom)?,
+                            body.get()
+                        );
+                        StoredJson::from_text(text)
+                            .map(Value::Stored)
+                            .map_err(de::Error::custom)
+                    }
                     TAG_LIST => {
+                        let _level = enter_cut_level().1;
                         let items: Vec<Value> = map.next_value()?;
                         if map.next_key::<String>()?.is_some() {
                             return Err(de::Error::custom("$list map must have exactly one key"));
@@ -288,6 +482,7 @@ impl<'de> Deserialize<'de> for Value {
                         Ok(Value::List(items))
                     }
                     TAG_MAP => {
+                        let _level = enter_cut_level().1;
                         let entries: BTreeMap<String, Value> = map.next_value()?;
                         if map.next_key::<String>()?.is_some() {
                             return Err(de::Error::custom("$map map must have exactly one key"));
@@ -457,6 +652,159 @@ mod tests {
         assert_eq!(round(&v), v);
         let s = serde_json::to_string(&v).unwrap();
         assert!(s.starts_with(r#"{"$map":"#), "got {s}");
+    }
+
+    /// The tagged JSON text of a value `levels` lists and maps deep, built
+    /// without recursion: the shape of each level (a list, a list with a
+    /// sibling scalar, a map with one or two entries) comes from `seed`.
+    fn deep_text(levels: usize, mut seed: u64) -> String {
+        let mut open = String::new();
+        let mut close = Vec::new();
+        for _ in 0..levels {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            match (seed >> 33) % 4 {
+                0 => {
+                    open.push_str(r#"{"$list":["#);
+                    close.push("]}");
+                }
+                1 => {
+                    open.push_str(r#"{"$list":[1.5,"#);
+                    close.push(r#",{"$date":3}]}"#);
+                }
+                2 => {
+                    open.push_str(r#"{"$map":{"k":"#);
+                    close.push("}}");
+                }
+                _ => {
+                    open.push_str(r#"{"$map":{"a\"b":null,"z":"#);
+                    close.push("}}");
+                }
+            }
+        }
+        open.push_str(r#""leaf""#);
+        while let Some(part) = close.pop() {
+            open.push_str(part);
+        }
+        open
+    }
+
+    /// Deepest list/map nesting of a decoded tree, without recursion.
+    fn tree_levels(value: &Value) -> usize {
+        let mut deepest = 0;
+        let mut stack = vec![(value, 0usize)];
+        while let Some((value, depth)) = stack.pop() {
+            deepest = deepest.max(depth);
+            match value {
+                Value::List(items) => stack.extend(items.iter().map(|v| (v, depth + 1))),
+                Value::Map(entries) => stack.extend(entries.values().map(|v| (v, depth + 1))),
+                _ => {}
+            }
+        }
+        deepest
+    }
+
+    /// Fuzz-style: values up to 100,000 levels deep of random shapes decode
+    /// under the cut on the test thread's own (small) stack, with serde_json's
+    /// default recursion limit still on, into a tree no deeper than the cut,
+    /// and serialize back to exactly the stored bytes. Dropping, cloning and
+    /// comparing the result walks at most the cut.
+    #[test]
+    fn a_value_nested_100000_levels_decodes_under_the_cut_and_writes_back_the_same_bytes() {
+        for (levels, seed) in [
+            (33usize, 1u64),
+            (64, 2),
+            (1_000, 3),
+            (10_000, 4),
+            (50_000, 5),
+            (100_000, 6),
+        ] {
+            let value = deep_text(levels, seed);
+            let record = format!(r#"{{"v":{value},"w":7}}"#);
+            assert_eq!(json_nesting(record.as_bytes()), 1 + 2 * levels);
+            let decoded: BTreeMap<String, Value> =
+                with_stored_cut(32, || serde_json::from_str(&record)).unwrap();
+            assert!(tree_levels(&decoded["v"]) <= 32, "{levels}: cut tree");
+            assert_eq!(decoded["w"], Value::I64(7));
+            let copy = decoded.clone();
+            assert_eq!(copy, decoded);
+            let back = serde_json::to_string(&decoded).unwrap();
+            assert!(back == record, "{levels} levels: bytes differ");
+            // Without the cut a record this deep is refused, as before.
+            if levels > 64 {
+                assert!(serde_json::from_str::<BTreeMap<String, Value>>(&record).is_err());
+            }
+        }
+    }
+
+    /// Outside [`with_stored_cut`] nothing is kept as text, and a value
+    /// within the cut decodes into the ordinary tree under it too.
+    #[test]
+    fn the_cut_leaves_shallow_values_alone() {
+        let text = deep_text(20, 9);
+        let plain: Value = serde_json::from_str(&text).unwrap();
+        let cut: Value = with_stored_cut(32, || serde_json::from_str(&text)).unwrap();
+        assert_eq!(plain, cut);
+        assert!(!matches!(cut, Value::Stored(_)));
+        assert_eq!(tree_levels(&plain), 20);
+        // Cut at 5 levels: the rest is one stored value at level 5.
+        let cut5: Value = with_stored_cut(5, || serde_json::from_str(&text)).unwrap();
+        assert_eq!(tree_levels(&cut5), 5);
+        assert_eq!(serde_json::to_string(&cut5).unwrap(), text);
+        assert_ne!(cut5, plain);
+    }
+
+    /// A stored value reads back as the tree it was written as.
+    #[test]
+    fn a_stored_value_expands_to_the_tree_it_was_written_as() {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(|| {
+                for levels in [40usize, 2_000] {
+                    let text = deep_text(levels, 11);
+                    let cut: Value = with_stored_cut(8, || serde_json::from_str(&text)).unwrap();
+                    let mut de = serde_json::Deserializer::from_str(&text);
+                    de.disable_recursion_limit();
+                    let full = Value::deserialize(&mut de).unwrap();
+                    // Find the stored part and expand it.
+                    let mut node = &cut;
+                    let stored = loop {
+                        match node {
+                            Value::Stored(stored) => break stored,
+                            Value::List(items) => {
+                                node = items
+                                    .iter()
+                                    .find(|v| {
+                                        matches!(
+                                            v,
+                                            Value::List(_) | Value::Map(_) | Value::Stored(_)
+                                        )
+                                    })
+                                    .unwrap()
+                            }
+                            Value::Map(entries) => {
+                                node = entries
+                                    .values()
+                                    .find(|v| {
+                                        matches!(
+                                            v,
+                                            Value::List(_) | Value::Map(_) | Value::Stored(_)
+                                        )
+                                    })
+                                    .unwrap()
+                            }
+                            other => panic!("no stored part: {other:?}"),
+                        }
+                    };
+                    let expanded = stored.expand().unwrap();
+                    assert_eq!(serde_json::to_string(&expanded).unwrap(), stored.text());
+                    assert_eq!(tree_levels(&full), levels);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

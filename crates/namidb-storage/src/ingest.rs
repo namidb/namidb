@@ -4906,12 +4906,14 @@ impl WriterSession {
                 MemKey::Node { id, .. } => match NodeWriteRecord::decode(payload) {
                     Ok(record) => {
                         self.node_keys.extend_known(record.properties.keys());
-                        if let Some(reason) =
-                            crate::sst::nodes::property_pages::node_properties_unstorable(
-                                &record.properties,
-                            )
-                        {
-                            report.note_node(*id, reason);
+                        if may_hold_unstorable_value(payload) {
+                            if let Some(reason) =
+                                crate::sst::nodes::property_pages::node_properties_unstorable(
+                                    &record.properties,
+                                )
+                            {
+                                report.note_node(*id, reason);
+                            }
                         }
                     }
                     Err(error) => {
@@ -4923,8 +4925,14 @@ impl WriterSession {
                     src,
                     dst,
                 } => {
-                    // Only a row that 3.7.0 could not decode: a byte scan.
-                    let nesting = crate::flush::json_nesting(payload);
+                    // Only a row that 3.7.0 could not decode: a byte scan, of
+                    // a row long enough to nest that deep.
+                    let nesting = if payload.len() > 2 * crate::flush::EDGE_RECORD_MAX_JSON_NESTING
+                    {
+                        crate::flush::json_nesting(payload)
+                    } else {
+                        0
+                    };
                     if nesting > crate::flush::EDGE_RECORD_MAX_JSON_NESTING {
                         report.note_relationship(edge_type, *src, *dst, nesting);
                     }
@@ -5693,7 +5701,12 @@ fn value_datatype(v: &Value) -> Option<DataType> {
         Value::Bytes(_) => Some(DataType::Binary),
         Value::Date(_) => Some(DataType::Date32),
         Value::DateTime(_) => Some(DataType::TimestampMicrosUtc),
-        Value::Null | Value::Vec(_) | Value::VecI8 { .. } | Value::List(_) | Value::Map(_) => None,
+        Value::Null
+        | Value::Vec(_)
+        | Value::VecI8 { .. }
+        | Value::List(_)
+        | Value::Map(_)
+        | Value::Stored(_) => None,
     }
 }
 
@@ -6179,6 +6192,24 @@ pub struct StoredValueReport {
     /// Distinct node property names counted at open, and the catalog limit,
     /// when past it.
     pub node_property_names: Option<(usize, usize)>,
+}
+
+/// Whether a node payload replayed from the WAL can hold a value the
+/// property pages refuse, by its length and nesting alone: a value nested
+/// past [`crate::flush::MAX_PROPERTY_VALUE_DEPTH`] levels takes more than
+/// ten bytes a level (`{"$list":[`) and nests the record past twice that,
+/// and a Map key, an element count or a byte size past the page limits
+/// takes more than 1,024 bytes. The open checks the rest without decoding
+/// their values again (the scan cost 16 % of a large replay's open).
+fn may_hold_unstorable_value(payload: &[u8]) -> bool {
+    let depth_bytes = 10 * crate::flush::MAX_PROPERTY_VALUE_DEPTH;
+    if payload.len() <= depth_bytes {
+        return false;
+    }
+    if payload.len() > 1024 || payload.first() == Some(&0) {
+        return true;
+    }
+    crate::flush::json_nesting(payload) > 2 + 2 * crate::flush::MAX_PROPERTY_VALUE_DEPTH
 }
 
 impl StoredValueReport {
