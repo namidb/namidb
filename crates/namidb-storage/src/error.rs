@@ -130,8 +130,8 @@ pub enum Error {
         limit_bytes: usize,
     },
 
-    /// A search whose cost, known before any posting is read, exceeds a
-    /// configured bound (3.8): too many distinct query terms
+    /// A search whose cost, known before any posting is read, exceeds an
+    /// opt-in bound (3.8; both are off by default): too many distinct query terms
     /// (`NAMIDB_SEARCH_TEXT_MAX_TERMS`), or more posting bytes than
     /// `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` for a segment the window scorer
     /// must walk in full (a phrase query, or more terms than MaxScore
