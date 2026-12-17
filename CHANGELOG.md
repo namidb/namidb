@@ -2664,8 +2664,9 @@ the entries under Added, Changed and Fixed have the detail.
   reached 864 MiB and refused 24 queries and 1 write (retryable 503), and
   796 MiB with 3 refused queries in a second run.
   Memory freed and used again soon is faulted in again, and reads pay
-  for it: paired on one machine (Cohere 200,000 x 768, 16 connections,
-  2 CPUs per engine, 30 s per engine per round, three rounds in rotating
+  for it: paired on one machine (200,000 real 768-dimensional
+  embeddings, 16 connections, 2 CPUs per engine, 30 s per engine per
+  round, three rounds in rotating
   order, a second copy of the default engine as control), `k` = 100
   vector search took 4-15 % longer at the median than with the 1 s delay
   on a 1 GiB container (six rounds in two runs; the control moved -2 % to

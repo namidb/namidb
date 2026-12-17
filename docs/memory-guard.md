@@ -185,8 +185,9 @@ memory it had not given back yet. Over 60 minutes resident memory reached
 with no delay the same build peaked at 757-776 MiB in four 60-minute runs
 (one of them 8 MiB over 75% of the container, under heavy machine load)
 and nothing was refused. The cost is page faults: memory freed and used again soon is
-given back and faulted in again. Vector search at `k` = 100 (Cohere
-200,000 x 768, 16 connections, 2 CPUs, paired runs with a control) took
+given back and faulted in again. Vector search at `k` = 100 (200,000 real
+768-dimensional embeddings, 16 connections, 2 CPUs, paired runs with a
+control) took
 4-15% longer at the median with delay 0 than with 1 s on a 1 GiB
 container, with 4-15% more CPU per query (`k` = 10: 2-7%); on a 2 GiB
 container it took 10-21% longer. The 1 GiB default is still faster than
