@@ -455,7 +455,34 @@ where
     }
 }
 
+/// [`NodeWriteRecord`]'s JSON form over borrowed fields: the same field
+/// names in the same order, so it serializes to the same bytes.
+#[derive(Serialize)]
+struct NodeWriteRecordRef<'a> {
+    properties: &'a BTreeMap<String, Value>,
+    schema_version: u64,
+    labels: &'a [u32],
+}
+
 impl NodeWriteRecord {
+    /// The payload [`Self::encode`] makes of `record` with its labels
+    /// replaced by `labels`, without copying the properties when the record
+    /// stays JSON (staging a node encoded a whole clone of the record only
+    /// to set its labels).
+    pub fn encode_with_labels(record: &NodeWriteRecord, labels: &[u32]) -> Result<Bytes> {
+        if record.properties.values().any(is_binary_property_value) {
+            let mut record = record.clone();
+            record.labels = labels.to_vec();
+            return record.encode();
+        }
+        let bytes = serde_json::to_vec(&NodeWriteRecordRef {
+            properties: &record.properties,
+            schema_version: record.schema_version,
+            labels,
+        })?;
+        Ok(Bytes::from(bytes))
+    }
+
     pub fn encode(&self) -> Result<Bytes> {
         if self.properties.values().any(is_binary_property_value) {
             // Past the binary ceilings the record stays JSON.
@@ -4691,6 +4718,46 @@ pub mod builder {
 
 #[cfg(test)]
 mod tests {
+    /// A staged node's payload, encoded from the borrowed record and its new
+    /// labels, is byte for byte the payload of a labelled copy, for JSON and
+    /// binary records alike; scalars, strings and an empty list hold no
+    /// stored value without a walk.
+    #[test]
+    fn encode_with_labels_matches_the_encoded_labelled_copy() {
+        use super::*;
+        let mut json = NodeWriteRecord {
+            properties: BTreeMap::from([
+                ("s".to_string(), Value::Str("x\"1\u{e9}".into())),
+                ("v".to_string(), Value::I64(-7)),
+                ("f".to_string(), Value::F64(1.5)),
+                (
+                    "l".to_string(),
+                    Value::List(vec![Value::I64(1), Value::Null]),
+                ),
+                ("d".to_string(), Value::Date(3)),
+            ]),
+            schema_version: 1,
+            labels: vec![9],
+        };
+        let mut binary = json.clone();
+        binary
+            .properties
+            .insert("e".to_string(), Value::Vec(vec![0.5, -1.0, 2.0]));
+        for record in [&mut json, &mut binary] {
+            for labels in [vec![], vec![3], vec![1, 2, 40_000]] {
+                let mut copy = record.clone();
+                copy.labels = labels.clone();
+                let expected = copy.encode().unwrap();
+                let got = NodeWriteRecord::encode_with_labels(record, &labels).unwrap();
+                assert_eq!(got, expected);
+                assert_eq!(NodeWriteRecord::decode(&got).unwrap(), copy);
+            }
+        }
+        assert!(!holds_stored(&Value::Str("x".into())));
+        assert!(!holds_stored(&Value::List(vec![])));
+        assert!(!holds_stored(&Value::I64(1)));
+    }
+
     /// An update of a further relationship between the same two nodes
     /// carries a value 3.7.0 acknowledged there (59 to 62 levels: within a
     /// relationship's own budget, past a further relationship's) instead of

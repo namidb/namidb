@@ -2988,10 +2988,10 @@ impl WriterSession {
         label_ids.sort_unstable();
         label_ids.dedup();
 
-        let mut record = record.clone();
-        record.labels = label_ids;
         let key = MemKey::Node { id };
-        let payload = record.encode()?;
+        // The record as staged carries `label_ids`; encoded without a copy
+        // of its properties.
+        let payload = NodeWriteRecord::encode_with_labels(record, &label_ids)?;
         let entry = WalEntry {
             key: key.clone(),
             op: WalOp::Upsert(payload.to_vec()),
@@ -3001,8 +3001,7 @@ impl WriterSession {
         // Keep the transactional unique-value index in step with the staged
         // batch: the upsert is a full-record replacement, so the record's
         // label set + property map fully determine the node's tuples.
-        let names: Vec<&str> = record
-            .labels
+        let names: Vec<&str> = label_ids
             .iter()
             .filter_map(|&lid| self.label_dict.name(namidb_core::LabelId::new(lid)))
             .collect();
