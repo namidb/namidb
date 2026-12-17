@@ -10669,6 +10669,8 @@ mod tests {
                     .search_query_exact(&query, &global, 10, &[])
                     .await
                     .unwrap();
+                // The exhaustive merge decoded (and kept) the same blocks.
+                clear_text_block_cache();
                 source.take();
                 let first = block_max(&reader, &query, &global, 10, Default::default())
                     .await
