@@ -15786,12 +15786,15 @@ impl<'mt> Snapshot<'mt> {
         query: &crate::text::TextQuery,
         k: Option<usize>,
     ) -> Result<Option<Vec<(NodeId, f64)>>> {
+        // The unflushed documents' analysis (built, carried or waited for).
+        let stage = crate::op_timing::SearchStage::start("freshness");
         let Some(fresh) = self
             .text_freshness(index_name, label, query.analyzer, &[])
             .await?
         else {
             return Ok(None);
         };
+        drop(stage);
         match search_lsm_read::text_search(self, index_name, query, k, &[], &fresh).await? {
             search_lsm_read::ActiveSearch::Ready(hits) => return Ok(Some(hits)),
             search_lsm_read::ActiveSearch::Unavailable => return Ok(None),

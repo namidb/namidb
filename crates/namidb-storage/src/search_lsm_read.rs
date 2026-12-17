@@ -4014,12 +4014,19 @@ impl FreshTextMerge {
         })
     }
 
-    /// BM25 of every fresh document that passes the phrases and `groups`,
-    /// with the corrected statistics and the flat scan's term order.
+    /// BM25 of the fresh documents that pass the phrases and `groups`, with
+    /// the corrected statistics and the flat scan's term order (the same
+    /// score bits). `top: None` returns every one; `Some(k)` returns at
+    /// least the best `k` of the shared analysis's documents in (score
+    /// descending, id ascending) order, possibly a few more, which is all a
+    /// top-`k` read keeps of them (3.8: during a bulk load a read used to
+    /// score every unflushed document carrying any query term, hundreds of
+    /// thousands, and sort them all).
     fn score_current(
         &self,
         fresh: &TextFreshness,
         groups: &[(String, Vec<SearchFilterValue>)],
+        top: Option<usize>,
     ) -> Vec<(NodeId, f64)> {
         let n_docs = usize::try_from(self.global.document_count).unwrap_or(usize::MAX);
         let avg_len = crate::text::avg_len(self.global.total_document_len, n_docs);
@@ -4043,6 +4050,40 @@ impl FreshTextMerge {
             if !groups.is_empty() {
                 return hits;
             }
+            if let Some(k) = top.filter(|_| fresh_text_pruning_enabled()) {
+                hits = self.top_shared(shared, &idfs, avg_len, k);
+            } else {
+                self.score_shared_exhaustively(shared, &idfs, avg_len, &mut hits);
+            }
+        }
+        for (document, analysis) in fresh.current.iter().zip(&self.current) {
+            let Some(analysis) = analysis else {
+                continue;
+            };
+            if !analysis.phrases_match || !fresh_doc_matches_groups(document, groups) {
+                continue;
+            }
+            let mut score = 0.0f64;
+            for (idf, tf) in idfs.iter().zip(&analysis.tf) {
+                score += crate::text::bm25_term_score(*idf, *tf, analysis.len as usize, avg_len);
+            }
+            if score > 0.0 && score.is_finite() {
+                hits.push((document.id, score));
+            }
+        }
+        hits
+    }
+
+    /// Every document of `shared` that some scored term matches, with its
+    /// score.
+    fn score_shared_exhaustively(
+        &self,
+        shared: &SharedFreshText,
+        idfs: &[f64],
+        avg_len: f64,
+        hits: &mut Vec<(NodeId, f64)>,
+    ) {
+        {
             // A phrase gates candidacy (3.8: checked on the shared tokens).
             for part in &shared.parts {
                 let segment = &part.segment;
@@ -4090,23 +4131,195 @@ impl FreshTextMerge {
                 }
             }
         }
-        for (document, analysis) in fresh.current.iter().zip(&self.current) {
-            let Some(analysis) = analysis else {
-                continue;
-            };
-            if !analysis.phrases_match || !fresh_doc_matches_groups(document, groups) {
+    }
+
+    /// The documents of `shared` that can rank among the best `k` of it, with
+    /// their exact scores (the scored-order sums [`Self::score_current`]
+    /// computes for every document), found without scoring every posting.
+    ///
+    /// Term at a time, rarest first (highest IDF, so highest bound
+    /// `idf * (K1 + 1)` on what one term adds to a document): while the
+    /// terms not yet read could still lift an untouched document to the
+    /// `k`-th best partial score seen so far, a term adds every document it
+    /// carries; once they cannot, the remaining (common) terms only add to
+    /// the documents already found, looked up in their postings, and a
+    /// candidate whose partial score plus what the remaining terms can add
+    /// falls below that `k`-th score is dropped. Every partial score is a
+    /// lower bound of the document's score (each term adds a non-negative
+    /// amount), so the `k`-th partial score never exceeds the final `k`-th
+    /// score, and every comparison keeps a relative margin of 1e-9 for the
+    /// floating-point summation order: no document whose score can reach the
+    /// final `k`-th score (a tie included) is dropped. The survivors are then
+    /// scored again in the scored order, the bits the exhaustive merge gives.
+    fn top_shared(
+        &self,
+        shared: &SharedFreshText,
+        idfs: &[f64],
+        avg_len: f64,
+        k: usize,
+    ) -> Vec<(NodeId, f64)> {
+        const LOW: f64 = 1.0 - 1e-9;
+        const HIGH: f64 = 1.0 + 1e-9;
+        if k == 0 {
+            return Vec::new();
+        }
+        // The terms that add to a score (a position gap's IDF is 0), with
+        // the most one occurrence adds, rarest first.
+        let mut order = (0..self.scored.len())
+            .filter(|&term| idfs[term] > 0.0 && idfs[term].is_finite())
+            .collect::<Vec<_>>();
+        order.sort_by(|&left, &right| idfs[right].total_cmp(&idfs[left]).then(left.cmp(&right)));
+        let bound = |term: usize| idfs[term] * (crate::text::K1 + 1.0);
+        // What the terms from `order[i]` on can add to one document, inflated.
+        let mut remaining = vec![0.0f64; order.len() + 1];
+        for i in (0..order.len()).rev() {
+            remaining[i] = remaining[i + 1] + bound(order[i]);
+        }
+        for value in &mut remaining {
+            *value *= HIGH;
+        }
+        struct PartState<'a> {
+            part: &'a FreshTextPart,
+            allowed: Option<Vec<u32>>,
+            partial: Vec<f64>,
+            candidates: Vec<u32>,
+        }
+        let mut states = Vec::new();
+        for part in &shared.parts {
+            let segment = &part.segment;
+            if !order
+                .iter()
+                .any(|&term| segment.postings.contains_key(&self.scored[term]))
+            {
                 continue;
             }
-            let mut score = 0.0f64;
-            for (idf, tf) in idfs.iter().zip(&analysis.tf) {
-                score += crate::text::bm25_term_score(*idf, *tf, analysis.len as usize, avg_len);
+            let allowed = part.phrase_ordinals(&self.expanded.phrases);
+            if allowed.as_ref().is_some_and(Vec::is_empty) {
+                continue;
             }
-            if score > 0.0 && score.is_finite() {
-                hits.push((document.id, score));
+            states.push(PartState {
+                part,
+                allowed,
+                partial: Vec::new(),
+                candidates: Vec::new(),
+            });
+        }
+        // The k-th best partial score among the candidates (0 while fewer).
+        let kth = |states: &[PartState<'_>]| -> f64 {
+            let mut scores = states
+                .iter()
+                .flat_map(|state| state.candidates.iter().map(|&o| state.partial[o as usize]))
+                .collect::<Vec<_>>();
+            if scores.len() < k {
+                return 0.0;
+            }
+            let (_, kth, _) = scores.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+            *kth
+        };
+        let mut best = 0.0f64;
+        let mut adding = true;
+        for (i, &term) in order.iter().enumerate() {
+            if adding && remaining[i] < best {
+                // Untouched documents could still beat no candidate; check
+                // against the real k-th partial score.
+                let threshold = kth(&states) * LOW;
+                if remaining[i] < threshold {
+                    adding = false;
+                }
+            }
+            let idf = idfs[term];
+            let name = &self.scored[term];
+            for state in &mut states {
+                let segment = &state.part.segment;
+                let Some(list) = segment.postings.get(name) else {
+                    continue;
+                };
+                if adding {
+                    if state.partial.is_empty() {
+                        state.partial = vec![0.0f64; segment.docs.len()];
+                    }
+                    for &(ordinal, tf) in &list.docs {
+                        if !state.part.is_live(ordinal)
+                            || state
+                                .allowed
+                                .as_ref()
+                                .is_some_and(|allowed| allowed.binary_search(&ordinal).is_err())
+                        {
+                            continue;
+                        }
+                        let slot = &mut state.partial[ordinal as usize];
+                        if *slot == 0.0 {
+                            state.candidates.push(ordinal);
+                        }
+                        let len = segment.docs[ordinal as usize].1 as usize;
+                        *slot += crate::text::bm25_term_score(idf, tf, len, avg_len);
+                        best = best.max(*slot);
+                    }
+                } else {
+                    for &ordinal in &state.candidates {
+                        if let Ok(at) = list.docs.binary_search_by_key(&ordinal, |(o, _)| *o) {
+                            let len = segment.docs[ordinal as usize].1 as usize;
+                            let slot = &mut state.partial[ordinal as usize];
+                            *slot +=
+                                crate::text::bm25_term_score(idf, list.docs[at].1, len, avg_len);
+                        }
+                    }
+                }
+            }
+            if !adding {
+                // Drop the candidates the remaining terms cannot lift to the
+                // k-th partial score.
+                let threshold = kth(&states) * LOW;
+                let left = remaining[i + 1];
+                for state in &mut states {
+                    let partial = &state.partial;
+                    state
+                        .candidates
+                        .retain(|&o| partial[o as usize] + left >= threshold);
+                }
+            }
+        }
+        // Survivors within the margin of the k-th score, scored again in the
+        // scored order.
+        let threshold = kth(&states) * LOW;
+        let mut hits = Vec::new();
+        for state in &states {
+            let segment = &state.part.segment;
+            for &ordinal in &state.candidates {
+                if state.partial[ordinal as usize] < threshold {
+                    continue;
+                }
+                let len = segment.docs[ordinal as usize].1 as usize;
+                let mut score = 0.0f64;
+                for (idf, name) in idfs.iter().zip(&self.scored) {
+                    let Some(list) = segment.postings.get(name) else {
+                        continue;
+                    };
+                    if let Ok(at) = list.docs.binary_search_by_key(&ordinal, |(o, _)| *o) {
+                        score += crate::text::bm25_term_score(*idf, list.docs[at].1, len, avg_len);
+                    }
+                }
+                if score > 0.0 && score.is_finite() {
+                    hits.push((segment.docs[ordinal as usize].0, score));
+                }
             }
         }
         hits
     }
+}
+
+/// Whether a top-k full-text read merges only the best of the unflushed
+/// documents of a shared analysis (default on; `NAMIDB_SEARCH_FRESH_TEXT_PRUNE=0`
+/// scores every one of them, as before 3.8.0's final build).
+#[cfg(feature = "text-index")]
+fn fresh_text_pruning_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("NAMIDB_SEARCH_FRESH_TEXT_PRUNE").as_deref(),
+            Ok("0") | Ok("false") | Ok("off")
+        )
+    })
 }
 
 /// Native filter groups evaluated on a fresh document's own values: OR
@@ -4490,7 +4703,16 @@ async fn text_search_in_share(
     drop(score_stage);
     let shadowed_ids = fresh.shadowed_lookup();
     hits.retain(|(id, _)| !shadowed_ids.contains(id));
-    let current = merge.score_current(fresh, &canonical_groups);
+    // A top-k read without a member list keeps at most k of the unflushed
+    // documents: only their best k (and ties within the margin) are scored
+    // exactly. A member search filters them first, so it scores them all.
+    let current_stage = SearchStage::start("fresh_score");
+    let current = merge.score_current(
+        fresh,
+        &canonical_groups,
+        if members.is_none() { k } else { None },
+    );
+    drop(current_stage);
     match members {
         // Unflushed documents of a member search: only members rank.
         Some(members) => hits.extend(
@@ -7601,6 +7823,172 @@ mod fresh_text_carry_tests {
             assert_same(&carried, &scratch, &format!("commit {commit}"));
         }
         assert!(most_parts <= 16, "{most_parts} parts");
+    }
+
+    /// A top-k read keeps only the best k unflushed documents of a shared
+    /// analysis without scoring every posting: for plain, phrase and mixed
+    /// queries over several parts with superseded documents and many exact
+    /// ties (identical texts), the pruned candidates ranked by (score
+    /// descending, id ascending) give the very ids and score bits of the
+    /// exhaustive ranking for every k, and a query with a rare term next to
+    /// common ones scores far fewer documents than the exhaustive merge.
+    #[test]
+    fn pruned_top_k_of_a_shared_analysis_equals_the_exhaustive_ranking() {
+        let analyzer = crate::text::TextAnalyzer::default();
+        let properties = vec!["body".to_string()];
+        let memtable = crate::memtable::MemtableSnapshot::empty();
+        let mut draw = Draw(11);
+        let pool = (0..40).map(|_| draw.text()).collect::<Vec<_>>();
+        let mut text = |draw: &mut Draw| {
+            if draw.next() % 3 == 0 {
+                pool[(draw.next() % 40) as usize].clone()
+            } else {
+                format!("{} common filler", draw.text())
+            }
+        };
+        let mut live: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
+        for value in 0..3_000 {
+            live.insert(id(value), vec![text(&mut draw)]);
+        }
+        let mut shared = SharedFreshText::build(
+            analyzer,
+            "Doc",
+            &properties,
+            memtable.clone(),
+            live.keys().copied(),
+            live.iter().map(|(id, f)| (*id, f.clone())).collect(),
+        )
+        .unwrap()
+        .unwrap();
+        // Later commits: new documents, rewrites and deletes (dead ordinals
+        // in the earlier parts).
+        let mut next = 3_000u64;
+        for _ in 0..12 {
+            let mut carry = Vec::new();
+            for _ in 0..200 {
+                let key = id(next);
+                next += 1;
+                let fields = vec![text(&mut draw)];
+                live.insert(key, fields.clone());
+                carry.push((key, Some(fields)));
+            }
+            for _ in 0..40 {
+                let key = id(draw.next() % next);
+                if carry.iter().any(|(c, _)| *c == key) {
+                    continue;
+                }
+                if draw.next() % 3 == 0 {
+                    live.remove(&key);
+                    carry.push((key, None));
+                } else {
+                    let fields = vec![text(&mut draw)];
+                    live.insert(key, fields.clone());
+                    carry.push((key, Some(fields)));
+                }
+            }
+            carry.sort_by_key(|(key, _)| *key);
+            shared = shared.advance(memtable.clone(), carry).unwrap().unwrap();
+        }
+        assert!(shared.part_count() > 1, "{} parts", shared.part_count());
+        assert!(shared.parts.iter().any(|part| part.dead_count() > 0));
+        let shared = Arc::new(shared);
+        let fresh = TextFreshness {
+            shared: Some(Arc::clone(&shared)),
+            ..Default::default()
+        };
+        let queries: Vec<(Vec<&str>, Vec<Vec<&str>>)> = vec![
+            (vec!["zq7", "common", "filler", "w3"], vec![]),
+            (vec!["graph", "engine"], vec![]),
+            (vec!["common"], vec![]),
+            (
+                vec!["zq1", "zq2", "zq3", "w1", "w2", "w4", "common"],
+                vec![],
+            ),
+            (vec!["w5", "filler"], vec![vec!["graph", "engine"]]),
+            (vec![], vec![vec!["common", "filler"]]),
+            (vec!["zq39", "nothing"], vec![]),
+        ];
+        let rank = |mut hits: Vec<(NodeId, f64)>, k: usize| {
+            hits.sort_by(|l, r| r.1.total_cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
+            hits.truncate(k);
+            hits.into_iter()
+                .map(|(id, score)| (id, score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let mut pruned_most = 0usize;
+        for (round, (terms, phrases)) in queries.iter().enumerate() {
+            let expanded = crate::text::TextQuery {
+                analyzer,
+                terms: terms.iter().map(|t| t.to_string()).collect(),
+                phrases: phrases
+                    .iter()
+                    .map(|p| p.iter().map(|t| t.to_string()).collect())
+                    .collect(),
+                prefixes: Vec::new(),
+            };
+            let scored = expanded
+                .base_terms()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            // Corpus statistics as an index of 1,000 more documents adds (the
+            // common words stay common, as stop words are in a real corpus).
+            let document_frequency = scored
+                .iter()
+                .enumerate()
+                .map(|(n, term)| (term.clone(), shared.df(term) + 7 * n as u64 + 3))
+                .collect();
+            let merge = FreshTextMerge {
+                expanded,
+                global: crate::sst::text::v4::TextV4GlobalStats {
+                    document_count: shared.live_docs as u64 + 1_000,
+                    total_document_len: shared.total_len + 1_000 * 9,
+                    document_frequency,
+                },
+                scored,
+                current: Vec::new(),
+            };
+            let all = merge.score_current(&fresh, &[], None);
+            for k in [1, 2, 3, 5, 10, 37, 100, 5_000] {
+                let top = merge.top_shared(&shared, &idfs_of(&merge), avg_of(&merge), k);
+                assert_eq!(
+                    rank(top.clone(), k),
+                    rank(all.clone(), k),
+                    "query {round} k={k}"
+                );
+                if round == 0 && k == 10 {
+                    pruned_most = all.len() / top.len().max(1);
+                }
+            }
+        }
+        assert!(
+            pruned_most >= 20,
+            "a rare term beside common ones still scored 1/{pruned_most} of the documents"
+        );
+    }
+
+    fn idfs_of(merge: &FreshTextMerge) -> Vec<f64> {
+        let n_docs = merge.global.document_count as usize;
+        merge
+            .scored
+            .iter()
+            .map(|term| {
+                let df = merge
+                    .global
+                    .document_frequency
+                    .get(term)
+                    .copied()
+                    .unwrap_or(0);
+                crate::text::bm25_term_idf(term, n_docs, df as usize)
+            })
+            .collect()
+    }
+
+    fn avg_of(merge: &FreshTextMerge) -> f64 {
+        crate::text::avg_len(
+            merge.global.total_document_len,
+            merge.global.document_count as usize,
+        )
     }
 
     /// A bulk load carried one commit at a time: no carry merges parts that
