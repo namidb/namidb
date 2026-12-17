@@ -315,8 +315,8 @@ async fn updates_carry_large_values() {
     )
     .await;
     assert!(
-        other.contains(r#"{"id":1,"g":1,"h":2,"k":null,"extra":false}"#)
-            && other.contains(r#"{"id":2,"g":5,"h":6,"k":null,"extra":false}"#),
+        other.contains(r#"{"extra":false,"g":1,"h":2,"id":1,"k":null}"#)
+            && other.contains(r#"{"extra":false,"g":5,"h":6,"id":2,"k":null}"#),
         "{other}"
     );
     check(&app, "updated").await;
