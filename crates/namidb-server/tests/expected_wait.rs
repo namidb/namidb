@@ -19,7 +19,6 @@ struct Answer {
     status: StatusCode,
     body: String,
     retry_after: Option<String>,
-    elapsed: Duration,
     /// The order in which the answer arrived among the reads sent together.
     arrived: usize,
 }
@@ -29,7 +28,6 @@ async fn send(app: axum::Router, method: &str, uri: &str, query: Option<&str>) -
         Some(query) => serde_json::to_vec(&serde_json::json!({ "query": query })).unwrap(),
         None => Vec::new(),
     };
-    let started = Instant::now();
     let response = app
         .oneshot(
             Request::builder()
@@ -52,7 +50,6 @@ async fn send(app: axum::Router, method: &str, uri: &str, query: Option<&str>) -
         status,
         body: String::from_utf8_lossy(&bytes).into_owned(),
         retry_after,
-        elapsed: started.elapsed(),
         arrived: 0,
     }
 }
