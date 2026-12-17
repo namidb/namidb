@@ -15613,6 +15613,7 @@ impl<'mt> Snapshot<'mt> {
                 link.cut();
                 cell.fresh_latest().offer(index_name, version, &carried);
                 crate::route_telemetry::record_text_fresh_analysis(true);
+                crate::route_telemetry::record_text_fresh_carried_rows(changed + released);
                 let build_us = started.elapsed().as_micros() as u64;
                 if build_us >= 1_000_000 {
                     tracing::info!(
