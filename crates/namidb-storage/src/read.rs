@@ -15370,6 +15370,7 @@ impl<'mt> Snapshot<'mt> {
                     label,
                     analyzer,
                     &properties,
+                    limit,
                 )
                 .await
                 .map_err(Some)?
@@ -15409,6 +15410,7 @@ impl<'mt> Snapshot<'mt> {
     /// for the index (over the rows that differ between the two memtables),
     /// else from the whole memtable.
     #[cfg(feature = "text-index")]
+    #[allow(clippy::too_many_arguments)]
     async fn build_shared_text_freshness(
         &self,
         cell: &crate::property_index::MemtableClaimantCell,
@@ -15417,6 +15419,7 @@ impl<'mt> Snapshot<'mt> {
         label: &str,
         analyzer: crate::text::TextAnalyzer,
         properties: &[String],
+        limit: usize,
     ) -> Result<Option<Arc<search_lsm_read::SharedFreshText>>> {
         // A read of an earlier memtable on this chain that is building its
         // analysis now is waited for (not repeated): this one is then carried
@@ -15474,6 +15477,10 @@ impl<'mt> Snapshot<'mt> {
         // the analysis a build finished meanwhile when there is one.
         let _permit = match shared_fresh_text_builds().try_acquire() {
             Ok(permit) => permit,
+            // A memtable within the bound: this read merges its documents
+            // by itself, as before the build slots existed, rather than
+            // waiting for a slot another namespace's large analysis holds.
+            Err(_) if self.memtable.len() <= limit => return Ok(None),
             Err(_) => {
                 let permit = match shared_fresh_text_builds().acquire().await {
                     Ok(permit) => permit,
