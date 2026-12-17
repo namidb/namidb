@@ -2999,11 +2999,14 @@ affects 3.7.0 unless it says otherwise.
   filled (hosted plans give the cache about 31 % of the ceiling), stays in
   prompt-return mode and reads as the release candidates did: with a
   512 MiB container (ceiling 410 MiB, cache 128 MiB) warmed by 50,000
-  values of 4 KB, the same read took 166 ms on average against 3.7.0's
-  85-95 ms (1.7-1.9x, one run), and 2.0x at 921 MiB with the mode forced
-  on. Entering the mode only when resident memory is also near the
-  ceiling would avoid it; that needs the 60-minute 1 GiB write run
-  repeated and is not in 3.8.0.
+  values of 4 KB, the same read took 157-166 ms on average against
+  3.7.0's 85-104 ms (1.6-1.9x, two runs), and 2.0x at 921 MiB with the
+  mode forced on. With `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT=40` that
+  read was level with 3.7.0 (85 ms), but the 1 GiB engine under the
+  sustained write load then reached 783 MiB resident and refused a
+  statement after 24 minutes, so 30 % stays the default. Entering the
+  mode only when resident memory is also near the ceiling may avoid both;
+  it is not in 3.8.0.
 
 - **Flushes and compactions with very many property names are slower on
   a small plan than on 3.7.0 (3.8.0 only).** With 40,000 distinct node
@@ -3216,7 +3219,11 @@ affects 3.7.0 unless it says otherwise.
   longer in 10 of 11 rounds, about 2% on average (-2.3% to +8.0%; the
   3.7.0 copies differed by 1.0-7.8%). A round
   on a heavily loaded host (the 3.7.0 copies 2.3% apart on IC6) had IC6
-  1.9%, IC14 2.4% and IC13 5-8% longer. The causes of these remainders are
+  1.9%, IC14 2.4% and IC13 5-8% longer. Two final rounds of the release
+  build (two copies of each, 150 short and 7 complex passes) had IS3 1.6%
+  and 2.9% longer, IS1 and IS4 0.6-1.5%, IC14 1.3% and 0.8%, IC13 3.7%
+  and 0.8% (inside the 3.7.0 copies' spread), IC6 1.6% and 3.4% faster,
+  and used about 6% more CPU per short read. The causes of these remainders are
   not found; they were larger before the last round of fixes. A store that
   3.7.0 left with an L0 backlog is
   compacted at open by 3.7.0 and by 3.8.0 alike, into the same SSTs (byte
