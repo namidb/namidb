@@ -6314,6 +6314,11 @@ fn json_node_property_names(payload: &[u8], name: impl FnMut(&str)) -> Result<()
 /// takes more than 1,024 bytes. The open checks the rest without decoding
 /// their values again (the scan cost 16 % of a large replay's open).
 fn may_hold_unstorable_value(payload: &[u8]) -> bool {
+    // The byte bounds below hold for the default page limits; a limit set
+    // lower through the environment can refuse a shorter row.
+    if !crate::sst::nodes::property_pages::unstorable_limits_at_least_default() {
+        return true;
+    }
     let depth_bytes = 10 * crate::flush::MAX_PROPERTY_VALUE_DEPTH;
     if payload.len() <= depth_bytes {
         return false;

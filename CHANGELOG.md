@@ -2442,7 +2442,9 @@ the entries under Added, Changed and Fixed have the detail.
   stored text is expanded on a thread of its own and the statement threads
   (64 MiB of stack) walk the tree; a value nested past 65,536 levels,
   deeper than any release acknowledged, reads as null with a warning in
-  the log. The embedded Python client converts a value up to 2,000 levels
+  the log. An expression built around such a value (`[n.v]`, for example)
+  answers 400 past the evaluator's 32,768-level cap; returning the value
+  itself does not. The embedded Python client converts a value up to 2,000 levels
   deep into Python objects and raises `ValueError` for a deeper one (that
   conversion runs on the caller's thread, whose stack the library does not
   size); the server reads it back. Updating another property or a label of a node or relationship
@@ -2564,7 +2566,7 @@ the entries under Added, Changed and Fixed have the detail.
   131,072 relationship parts (median of 3 rounds, one 2-core 3 GiB container
   per binary on a build machine, fresh store, the same toolchain for every
   binary; an identical copy of the binary, run as a control, came within
-  10 %). Such a `CREATE` now
+  11 %). Such a `CREATE` now
   honours the statement's timeout and cancellation between its parts:
   with a 2 s write timeout a 65,536-relationship `CREATE` stopped after
   2.3 s with nothing written (before, 9 s; parse and plan are not under the

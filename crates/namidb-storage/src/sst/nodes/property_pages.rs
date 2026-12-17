@@ -854,12 +854,34 @@ pub fn check_node_property_value(name: &str, value: &Value) -> Result<()> {
     })
 }
 
+/// The page limits [`node_properties_unstorable`] checks against (the
+/// environment's, read once).
+fn unstorable_check_config() -> &'static NodePropertyPageConfig {
+    static CONFIG: std::sync::OnceLock<NodePropertyPageConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| NodePropertyPageConfig::from_env().unwrap_or_default())
+}
+
+/// Whether no limit [`node_properties_unstorable`] checks is set below its
+/// default (value depth, elements, value bytes, name bytes). A row short
+/// enough to fit every default limit can then be skipped without decoding;
+/// with a lowered limit every row has to be checked.
+pub fn unstorable_limits_at_least_default() -> bool {
+    static AT_LEAST_DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AT_LEAST_DEFAULT.get_or_init(|| {
+        let config = unstorable_check_config();
+        let defaults = NodePropertyPageConfig::default();
+        config.max_value_depth >= defaults.max_value_depth
+            && config.max_value_elements >= defaults.max_value_elements
+            && config.max_value_bytes >= defaults.max_value_bytes
+            && config.max_property_name_bytes >= defaults.max_property_name_bytes
+    })
+}
+
 /// Why the property pages cannot store `properties` (a name or a value past
 /// a ceiling of the configured [`NodePropertyPageConfig`]), or `None`. The
 /// same checks the page builder runs, without encoding anything.
 pub fn node_properties_unstorable(properties: &BTreeMap<String, Value>) -> Option<String> {
-    static CONFIG: std::sync::OnceLock<NodePropertyPageConfig> = std::sync::OnceLock::new();
-    let config = CONFIG.get_or_init(|| NodePropertyPageConfig::from_env().unwrap_or_default());
+    let config = unstorable_check_config();
     for (name, value) in properties {
         if name.is_empty() || name.len() > config.max_property_name_bytes {
             return Some(format!(
