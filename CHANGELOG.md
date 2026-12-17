@@ -2934,12 +2934,29 @@ the entries under Added, Changed and Fixed have the detail.
   killed before a flush; the time from start to a healthy `/v0/health`,
   median of four paired rounds on the same cores, with a second copy of
   each build as control): 3.7.0 1.93 s (its copy 1.93 s), the build
-  before this fix 3.83 s, this build 2.02 s (its copy 2.02 s). Those
-  health times move in steps of about 0.5 s; the server's own log shows
-  what is left more exactly: from the writer opening to listening took
-  0.25-0.27 s on this build against 0-6 ms on 3.7.0 (eight rounds), about
-  15 % more time from start to listening for 2,000,000 replayed nodes.
-  That is the walk itself, which 3.7.0 does not do (see **Known limits**).
+  before this fix 3.83 s, a later release candidate 2.02 s (its copy
+  2.02 s), which still spent 0.25-0.27 s between the writer opening and
+  listening on that walk (0-6 ms on 3.7.0). Two more changes since: the
+  walk runs on a thread of its own once the open has returned, so the
+  server listens without waiting for it (the first write or flush waits
+  for what is left of it, so no write is ever checked against a partial
+  name count, and `/v0/health` reports `stored_values` once it ends;
+  `NAMIDB_OPEN_SCAN_INLINE=1` walks before listening, as the release
+  candidates did); and the replay reads each row's payload in one piece.
+  The payload went through the decoder one byte at a time, the replay's
+  hottest loop, and that loop ran about 0.5 s longer for 2,000,000 rows
+  whenever the process's stack happened to start at an unlucky offset,
+  which is random per start, on 3.7.0 as on 3.8.0 (the 0.5 s steps in
+  every earlier measurement of this open). The bytes written are
+  unchanged, so 3.7.0 reads this build's WAL segments and memtable
+  snapshots and this build reads 3.7.0's; a test compares them with the
+  old encoding and checks that a payload is read in one call. Measured
+  on a test machine with the store above (each build its own copy, one
+  server at a time on the same 4 cores, order rotating, a second copy of
+  3.7.0 and of this build as controls): process start to listening
+  1.02-1.04 s in all eight rounds of this build and its copy, against
+  1.39-1.91 s for 3.7.0 and its copy; start to a healthy `/v0/health`
+  1.03-1.06 s against 1.41-1.94 s. Every open counted 2,000,000 nodes.
 
 - **Bulk updates, updates by an unindexed match and reads of wide list
   values were 8-13 % slower than 3.7.0 (3.8.0 release candidates
@@ -3030,13 +3047,6 @@ affects 3.7.0 unless it says otherwise.
   property, than the same build with it. Against 3.7.0 the bulk update
   measured 0-3 % slower across five paired runs (within or at the edge of
   a second 3.7.0 copy's spread in three of them).
-
-- **An open that replays a large WAL takes a little longer than on 3.7.0
-  (3.8.0 only).** The open counts the property names of every replayed
-  node (see **Fixed**); with 2,000,000 unflushed nodes that walk adds
-  about 0.26 s (about 15 %) before the server listens. Splitting the walk
-  over threads, or listening before it ends and holding only writes,
-  would remove it; neither is in 3.8.0.
 
 - **A 1 GiB engine under a sustained vector load runs close to 75 % of
   its container.** With freed memory returned at once (see **Fixed**),
