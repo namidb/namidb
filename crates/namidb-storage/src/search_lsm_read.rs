@@ -2484,7 +2484,41 @@ pub(crate) struct SharedFreshText {
     /// statistics of the versions it holds; resolved by the first read of a
     /// generation and seeded from the analysis this one was carried from.
     negative: Arc<ShadowedCell>,
+    /// The memory this analysis holds outside its segments (its shadowed
+    /// ids and the dead bitmaps it allocated), charged to the same bound as
+    /// the segments, with the charges of the analyses it was carried from,
+    /// whose structure it shares.
+    side: Option<Arc<SideCharge>>,
 }
+
+/// One analysis's charge for what it added to the shadowed set and log and
+/// the dead bitmaps it allocated, and the charge of the analysis it was
+/// carried from (kept while any analysis shares that structure).
+#[cfg(feature = "text-index")]
+#[derive(Debug)]
+struct SideCharge {
+    _charge: crate::search_freshness::FreshTextCharge,
+    prev: Option<Arc<SideCharge>>,
+}
+
+#[cfg(feature = "text-index")]
+impl Drop for SideCharge {
+    /// Unlink a long chain one charge at a time instead of recursively.
+    fn drop(&mut self) {
+        let mut next = self.prev.take();
+        while let Some(charge) = next {
+            match Arc::try_unwrap(charge) {
+                Ok(mut charge) => next = charge.prev.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Bytes charged per id added to the shadowed set and log (the set's B-tree
+/// entry and the log's slot with their share of the nodes above them).
+#[cfg(feature = "text-index")]
+const SHADOWED_ID_BYTES: usize = 64;
 
 /// Where a [`SharedFreshText`] keeps its [`ShadowedCorpus`], and the cell of
 /// the analysis it was carried from (whose `shadow_log` is a prefix of its
@@ -2953,7 +2987,12 @@ impl SharedFreshText {
                 shadow_log.push_back(id);
             }
         }
-        Ok(Some(Self::assemble(
+        let Some(side) = crate::search_freshness::FreshTextCharge::try_new(
+            shadow_log.len().saturating_mul(SHADOWED_ID_BYTES),
+        ) else {
+            return Ok(None);
+        };
+        let mut built = Self::assemble(
             analyzer,
             label,
             properties,
@@ -2963,7 +3002,12 @@ impl SharedFreshText {
             shadowed_set,
             shadow_log,
             Arc::default(),
-        )))
+        );
+        built.side = Some(Arc::new(SideCharge {
+            _charge: side,
+            prev: None,
+        }));
+        Ok(Some(built))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2991,7 +3035,13 @@ impl SharedFreshText {
             shadowed,
             shadow_log,
             negative,
+            side: None,
         }
+    }
+
+    /// The committed memtable whose node rows this analysis describes.
+    pub(crate) fn memtable(&self) -> &crate::memtable::MemtableSnapshot {
+        &self.memtable
     }
 
     /// This analysis carried over `changes` (ids ascending, every id whose
@@ -3004,11 +3054,52 @@ impl SharedFreshText {
         memtable: crate::memtable::MemtableSnapshot,
         changes: Vec<FreshTextChange>,
     ) -> Result<Option<Self>> {
+        self.advance_releasing(memtable, changes, Vec::new())
+    }
+
+    /// [`Self::advance`] that also forgets `released` (ids ascending): rows
+    /// a flush moved from the memtable into the index, whose versions the
+    /// index now holds, so they are neither shadowed nor scored from here.
+    /// An id in both lists is taken as changed. Forgetting shadowed ids
+    /// breaks the append-only shadow log, so the index-side statistics of
+    /// the shadowed ids are resolved again by the next read.
+    pub(crate) fn advance_releasing(
+        &self,
+        memtable: crate::memtable::MemtableSnapshot,
+        changes: Vec<FreshTextChange>,
+        released: Vec<NodeId>,
+    ) -> Result<Option<Self>> {
         let mut parts = self.parts.clone();
         let mut shadowed = self.shadowed.clone();
         let mut shadow_log = self.shadow_log.clone();
         let mut total_len = self.total_len;
         let mut documents = Vec::new();
+        let base_len = shadow_log.len();
+        let mut forgotten = false;
+        if !released.is_empty() {
+            let changed: std::collections::HashSet<NodeId> =
+                changes.iter().map(|(id, _)| *id).collect();
+            for id in released {
+                if changed.contains(&id) {
+                    continue;
+                }
+                for part in parts.iter_mut() {
+                    if let Some(ordinal) = part.live_ordinal(&id) {
+                        total_len -= part.segment.docs[ordinal as usize].1;
+                        part.kill(ordinal);
+                        break;
+                    }
+                }
+                forgotten |= shadowed.remove(&id).is_some();
+            }
+            if forgotten {
+                shadow_log = shadow_log
+                    .iter()
+                    .filter(|id| shadowed.contains(id))
+                    .copied()
+                    .collect();
+            }
+        }
         for (id, fields) in changes {
             for part in parts.iter_mut() {
                 if let Some(ordinal) = part.live_ordinal(&id) {
@@ -3038,11 +3129,37 @@ impl SharedFreshText {
         if !Self::compact_parts(&mut parts)? {
             return Ok(None);
         }
+        // Charge what this analysis adds outside its segments: the shadowed
+        // ids it appended (all of them when the log was rebuilt) and the dead
+        // bitmaps it allocated rather than shares.
+        let added_ids = if forgotten {
+            shadow_log.len()
+        } else {
+            shadow_log.len().saturating_sub(base_len)
+        };
+        let shared_dead: std::collections::HashSet<*const Vec<u64>> = self
+            .parts
+            .iter()
+            .filter_map(|part| part.dead.as_ref().map(Arc::as_ptr))
+            .collect();
+        let dead_bytes = parts
+            .iter()
+            .filter_map(|part| part.dead.as_ref())
+            .filter(|dead| !shared_dead.contains(&Arc::as_ptr(dead)))
+            .map(|dead| dead.len() * 8)
+            .sum::<usize>();
+        let Some(charge) = crate::search_freshness::FreshTextCharge::try_new(
+            added_ids
+                .saturating_mul(SHADOWED_ID_BYTES)
+                .saturating_add(dead_bytes),
+        ) else {
+            return Ok(None);
+        };
         let negative = Arc::new(ShadowedCell {
             corpus: tokio::sync::Mutex::new(None),
-            from: std::sync::Mutex::new(Some(Arc::clone(&self.negative))),
+            from: std::sync::Mutex::new((!forgotten).then(|| Arc::clone(&self.negative))),
         });
-        Ok(Some(Self::assemble(
+        let mut carried = Self::assemble(
             self.analyzer,
             &self.label,
             &self.properties,
@@ -3052,7 +3169,12 @@ impl SharedFreshText {
             shadowed,
             shadow_log,
             negative,
-        )))
+        );
+        carried.side = Some(Arc::new(SideCharge {
+            _charge: charge,
+            prev: if forgotten { None } else { self.side.clone() },
+        }));
+        Ok(Some(carried))
     }
 
     /// Merge parts of similar size (the newest into the one before while it

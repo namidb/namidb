@@ -3819,8 +3819,25 @@ impl WriterSession {
         self.retire_memtable_rows(live_before.saturating_sub(self.memtable.bytes_estimate()));
         self.prune_sst_cache();
         self.refresh_published();
-        // Same physical-tier resets as a synchronous flush (see `flush`).
-        self.property_index_cache.reset_memtable_claimants();
+        // Same physical-tier resets as a synchronous flush (see `flush`),
+        // except that the newest full-text analyses stay while the memtable
+        // still holds more rows than one read merges: rows written during
+        // the flush stay unflushed, and the next read carries an analysis
+        // over the released and new rows instead of analysing every
+        // remaining document again (3.8).
+        #[cfg(feature = "text-index")]
+        let keep_fresh_text = {
+            let limit = crate::search_freshness::fresh_text_max_docs();
+            limit > 0 && self.memtable.len() > limit / 2
+        };
+        #[cfg(not(feature = "text-index"))]
+        let keep_fresh_text = false;
+        if keep_fresh_text {
+            self.property_index_cache
+                .reset_memtable_claimants_keeping_fresh_text();
+        } else {
+            self.property_index_cache.reset_memtable_claimants();
+        }
         self.unique_index.drop_partial_maps();
         tracing::debug!(
             released,
