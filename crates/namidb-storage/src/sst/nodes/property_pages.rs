@@ -1197,6 +1197,59 @@ pub(crate) fn canonical_map_has_non_null(bytes: &[u8], key: &str) -> Result<bool
     Ok(false)
 }
 
+/// Hand every property name of a canonical property map (the property cell
+/// of a binary node record) to `name` with its position in the map, decoding
+/// no value. Answers `true` only when every property also passes
+/// [`node_properties_unstorable`] under the configured limits (name length,
+/// and each value's depth, elements, nested key length and encoded bytes,
+/// the same quantities it measures), so a caller can skip decoding the row;
+/// `false` means "decode the row to know", also for a cell that does not
+/// walk cleanly. Nothing is allocated: reading the names of a replayed node
+/// costs a walk over its bytes, not a decoded property tree.
+pub(crate) fn canonical_map_names_storable<'a>(
+    bytes: &'a [u8],
+    mut name: impl FnMut(usize, &'a str),
+) -> bool {
+    let config = unstorable_check_config();
+    let mut walker = ValueDecoder {
+        bytes,
+        cursor: 0,
+        elements: 0,
+        config,
+    };
+    if walker.read_u8().ok() != Some(11) {
+        return false;
+    }
+    let Ok(count) = walker.read_array::<4>().map(u32::from_le_bytes) else {
+        return false;
+    };
+    for index in 0..count as usize {
+        let Some(key) = bytes
+            .get(walker.cursor..)
+            .and_then(|rest| rest.get(..4))
+            .map(|len| u32::from_le_bytes(len.try_into().expect("four bytes")) as usize)
+            .and_then(|len| bytes.get(walker.cursor + 4..walker.cursor + 4 + len))
+        else {
+            return false;
+        };
+        if key.is_empty() || key.len() > config.max_property_name_bytes {
+            return false;
+        }
+        let Ok(key) = std::str::from_utf8(key) else {
+            return false;
+        };
+        walker.cursor += 4 + key.len();
+        name(index, key);
+        // Each property is measured on its own, as `measure_value` does.
+        walker.elements = 0;
+        let start = walker.cursor;
+        if walker.skip_value(0, true).is_err() || walker.cursor - start > config.max_value_bytes {
+            return false;
+        }
+    }
+    walker.cursor == bytes.len()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PageIndexEntry {
     property_id: u32,
@@ -3772,6 +3825,13 @@ impl ValueDecoder<'_> {
     /// Advance past one encoded value with the same bounds checks as
     /// [`Self::decode`], building nothing.
     fn skip(&mut self, depth: u16) -> Result<()> {
+        self.skip_value(depth, false)
+    }
+
+    /// [`Self::skip`], also refusing a nested map key longer than the
+    /// configured name ceiling when `check_keys` is set (as
+    /// [`Self::decode`] and `measure_value` do).
+    fn skip_value(&mut self, depth: u16, check_keys: bool) -> Result<()> {
         if depth > self.config.max_value_depth {
             return Err(corrupted(format!(
                 "node property Value depth exceeds {}",
@@ -3820,15 +3880,20 @@ impl ValueDecoder<'_> {
                 let count = self.read_collection_count()?;
                 self.require_future_elements(count)?;
                 for _ in 0..count {
-                    self.skip(depth + 1)?;
+                    self.skip_value(depth + 1, check_keys)?;
                 }
             }
             11 => {
                 let count = self.read_collection_count()?;
                 self.require_future_elements(count)?;
                 for _ in 0..count {
-                    self.read_length_prefixed()?;
-                    self.skip(depth + 1)?;
+                    let key = self.read_length_prefixed()?;
+                    if check_keys && key.len() > self.config.max_property_name_bytes {
+                        return Err(corrupted(
+                            "node property Map key exceeds configured name ceiling",
+                        ));
+                    }
+                    self.skip_value(depth + 1, check_keys)?;
                 }
             }
             other => {
@@ -3840,6 +3905,7 @@ impl ValueDecoder<'_> {
         Ok(())
     }
 
+    #[inline(always)]
     fn read_u8(&mut self) -> Result<u8> {
         let byte = *self
             .bytes
@@ -3849,6 +3915,7 @@ impl ValueDecoder<'_> {
         Ok(byte)
     }
 
+    #[inline(always)]
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self
             .read_exact(N)?
@@ -3856,6 +3923,7 @@ impl ValueDecoder<'_> {
             .expect("exact node property slice length"))
     }
 
+    #[inline(always)]
     fn read_exact(&mut self, len: usize) -> Result<&[u8]> {
         let end = self
             .cursor
@@ -3869,11 +3937,13 @@ impl ValueDecoder<'_> {
         Ok(bytes)
     }
 
+    #[inline(always)]
     fn read_length_prefixed(&mut self) -> Result<&[u8]> {
         let len = u32::from_le_bytes(self.read_array()?) as usize;
         self.read_exact(len)
     }
 
+    #[inline(always)]
     fn read_collection_count(&mut self) -> Result<usize> {
         let count = u32::from_le_bytes(self.read_array()?) as usize;
         if count as u64 > self.config.max_value_elements {
@@ -3885,6 +3955,7 @@ impl ValueDecoder<'_> {
         Ok(count)
     }
 
+    #[inline(always)]
     fn require_future_elements(&self, count: usize) -> Result<()> {
         if self
             .elements
@@ -3899,6 +3970,7 @@ impl ValueDecoder<'_> {
         Ok(())
     }
 
+    #[inline(always)]
     fn consume_leaf_elements(&mut self, count: usize) -> Result<()> {
         self.elements = self
             .elements
@@ -4228,6 +4300,89 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+
+    /// The names walk of a binary property cell names every property in
+    /// order and answers `true` only for a cell whose values all pass the
+    /// page checks; anything else (a value past a limit, a malformed cell)
+    /// answers `false`, so the caller decodes that row.
+    #[test]
+    fn canonical_map_names_walk_matches_the_page_checks() {
+        let walk = |cell: &[u8]| {
+            let mut names = Vec::new();
+            let storable = canonical_map_names_storable(cell, |index, name| {
+                names.push((index, name.to_string()))
+            });
+            (storable, names)
+        };
+        let properties = BTreeMap::from([
+            ("a".to_string(), Value::I64(1)),
+            (
+                "l".to_string(),
+                Value::List((0..1_000).map(Value::I64).collect()),
+            ),
+            (
+                "m".to_string(),
+                Value::Map(BTreeMap::from([
+                    ("x".to_string(), Value::Null),
+                    ("y".to_string(), Value::List(vec![Value::Str("z".into())])),
+                ])),
+            ),
+            ("n".to_string(), Value::Null),
+            ("v".to_string(), Value::Vec(vec![0.5; 16])),
+        ]);
+        let cell = encode_canonical_value(&Value::Map(properties.clone())).unwrap();
+        let (storable, names) = walk(&cell);
+        assert!(storable);
+        assert_eq!(node_properties_unstorable(&properties), None);
+        let want: Vec<(usize, String)> = properties.keys().cloned().enumerate().collect();
+        assert_eq!(names, want);
+
+        // Cells built by hand, past one limit each.
+        fn cell_of(entries: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+            let mut cell = vec![11];
+            cell.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (name, value) in entries {
+                cell.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                cell.extend_from_slice(name);
+                cell.extend_from_slice(value);
+            }
+            cell
+        }
+        let int = |value: i64| {
+            let mut out = vec![2];
+            out.extend_from_slice(&value.to_le_bytes());
+            out
+        };
+        let mut nested_key = vec![11];
+        nested_key.extend_from_slice(&1u32.to_le_bytes());
+        nested_key.extend_from_slice(&1025u32.to_le_bytes());
+        nested_key.extend_from_slice(&[b'k'; 1025]);
+        nested_key.extend_from_slice(&int(1));
+        let mut deep = Vec::new();
+        for _ in 0..=NodePropertyPageConfig::default().max_value_depth {
+            deep.push(10);
+            deep.extend_from_slice(&1u32.to_le_bytes());
+        }
+        deep.extend_from_slice(&int(1));
+        let long_name = vec![b'n'; 1025];
+        let plain = cell_of(&[(b"a", int(1))]);
+        assert!(walk(&plain).0);
+        for (case, cell) in [
+            (
+                "nested map key of 1,025 bytes",
+                cell_of(&[(b"a", nested_key)]),
+            ),
+            ("value past the depth limit", cell_of(&[(b"a", deep)])),
+            ("name of 1,025 bytes", cell_of(&[(&long_name, int(1))])),
+            ("empty name", cell_of(&[(b"", int(1))])),
+            ("truncated", plain[..plain.len() - 1].to_vec()),
+            ("trailing byte", [plain.as_slice(), &[0]].concat()),
+            ("not a map", int(1)),
+            ("name not UTF-8", cell_of(&[(&[0xff], int(1))])),
+        ] {
+            assert!(!walk(&cell).0, "{case}");
+        }
+    }
 
     fn node_id(value: u64) -> [u8; 16] {
         let mut id = [0u8; 16];

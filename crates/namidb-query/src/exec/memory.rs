@@ -2244,6 +2244,9 @@ fn map_heap_in(
 struct SharedNodeHeaps {
     seen: HashMap<usize, usize, BuildHasherDefault<AddressHasher>>,
     per_holder: bool,
+    /// Set when [`Self::node`] counted a charged-once node as a reference
+    /// (0), so the estimate differs from the per-holder one.
+    met_charged_node: bool,
 }
 
 impl SharedNodeHeaps {
@@ -2260,6 +2263,7 @@ impl SharedNodeHeaps {
         if self.per_holder || !node.heap.charged_once() {
             bytes
         } else {
+            self.met_charged_node = true;
             0
         }
     }
@@ -2328,6 +2332,12 @@ pub(crate) fn row_heap_memo_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !namidb_storage::background::env_flag_off("NAMIDB_ROW_HEAP_MEMO"))
+}
+
+// Test counter: rows a per-holder estimate walked on this thread.
+#[cfg(test)]
+thread_local! {
+    static PER_HOLDER_ROW_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Force [`row_heap_memo_enabled`] for the calling thread (`None` restores
@@ -2431,9 +2441,21 @@ fn bindings_heap_in(bindings: &super::row::Bindings, memo: &mut SharedNodeHeaps)
             .map(|(k, v)| string_heap(k, k.len()).saturating_add(value_heap_in(v, memo)))
             .fold(0usize, usize::saturating_add)
     };
-    // The remembered sizes count charged-once nodes as references, so an
-    // estimate per holder walks the row.
-    if memo.per_holder || !row_heap_memo_enabled() {
+    if !row_heap_memo_enabled() {
+        return tree.saturating_add(walk(memo));
+    }
+    if memo.per_holder {
+        // The remembered sizes count charged-once nodes as references, so
+        // an estimate per holder walks a row that holds one. A row
+        // remembered without one (most rows: lists, maps, scalars) has the
+        // same size per holder, and is not walked again (3.8: the HTTP
+        // response sizes every row it returns this way).
+        if let Some(own) = bindings.cached_heap_without_charged_nodes() {
+            debug_assert_eq!(own, walk(memo), "a row's remembered heap is stale");
+            return tree.saturating_add(own);
+        }
+        #[cfg(test)]
+        PER_HOLDER_ROW_WALKS.with(|walks| walks.set(walks.get() + 1));
         return tree.saturating_add(walk(memo));
     }
     let entries = match bindings.cached_heap() {
@@ -2451,6 +2473,7 @@ fn bindings_heap_in(bindings: &super::row::Bindings, memo: &mut SharedNodeHeaps)
             own
         }
         None => {
+            let met_before = std::mem::replace(&mut memo.met_charged_node, false);
             let (own, copy) = bindings
                 .iter()
                 .map(|(k, v)| {
@@ -2463,7 +2486,9 @@ fn bindings_heap_in(bindings: &super::row::Bindings, memo: &mut SharedNodeHeaps)
                 .fold((0usize, 0usize), |(a, b), (x, y)| {
                     (a.saturating_add(x), b.saturating_add(y))
                 });
-            bindings.remember_heap((own, copy));
+            let holds_charged_node = memo.met_charged_node;
+            memo.met_charged_node |= met_before;
+            bindings.remember_heap((own, copy), holds_charged_node);
             own
         }
     };
@@ -3383,6 +3408,73 @@ mod tests {
                     .with("i", RuntimeValue::Integer(i))
             })
             .collect()
+    }
+
+    /// The HTTP response's per-holder estimate reuses a row's remembered
+    /// size when the estimate met no charged-once node, and walks a row
+    /// that holds one (or may, after an insert), so it still counts that
+    /// node for every row.
+    #[tokio::test]
+    async fn per_holder_estimate_reuses_rows_without_charged_nodes() {
+        set_row_heap_memo_for_tests(Some(true));
+        let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+        with_query_memory(Some(Arc::clone(&budget)), async {
+            let walks = || PER_HOLDER_ROW_WALKS.with(|w| w.replace(0));
+            // The reference: the estimate without remembered sizes.
+            let walked = |rows: &Vec<Row>| {
+                set_row_heap_memo_for_tests(Some(false));
+                let bytes = estimate_row_vec_bytes_per_holder(rows);
+                set_row_heap_memo_for_tests(Some(true));
+                bytes
+            };
+            let plain: Vec<Row> = (0..100)
+                .map(|i| {
+                    Row::new()
+                        .with("l", RuntimeValue::List(vec![RuntimeValue::Integer(i); 50]))
+                        .with("s", RuntimeValue::String("x".repeat(40)))
+                })
+                .collect();
+            let expected = walked(&plain);
+            walks();
+            assert_eq!(estimate_row_vec_bytes_per_holder(&plain), expected);
+            assert_eq!(walks(), 100, "nothing remembered yet");
+            estimate_row_vec_bytes(&plain);
+            assert_eq!(estimate_row_vec_bytes_per_holder(&plain), expected);
+            assert_eq!(walks(), 0, "remembered rows without nodes are not walked");
+
+            // Removing a binding keeps the row free of charged nodes.
+            let mut trimmed = plain[0].clone();
+            trimmed.bindings.remove("s");
+            let trimmed = vec![trimmed];
+            let expected = walked(&trimmed);
+            walks();
+            assert_eq!(estimate_row_vec_bytes_per_holder(&trimmed), expected);
+            assert_eq!(walks(), 0);
+
+            // Rows holding a charged-once node count it per holder.
+            let node = big_node(1 << 16);
+            assert!(node.heap.charged_once());
+            let node_bytes = node_heap(&node);
+            let held = holder_rows(&node, 10);
+            estimate_row_vec_bytes(&held);
+            walks();
+            assert!(estimate_row_vec_bytes_per_holder(&held) >= 10 * node_bytes);
+            assert_eq!(walks(), 10);
+            // A copy remembers that its rows hold one.
+            let copies = held.clone();
+            assert!(estimate_row_vec_bytes_per_holder(&copies) >= 10 * node_bytes);
+            assert_eq!(walks(), 10);
+
+            // A node bound into a remembered plain row is counted too.
+            let mut row = plain[1].clone();
+            row.bindings
+                .insert("h", RuntimeValue::Node(Arc::clone(&node)));
+            assert!(row.bindings.cached_heap().is_some(), "kept current");
+            assert!(estimate_row_vec_bytes_per_holder(&vec![row]) >= node_bytes);
+            assert_eq!(walks(), 1);
+        })
+        .await;
+        set_row_heap_memo_for_tests(None);
     }
 
     /// (a) n rows sharing one node are charged the node once plus each

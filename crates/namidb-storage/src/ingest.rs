@@ -4934,11 +4934,35 @@ impl WriterSession {
     /// warning. Runs when a session is assembled from a recovered memtable.
     fn scan_replayed_rows(&mut self) {
         let mut report = StoredValueReport::default();
+        // The names of the previous binary row, by position: replayed rows
+        // mostly repeat one layout, so a name equal to the one at its
+        // position there is already counted and skips the name set.
+        let mut previous: Vec<&str> = Vec::new();
         for (key, entry) in self.memtable.iter() {
             let MemOp::Upsert(payload) = &entry.op else {
                 continue;
             };
             match key {
+                // A binary row (what 3.7.0 and this release write): its names
+                // from a walk over the bytes, decoding no value, when the walk
+                // also shows every value within the page limits (most rows).
+                MemKey::Node { .. }
+                    if crate::flush::binary_node_payload_properties(payload).is_some_and(
+                        |cell| {
+                            crate::sst::nodes::property_pages::canonical_map_names_storable(
+                                cell,
+                                |index, name| {
+                                    if previous.get(index) != Some(&name) {
+                                        self.node_keys.extend_known([name]);
+                                        match previous.get_mut(index) {
+                                            Some(slot) => *slot = name,
+                                            None => previous.push(name),
+                                        }
+                                    }
+                                },
+                            )
+                        },
+                    ) => {}
                 // The names alone, without decoding the values, for a JSON row
                 // that cannot hold a value the pages refuse (most of them).
                 MemKey::Node { .. }
@@ -6396,6 +6420,54 @@ impl std::fmt::Display for StoredValueReport {
 mod tests {
     /// The open counts replayed property names without decoding values:
     /// the same names as a full decode, escaped names too, at any depth.
+    /// Rows replayed at open whose payloads are binary (a list of numbers
+    /// makes one, as in 3.7.0) count their property names without decoding
+    /// a single record: decoding every replayed row doubled the time from
+    /// opening a large unflushed WAL to listening.
+    #[tokio::test]
+    async fn replayed_binary_rows_count_names_without_decoding() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let paths = crate::paths::NamespacePaths::new(
+            "tenants",
+            namidb_core::NamespaceId::new("binary-replay").unwrap(),
+        );
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        for i in 0..200i64 {
+            let mut properties = BTreeMap::from([
+                (
+                    "l".to_string(),
+                    Value::List(vec![Value::I64(i), Value::I64(i + 1)]),
+                ),
+                ("a".to_string(), Value::I64(i)),
+                ("s".to_string(), Value::Str(format!("name-{i}"))),
+            ]);
+            if i % 50 == 0 {
+                properties.insert(format!("extra{i}"), Value::I64(1));
+            }
+            let record = NodeWriteRecord {
+                properties,
+                schema_version: 1,
+                labels: Vec::new(),
+            };
+            assert_eq!(record.encode().unwrap().first(), Some(&0), "binary payload");
+            writer
+                .upsert_node_with_labels(["W".to_string()], NodeId::new(), &record)
+                .unwrap();
+        }
+        writer.commit_batch().await.unwrap();
+        drop(writer);
+
+        let before = crate::flush::NODE_RECORD_DECODES.with(|n| n.get());
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        let decodes = crate::flush::NODE_RECORD_DECODES.with(|n| n.get()) - before;
+        assert_eq!(decodes, 0, "replayed rows decoded at open");
+        // l, a, s and extra0 / extra50 / extra100 / extra150.
+        assert_eq!(writer.node_keys.len(), 7);
+        assert!(writer.stored_value_report().is_none());
+    }
+
     #[test]
     fn replayed_property_names_without_decoding_values() {
         let record = NodeWriteRecord {
