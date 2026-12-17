@@ -171,9 +171,12 @@ the entries under Added, Changed and Fixed have the detail.
   statement at a time after its reclaim, and the readiness probe reports
   memory pressure only while a statement is running (both refused for as
   long as the memory stayed high before). An HTTP request is admitted this
-  way only once its body has arrived; bodies read ahead share 4 MiB, and a
-  chunked body or one declared over 4 MiB that is longer than 1 MiB is
-  refused with 503 `memory_pressure`, as before.
+  way only once its body has arrived. The body bytes that have arrived
+  (not the sizes clients declare) share 4 MiB, and a body still unread at
+  the end of the request's admission wait is refused with 503
+  `memory_pressure` and gives its bytes back, so clients slow to send
+  their bodies hold no other statement off; a chunked body or one declared
+  over 4 MiB that is longer than 1 MiB is refused the same way, as before.
 
 **Cypher and schema**
 
@@ -2367,12 +2370,18 @@ the entries under Added, Changed and Fixed have the detail.
   readiness probe reports memory pressure only while something is running.
   An HTTP request takes that one admission only once its body has arrived,
   so a client slow to send its body does not hold every other statement
-  off (with the probe saying ready meanwhile). Bodies read ahead this way
-  share 4 MiB, counted by declared size; a chunked body, or one declared
-  larger than that, may read 1 MiB and is refused for memory if longer, and
-  a request that does not fit what is left waits for room and is refused at
-  the end of its admission wait, as 3.7.0 refused every statement over its
-  ceiling. Idle admission relies on the
+  off (with the probe saying ready meanwhile). The body bytes read ahead
+  this way share 4 MiB, counted as they arrive (a declared size counts for
+  nothing until the bytes come), and the read ends with the request's
+  admission wait: a client that has not sent its whole body by then is
+  refused (503 `memory_pressure`, connection closed) and gives its bytes
+  back. A chunked body, or one declared larger than 4 MiB, may read 1 MiB
+  and is refused for memory if longer, as 3.7.0 refused every statement
+  over its ceiling. Tests: slow clients declaring 1 MiB each, five slow
+  chunked clients, five declaring 8 MiB and two hundred declaring 32 KiB
+  each left `RETURN 1` answered (each spent the shared allowance and had
+  it refused before), and stalled bodies are refused at their deadline.
+  Idle admission relies on the
   per-query budget to stop a statement that grows: with
   `NAMIDB_QUERY_MEMORY_MAX_BYTES=0` there is none, and an engine over its
   ceiling refuses as 3.7.0 did.
