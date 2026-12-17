@@ -11,11 +11,16 @@
 //! changed (so reads during a bulk load do not re-analyse every unflushed
 //! document after each commit), and ask the namespace's flush loop for an
 //! early flush, which folds the documents into the index and restores the
-//! native route. The analyses are bounded together by
-//! [`fresh_text_shared_max_bytes`]. A read that cannot use a shared analysis
-//! (a transaction overlay, native filter groups, two analyses of whole
-//! memtables already being built, the memory bound) still takes the exact
-//! flat scan past the bound, counts it and logs it once per snapshot.
+//! native route. A read whose memtable has no analysis to carry on its own
+//! chain (a background flush started a new one, a commit did not compute
+//! its text changes) carries the newest analysis the writer built for the
+//! index over the rows that differ between the two memtables, forgetting
+//! the rows a flush released; at most two analyses of whole memtables are
+//! built at a time, and a read that needs one waits for a slot. The
+//! analyses are bounded together by [`fresh_text_shared_max_bytes`]. A read
+//! that cannot use a shared analysis (a transaction overlay, native filter
+//! groups, the memory bound) still takes the exact flat scan past the
+//! bound, counts it and logs it once per snapshot.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
