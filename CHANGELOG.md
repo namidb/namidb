@@ -2725,36 +2725,37 @@ affects 3.7.0 unless it says otherwise.
   exact every time). A bound that cannot fail cost 1.1-4.6 times the member
   scan's latency at 16-64 dimensions, so it is not the default:
   `NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1` turns it on (see **Added**).
-- **Short reads, Interactive 14, and Interactive 6 run on its own are
-  1-3% slower than on 3.7.0.** Measured on one LDBC SF1 store loaded by
-  3.7.0, every server on its own copy that it compacts when it opens (as
-  an upgrade does), the final 3.8.0 build paired with two copies of a
-  3.7.0 build of the same toolchain on the same cores (20 official
-  parameters, warm; short reads 150 passes per round, complex reads 7;
-  rounds in rotated orders, on a shared 96-core host at load 50-100). Of
-  the short reads (under half a millisecond), IS1, IS3, IS4, IS5 and IS7
-  took about 2% longer on average over four rounds (-0.5% to +3.2% per
-  round, usually more than the two 3.7.0 copies differed, 0.5-2.8%), IS2
-  1.5% less and IS6 the same; on a
-  quieter host the same comparison stayed within the 3.7.0 copies'
-  spread (IS3 +0.8-1.3% on average), and each server alone used about
-  15% less CPU per short read than 3.7.0 and answered faster. Of the
-  complex reads, IC14 took 1.3-1.5% longer (3.7.0 copies within 0.8%),
-  IC8 and IC13 moved within the 3.7.0 copies' spread (4-5% for IC13),
-  IC1 -4.3% and +0.4%, IC2 -1%, IC6 -2.3% and 0.0%, and IC3, IC4, IC5,
-  IC7, IC9, IC10, IC11 and IC12 were 4% to 3.8 times faster. Run on its
-  own (IC6 and IC12 only, 12 passes), IC6 took 2.2-2.5% longer than on
-  3.7.0, the same with `NAMIDB_NODE_CHARGE=holder`, so it is not the
-  per-node charge (which now costs within 1% of `holder`, see **Node
-  values are charged once to the per-query memory budget** under
-  **Changed**); its cause is not found. A store that 3.7.0 left with an
-  L0 backlog is compacted at open by 3.7.0 and by 3.8.0 alike, into the
-  same SSTs (byte for byte but for file ids and timestamps); a server
-  that opens a store an earlier process compacted (an upgrade of a store
-  3.7.0 already compacted, or a restart) served IC1 up to 8% slower than
-  one that compacted the store itself during the first passes, with the
-  3.7.0 binary on 3.7.0's own compacted store as with 3.8.0's, and level
-  in another round: that is warm state, not the layout.
+- **Short reads, and Interactive 6, 8, 13 and 14, are up to a few percent
+  slower than on 3.7.0.** Measured on one LDBC SF1 store loaded by 3.7.0,
+  every server on its own copy that it compacts when it opens (as an
+  upgrade does), the final 3.8.0 build paired with two copies of a 3.7.0
+  build of the same toolchain on the same cores (20 official parameters,
+  warm; short reads 150 passes per round, complex reads 7; rounds in
+  rotated orders, on a shared 96-core host at load 50-100). Of the short
+  reads (under half a millisecond), IS1, IS3, IS4, IS5 and IS7 took about
+  2% longer on average over four rounds (-0.6% to +3.2% per round,
+  usually more than the two 3.7.0 copies differed, 0.5-3.5%), IS2 1.6%
+  less and IS6 the same; on a quieter host the same comparison stayed
+  within the 3.7.0 copies' spread (IS3 +0.8-1.3% on average), and each
+  server alone used about 15% less CPU per short read than 3.7.0 and
+  answered faster. Of the complex reads, in two rounds, IC6 took 0.2% and
+  1.7% longer, IC8 1.5% and 0.6%, IC13 (under half a millisecond) 1.7%
+  and 6.0%, and IC14 1.7% and 0.1%, each beyond the 3.7.0 copies'
+  spread in one of the two rounds; IC1 and IC2 were level (-1.1% to
+  +0.3%), and IC3, IC4, IC5, IC7, IC9, IC10, IC11 and IC12 were 4% to 3.4
+  times faster. Run on its own (IC6 and IC12 only, 12 passes), IC6 was
+  level with 3.7.0 on the final build (-0.2% and +0.1%) and 1.2-1.7%
+  slower on the build before it, where `NAMIDB_NODE_CHARGE=holder` was
+  1.1% slower too; IC12 run on its own was level (-0.2% to +0.8%). The
+  causes of these remainders are not found; they were larger before the
+  last round of fixes. A store that 3.7.0 left with an L0 backlog is
+  compacted at open by 3.7.0 and by 3.8.0 alike, into the same SSTs (byte
+  for byte but for file ids and timestamps); a server that opens a store
+  an earlier process compacted (an upgrade of a store 3.7.0 already
+  compacted, or a restart) served IC1 up to 8% slower during the first
+  passes than one that compacted the store itself, with the 3.7.0 binary
+  on 3.7.0's own compacted store as with 3.8.0's, and level in another
+  round: that is warm state, not the layout.
 - **A node SST holding a value an earlier release acknowledged has no
   property pages.** Such an SST (see **Fixed**) answers its property reads
   from the SST body, as 3.6 did, until its rows are rewritten to values the
