@@ -513,6 +513,18 @@ fn encode_binary_node_record(record: &NodeWriteRecord) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The property cell of a binary node payload (behind its
+/// [`NODE_PAYLOAD_BINARY`] byte, schema version and labels), or `None` for a
+/// JSON payload or a truncated header. Nothing is decoded.
+pub(crate) fn binary_node_payload_properties(payload: &[u8]) -> Option<&[u8]> {
+    let (&NODE_PAYLOAD_BINARY, body) = payload.split_first()? else {
+        return None;
+    };
+    let count = u32::from_le_bytes(body.get(8..12)?.try_into().ok()?);
+    let labels_end = (count as usize).checked_mul(4)?.checked_add(12)?;
+    body.get(labels_end..)
+}
+
 fn decode_binary_node_record(bytes: &[u8]) -> Result<NodeWriteRecord> {
     let truncated = || Error::invariant("truncated binary exact node record");
     let schema_version =
