@@ -71,9 +71,9 @@ pub const BACKSTOP_PERCENT: usize = 105;
 /// [`SMALL_PLAN_MAX_BYTES`].
 pub const SMALL_PLAN_ENV: &str = "NAMIDB_MEMORY_SMALL_PLAN";
 /// Ceilings under this get the small-plan defaults: the allocator returns
-/// freed memory at once while the memory in use is a large share of the
-/// ceiling ([`PROMPT_IN_USE_ENV`]), runtime threads kept 10 s when idle, a
-/// query-pool admission floor of at most 64 MiB, and cache reclaim at 85%.
+/// freed memory at once while resident memory is near the ceiling with a
+/// large share of it in use ([`PROMPT_IN_USE_ENV`]), a query-pool admission
+/// floor of at most 64 MiB, and cache reclaim at 85%.
 /// The per-query `auto` budget stays [`AUTO_QUERY_MEMORY_PERCENT`] (25% on
 /// small plans made every hosted plan answer 413 `query_memory_limit` to
 /// statements 3.7.0 answered, with no measurement showing what it
@@ -81,38 +81,51 @@ pub const SMALL_PLAN_ENV: &str = "NAMIDB_MEMORY_SMALL_PLAN";
 pub const SMALL_PLAN_MAX_BYTES: usize = 8 << 30;
 const SMALL_PLAN_RECLAIM_PERCENT: usize = 85;
 const SMALL_PLAN_POOL_FLOOR_MAX_BYTES: usize = 64 << 20;
-const SMALL_PLAN_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(10);
 const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
 /// `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT` (default 30 under an 8 GiB
 /// ceiling, off at 8 GiB and above or with [`SMALL_PLAN_ENV`] `=0`; `0` =
 /// off): the allocator's prompt-return mode (freed memory goes back to the
 /// operating system at once, see [`note_allocator_pressure`]) also starts
-/// when the memory in use reaches this share of the ceiling, and ends when
-/// it is [`PROMPT_IN_USE_HYSTERESIS_PERCENT`] points under it, at least
-/// 1% of the ceiling (and resident
-/// memory is under the 75% the resident rule ends at). Needs the `in_use`
-/// basis.
+/// when the memory in use reaches this share of the ceiling while resident
+/// memory is at [`PROMPT_IN_USE_RESIDENT_ON_PERCENT`] of it (3.7.0's rule
+/// alone waits for 80% resident). It then lasts while the memory in use
+/// stays within [`PROMPT_IN_USE_HYSTERESIS_PERCENT`] points of this share
+/// and resident memory reached [`PROMPT_STAY_RESIDENT_PERCENT`] of the
+/// ceiling within the last [`PROMPT_STAY_WINDOW`] (or while it is over the
+/// 75% the resident rule ends at). Needs the `in_use` basis.
 ///
 /// The allocator keeps freed memory committed for its purge delay (10 s,
 /// as in 3.7.0) so that a statement that runs again soon finds its pages
-/// still mapped. What that costs depends on how much room the ceiling
-/// leaves above the memory in use, not on the ceiling itself: a 1 GiB
-/// engine under sustained 768-dimensional vector writes holds 26-75% of
-/// its ceiling in use and frees 30-60 MB a second, and with any delay
-/// left on it reached its resident backstop (with 1 s: 864 MiB against
-/// 860 MiB, 25 statements refused in 60 minutes). An engine that mostly
-/// reads holds a small share in use (14-130 MiB of a 921 MiB ceiling for
-/// a blob-scanning read), and there the earlier 3.8 rule (delay 0 at a
-/// ceiling of 1 GiB or less, 1 s up to 8 GiB) made the read fault its
-/// working memory in again every time: 2.1x 3.7.0's time at 921 MiB and
-/// 30-45% more at 1.6-6.4 GiB. So small plans keep 3.7.0's delay and
-/// switch to prompt return by the memory in use.
+/// still mapped; in prompt-return mode a read that reuses its working
+/// memory faults it in again on every statement (a blob-scanning read took
+/// 1.7-2x 3.7.0's time). Whether that is worth it depends on how close
+/// resident memory is to the ceiling, not on the memory in use alone: a
+/// 1 GiB engine under sustained 768-dimensional vector writes holds 26-75%
+/// of its ceiling in use, frees 30-60 MB a second and, with freed memory
+/// kept for any delay, reached its resident backstop; a small engine that
+/// mostly reads with its cache full holds as much as 30% in use (the
+/// cache budget of a hosted plan is about 31% of its ceiling) but sits at
+/// a steady 60-65% resident. 3.8.0 release candidates switched at 30% in
+/// use alone, and that read cost 1.6-1.8x 3.7.0's time on a 410 MiB
+/// ceiling with its cache full.
 pub const PROMPT_IN_USE_ENV: &str = "NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT";
 const DEFAULT_PROMPT_IN_USE_PERCENT: usize = 30;
 /// How far under [`PROMPT_IN_USE_ENV`] the memory in use must fall before
 /// prompt return ends (so a load that hovers at the threshold does not
 /// switch the allocator at every sample).
 const PROMPT_IN_USE_HYSTERESIS_PERCENT: usize = 5;
+/// Resident share of the ceiling at which the memory-in-use rule
+/// ([`PROMPT_IN_USE_ENV`]) starts prompt return (the resident rule of 3.7.0
+/// ends at this share and starts at 80%).
+pub const PROMPT_IN_USE_RESIDENT_ON_PERCENT: usize = 75;
+/// Once on by the memory in use, prompt return lasts while resident memory
+/// reached this share of the ceiling within [`PROMPT_STAY_WINDOW`]: in
+/// prompt-return mode a write load's resident memory swings between about
+/// 45% and 95% of the ceiling from one second to the next, so the current
+/// sample alone would switch the mode back and forth.
+pub const PROMPT_STAY_RESIDENT_PERCENT: usize = 55;
+/// See [`PROMPT_STAY_RESIDENT_PERCENT`].
+pub const PROMPT_STAY_WINDOW: Duration = Duration::from_secs(60);
 /// `NAMIDB_MEMORY_PURGE_IDLE_MS` (default 2000 under an 8 GiB ceiling, off
 /// at 8 GiB and above or with [`SMALL_PLAN_ENV`] `=0`; `0` = off): once no
 /// statement has run or started for this
@@ -233,44 +246,61 @@ pub fn auto_query_memory_percent(_max_bytes: usize) -> usize {
 }
 
 /// `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`: how long an idle blocking-pool
-/// thread is kept (default 10 s under an 8 GiB ceiling, 60 s otherwise).
+/// thread is kept (default 60 s, as in 3.7.0).
 ///
-/// 60 s on a small plan made a read load that keeps starting threads fault
-/// fewer pages in (a blob-scanning read on a 921 MiB engine averaged about
-/// 76 ms against 81-84 ms with 10 s, 3.7.0 72-77 ms), but a 1 GiB engine
-/// under a sustained 768-d vector write load then reached 780 MiB resident
-/// and refused a statement, where 10 s held it at 737 MiB with none
-/// refused. So 10 s stays the small-plan default and this setting is the
-/// choice for read-heavy small plans that stay far from their ceiling.
+/// The 3.8.0 release candidates kept idle threads 10 s under an 8 GiB
+/// ceiling so that an exiting thread gave its heap back sooner; a read load
+/// that keeps starting threads then faulted its working memory in again
+/// (a blob-scanning read on a 921 MiB engine averaged 81-84 ms against
+/// about 76 ms with 60 s). Idle threads now give their free pages back at
+/// every process-wide purge instead, also while statements run in
+/// prompt-return mode ([`global_purge`]).
 pub const THREAD_KEEP_ALIVE_ENV: &str = "NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS";
 
-/// How long an idle runtime thread is kept: an exiting thread gives its
-/// heap back, so small plans let idle threads go sooner.
-/// [`THREAD_KEEP_ALIVE_ENV`] decides when set.
-pub fn runtime_thread_keep_alive(max_bytes: usize) -> Duration {
-    let default = if small_plan(max_bytes) {
-        SMALL_PLAN_THREAD_KEEP_ALIVE
-    } else {
-        THREAD_KEEP_ALIVE
-    };
+/// How long an idle runtime thread is kept: [`THREAD_KEEP_ALIVE_ENV`]
+/// decides when set.
+pub fn runtime_thread_keep_alive(_max_bytes: usize) -> Duration {
     match std::env::var(THREAD_KEEP_ALIVE_ENV) {
-        Ok(_) => duration_ms_env(THREAD_KEEP_ALIVE_ENV, default),
-        Err(_) => default,
+        Ok(_) => duration_ms_env(THREAD_KEEP_ALIVE_ENV, THREAD_KEEP_ALIVE),
+        Err(_) => THREAD_KEEP_ALIVE,
     }
 }
 
+/// Ceilings under this turn transparent huge pages off for the process
+/// from the start ([`transparent_huge_pages_off`]); ceilings from this up
+/// to [`SMALL_PLAN_MAX_BYTES`] turn them off only while the allocator is
+/// in prompt-return mode ([`transparent_huge_pages_follow_prompt`]).
+pub const THP_OFF_FROM_START_MAX_BYTES: usize = 2 << 30;
+
 /// Whether a ceiling of `max_bytes` turns transparent huge pages off for
-/// the process (a small plan, unless the operator set mimalloc's own
-/// `MIMALLOC_ALLOW_THP`, given here as `allow_thp_set`).
+/// the process from the start (a ceiling under
+/// [`THP_OFF_FROM_START_MAX_BYTES`] with the small-plan defaults, unless
+/// the operator set mimalloc's own `MIMALLOC_ALLOW_THP`, given here as
+/// `allow_thp_set`).
 ///
 /// With the kernel's THP mode `always`, the allocator's heap is backed by
 /// 2 MiB pages: memory it frees and purges (64 KiB at a time) stays
 /// resident while any other part of the same 2 MiB page is used, and the
 /// kernel's background collapse fills purged ranges in again. On a 1 GiB
 /// engine taking vector writes that left 450-530 MB resident beyond the
-/// memory in use, enough for the cgroup to kill the process.
+/// memory in use, enough for the cgroup to kill the process: one write
+/// burst there goes from a quiet engine to its ceiling within seconds.
 pub fn transparent_huge_pages_off(max_bytes: usize, allow_thp_set: bool) -> bool {
-    !allow_thp_set && small_plan(max_bytes)
+    !allow_thp_set && small_plan(max_bytes) && max_bytes < THP_OFF_FROM_START_MAX_BYTES
+}
+
+/// Whether a ceiling of `max_bytes` turns transparent huge pages off while
+/// the allocator is in prompt-return mode and back on when it ends (a
+/// small plan at or over [`THP_OFF_FROM_START_MAX_BYTES`], unless the
+/// operator set `MIMALLOC_ALLOW_THP`).
+///
+/// Off from the start, a 4 GiB engine (3.2 GiB ceiling) flushed and
+/// compacted a store with 40,000 property names 4-9% slower than 3.7.0,
+/// which kept them; with them on, a 60-minute 768-dimensional write load
+/// at that size stayed within its ceiling. Turning them off does not split
+/// pages that are already huge; it stops new ones.
+pub fn transparent_huge_pages_follow_prompt(max_bytes: usize, allow_thp_set: bool) -> bool {
+    !allow_thp_set && small_plan(max_bytes) && max_bytes >= THP_OFF_FROM_START_MAX_BYTES
 }
 
 /// The share of the ceiling in use at which a ceiling of `max_bytes`
@@ -2384,9 +2414,9 @@ impl MemoryGovernor {
                         // 3.8: give retained allocator memory back once
                         // the process is idle, or when it grows large.
                         if let Some(trigger) = self.background_purge_due(&mut idle, Instant::now()) {
-                            let idle_now = trigger == PurgeTrigger::Idle;
+                            let sweep = sweeps_idle_threads(trigger, allocator_pressure_mode());
                             let _ = tokio::task::spawn_blocking(move || {
-                                global_purge(trigger, idle_now);
+                                global_purge(trigger, sweep);
                             })
                             .await;
                         }
@@ -2945,15 +2975,22 @@ const ALLOCATOR_PRESSURE_ON_PERCENT: usize = RESUME_PERCENT;
 const ALLOCATOR_PRESSURE_OFF_PERCENT: usize = 75;
 
 /// Next prompt-return state from the current one, a resident sample, the
-/// memory in use (`None` on the `rss` basis) and the share of the ceiling
-/// in use that starts prompt return (`in_use_percent`,
-/// [`PROMPT_IN_USE_ENV`]; `0`: off).
+/// memory in use (`None` on the `rss` basis), the share of the ceiling in
+/// use that starts prompt return (`in_use_percent`, [`PROMPT_IN_USE_ENV`];
+/// `0`: off) and whether resident memory reached
+/// [`PROMPT_STAY_RESIDENT_PERCENT`] of the ceiling within
+/// [`PROMPT_STAY_WINDOW`] (`recently_near`).
+///
+/// - 3.7.0's rule: on from 80% of the ceiling resident, off under 75%.
+/// - With much in use: on from `in_use_percent` in use with 75% resident,
+///   on while in use stays within the hysteresis and `recently_near`.
 fn allocator_pressure_next_with(
     current: bool,
     max_bytes: usize,
     resident: usize,
     in_use: Option<usize>,
     in_use_percent: usize,
+    recently_near: bool,
 ) -> bool {
     if max_bytes == 0 {
         return false;
@@ -2963,14 +3000,38 @@ fn allocator_pressure_next_with(
     };
     if current {
         resident >= percent(max_bytes, ALLOCATOR_PRESSURE_OFF_PERCENT)
-            || in_use_at(
-                in_use_percent
-                    .saturating_sub(PROMPT_IN_USE_HYSTERESIS_PERCENT)
-                    .max(1),
-            )
+            || (recently_near
+                && in_use_at(
+                    in_use_percent
+                        .saturating_sub(PROMPT_IN_USE_HYSTERESIS_PERCENT)
+                        .max(1),
+                ))
     } else {
-        resident >= percent(max_bytes, ALLOCATOR_PRESSURE_ON_PERCENT) || in_use_at(in_use_percent)
+        resident >= percent(max_bytes, ALLOCATOR_PRESSURE_ON_PERCENT)
+            || (resident >= percent(max_bytes, PROMPT_IN_USE_RESIDENT_ON_PERCENT)
+                && in_use_at(in_use_percent))
     }
+}
+
+/// When resident memory last reached [`PROMPT_STAY_RESIDENT_PERCENT`] of
+/// the ceiling, in milliseconds of [`purge_clock_millis`] (zero: never).
+static PROMPT_NEAR_MILLIS: AtomicU64 = AtomicU64::new(0);
+
+/// Record a resident sample for [`PROMPT_STAY_WINDOW`] and say whether
+/// resident memory reached [`PROMPT_STAY_RESIDENT_PERCENT`] within it.
+fn note_prompt_near(max_bytes: usize, resident: usize) -> bool {
+    let now = purge_clock_millis();
+    if max_bytes > 0 && resident >= percent(max_bytes, PROMPT_STAY_RESIDENT_PERCENT) {
+        PROMPT_NEAR_MILLIS.store(now, Ordering::Relaxed);
+        return true;
+    }
+    near_within_window(PROMPT_NEAR_MILLIS.load(Ordering::Relaxed), now)
+}
+
+/// Whether a resident sample near the ceiling at `last` (zero: never) is
+/// within [`PROMPT_STAY_WINDOW`] of `now`.
+fn near_within_window(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) <= PROMPT_STAY_WINDOW.as_millis() as u64
 }
 
 /// The retained share that starts a busy purge (see [`PURGE_RETAINED_ENV`]):
@@ -2990,7 +3051,8 @@ fn busy_retained_percent(prompt: bool, configured: usize) -> usize {
 }
 
 /// 3.7: switch the allocator's prompt-return mode from a resident sample
-/// (3.8: and from the memory in use on a small plan, [`PROMPT_IN_USE_ENV`]).
+/// (3.8: and from the memory in use with resident memory near the ceiling
+/// on a small plan, [`PROMPT_IN_USE_ENV`]).
 ///
 /// The allocator (mimalloc) keeps freed memory committed for a delay (ten
 /// seconds, see `main.rs`) and keeps the pages a thread freed in that
@@ -3007,9 +3069,17 @@ pub(crate) fn note_allocator_pressure(max_bytes: usize, resident: usize, in_use:
         return;
     }
     let in_use_percent = prompt_in_use_percent(max_bytes);
+    let recently_near = in_use_percent > 0 && note_prompt_near(max_bytes, resident);
     // Fast path: no crossing for this sample.
     let current = ALLOCATOR_PRESSURE.load(Ordering::Relaxed);
-    if allocator_pressure_next_with(current, max_bytes, resident, in_use, in_use_percent) == current
+    if allocator_pressure_next_with(
+        current,
+        max_bytes,
+        resident,
+        in_use,
+        in_use_percent,
+        recently_near,
+    ) == current
     {
         return;
     }
@@ -3023,7 +3093,14 @@ pub(crate) fn note_allocator_pressure(max_bytes: usize, resident: usize, in_use:
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     let current = ALLOCATOR_PRESSURE.load(Ordering::Relaxed);
-    let next = allocator_pressure_next_with(current, max_bytes, resident, in_use, in_use_percent);
+    let next = allocator_pressure_next_with(
+        current,
+        max_bytes,
+        resident,
+        in_use,
+        in_use_percent,
+        recently_near,
+    );
     if next != current {
         if let Some(hook) = ALLOCATOR_PRESSURE_HOOK.get() {
             hook(next);
@@ -3199,6 +3276,21 @@ pub(crate) fn global_purge(trigger: PurgeTrigger, sweep_idle_threads: bool) {
     }
 }
 
+/// Whether a watchdog purge (`trigger`) also reaches the idle blocking
+/// threads: when idle, and (3.8.0) for a busy retained purge in
+/// prompt-return mode (`prompt`). A blocking thread that ran nothing since
+/// the last purge keeps its free pages, including memory other threads
+/// freed for it, until it runs again or exits; under a sustained load near
+/// the ceiling some pool threads are always idle, and with 3.7.0's 60 s
+/// keep-alive they would hold that memory for up to a minute.
+fn sweeps_idle_threads(trigger: PurgeTrigger, prompt: bool) -> bool {
+    match trigger {
+        PurgeTrigger::Idle => true,
+        PurgeTrigger::Retained => prompt,
+        PurgeTrigger::Reclaim | PurgeTrigger::Probe => false,
+    }
+}
+
 /// Collect this thread's free pages if a purge ran since it last did.
 fn collect_if_purged() -> bool {
     let epoch = PURGE_EPOCH.load(Ordering::Acquire);
@@ -3223,9 +3315,10 @@ fn collect_if_purged() -> bool {
 
 /// Reach the idle blocking threads: one short task per blocking thread
 /// alive, each collecting and then waiting (up to [`SWEEP_WAIT`]) for the
-/// others to start, so one thread does not take two. Called only when no
-/// statement is running, so nearly every blocking thread is idle; a task
-/// that finds none idle makes the runtime start a thread, which has
+/// others to start, so one thread does not take two. Called when no
+/// statement is running, so nearly every blocking thread is idle, and in
+/// prompt-return mode while statements run ([`sweeps_idle_threads`]); a
+/// task that finds none idle makes the runtime start a thread, which has
 /// nothing to collect and leaves after its keep-alive.
 fn sweep_idle_runtime_threads() {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -3486,8 +3579,9 @@ mod tests {
 
     #[test]
     fn allocator_prompt_return_starts_at_80_percent_and_ends_below_75() {
-        let next =
-            |current, max, resident| allocator_pressure_next_with(current, max, resident, None, 0);
+        let next = |current, max, resident| {
+            allocator_pressure_next_with(current, max, resident, None, 0, false)
+        };
         assert!(!next(false, 0, usize::MAX), "no ceiling");
         assert!(!next(false, 1_000, 799));
         assert!(next(false, 1_000, 800));
@@ -4805,17 +4899,26 @@ mod tests {
             // The 3.7 per-query budget on every plan.
             assert_eq!(auto_query_memory_percent(6 * gib), 50);
             assert_eq!(auto_query_memory_percent(64 * gib), 50);
-            assert_eq!(runtime_thread_keep_alive(6 * gib), Duration::from_secs(10));
+            // 3.7.0's keep-alive on every plan.
+            assert_eq!(runtime_thread_keep_alive(6 * gib), Duration::from_secs(60));
             assert_eq!(runtime_thread_keep_alive(64 * gib), Duration::from_secs(60));
             assert_eq!(prompt_in_use_percent_with(None, 6 * gib), 30);
             assert_eq!(prompt_in_use_percent_with(None, 64 * gib), 0);
-            // Huge pages off on a small plan only, and never over an
+            // Huge pages off from the start under a 2 GiB ceiling, off in
+            // prompt-return mode from 2 GiB to 8 GiB, and never over an
             // operator's MIMALLOC_ALLOW_THP.
             assert!(transparent_huge_pages_off(gib / 5 * 4, false));
-            assert!(transparent_huge_pages_off(6 * gib, false));
-            assert!(!transparent_huge_pages_off(6 * gib, true));
+            assert!(transparent_huge_pages_off(1_717_986_918, false));
+            assert!(!transparent_huge_pages_off(gib / 5 * 4, true));
+            assert!(!transparent_huge_pages_follow_prompt(gib / 5 * 4, false));
+            assert!(!transparent_huge_pages_off(3_435_973_836, false));
+            assert!(transparent_huge_pages_follow_prompt(3_435_973_836, false));
+            assert!(transparent_huge_pages_follow_prompt(6 * gib, false));
+            assert!(!transparent_huge_pages_follow_prompt(6 * gib, true));
             assert!(!transparent_huge_pages_off(64 * gib, false));
+            assert!(!transparent_huge_pages_follow_prompt(64 * gib, false));
             assert!(!transparent_huge_pages_off(0, false), "no ceiling");
+            assert!(!transparent_huge_pages_follow_prompt(0, false));
             // The dp-agent's plans keep their 3.7.0 budgets (Free, Pro,
             // Scale ceilings: 80% of the container).
             for (ceiling, budget) in [
@@ -4842,16 +4945,18 @@ mod tests {
         assert_eq!(pool_admission_floor(64 << 20, 64 << 20, true), 4 << 20);
     }
 
-    /// Small plans keep freed memory for the allocator's normal delay while
-    /// little of the ceiling is in use (a read load: 3.7.0's speed), and
-    /// return it at once from 30% of the ceiling in use (a sustained write
-    /// load near a 1 GiB ceiling), until the memory in use is back under
-    /// 25%. Before, a 921 MiB engine purged at once whatever it held in use
-    /// and a blob-scanning read took 2.1x as long as on 3.7.0.
+    /// Small plans return freed memory at once by the memory in use only
+    /// while resident memory is near the ceiling. A 410 MiB engine that
+    /// reads with its cache full holds 29-31% in use at a steady 60-65%
+    /// resident: before, 30% in use alone switched it to prompt return and
+    /// a blob-scanning read took 1.6-1.8x 3.7.0's time. A 1 GiB engine under
+    /// a sustained vector write load reaches 75% resident with 30% or more
+    /// in use and keeps returning memory at once while its resident set
+    /// swings, until less is in use or it stayed under 55% for a minute.
     #[test]
-    fn small_plans_return_freed_memory_at_once_only_with_much_in_use() {
+    fn the_memory_in_use_starts_prompt_return_only_near_the_ceiling() {
         let mib = 1usize << 20;
-        let max = 921 * mib;
+        let max = 429_496_728usize;
         let pct = prompt_in_use_percent_with(None, max);
         if small_plan_enabled() {
             assert_eq!(pct, 30);
@@ -4859,72 +4964,88 @@ mod tests {
         assert_eq!(prompt_in_use_percent_with(Some(0), max), 0, "0 = off");
         assert_eq!(prompt_in_use_percent_with(Some(40), 64 << 30), 40);
         assert_eq!(prompt_in_use_percent_with(None, 0), 0, "no ceiling");
-        let in_use_rule = 30;
-        // A read load: 130 MiB in use, 260 MiB resident: the normal delay.
-        assert!(!allocator_pressure_next_with(
+        let rule = 30;
+        let next = allocator_pressure_next_with;
+        // The full cache of a read load: 31% in use, 63% resident (and
+        // resident memory recently over 55%): the normal delay.
+        let in_use = percent(max, 31);
+        assert!(!next(
             false,
             max,
-            260 * mib,
-            Some(130 * mib),
-            in_use_rule
+            percent(max, 63),
+            Some(in_use),
+            rule,
+            true
         ));
-        // A write load: 30% of the ceiling in use, resident far from 80%.
-        let at = percent(max, 30);
-        assert!(allocator_pressure_next_with(
+        assert!(!next(
             false,
             max,
-            at + 50 * mib,
-            Some(at),
-            in_use_rule
+            percent(max, 74),
+            Some(in_use),
+            rule,
+            true
         ));
-        assert!(!allocator_pressure_next_with(
+        // 75% resident with 30% in use: prompt return.
+        assert!(next(
             false,
             max,
-            at + 50 * mib,
-            Some(at - 1),
-            in_use_rule
+            percent(max, 75),
+            Some(percent(max, 30)),
+            rule,
+            true
         ));
-        // Hysteresis: on until the memory in use is under 25%.
+        assert!(!next(
+            false,
+            max,
+            percent(max, 75),
+            Some(percent(max, 30) - 1),
+            rule,
+            true
+        ));
+        // Once on: lasts while 25% is in use and resident memory was over
+        // 55% within the window, whatever the current sample...
         let off = percent(max, 25);
-        assert!(allocator_pressure_next_with(
+        assert!(next(true, max, percent(max, 45), Some(off), rule, true));
+        assert!(!next(
             true,
             max,
-            off,
-            Some(off),
-            in_use_rule
-        ));
-        assert!(!allocator_pressure_next_with(
-            true,
-            max,
-            off,
+            percent(max, 45),
             Some(off - 1),
-            in_use_rule
+            rule,
+            true
         ));
-        // ...and while resident memory is still over 75%.
-        assert!(allocator_pressure_next_with(
-            true,
-            max,
-            percent(max, 76),
-            Some(off - 1),
-            in_use_rule
-        ));
+        assert!(!next(true, max, percent(max, 45), Some(off), rule, false));
+        // ...and while resident memory is over 75%, as in 3.7.0.
+        assert!(next(true, max, percent(max, 76), Some(0), rule, false));
         // Without the memory in use (rss basis) or with the rule off: the
         // resident rule alone, as 3.7.0.
-        assert!(!allocator_pressure_next_with(
-            false,
-            max,
-            at,
-            None,
-            in_use_rule
-        ));
-        assert!(!allocator_pressure_next_with(false, max, at, Some(max), 0));
-        assert!(allocator_pressure_next_with(
-            false,
-            max,
-            percent(max, 80),
-            None,
-            0
-        ));
+        assert!(!next(false, max, percent(max, 79), None, rule, true));
+        assert!(!next(false, max, percent(max, 79), Some(max), 0, true));
+        assert!(next(false, max, percent(max, 80), None, 0, false));
+        assert!(!next(true, max, percent(max, 74), Some(max), 0, true));
+        // A 1 GiB engine's write load (W1g samples: 47% in use, 65%
+        // resident once on; 38% in use at 77% when it starts).
+        let w = 858_993_459usize;
+        assert!(next(false, w, 632 * mib, Some(326 * mib), rule, true));
+        assert!(next(true, w, 532 * mib, Some(385 * mib), rule, true));
+        // The window: 60 s after the last sample near the ceiling.
+        assert!(near_within_window(1_000, 61_000));
+        assert!(!near_within_window(1_000, 61_001));
+        assert!(!near_within_window(0, 10), "never near");
+    }
+
+    /// In prompt-return mode a busy retained purge also reaches the idle
+    /// blocking threads (they keep the pages they and other threads freed
+    /// for them until they run again or exit, up to the 60 s keep-alive);
+    /// outside it only the idle purge does, as before.
+    #[test]
+    fn a_busy_purge_sweeps_idle_threads_only_in_prompt_return_mode() {
+        assert!(sweeps_idle_threads(PurgeTrigger::Idle, false));
+        assert!(sweeps_idle_threads(PurgeTrigger::Idle, true));
+        assert!(sweeps_idle_threads(PurgeTrigger::Retained, true));
+        assert!(!sweeps_idle_threads(PurgeTrigger::Retained, false));
+        assert!(!sweeps_idle_threads(PurgeTrigger::Reclaim, true));
+        assert!(!sweeps_idle_threads(PurgeTrigger::Probe, true));
     }
 
     /// A threshold of 5 % or less still ends prompt return once nothing is
@@ -4934,7 +5055,7 @@ mod tests {
         let max = 921usize << 20;
         for pct in [1usize, 3, 5] {
             assert!(
-                !allocator_pressure_next_with(true, max, 0, Some(0), pct),
+                !allocator_pressure_next_with(true, max, 0, Some(0), pct, true),
                 "prompt return never ends with NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT={pct}"
             );
         }
