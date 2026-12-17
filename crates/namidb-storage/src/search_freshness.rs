@@ -16,7 +16,8 @@
 //! its text changes) carries the newest analysis the writer built for the
 //! index over the rows that differ between the two memtables, forgetting
 //! the rows a flush released; at most two analyses of whole memtables are
-//! built at a time, and a read that needs one waits for a slot. The
+//! built at a time, and a read past the bound that needs one waits for a
+//! slot (within the bound it merges its documents by itself). The
 //! analyses are bounded together by [`fresh_text_shared_max_bytes`]. A read
 //! that cannot use a shared analysis (a transaction overlay, native filter
 //! groups, the memory bound) still takes the exact flat scan past the

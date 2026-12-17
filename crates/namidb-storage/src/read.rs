@@ -333,9 +333,10 @@ struct SnapshotByteCache<K, V> {
 /// `NAMIDB_SNAPSHOT_CACHE_BATCH_EVICT=0` restores the per-victim scan.
 /// Analyses of a whole memtable's unflushed full-text documents shared by
 /// its reads (`Snapshot::shared_text_freshness`) that may be built at once;
-/// a read that finds none free waits for one (before, it collected its own
-/// and, past the bound, took the exact scan of the whole label). An
-/// analysis carried from an earlier one needs none.
+/// a read past the fresh-document bound that finds none free waits for one
+/// (before, it took the exact scan of the whole label); a read within the
+/// bound merges its documents by itself instead of waiting. An analysis
+/// carried from an earlier one needs none.
 #[cfg(feature = "text-index")]
 fn shared_fresh_text_builds() -> &'static tokio::sync::Semaphore {
     static BUILDS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
