@@ -92,7 +92,7 @@ const SMALL_PLAN_PURGE_DELAY_MS: i64 = 1_000;
 /// held 50-140 MiB of freed, not yet returned memory on top of what was in
 /// use. Its resident memory reached 864 MiB (the backstop is 860 MiB) and
 /// 25 statements were refused in 60 minutes; with no delay it peaked at
-/// 765 MiB, with none refused. On 4 GiB the same pool is a small share of
+/// 757-776 MiB in four runs, with none refused. On 4 GiB the same pool is a small share of
 /// the ceiling, and long reads keep the 1 s delay that saves them page
 /// faults.
 pub const PROMPT_PURGE_MAX_BYTES: usize = 2 << 30;

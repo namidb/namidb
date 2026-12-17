@@ -182,8 +182,9 @@ engine taking 768-dimensional vector rows at 100 a second frees 30-60 MB a
 second, and with the 1 s delay the allocator held 50-140 MiB of freed
 memory it had not given back yet. Over 60 minutes resident memory reached
 864 MiB (the backstop is 860 MiB) and 25 statements got a retryable 503;
-with no delay the same build stayed at or under 765 MiB and nothing was
-refused. The cost is page faults: memory freed and used again soon is
+with no delay the same build peaked at 757-776 MiB in four 60-minute runs
+(one of them 8 MiB over 75% of the container, under heavy machine load)
+and nothing was refused. The cost is page faults: memory freed and used again soon is
 given back and faulted in again (the process's system CPU time rose 18% in
 one pair of runs and 2% in another). It is the delay the server already
 switches to from 80% of any ceiling (`NAMIDB_ALLOCATOR_PRESSURE_RETURN`).

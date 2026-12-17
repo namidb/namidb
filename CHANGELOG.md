@@ -2655,10 +2655,13 @@ the entries under Added, Changed and Fixed have the detail.
   allocator now returns freed memory at once (mimalloc purge delay 0, the
   setting the server already used from 80 % of any ceiling;
   `MIMALLOC_PURGE_DELAY` still wins, and `NAMIDB_MEMORY_SMALL_PLAN=0` keeps
-  the large-plan 10 s). Same load, 60 minutes: 360,100 rows written,
-  14,529 queries answered, none refused, resident memory at most 765 MiB
-  (10-minute medians 447-644 MiB). The same build with the 1 s delay
-  reached 864 MiB and refused 24 queries and 1 write (retryable 503).
+  the large-plan 10 s). Same load, 60 minutes, four runs: 360,100 rows
+  written each time, none refused, no errors, resident memory at most
+  757-776 MiB (one run went 8 MiB over 768 MiB, 75 % of the container,
+  during a base build while the machine was heavily loaded; 10-minute
+  medians 390-644 MiB, no growth). The same build with the 1 s delay
+  reached 864 MiB and refused 24 queries and 1 write (retryable 503), and
+  796 MiB with 3 refused queries in a second run.
   Memory freed and used again soon is faulted in again: the process's
   system CPU time rose 18 % in one pair of runs and 2 % in another (not
   a speed measurement). Ceilings above 2 GiB keep their delay.
@@ -2670,8 +2673,10 @@ affects 3.7.0 unless it says otherwise.
 
 - **A 1 GiB engine under a sustained vector load runs close to 75 % of
   its container.** With freed memory returned at once (see **Fixed**),
-  768 dimensions at 100 rows a second for 60 minutes peaked at 765 MiB
-  resident and refused nothing, but the peaks are memory in use: about
+  768 dimensions at 100 rows a second for 60 minutes peaked at 757-776 MiB
+  resident in four runs (the margin to 75 % of the container is about
+  10 MiB and one run crossed it) and refused nothing, but the peaks are
+  memory in use: about
   315 MiB of caches and vector tail tiers, each base build's work, and
   120-150 MiB of partly used allocator pages that cannot be returned.
   Only 60-minute runs on 2 CPUs were measured. A 600,000 x 128 base
