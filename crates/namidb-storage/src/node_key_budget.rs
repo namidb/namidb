@@ -20,7 +20,10 @@
 //! writes its removal (when its values were never flushed) or by the
 //! compaction that merges its flushed values away. The refusal errs on the
 //! side of the storage, never past it. The check costs one hash lookup per
-//! property of a written node; nothing is read from the store.
+//! property of a written node; nothing is read from the store. A record
+//! whose names are exactly the last recorded record's (most rows of a bulk
+//! write) costs one comparison of the names instead
+//! ([`NodeKeyBudget::last_names`]).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -54,6 +57,17 @@ pub(crate) struct NodeKeyBudget {
     staged: Vec<(usize, String)>,
     staged_set: HashSet<String>,
     staged_bytes: u64,
+    /// The names of the last record [`Self::observe`] recorded, in order:
+    /// every one of them is counted (durable or staged) until a name leaves
+    /// the count ([`Self::rollback_to`], [`Self::replace_known`], which
+    /// clear it). A record with exactly these names adds nothing and needs
+    /// no hash lookup: 3.8.0 checked and recorded every property of every
+    /// row with four lookups, which made a bulk CREATE measurably slower
+    /// than 3.7.0.
+    last_names: Vec<String>,
+    /// Slow-path passes (tests).
+    #[cfg(test)]
+    lookups: std::cell::Cell<usize>,
 }
 
 fn catalog_bytes(name: &str) -> u64 {
@@ -117,6 +131,7 @@ impl NodeKeyBudget {
         if self.limits.is_none() {
             return;
         }
+        self.last_names.clear();
         self.known_bytes = names.iter().map(|name| catalog_bytes(name)).sum();
         self.known = names;
         let known = &self.known;
@@ -140,6 +155,11 @@ impl NodeKeyBudget {
         let Some(limits) = self.limits else {
             return Ok(());
         };
+        if self.counted_as_last(properties) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.lookups.set(self.lookups.get() + 1);
         let mut new = 0usize;
         let mut new_bytes = 0u64;
         for name in properties.keys() {
@@ -198,9 +218,11 @@ impl NodeKeyBudget {
     /// Record the names staged record `record_index` adds (after
     /// [`Self::check`] passed and the record was staged).
     pub(crate) fn observe(&mut self, record_index: usize, properties: &BTreeMap<String, Value>) {
-        if self.limits.is_none() {
+        if self.limits.is_none() || self.counted_as_last(properties) {
             return;
         }
+        #[cfg(test)]
+        self.lookups.set(self.lookups.get() + 1);
         for name in properties.keys() {
             if self.known.contains(name.as_str()) || self.staged_set.contains(name.as_str()) {
                 continue;
@@ -209,6 +231,21 @@ impl NodeKeyBudget {
             self.staged_set.insert(name.clone());
             self.staged.push((record_index, name.clone()));
         }
+        // Every name of `properties` is counted now.
+        self.last_names.clear();
+        self.last_names.extend(properties.keys().cloned());
+    }
+
+    /// Whether `properties` has exactly the names of the last recorded
+    /// record, all of which are still counted.
+    #[inline]
+    fn counted_as_last(&self, properties: &BTreeMap<String, Value>) -> bool {
+        !self.last_names.is_empty()
+            && properties.len() == self.last_names.len()
+            && properties
+                .keys()
+                .zip(&self.last_names)
+                .all(|(name, last)| name == last)
     }
 
     /// Forget the names staged records at or after `records` added.
@@ -217,6 +254,7 @@ impl NodeKeyBudget {
             if *index < records {
                 break;
             }
+            self.last_names.clear();
             let (_, name) = self.staged.pop().expect("checked above");
             self.staged_bytes -= catalog_bytes(&name);
             self.staged_set.remove(&name);
@@ -328,6 +366,47 @@ mod tests {
         small.check(&props(&["a", "b"])).unwrap();
         small.observe(0, &props(&["a", "b"]));
         assert!(small.check(&props(&["c"])).is_err());
+    }
+
+    /// Rows with the names of the last recorded row skip the lookups; a
+    /// rollback or a recount that drops one of those names makes the next
+    /// row count them again.
+    #[test]
+    fn rows_with_the_last_rows_names_skip_the_lookups_until_a_name_leaves() {
+        let mut b = budget(3);
+        let row = props(&["s", "v"]);
+        b.check(&row).unwrap();
+        b.observe(0, &row);
+        assert_eq!(b.lookups.get(), 2);
+        for i in 1..1000 {
+            b.check(&row).unwrap();
+            b.observe(i, &row);
+        }
+        assert_eq!(b.lookups.get(), 2, "same names: no lookup");
+        assert_eq!(b.len(), 2);
+        // A rollback past the record that staged the names frees them: the
+        // next row counts them again, and the limit sees them.
+        b.rollback_to(0);
+        assert_eq!(b.len(), 0);
+        b.check(&row).unwrap();
+        b.observe(0, &row);
+        assert_eq!(b.len(), 2);
+        assert!(b.lookups.get() > 2);
+        b.check(&props(&["s", "v", "w"])).unwrap();
+        assert!(b.check(&props(&["s", "v", "w", "x"])).is_err());
+        // A recount that keeps none of them frees them too.
+        b.commit_prefix(1);
+        b.replace_known(HashSet::new());
+        assert_eq!(b.len(), 0);
+        let before = b.lookups.get();
+        b.check(&row).unwrap();
+        b.observe(0, &row);
+        assert_eq!(b.len(), 2, "counted again after the recount");
+        assert!(b.lookups.get() > before);
+        // Other names, or a subset, take the full path.
+        let before = b.lookups.get();
+        b.check(&props(&["s"])).unwrap();
+        assert_eq!(b.lookups.get(), before + 1);
     }
 
     #[test]
