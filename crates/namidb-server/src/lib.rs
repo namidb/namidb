@@ -3981,9 +3981,10 @@ pub async fn acquire_read_admission_for_statement(
 /// The admission deadline is the request's, but never later than half that
 /// limit after arrival (the request's window was sized from the server's
 /// limit before the body, and with it a smaller `timeout_ms`, was read), so
-/// an admitted read always has time to run. A read whose wait left it less
-/// than [`MIN_EXECUTION_LEFT`] is refused as `overloaded`
-/// (`reason: deadline_in_queue`) instead of running into a 504; one whose
+/// an admitted read always has time to run. With read load shedding on, a
+/// read whose wait left it less than [`MIN_EXECUTION_LEFT`] is refused as
+/// `overloaded` (`reason: deadline_in_queue`) instead of running into a 504
+/// (by default it runs with what is left, as in 3.7); one whose
 /// own limit was shorter than that before any wait runs and times out as
 /// before. Returns when it was admitted.
 #[allow(clippy::too_many_arguments)]
@@ -4014,7 +4015,9 @@ pub(crate) async fn admit_read(
     )
     .await?;
     let admitted_at = std::time::Instant::now();
-    if let Some(query_deadline) = query_deadline {
+    // Read load shedding only: by default the read runs with what is left,
+    // as in 3.7 (a fast read may still answer; one that cannot gets its 504).
+    if let Some(query_deadline) = query_deadline.filter(|_| admission::sheds_load()) {
         if enough_before_wait
             && query_deadline.saturating_duration_since(admitted_at) < MIN_EXECUTION_LEFT
         {
@@ -4388,8 +4391,9 @@ pub(crate) fn admission_exhausted_refusal(gate: &str) -> refusal::Refusal {
 }
 
 /// 3.8: the pseudo-knob of a read admitted with less than
-/// [`MIN_EXECUTION_LEFT`] of its time limit left: refused as
-/// `overloaded` (`reason: deadline_in_queue`), never run into a 504.
+/// [`MIN_EXECUTION_LEFT`] of its time limit left: with read load shedding
+/// on, refused as `overloaded` (`reason: deadline_in_queue`), never run into
+/// a 504.
 pub(crate) const DEADLINE_IN_QUEUE: &str = "deadline_in_queue";
 
 /// 3.8: the least time a read must have left when it is admitted.

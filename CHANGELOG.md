@@ -73,8 +73,10 @@ the entries under Added, Changed and Fixed have the detail.
   `search_index_cache_capacity` 503 -> 500 (not retryable); a deadline
   passed while waiting for search workspace 504 -> 503 `overloaded`
   (`deadline_in_queue`, gate `search_workspace`); a deadline passed on a
-  running count seed 504 -> 503 `warming`; a read whose queue wait left
-  less than 20 ms 504 -> 503 `overloaded`. New
+  running count seed 504 -> 503 `warming`; with
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1`, a read whose queue wait left less than
+  20 ms 504 -> 503 `overloaded` (by default it runs with what is left, as
+  in 3.7). New
   `query_too_expensive` (422, GQL 54000, Bolt `ResourceLimitExceeded`).
   `replica_behind` advises 1 s (was 2 s); `overloaded` and
   `memory_pressure` advise a wait computed from the queue's drain rate
@@ -1088,10 +1090,11 @@ the entries under Added, Changed and Fixed have the detail.
   it does not shorten the window of the read slot that follows (3.8.0
   release candidates refused it at the end of the window by default, where
   3.7.0 waited and answered). The admission window is computed from the statement's own limit (a request's
-  smaller `timeout_ms` included), and a read whose queue wait left it less
-  than 20 ms is refused as `overloaded` (`reason: deadline_in_queue`) instead
-  of running into a 504 (a statement whose own limit is shorter than that
-  still gets its 504).
+  smaller `timeout_ms` included). With `NAMIDB_ADMISSION_EARLY_REFUSE=1` a
+  read whose queue wait left it less than 20 ms is refused as `overloaded`
+  (`reason: deadline_in_queue`) instead of running into a 504 (a statement
+  whose own limit is shorter than that still gets its 504); by default it
+  runs with what is left, as in 3.7.
 - **`Retry-After` from the queue.** An `overloaded` refusal advises the
   time the queued reads need to drain at the rate reads have been finishing
   (about a 2 s average), 1-30 s plus up to 20% jitter (2 s before a first
