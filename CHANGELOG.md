@@ -123,13 +123,13 @@ the entries under Added, Changed and Fixed have the detail.
   it at once from 40 % of the ceiling in use, and, started that way, while
   25 % is in use and resident memory reached 60 % of the ceiling within the
   last minute (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`; it also does so
-  from 80 % of the ceiling resident, on every plan, as in 3.7.0; see
+  from 80 % of the ceiling resident, at every ceiling, as in 3.7.0; see
   **Fixed**), caches are reclaimed at 85 % (was 90 %), a statement's
   guaranteed share of the query pool is smaller, and transparent huge pages
   are off for the process under a 2 GiB ceiling and, from 2 GiB, while the
   allocator returns freed memory at once (`MIMALLOC_ALLOW_THP=1` keeps
   them; see **Fixed**). Idle runtime threads are kept 60 s, as in 3.7.0
-  (`NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`). On every plan a
+  (`NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`). At every ceiling a
   concurrent write's fork reserves at most 1/16 of the ceiling, and, while
   the allocator returns memory at once, the watchdog also returns retained
   memory (`NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`);
@@ -298,12 +298,16 @@ the entries under Added, Changed and Fixed have the detail.
 
 **Search**
 
-- Full-text: a search above `NAMIDB_SEARCH_TEXT_MAX_TERMS` (1024) distinct
-  terms, or one that would walk more than
-  `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB) of one segment's postings,
-  fails before any posting is read with 422 `query_too_expensive` (`0`
-  removes each limit); so does a query whose term statistics do not fit
-  the search workspace (3.7 ran the exact flat scan of the whole label).
+- Full-text: two new opt-in limits, both off by default (`0`), so every
+  search 3.7.0 answered is still answered: with
+  `NAMIDB_SEARCH_TEXT_MAX_TERMS` set, a search above that many distinct
+  terms, and with `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` set, one that would
+  walk more than that many bytes of one segment's postings, fails before
+  any posting is read with 422 `query_too_expensive`. (The 3.8.0 release
+  candidates set them to 1024 terms and 1 GiB and refused searches 3.7.0
+  answered, for example one of 1,100 distinct terms.) A query whose term
+  statistics do not fit the search workspace runs the exact flat scan of
+  the whole label, as in 3.7.
   MaxScore takes up to `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` (256; 3.7: 64)
   terms. Hits and scores are unchanged.
 - Vector, with RaBitQ codes: by default the probe width and the first exact
@@ -1054,8 +1058,8 @@ the entries under Added, Changed and Fixed have the detail.
   is a retryable 503 `warming` (with `eta_ms`) instead of a 504. A 504
   `timeout` now says how the time was spent (`queued_ms`, `executed_ms`,
   `timeout_ms`). New `query_too_expensive` (422, gql 54000, Bolt
-  `ResourceLimitExceeded`) for a full-text search refused by its cost bound
-  before any read. Codes on answers that had none: `writer_busy`
+  `ResourceLimitExceeded`) for a full-text search refused by an opt-in cost
+  bound before any read. Codes on answers that had none: `writer_busy`
   (`applied: false`), `writer_unavailable`, `namespace_unavailable`,
   `storage_degraded` (the persistence-degraded 507; Bolt no longer
   `TransientError`), `storage_error` (retryable store or file-system
@@ -1162,8 +1166,8 @@ the entries under Added, Changed and Fixed have the detail.
   256 and 512 MiB all answered on both. At 20,000,000 bytes, under the
   process's own footprint, every BM25 is still refused, and RETURN 1 is now
   refused too (0 of 20, was 18 of 20): the idle RSS (21.3-21.9 MB) stays
-  above the 21 MB backstop. On a 4.8 GiB ceiling with 2 CPUs (the 6 GiB
-  plan) and 4 hybrid k=40 + 1 chained OPTIONAL MATCH clients over 200,000
+  above the 21 MB backstop. On a 4.8 GiB ceiling with 2 CPUs (a 6 GiB
+  container) and 4 hybrid k=40 + 1 chained OPTIONAL MATCH clients over 200,000
   passages with embeddings, neither build refused anything (0
   `memory_pressure` before and after, so that report did not reproduce
   here); peak RSS 1,375 MiB against 1,888 MiB, 1,212 against 1,792 MiB at
@@ -1176,19 +1180,19 @@ the entries under Added, Changed and Fixed have the detail.
   `NAMIDB_MEMORY_GUARD_BASIS=rss`; the released wrapper counts with `rss`
   too, since checking the switch at every allocation would cost more than
   the count, and nothing reads it).
-- **Small plans.** Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0`
+- **Small engines.** Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0`
   turns it off): freed memory goes back at once from 40 % of the ceiling
   in use (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`, then while 25 % is in
   use and resident memory reached 60 % of the ceiling within a minute; the
   purge delay otherwise stays 10 s, see **Fixed**), a statement's
   guaranteed share of the query pool is min(budget/8, pool/16, 64 MiB) and
-  caches are reclaimed at 85% (was 90%). For every
-  plan a concurrent write's fork reserves
+  caches are reclaimed at 85% (was 90%). At every
+  ceiling a concurrent write's fork reserves
   at most 1/16 of the ceiling for its projected growth.
 - **Retained memory is returned.** The watchdog purges when RSS minus
   in use is above 10% of the ceiling (at most every 5 s) while the
   allocator returns memory at once (from 80 % of the ceiling resident, or
-  on a small plan from 40 % in use, when it also reaches idle blocking
+  on a small engine from 40 % in use, when it also reaches idle blocking
   threads with fewer tasks than there are idle threads; before the final
   3.8.0 change it
   purged at any level, which made reads far from the ceiling fault their
@@ -1196,7 +1200,7 @@ the entries under Added, Changed and Fixed have the detail.
   huge pages, purged every 5 s for nothing while idle) and, under an
   8 GiB ceiling, once per idle period after 2 s with no statement running
   or started. After a 20 s burst of 8
-  hybrid k=40 clients on the 6 GiB plan, RSS fell from 943 to 860 MiB in
+  hybrid k=40 clients on a 6 GiB container, RSS fell from 943 to 860 MiB in
   1 s and to 730 MiB in 30 s (before this change: 1,078, then 937 MiB after 30 s).
   What stays (about 300 MiB over 420 MiB in use) did not go with more
   purges; most likely pages that still hold a live block, which mimalloc
@@ -1442,16 +1446,17 @@ the entries under Added, Changed and Fixed have the detail.
   cursor twice per scored document to find the next due block.
 - Full-text search: new storage error `SearchQueryTooExpensive`
   (deterministic; change the query, do not retry), raised before any posting
-  is read when a query has more distinct analysed terms than
-  `NAMIDB_SEARCH_TEXT_MAX_TERMS` (default 1024; `0` = no limit; phrase words
-  count, and each prefix `foo*` counts once, not its up to 64 expansions,
-  so a statement answers or fails the same way with or without the
-  full-text index), when a multi-term window-scorer search would
-  walk more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB; `0` = no limit)
-  of one segment's postings, or when the query's term statistics do not fit
-  the search workspace (3.7 sent that last case to the exact flat scan of the
-  whole label). It answers 422 `query_too_expensive` over HTTP (Bolt
-  `ResourceLimitExceeded`; see the error contract above). Every
+  is read only when an operator opts in: when a query has more distinct
+  analysed terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS` (default `0`, no limit;
+  phrase words count, and each prefix `foo*` counts once, not its up to 64
+  expansions, so a statement answers or fails the same way with or without
+  the full-text index), or when a multi-term window-scorer search would walk
+  more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (default `0`, no limit) of
+  one segment's postings. A query whose term statistics do not fit the
+  search workspace goes to the exact flat scan of the whole label, as in
+  3.7 (the release candidates refused it). It answers 422
+  `query_too_expensive` over HTTP (Bolt `ResourceLimitExceeded`; see the
+  error contract above). Every
   posting store round now checks the statement deadline and cancel flag
   first.
 - Full-text search: the decoded-block cache takes read locks for
@@ -2395,6 +2400,15 @@ the entries under Added, Changed and Fixed have the detail.
 
 ### Fixed
 
+- **A clean shutdown during an index build logged an error (3.8.0 release
+  candidates).** Stopping a server while it created an index (an automatic
+  one after filtered reads, for example) could log `ERROR background
+  compaction failed ... Error joining spawned task: task N was cancelled`:
+  the stopping runtime cancelled the store task the index's compaction pass
+  waited for. Nothing was lost (the pass never installed, and the next
+  start redoes it); such a pass is now logged at INFO as cancelled by the
+  shutdown. Any other compaction failure is still an ERROR.
+
 - **A thread could deadlock on itself when a runtime shut down during a
   cache miss (also in 3.7.0).** The in-memory cache under the object-range
   cache held its lock while it spawned the fetch of a miss; on a runtime
@@ -2945,13 +2959,13 @@ the entries under Added, Changed and Fixed have the detail.
   (four runs: 757-776 MiB) and of 1 s up to 8 GiB (the same build with
   1 s at 1 GiB reached 864 MiB and refused 24 queries and 1 write in one
   run, 796 MiB and 3 refused queries in another), and that made reads on
-  small plans slower than 3.7.0 (next entry). On a 2 GiB container
+  small engines slower than 3.7.0 (next entry). On a 2 GiB container
   (ceiling 1.6 GiB) the same load holds 15-38 % of the ceiling in use and
   stays out of prompt-return mode unless resident memory reaches 80 %:
   resident memory peaked at 1,309 MiB (64 % of the container, 80 % of the
   ceiling, where the 80 % rule takes over; earlier 3.8.0 builds: 1,297
   MiB), 360,100 rows written, nothing refused, no errors (one run).
-- **Small plans read slower than 3.7.0 (3.8.0 release candidates only).**
+- **Small engines read slower than 3.7.0 (3.8.0 release candidates only).**
   Under an 8 GiB ceiling the candidates returned freed memory after 1 s
   (at once at a ceiling of 1 GiB or less) whatever was in use, and the
   watchdog purged retained memory at any level. A read that reuses its
@@ -2963,7 +2977,7 @@ the entries under Added, Changed and Fixed have the detail.
   and 30-45 % longer at 1.6 to 6.4 GiB. Freed memory now goes back at
   once only in prompt-return mode (see the entry above), the busy
   retained purge runs only there, and idle runtime threads are kept 60 s
-  again (the candidates: 10 s on small plans, so a read load kept
+  again (the candidates: 10 s on small engines, so a read load kept
   starting threads that faulted their heaps in). Measured on the final
   code with the same read, every engine on its own core of one machine at
   the same time, two copies of 3.7.0 built by the same toolchain as the
@@ -3067,7 +3081,7 @@ Found in the release verification and not fixed in 3.8.0; each one also
 affects 3.7.0 unless it says otherwise.
 
 - **A read that reuses much working memory can still be slower on a very
-  small plan than on 3.7.0 (3.8.0 only).** On a 512 MiB container
+  small engine than on 3.7.0 (3.8.0 only).** On a 512 MiB container
   (ceiling 410 MiB, cache 128 MiB) warmed by 50,000 values of 4 KB, the
   read of 400 values of 4 KB described under **Fixed** averaged 87-147 ms
   in five runs on the final code against 87-100 ms for the 3.7.0 copies
@@ -3089,13 +3103,13 @@ affects 3.7.0 unless it says otherwise.
   `NAMIDB_MEMORY_SMALL_PLAN=0`).
 
 - **Flushes and compactions with very many property names are a little
-  slower on a small plan than on 3.7.0 (3.8.0 only).** With 40,000
+  slower on a small engine than on 3.7.0 (3.8.0 only).** With 40,000
   distinct node property names in the namespace and a 4 GiB ceiling,
   a flush of 1,000 nodes took 3-6 % longer than on 3.7.0 and a compaction
   2-5 % longer (two paired runs of four and three rounds, a second 3.7.0
   copy within 1-3 % on flush). Transparent huge pages are no longer the
   cause: from a 2 GiB ceiling they stay on unless the allocator returns
-  freed memory at once (they were off on every small plan, and that flush
+  freed memory at once (they were off on every small engine, and that flush
   was 4-9 % slower), and the same build with `MIMALLOC_ALLOW_THP=1` or
   `NAMIDB_MEMORY_SMALL_PLAN=0` measured the same 3 %. The rest is not
   found; the allocation counter of the next entry is one candidate.

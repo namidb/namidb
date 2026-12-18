@@ -670,14 +670,15 @@ from the block's directory entry and a posting that does not fit them cannot
 agree with it, so such a block fails closed exactly as before. Nothing on disk
 changed.
 
-Before any posting is read, a search fails with `SearchQueryTooExpensive`
-when it has more distinct analysed terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS`
-(1024; prefix expansions are counted once expanded), or when the window
-scorer would have to walk more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (1 GiB)
-of one segment's postings in a multi-term query. The error is deterministic;
-the statement must change, not be retried. (3.7 sent a query whose terms did
-not fit the coordinator's term statistics to the exact flat scan of the whole
-label instead.) Every store round of either scorer first checks the
+Two opt-in limits, off by default (`0`) as 3.7 had none: before any
+posting is read, a search fails with `SearchQueryTooExpensive` when it has
+more distinct analysed terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS` (each prefix
+`foo*` counts once, as typed), or when the window scorer would have to walk
+more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` of one segment's postings in a
+multi-term query. The error is deterministic; the statement must change, not
+be retried. A query whose terms do not fit the coordinator's term statistics
+(192 bytes per term in the search workspace) goes to the exact flat scan of
+the whole label, as in 3.7. Every store round of either scorer first checks the
 statement's deadline and cancel flag, and the scoring loops check them every
 1,024 documents, so a search stops at its deadline with only the reads already
 in flight left to finish.

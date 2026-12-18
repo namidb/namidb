@@ -2261,6 +2261,19 @@ async fn run_worker(
                     "background compaction pass abandoned at its install; the next pass redoes it"
                 );
             }
+            // The runtime is stopping (a clean shutdown) and cancelled the
+            // store task this pass waited for: the pass did not install, and
+            // the next start redoes it from the manifest. Work the process
+            // cancelled itself is not an error.
+            Err(error) if cancelled_by_runtime_shutdown(&error) => {
+                info!(
+                    namespace = %namespace,
+                    ?trigger,
+                    %error,
+                    "background compaction pass cancelled by shutdown; the next start redoes it"
+                );
+                return;
+            }
             Err(error) => {
                 error!(
                     namespace = %namespace,
@@ -3696,6 +3709,23 @@ fn compaction_start_deferred() -> bool {
 
 fn is_cancelled(cancel: Option<&watch::Receiver<bool>>) -> bool {
     cancel.is_some_and(|receiver| *receiver.borrow())
+}
+
+/// Whether `error` comes from a task the runtime cancelled (a store call's
+/// blocking task dropped while the runtime shuts down), at any depth of its
+/// source chain.
+fn cancelled_by_runtime_shutdown(error: &namidb_storage::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = current {
+        if cause
+            .downcast_ref::<tokio::task::JoinError>()
+            .is_some_and(tokio::task::JoinError::is_cancelled)
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -7185,5 +7215,30 @@ mod tests {
         // An ALTER forgets the failures.
         reset_text_reanalysis_failures(namespace, "legacy_ft");
         assert_eq!(state(&legacy, true), None);
+    }
+
+    /// A store task cancelled by the runtime's shutdown is a cancelled
+    /// pass, logged as information, not "background compaction failed";
+    /// a task that failed on its own still is an error.
+    #[tokio::test]
+    async fn a_store_task_cancelled_by_shutdown_is_not_a_compaction_failure() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        let cancelled = task.await.unwrap_err();
+        assert!(cancelled.is_cancelled());
+        let error = namidb_storage::Error::ObjectStore(object_store::Error::JoinError {
+            source: cancelled,
+        });
+        assert!(super::cancelled_by_runtime_shutdown(&error), "{error}");
+
+        let panicked = tokio::spawn(async { panic!("store task failed") })
+            .await
+            .unwrap_err();
+        assert!(panicked.is_panic());
+        let error =
+            namidb_storage::Error::ObjectStore(object_store::Error::JoinError { source: panicked });
+        assert!(!super::cancelled_by_runtime_shutdown(&error), "{error}");
+        let error = namidb_storage::Error::Io(std::io::Error::other("disk"));
+        assert!(!super::cancelled_by_runtime_shutdown(&error), "{error}");
     }
 }

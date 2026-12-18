@@ -9236,8 +9236,9 @@ async fn bm25_ranked(
     if parsed.is_empty() {
         return Ok(Vec::new());
     }
-    // 3.8: a query with more distinct terms than NAMIDB_SEARCH_TEXT_MAX_TERMS
-    // fails here, before the index or the flat scan reads anything.
+    // 3.8: with the opt-in NAMIDB_SEARCH_TEXT_MAX_TERMS set (off by
+    // default), a query with more distinct terms fails here, before the
+    // index or the flat scan reads anything.
     namidb_storage::text::check_text_query_cost(&parsed)?;
 
     // (`text-index`): serve from a registered full-text index that covers

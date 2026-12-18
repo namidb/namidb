@@ -2126,34 +2126,30 @@ async fn index_expanded_text_query(
     generation: &OpenedTextGeneration,
     query: &crate::text::TextQuery,
 ) -> Result<Option<(crate::text::TextQuery, Vec<IndexPrefixExpansion>)>> {
-    // 3.8: a query over either limit fails before any posting is read; 3.7
-    // answered the workspace cap with `None`, which sent it to the exact
-    // flat scan of the whole label, a far costlier route.
+    // A query over the opt-in term limit fails before any posting is read.
     crate::text::check_text_query_cost(query)?;
+    // More terms than the search workspace can hold statistics for: the
+    // exact flat scan answers it, as in 3.7 (an earlier 3.8 build refused
+    // it, which refused statements 3.7 answered).
     let term_cap = crate::search_workspace::shared_search_workspace()
         .capacity_bytes()
         .checked_div(COORDINATOR_TEXT_TERM_BYTES)
         .unwrap_or(0);
-    let within_workspace = |terms: usize| -> Result<()> {
+    let over_workspace = |terms: usize| -> bool {
         if terms > term_cap {
-            return Err(Error::SearchQueryTooExpensive {
-                index_kind: "full-text",
-                measure: "terms",
-                value: u64::try_from(terms).unwrap_or(u64::MAX),
-                limit: u64::try_from(term_cap).unwrap_or(u64::MAX),
-                setting: "NAMIDB_SEARCH_WORKSPACE_MAX_BYTES",
-                detail: format!(
-                    "the statistics of {terms} terms do not fit the search workspace \
-                     ({COORDINATOR_TEXT_TERM_BYTES} bytes per term)"
-                ),
-            });
+            tracing::debug!(
+                terms,
+                term_cap,
+                "full-text query statistics exceed the search workspace; using the exact scan"
+            );
+            return true;
         }
-        Ok(())
+        false
     };
     // The term limit (`NAMIDB_SEARCH_TEXT_MAX_TERMS`) counts the typed
     // query, prefixes once each, and the caller checked it before any
-    // posting was read; the expansions (at most 64 per prefix) are bounded
-    // here by the workspace only, as on the exact scan.
+    // posting was read; the expansions (at most 64 per prefix) only count
+    // against the workspace: past it, the exact scan answers.
     let mut expanded = query.clone();
     expanded.prefixes.clear();
     let mut prefix_expansions = Vec::with_capacity(query.prefixes.len());
@@ -2162,7 +2158,9 @@ async fn index_expanded_text_query(
         .into_iter()
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
-    within_workspace(terms.len())?;
+    if over_workspace(terms.len()) {
+        return Ok(None);
+    }
     for prefix in &query.prefixes {
         use futures::{StreamExt, TryStreamExt};
 
@@ -2187,7 +2185,9 @@ async fn index_expanded_text_query(
                 prefix_terms.insert(value);
                 // The union of every segment's candidates, before the first
                 // 64 are selected: only its memory is bounded here.
-                within_workspace(prefix_terms.len())?;
+                if over_workspace(prefix_terms.len()) {
+                    return Ok(None);
+                }
             }
         }
         if prefix_terms.len() < crate::text::PREFIX_EXPANSION_LIMIT && !every_segment_exhausted {
@@ -2231,7 +2231,9 @@ async fn index_expanded_text_query(
                 return Ok(None);
             }
             terms.insert(term);
-            within_workspace(terms.len())?;
+            if over_workspace(terms.len()) {
+                return Ok(None);
+            }
         }
     }
     expanded.terms = terms.into_iter().collect();

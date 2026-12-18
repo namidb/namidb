@@ -8,7 +8,7 @@ stopped as they grew.
 The resident set also holds memory that nobody uses any more. mimalloc keeps
 freed pages committed for its purge delay (10 s in the server), and the free
 pages of a thread's heap stay in that heap until the thread allocates or
-collects again. On small plans that retained memory was a large share of
+collects again. On small engines that retained memory was a large share of
 the ceiling, so a quiet engine refused statements, and a burst of a few
 search statements stopped the others, for memory that was already free.
 
@@ -51,7 +51,7 @@ ceiling one second later, any statement that grows is stopped, as in 3.7.
 
 The reclaim watchdog (every 500 ms) clears the reconstructible caches when
 the guard value reaches the reclaim threshold: 90% of the ceiling, 85% on a
-small plan. When only RSS is that high, it purges instead of clearing the
+small engine. When only RSS is that high, it purges instead of clearing the
 caches. When RSS is at or above the backstop, RSS decides, as on the `rss`
 basis: the caches are cleared, because a purge cannot bring down what it
 does not see (pages that still hold one live block, memory outside the
@@ -140,7 +140,7 @@ charges against the per-query budget (a step measures about 2 KB):
 
 - statements being planned at once may take, together, the query pool (75%
   of the ceiling) or the planner's own floor (320 MiB, 20,480 steps) when
-  that is larger, but never more than 80% of the ceiling, so on every plan
+  that is larger, but never more than 80% of the ceiling, so at every ceiling
   many 2,048-step patterns (32 MiB each) plan at once (four 1,500-step
   patterns on a 1.6 GB ceiling are admitted together);
 - a planning also starts only when the memory in use plus its estimate stays
@@ -176,7 +176,7 @@ Purges run:
 - from the watchdog, when retained memory (RSS minus in use) is more than
   `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` of the ceiling (10%), at most once
   every 5 s, while the allocator returns freed memory at once (from 80% of
-  the ceiling resident, or on a small plan from 40% of it in use; then it
+  the ceiling resident, or on a small engine from 40% of it in use; then it
   also reaches the idle blocking threads, with fewer tasks than there are
   idle threads, so the pool does not grow; far from
   the ceiling such a purge made the next reads fault their memory in again,
@@ -188,18 +188,18 @@ Purges run:
   at least 32 MiB (or 1% of the ceiling) retained. The default is 2 s under
   an 8 GiB ceiling and off at 8 GiB and above (or with
   `NAMIDB_MEMORY_SMALL_PLAN=0`): the next statement takes fresh pages from
-  the kernel on every thread, which 3.7 never made it do. On those plans
+  the kernel on every thread, which 3.7 never made it do. On those engines
   retained memory under `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` of the
   ceiling is not returned while the process is idle.
 
 `namidb_memory_purges_total{trigger="reclaim|probe|idle|retained"}` counts
 them.
 
-## Small plans
+## Small engines
 
-A ceiling under 8 GiB is a small plan. Unless `NAMIDB_MEMORY_SMALL_PLAN=0`:
+A ceiling under 8 GiB makes a small engine. Unless `NAMIDB_MEMORY_SMALL_PLAN=0`:
 
-| setting | small plan | otherwise |
+| setting | small engine | otherwise |
 |---|---|---|
 | freed memory returned at once (purge delay 0) | from 40% of the ceiling in use (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`), until under 25% in use or no RSS sample at 60% of the ceiling for 60 s; or from 80% resident until under 75% | from 80% resident until under 75% |
 | mimalloc purge delay otherwise (`MIMALLOC_PURGE_DELAY` still wins) | 10 s | 10 s |
@@ -262,19 +262,19 @@ container the same load holds 15-38% of the ceiling in use and stays out
 of the mode unless RSS reaches 80% of the ceiling: RSS peaked at
 1,309 MiB (80% of the ceiling) and nothing was refused.
 
-For every plan a concurrent write's fork reserves at most 1/16 of the
+At every ceiling a concurrent write's fork reserves at most 1/16 of the
 ceiling for its projected growth (it reserved up to the whole projection
 before). The per-query `auto` budget (`NAMIDB_QUERY_MEMORY_MAX_BYTES`) is
-half the ceiling on every plan, as in 3.7 (a 3.8 candidate used a quarter
-on small plans, which refused statements 3.7.0 answered on every hosted
-plan).
+half the ceiling at every ceiling, as in 3.7 (a 3.8 candidate used a quarter
+under an 8 GiB ceiling, which refused statements 3.7.0 answered at
+those ceilings).
 
 ## Settings
 
 | variable | default | meaning |
 |---|---|---|
 | `NAMIDB_MEMORY_GUARD_BASIS` | `in_use` | `in_use`: guard the memory in use, with the 105% RSS backstop. `rss`: the 3.7 guard on RSS alone; the allocator wrapper keeps counting (an inlined thread-local add per allocation and per free, cheaper than checking the switch there), but nothing reads the count. Any other value stops the start-up. |
-| `NAMIDB_MEMORY_SMALL_PLAN` | on | `0` keeps the large-plan defaults under 8 GiB. |
+| `NAMIDB_MEMORY_SMALL_PLAN` | on | `0` keeps the large-engine defaults under 8 GiB. |
 | `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS` | 60 s, as in 3.7.0 | How long an idle blocking-pool thread is kept. The 3.8.0 release candidates used 10 s under an 8 GiB ceiling, so that an exiting thread gave its heap back sooner; a read load that keeps starting threads then faulted its heaps in again. In prompt-return mode the busy retained purge reaches idle threads instead. |
 | `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT` | `40` under an 8 GiB ceiling, off at 8 GiB and above or with `NAMIDB_MEMORY_SMALL_PLAN=0` | Share of the ceiling in use from which freed memory goes back at once. Started that way, it lasts while the memory in use stays within 15 points of it (at least 1%) and RSS reached 60% of the ceiling within the last minute, or while RSS is over 75%. `0`: only the 80% RSS rule. Needs the `in_use` basis. |
 | `NAMIDB_MEMORY_PURGE_IDLE_MS` | `2000` under an 8 GiB ceiling, off at 8 GiB and above or with `NAMIDB_MEMORY_SMALL_PLAN=0` | Idle time (no statement running or started) before the once-per-idle-period purge; `0` turns it off. |
@@ -385,7 +385,7 @@ and the probe answered 503, as 3.7.0 does, where that build had admitted
 a statement collecting 514 MB and been killed for memory. Give the
 process at least 64 MiB.
 
-The 6 GiB plan (ceiling 4.8 GiB, `NAMIDB_CACHE_MAX_BYTES` 1.5 GiB),
+A 6 GiB container (ceiling 4.8 GiB, `NAMIDB_CACHE_MAX_BYTES` 1.5 GiB),
 200,000 passages with embeddings, closed loop for 60 s:
 
 | clients | before: refusals, peak / final RSS | after |
@@ -394,9 +394,9 @@ The 6 GiB plan (ceiling 4.8 GiB, `NAMIDB_CACHE_MAX_BYTES` 1.5 GiB),
 | 8 hybrid k=40 + 2 chained OPTIONAL MATCH | 0, 1,733 / 1,658 MiB | 0, 1,663 / 1,409 MiB |
 
 The baseline refused nothing here either, so the refusals reported earlier
-on this plan did not reproduce with this data.
+at this size did not reproduce with this data.
 
-After a 20 s burst of 8 hybrid k=40 clients on the same plan (measured
+After a 20 s burst of 8 hybrid k=40 clients on the same engine (measured
 while the busy retained purge ran at any level, before 3.8.0 limited it to
 the prompt-return mode; the idle purge after 2 s without statements is
 unchanged):
@@ -411,4 +411,4 @@ About 300 MiB of resident memory above what is in use stayed after more
 purges. It is most likely pages that still hold a live block, which
 mimalloc cannot return (not verified). In a separate run with 512 MiB and
 50,000 passages, `MIMALLOC_PURGE_DELAY=0` left 51 MB of it against 85 MB
-with the small-plan 1 s delay (one run each).
+with the small-engine 1 s delay (one run each).

@@ -3,8 +3,11 @@
 //! - A query with more than 64 distinct terms (3.7's MaxScore limit) answers
 //!   from the full-text index with exactly the exact scan's hits and scores,
 //!   on a lone FT4 base and on FT4 segments.
-//! - A query with more distinct terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS`
-//!   (default 1,024) fails with the typed `SearchQueryTooExpensive` on every
+//! - By default there is no term limit (3.7 answered every such query):
+//!   1,025 and 5,000 distinct terms answer on every route with the flat
+//!   scan's scores.
+//! - With the opt-in `NAMIDB_SEARCH_TEXT_MAX_TERMS=1024`, a query with more
+//!   distinct terms fails with the typed `SearchQueryTooExpensive` on every
 //!   route, the flat scan included; 1,024 terms still answer.
 //! - The limit counts what the query names, each prefix (`foo*`) once
 //!   (the index routes counted its up-to-64 expansions, the
@@ -29,8 +32,8 @@ use namidb_storage::{NamespacePaths, NodeWriteRecord, Snapshot, WriterSession};
 use object_store::memory::InMemory;
 use object_store::ObjectStore;
 
-const LABEL: &str = "Fragmento";
-const INDEX: &str = "frag_text";
+const LABEL: &str = "Passage";
+const INDEX: &str = "passage_text";
 const DOCS: u64 = 1_200;
 const COMMON: u64 = 40;
 const VOCABULARY: u64 = 500;
@@ -39,7 +42,7 @@ fn schema() -> Schema {
     SchemaBuilder::new()
         .label(LabelDef {
             name: LABEL.into(),
-            properties: vec![PropertyDef::new("texto", DataType::Utf8, true).unwrap()],
+            properties: vec![PropertyDef::new("body", DataType::Utf8, true).unwrap()],
         })
         .unwrap()
         .build()
@@ -77,7 +80,7 @@ fn record(doc: u64) -> NodeWriteRecord {
 
 fn record_with(body: String) -> NodeWriteRecord {
     let mut properties = BTreeMap::new();
-    properties.insert("texto".into(), CoreValue::Str(body));
+    properties.insert("body".into(), CoreValue::Str(body));
     NodeWriteRecord {
         properties,
         schema_version: 1,
@@ -125,7 +128,7 @@ async fn writer_of(
     if layout != Layout::Flat {
         writer
             .register_text_index(
-                TextIndexDescriptor::new(INDEX.into(), LABEL.into(), vec!["texto".into()]),
+                TextIndexDescriptor::new(INDEX.into(), LABEL.into(), vec!["body".into()]),
                 false,
             )
             .await
@@ -163,7 +166,7 @@ async fn search(
     k: usize,
 ) -> Result<Vec<(NodeId, u64)>, ExecError> {
     let cypher = format!(
-        "CALL search.bm25({{label: '{LABEL}', text_properties: ['texto'], query: $q, k: {k}}}) \
+        "CALL search.bm25({{label: '{LABEL}', text_properties: ['body'], query: $q, k: {k}}}) \
          YIELD node, score RETURN node, score"
     );
     let mut params = Params::new();
@@ -239,7 +242,47 @@ async fn many_term_searches_match_the_exact_scan_on_every_layout() {
     }
 }
 
+/// One test owns the process environment's term limit: first unset (the
+/// default), then the opt-in limit of 1,024 (tests of one binary may share a
+/// process, so no other test here reads or sets it).
 #[tokio::test]
+async fn the_term_limit_is_opt_in_and_typed_on_every_route() {
+    std::env::remove_var("NAMIDB_SEARCH_TEXT_MAX_TERMS");
+    more_terms_than_1024_answer_by_default_on_every_route().await;
+    std::env::set_var("NAMIDB_SEARCH_TEXT_MAX_TERMS", "1024");
+    more_terms_than_the_limit_fail_typed_on_every_route().await;
+    prefixes_count_once_against_the_term_limit_on_every_route().await;
+    std::env::remove_var("NAMIDB_SEARCH_TEXT_MAX_TERMS");
+}
+
+async fn more_terms_than_1024_answer_by_default_on_every_route() {
+    let flat = writer("default-limit-flat", Layout::Flat).await;
+    let flat_snapshot = flat.snapshot();
+    let mut expected = Vec::new();
+    for terms in [1_025usize, 5_000] {
+        let text = query(terms, 13, 10_000);
+        let rows = search(&flat_snapshot, &text, 10)
+            .await
+            .unwrap_or_else(|error| panic!("flat: {terms} terms must answer: {error}"));
+        assert_eq!(rows.len(), 10, "flat {terms} terms");
+        expected.push((terms, text, rows));
+    }
+    for (layout, name) in [
+        (Layout::Ft4Base, "default-limit-base"),
+        (Layout::Ft4Segments, "default-limit-segments"),
+    ] {
+        let indexed = writer(name, layout).await;
+        let snapshot = indexed.snapshot();
+        for (terms, text, rows) in &expected {
+            let got = search(&snapshot, text, 10)
+                .await
+                .unwrap_or_else(|error| panic!("{layout:?}: {terms} terms must answer: {error}"));
+            let scores = |rows: &[(NodeId, u64)]| rows.iter().map(|(_, s)| *s).collect::<Vec<_>>();
+            assert_eq!(scores(&got), scores(rows), "{layout:?} {terms} terms");
+        }
+    }
+}
+
 async fn more_terms_than_the_limit_fail_typed_on_every_route() {
     for (layout, name) in [
         (Layout::Flat, "term-limit-flat"),
@@ -266,7 +309,6 @@ async fn more_terms_than_the_limit_fail_typed_on_every_route() {
     }
 }
 
-#[tokio::test]
 async fn prefixes_count_once_against_the_term_limit_on_every_route() {
     let prefixes = |n: u8| {
         (b'a'..b'a' + n)

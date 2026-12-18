@@ -20,7 +20,7 @@ multi-tenant server) waits for it:
 Until then `?ready=warm` answers 503 with code `warming` (retryable,
 `Retry-After`, `details.what: "namespace_warm_up"`, `details.waiting_for`,
 and the full `warm` object). A degraded namespace answers its own 503 first.
-An orchestrator, load balancer or the hosted data plane should route traffic
+An orchestrator, load balancer or proxy in front of the engine should route traffic
 to a node only once `?ready=warm` is 200; liveness probes stay on
 `/v0/livez`.
 
