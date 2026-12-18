@@ -15,7 +15,7 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
-## [3.8.0] - 2026-12-14
+## [3.8.0] - 2026-12-18
 
 3.8.0 is a minor release. It closes the findings of a three-node load test
 of 3.7.0 and a set of search defects. Writes say where
@@ -25,8 +25,8 @@ the L0 merge keeps going under write pressure, vector base builds run on
 several threads, the periodic orphan sweep also runs during a long load,
 and the relationship endpoints of a batch are resolved with fewer object
 reads. Every refusal now answers in one error contract (code, retryable,
-`Retry-After` only when retrying helps), read admission refuses early and
-gracefully instead of queueing past its deadline, the memory guard compares
+`Retry-After` only when retrying helps), read admission can refuse early
+instead of queueing past its deadline (opt-in), the memory guard compares
 the memory in use instead of the resident set, `/v0/health?ready=warm`
 reports when a namespace answers at normal latency, and a one-round-trip
 commit is available as an opt-in. Search is faster: RaBitQ probes scan
@@ -90,12 +90,13 @@ the entries under Added, Changed and Fixed have the detail.
 
 **Admission and memory**
 
-- `NAMIDB_QUERY_ADMISSION_WAIT_MS` defaults to 10 s (was 30 s); set
-  `30000` for the 3.7 window.
-- A read is refused at once with 503 `overloaded` (`expected_wait`, gate
-  `read_slots`) when the queue's measured drain rate says it cannot be
-  admitted within its window (`NAMIDB_ADMISSION_EARLY_REFUSE=0` turns this
-  off); `NAMIDB_READ_QUEUE_MAX` is an optional hard bound (0, none, by
+- Load shedding is opt-in; by default reads and HTTP requests wait as in
+  3.7 (a 30 s admission window, `NAMIDB_QUERY_ADMISSION_WAIT_MS`). With
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` a read is refused at once with 503
+  `overloaded` (`expected_wait`, gate `read_slots`) when the queue's
+  measured drain rate says it cannot be admitted within its window (3.8.0
+  release candidates had this on and a 10 s window by default, and refused
+  queued reads that 3.7.0 waited for and answered); `NAMIDB_READ_QUEUE_MAX` is an optional hard bound (0, none, by
   default) and `NAMIDB_READ_QUEUE_COLD_MAX` defaults to 0 (no bound before
   the first drain sample).
 - Read slots are adaptive when `NAMIDB_MAX_CONCURRENT_QUERIES` is unset
@@ -107,9 +108,10 @@ the entries under Added, Changed and Fixed have the detail.
   outside the caches reaches `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of what
   the process may use (`0` turns it off); a read that waited for its slot
   checks memory again before it runs.
-- A request over `NAMIDB_HTTP_MAX_CONCURRENCY` (1024) waits at most the
-  admission window, then gets 503 `overloaded` (gate `http`, `queue_full`);
-  3.7 waited without a bound (`NAMIDB_HTTP_SHED=0` restores that). The
+- With `NAMIDB_HTTP_SHED=1` a request over `NAMIDB_HTTP_MAX_CONCURRENCY`
+  (1024) waits at most the admission window, then gets 503 `overloaded`
+  (gate `http`, `queue_full`); by default it waits without a bound, as in
+  3.7. The
   health, readiness, version and metrics probes are outside that cap, and
   `/v0/admin/*` has its own cap, `NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY` (64).
 - The memory guard compares `NAMIDB_MEMORY_MAX_BYTES` with the memory in
@@ -1084,7 +1086,8 @@ the entries under Added, Changed and Fixed have the detail.
   measurement). `memory_pressure` advises the average statement time plus
   the reclaim interval, 1-30 s; it says "split the request" only when the
   request's projected headroom is at least 1 MiB.
-- **Read admission that degrades gracefully.** A read that would queue
+- **Read admission that can degrade gracefully (opt-in).** With
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1`, a read that would queue
   for a read slot is refused at once with 503 `overloaded`
   (`reason: expected_wait`) when, at the rate reads have been leaving the
   full gate over the last 10 s (from at least 20 such completions in at least
@@ -1097,10 +1100,11 @@ the entries under Added, Changed and Fixed have the detail.
   `reason: queue_full`. With no rate and no cold bound the window decides,
   as in 3.7 (a 16 x slots default refused 75-85% of a burst from idle that
   3.7.0 served).
-  `NAMIDB_ADMISSION_EARLY_REFUSE=0` turns the early refusals off.
-  **Behaviour change:** the default admission window
-  (`NAMIDB_QUERY_ADMISSION_WAIT_MS`) is 10 s (was 30 s), still at most half
-  the time limit.
+  The early refusals are opt-in (`NAMIDB_ADMISSION_EARLY_REFUSE=1`); the
+  default admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`) stays 30 s,
+  at most half the time limit, as in 3.7 (with the refusals on and a 10 s
+  window by default, release candidates refused a read queued behind a
+  15 s statement after 10 s, which 3.7.0 answered after 13.7 s).
 - **Adaptive read slots.** Unless `NAMIDB_MAX_CONCURRENT_QUERIES` is
   set, the read gate grows by an eighth every second while reads queue and
   the CPUs are under 60% busy (reads waiting on object-store I/O held all
@@ -1122,12 +1126,12 @@ the entries under Added, Changed and Fixed have the detail.
   container limit or physical memory), new reads wait while at least one
   read runs and are refused at the end of their window with
   `memory_pressure` (`reason: live_memory`).
-- **The HTTP request cap waits a bounded time, then refuses.** A
-  request over `NAMIDB_HTTP_MAX_CONCURRENCY` (1024) waits for a permit at
-  most the admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, 10 s; `0`
-  refuses at once) and then gets 503 `overloaded` (`gate: http`,
-  `reason: queue_full`); before, it waited without a bound in front of the
-  request timeout. `NAMIDB_HTTP_SHED=0` restores the unbounded wait.
+- **The HTTP request cap can wait a bounded time, then refuse (opt-in).**
+  With `NAMIDB_HTTP_SHED=1` a request over `NAMIDB_HTTP_MAX_CONCURRENCY`
+  (1024) waits for a permit at most the admission window
+  (`NAMIDB_QUERY_ADMISSION_WAIT_MS`; `0` refuses at once) and then gets
+  503 `overloaded` (`gate: http`, `reason: queue_full`). By default it
+  waits without a bound in front of the request timeout, as in 3.7.
   `/v0/livez`, `/v0/health`, `/v0/version` and `/v0/metrics` are outside the
   cap and answer while it is full, and so are the operator routes
   (`/v0/admin/flush`, `compact`, `sweep`, `backup`, `restore-points`,
@@ -2420,10 +2424,10 @@ the entries under Added, Changed and Fixed have the detail.
   relationships created between indexed nodes were unchanged (+6.1 %
   instructions for both builds). On the build before the decode change an
   LDBC SF1 load took 1,227 s against the earlier build's 1,231 s (one load
-  each, side by side). Wall-clock rounds on the shared measurement machine
-  were too noisy that day to resolve differences of this size (two 3.7.0
+  each, side by side). Wall-clock rounds of that run
+  were too noisy to resolve differences of this size (two 3.7.0
   copies differed by up to 15 % within a round), so no time ratio is
-  claimed. On a quieter machine, with the final build (six paired rounds
+  claimed from them. In later, quieter runs, with the final build (six paired rounds
   per shape, a second 3.7.0 copy as the control, median time ratio to
   3.7.0): the string `CREATE` 1.008 (control 1.001), the integer-only
   `CREATE` 1.005 (control 1.004; +2.3 % instructions, +2.1 % cycles),
@@ -3154,16 +3158,6 @@ affects 3.7.0 unless it says otherwise.
   default because they raised the resident peak of a 1 GiB engine under
   a sustained vector load.
 
-- **A 1 GiB engine under a sustained vector write load holds more than
-  75 % of its container (3.8.0 only).** Under the 768-dimensional write
-  load of **Fixed** (100 rows a second, 60 minutes, ceiling 819 MiB),
-  resident memory peaked at 737-790 MiB in seven runs, 23-28 minutes in,
-  when a leveled compaction of about 530 MB of node data runs during
-  vector base builds. Nothing was refused and no process was killed
-  (360,100 rows written in each run). A rule that returned memory sooner
-  stopped 2-7 running queries at the 860 MiB backstop in the same test,
-  so it is not in 3.8.0.
-
 - **Allocation-heavy work pays a little for the memory guard's
   allocation counter (3.8.0 only).** The `in_use` basis of the memory
   guard (see **Added**) counts every allocation and free in a per-thread
@@ -3191,7 +3185,15 @@ affects 3.7.0 unless it says otherwise.
   instructions in a profile diff); not traced further in 3.8.0.
 
 - **A scan `SET` or a bulk `SET` runs about 4-5 % more CPU than on 3.7.0
-  (3.8.0 only).** `MATCH (n:P) SET n.w = n.v + 1` over 300,000 nodes ran
+  (3.8.0 only).** On the release build, with the stores on a memory file
+  system (six paired rounds per shape, a second 3.7.0 copy as the
+  control), the scan `SET` below took 6.1 % longer than 3.7.0 (rounds
+  2.9-7.5 %; the control 0.8 % faster to 1.6 % slower) with 12 % more
+  instructions, the bulk `SET` of wide nodes 3.5 % longer with 1.6 %
+  fewer cycles (the extra time is spent waiting, not traced), and 200,000
+  indexed nodes created in batches 4.8 % longer (the control 1.4 % faster
+  to 3.8 % slower); the integer-only and string `CREATE`, relationship creation and
+  the wide-node load were within the control. Earlier measurements: `MATCH (n:P) SET n.w = n.v + 1` over 300,000 nodes ran
   8.1 % more user-space instructions and 5.4 % more cycles than 3.7.0 (4
   paired rounds; the earlier 3.8.0 build +13.8 % and +9.6 %), and
   `MATCH (n:B) SET n.g = $v` over 20,000 nodes of 20 properties 6.8 % more
@@ -3200,13 +3202,16 @@ affects 3.7.0 unless it says otherwise.
   rounds of the build before the decode change). Not traced further in
   3.8.0.
 
-- **A 1 GiB engine under a sustained vector load runs close to 75 % of
-  its container.** With freed memory returned at once (see **Fixed**),
-  768 dimensions at 100 rows a second for 60 minutes peaked at 737 MiB
-  and 760 MiB resident in two runs of the final code (766 MiB anonymous
-  in the second, 2 MiB under 75 % of the container; 757-776 MiB in four runs of a release
-  candidate, one of which crossed 75 % of the container) and refused
-  nothing, but the peaks are memory in use: about
+- **A 1 GiB engine under a sustained vector load can pass 75 % of its
+  container.** With freed memory returned at once (see **Fixed**),
+  768 dimensions at 100 rows a second for 60 minutes (ceiling 819 MiB)
+  peaked at 737-790 MiB resident in seven runs of the final code, above
+  768 MiB in three of them, 23-28 minutes in, when a leveled compaction of
+  about 530 MB of node data runs during vector base builds (757-776 MiB in
+  four runs of a release candidate). Nothing was refused and no process
+  was killed; a rule that returned memory sooner stopped 2-7 running
+  queries at the 860 MiB backstop in the same test, so it is not in 3.8.0.
+  The peaks are memory in use: about
   315 MiB of caches and vector tail tiers, each base build's work, and
   120-150 MiB of partly used allocator pages that cannot be returned.
   Only 60-minute runs on 2 CPUs were measured. A 600,000 x 128 base
@@ -3260,8 +3265,21 @@ affects 3.7.0 unless it says otherwise.
   Plain and prefix runs of the same build had 4, 0 and 0 and 0, 0 and 0
   reads over 2 s (slowest 2.07 and 1.79 s), and the build before had 2
   plain reads over 2 s (slowest 2.05 s) on the same cores, all in the load's
-  first 30 s. So on 5 engine CPUs a read can still wait over 2 s while a
+  first 30 s. An independent check of the release build on 5 engine CPUs
+  had 8 of 71,726 plain reads over 2 s in one run of three (slowest
+  2.12 s, all in the first 30 s; the build before: 0, 3 and 21, slowest
+  3.09 s). So on 5 engine CPUs a read can still wait over 2 s while a
   600,000-row load commits; earlier runs with 8 engine CPUs had none.
+- **The first reads after opening a store with a large WAL can finish
+  later than on 3.7.0 (3.8.0 only).** 3.8.0 answers health sooner after
+  opening such a store, and its warm-up label counts then run beside the
+  first statements: four concurrent full-scan reads sent right after
+  health answered finished 0.4-1.5 s later than on 3.7.0 (start to last
+  answer 6.9-8.2 s against 5.9-6.6 s, paired rounds). With
+  `NAMIDB_WARM_COUNT_SEED_MAX_ROWS=0` the same reads finished in
+  5.8-5.9 s, below every 3.7.0 round. On one CPU the first acknowledged
+  write came 130-160 ms after 3.7.0's fastest one, inside the spread of
+  two 3.7.0 copies.
 - **A row of a long pattern compares each relationship with every earlier
   one.** Planning a pattern is linear in its steps (see **Fixed**), but
   when a hop runs it still checks the relationship it binds against each
@@ -3432,20 +3450,15 @@ affects 3.7.0 unless it says otherwise.
   (+1.4%) in one round (the 3.7.0 copies 0.2% and 0.5% apart), faster
   than 3.7.0 on every short read in another, and inside the spread in the
   third, where IS3 still took 3.4% longer on average (the copies 2.5%
-  apart). IC13 stayed inside the 3.7.0 copies' spread in three rounds of
-  three. IC14 did not: it took 1.4% to 1.7% longer than
-  3.7.0 (beyond the spread in two rounds of three) and executes about 2%
-  more instructions (290.5 M against 285.7 M per read; the same with
-  every 3.8 switch that touches it: the late proof of path chains, late
-  binding, the computed-filter pushdown, `NAMIDB_NODE_CHARGE=holder`). A
-  build without the allocation count behind the memory guard's measure of
-  memory in use executes as many instructions (291.3 M) but was level
-  with 3.7.0 on IC14 in three paired rounds of three (+0.5%, -0.1%, -0.9%,
-  inside the 3.7.0 copies' spread) where the release build took 1.1% to
-  2.4% longer in the same rounds, so the count's work on every allocation
-  and free is what IC14, which allocates and frees an expression
-  temporary per row, pays for; it stays on in 3.8.0 because the memory
-  guard reads it.
+  apart). In those rounds IC14 took 1.4% to 1.7% longer than 3.7.0
+  (beyond the spread in two rounds of three) and executed about 2% more
+  instructions; a build without the allocation count behind the memory
+  guard's measure of memory in use was level with 3.7.0 on IC14 in the
+  same rounds, so the count's work on every allocation and free was what
+  IC14, which allocates and frees an expression temporary per row, paid
+  for. The cheaper count of the release build (one thread-local add, an
+  unsigned compare and a store per allocation and per free) makes IC14
+  level with 3.7.0 (see above); IC13 stays about 2% longer.
 - **A node SST holding a value an earlier release acknowledged has no
   property pages.** Such an SST (see **Fixed**) answers its property reads
   from the SST body, as 3.6 did, until its rows are rewritten to values the
