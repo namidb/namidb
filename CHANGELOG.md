@@ -3349,11 +3349,11 @@ affects 3.7.0 unless it says otherwise.
   upgrade does), the final 3.8.0 build paired with two copies of a 3.7.0
   build of the same toolchain on the same cores (20 official parameters,
   warm; short reads 150 passes per round, complex reads 7; rounds in
-  rotated orders, on a shared 96-core host at load 50-100). Of the short
+  rotated orders, with other work running on the same machine). Of the short
   reads (under half a millisecond), IS1, IS3, IS4, IS5 and IS7 took about
   2% longer on average over four rounds (-0.6% to +3.2% per round,
   usually more than the two 3.7.0 copies differed, 0.5-3.5%), IS2 1.6%
-  less and IS6 the same; on a quieter host the same comparison stayed
+  less and IS6 the same; with less other work the same comparison stayed
   within the 3.7.0 copies' spread (IS3 +0.8-1.3% on average), and each
   server alone used about 15% less CPU per short read than 3.7.0 and
   answered faster. Of the complex reads, in two rounds, IC6 took 0.2% and
