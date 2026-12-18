@@ -92,7 +92,7 @@ depends on where the statement was:
 
 | where the time went | answer |
 |---|---|
-| Waiting for a read slot past the admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, 30 s as in 3.7, at most half the time limit) | 503 `overloaded`, `details.reason: "window"`, `details.gate: "read_slots"` or `"namespace"` |
+| Waiting for a read slot past the admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, 30 s as in 3.7, at most half the server's time limit; with `NAMIDB_ADMISSION_EARLY_REFUSE=1` also at most half the statement's own limit, a smaller `timeout_ms` included) | 503 `overloaded`, `details.reason: "window"`, `details.gate: "read_slots"` or `"namespace"` |
 | Waiting for a permit of the long-read class past the window (3.8, opt-in: `NAMIDB_ADMISSION_EARLY_REFUSE=1`; by default the read goes on to the read slots without one, as 3.7 had no such class) | 503 `overloaded`, `details.reason: "window"`, `details.gate: "long"` |
 | About to queue for a read slot when, at the rate reads have been leaving the full gate, its turn would come more than 1.2 x after its window ends (3.8, opt-in: `NAMIDB_ADMISSION_EARLY_REFUSE=1`) | 503 `overloaded` at once, `details.reason: "expected_wait"`, `details.gate: "read_slots"` |
 | About to queue when the queue holds `NAMIDB_READ_QUEUE_MAX` reads, or, while the drain meter has no rate (after a start, or after 10 s in which the gate was not saturated), `NAMIDB_READ_QUEUE_COLD_MAX` reads (3.8; both off by default) | 503 `overloaded` at once, `details.reason: "queue_full"` |
@@ -105,8 +105,12 @@ depends on where the statement was:
 | Waiting on a shared warm-up build that is running (a label count seed) | 503 `warming`, `details.what`, `details.eta_ms`; Retry-After is at least as long as the build has already run |
 | Executing | 504 `timeout` with `details.queued_ms`, `executed_ms` and `timeout_ms`; not retryable |
 
-The admission window is computed from the statement's own time limit, so a
-request with a small `timeout_ms` is never admitted after its deadline.
+By default the admission window is computed from the server's time limit,
+as in 3.7: a request with a small `timeout_ms` may wait past half of it (or
+past its deadline) for a slot, and is then admitted and answers or gets its
+504. With `NAMIDB_ADMISSION_EARLY_REFUSE=1` the window is computed from the
+statement's own time limit, so such a request is never admitted after half
+its limit.
 
 ## Read admission (3.8)
 

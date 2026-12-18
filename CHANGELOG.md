@@ -105,7 +105,11 @@ the entries under Added, Changed and Fixed have the detail.
   default a read waits for its scan permit as in 3.7 (bounded by its time
   limit and the HTTP request ceiling), and a read that waited out its
   window for a long-read permit or for live memory is admitted (3.8.0
-  release candidates refused all three by default).
+  release candidates refused all three by default). The same switch also
+  caps the admission window at half the statement's own limit (a smaller
+  `timeout_ms`); by default the window is sized from the server's limit,
+  as in 3.7 (release candidates applied the cut by default and refused
+  small-`timeout_ms` reads that 3.7.0 admitted and answered).
 - Read slots are adaptive when `NAMIDB_MAX_CONCURRENT_QUERIES` is unset
   (they grow while reads queue with CPUs idle, up to
   `NAMIDB_ADAPTIVE_READ_SLOTS_MAX`); a set value stays fixed, as in 3.7.
@@ -1089,8 +1093,14 @@ the entries under Added, Changed and Fixed have the detail.
   time limit and the HTTP request ceiling, and the time spent waiting for
   it does not shorten the window of the read slot that follows (3.8.0
   release candidates refused it at the end of the window by default, where
-  3.7.0 waited and answered). The admission window is computed from the statement's own limit (a request's
-  smaller `timeout_ms` included). With `NAMIDB_ADMISSION_EARLY_REFUSE=1` a
+  3.7.0 waited and answered). By default the admission window is sized from
+  the server's time limit, as in 3.7; with `NAMIDB_ADMISSION_EARLY_REFUSE=1`
+  it is also never longer than half the statement's own limit (a request's
+  smaller `timeout_ms` included). Release candidates applied that cut by
+  default and refused a read with `timeout_ms` 10,000 that queued for a
+  read slot for 5 s with 503 `overloaded` (`gate: read_slots`), where 3.7.0
+  admitted it and answered after 6.9 s. With
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` a
   read whose queue wait left it less than 20 ms is refused as `overloaded`
   (`reason: deadline_in_queue`) instead of running into a 504 (a statement
   whose own limit is shorter than that still gets its 504); by default it

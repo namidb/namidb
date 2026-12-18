@@ -988,7 +988,8 @@ request arrives, covers every stage of the wait except the scan permit's,
 which, as in 3.7, only the statement's time limit and the HTTP request
 ceiling bound (`NAMIDB_ADMISSION_EARLY_REFUSE=1` puts it under the deadline too):
 `NAMIDB_QUERY_ADMISSION_WAIT_MS` (30 s), but never more than half of
-`--query-timeout`. A statement still waiting then is refused with a 503 and
+`--query-timeout` (with `NAMIDB_ADMISSION_EARLY_REFUSE=1`, also never more
+than half of a smaller `timeout_ms`). A statement still waiting then is refused with a 503 and
 a `Retry-After` header sized from the queue's drain rate (1-30 s plus
 jitter); with `NAMIDB_ADMISSION_EARLY_REFUSE=1`, a statement that, at the
 rate the queue drains, could not be admitted in time is refused at once
