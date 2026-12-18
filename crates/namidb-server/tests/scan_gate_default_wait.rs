@@ -79,7 +79,6 @@ async fn boot() -> String {
 
 struct Answer {
     status: u16,
-    retry_after: Option<String>,
     body: serde_json::Value,
     elapsed: Duration,
 }
@@ -94,14 +93,9 @@ async fn cypher(base: &str, body: serde_json::Value) -> Answer {
         .await
         .unwrap();
     let status = response.status().as_u16();
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .map(|v| v.to_str().unwrap().to_string());
     let text = response.text().await.unwrap();
     Answer {
         status,
-        retry_after,
         body: serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
         elapsed: started.elapsed(),
     }
