@@ -2385,6 +2385,23 @@ the entries under Added, Changed and Fixed have the detail.
   were too noisy that day to resolve differences of this size (two 3.7.0
   copies differed by up to 15 % within a round), so no time ratio is
   claimed.
+- **Streamed chain reads check for volatile functions without formatting
+  the expression.** A read that streams an id-only chain (multi-hop and
+  shortest-path reads; in a nested read once per outer row) first asks
+  whether an expression of the stages above the chain may call a function
+  whose value changes between calls (`rand()`, `timestamp()`, `date()`,
+  `datetime()` and the like). The answer came from the expression's debug
+  text, built, lowercased and searched every time: about 2 % of the CPU of
+  LDBC Interactive 14 (3.7.0 did the same). The expression is now walked
+  directly, with the same answer (tested against the text search on every
+  expression of a set of statements and on 20,000 generated strings). With
+  it, and with the memory guard's allocation count now one unsigned
+  compare per allocation and per free (see `docs/memory-guard.md`,
+  "Cost"), Interactive 14 took 0.2-0.4 % less time than 3.7.0 in three
+  paired rounds (two copies of each build and of a 3.7.0 build of the same
+  compiler, 20 official parameters, 10 passes, rotated order, 6 shared
+  cores; the 3.7.0 copies 0.0-0.4 % apart), where the build before took
+  1.3-2.0 % longer, beyond that spread in every round.
 
 ### Fixed
 
@@ -3287,7 +3304,13 @@ affects 3.7.0 unless it says otherwise.
   and 2.9% longer, IS1 and IS4 0.6-1.5%, IC14 1.3% and 0.8%, IC13 3.7%
   and 0.8% (inside the 3.7.0 copies' spread), IC6 1.6% and 3.4% faster,
   and used about 6% more CPU per short read. The causes of these remainders are
-  not found; they were larger before the last round of fixes. A store that
+  not found; they were larger before the last round of fixes. IC14's
+  remainder was the memory guard's allocation count (a build without it
+  was level with 3.7.0); a later change removed work of about 2 % of IC14
+  that 3.7.0 also did, and IC14 is now level with or slightly faster than
+  3.7.0 (see **Changed**, streamed chain reads); IC13 in those rounds took
+  0.3 % to 3.2 % longer, inside the 3.7.0 copies' spread (1.0-2.5 %) each
+  time. A store that
   3.7.0 left with an L0 backlog is
   compacted at open by 3.7.0 and by 3.8.0 alike, into the same SSTs (byte
   for byte but for file ids and timestamps); a server that opens a store

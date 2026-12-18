@@ -297,12 +297,24 @@ The count's fast path (a thread-local add, a compare and a store) is
 inlined into the allocator entry (`__rust_alloc`, `__rust_dealloc`) that
 every allocation and free calls; a thread's first count (which picks
 its counter and arranges the flush at thread exit) and every flush are out
-of line. A block of up to 64 KiB (and a reallocation between such sizes)
-is counted before the allocator is called, so the entry ends in a jump to
-the allocator and keeps no stack frame, as the free always did; a larger
-block is counted after the call, and only when it succeeded. A small
-allocation the allocator refuses (the process is out of memory) therefore
-stays counted: at most 64 KiB per refusal. Counting after the call on
+of line. A thread keeps its delta offset by 16 KiB, so "still under the
+flush threshold either way" is one unsigned compare, and the entry checks
+nothing else (no size check): on arm64 the allocation and the free entry
+are each 9 instructions ending in a jump to the allocator. A block too
+large for the thread's remaining room, a thread's first count and a flush
+take the out-of-line path. A block of up to 64 KiB (and a reallocation
+between such sizes, or one whose change fits the thread's remaining
+room) is counted before the
+allocator is called, so the entry keeps no stack frame; a larger block is
+counted after the call, and only when it succeeded. A small allocation the
+allocator refuses (the process is out of memory) therefore stays counted:
+at most 64 KiB per refusal.
+
+Accuracy: the process total misses what running threads have not flushed
+yet, less than 16 KiB either way per thread, and is exact for a thread
+once it flushes (when its delta passes 16 KiB, when it exits, and when a
+runtime thread stops); a test holds 32 threads at different amounts and
+checks both. Counting after the call on
 every allocation had kept a frame there, about 4 % of the instructions of
 a bulk `CREATE` of 300,000 nodes (user-space instructions of the server,
 the same build with and without the counter). Inlining all of it grew the server's code from 45.8 to 62.6 MiB;
