@@ -2384,7 +2384,15 @@ the entries under Added, Changed and Fixed have the detail.
   each, side by side). Wall-clock rounds on the shared measurement machine
   were too noisy that day to resolve differences of this size (two 3.7.0
   copies differed by up to 15 % within a round), so no time ratio is
-  claimed.
+  claimed. On a quieter machine, with the final build (six paired rounds
+  per shape, a second 3.7.0 copy as the control, median time ratio to
+  3.7.0): the string `CREATE` 1.008 (control 1.001), the integer-only
+  `CREATE` 1.005 (control 1.004; +2.3 % instructions, +2.1 % cycles),
+  relationship creation 0.994 and the wide-node load 0.991, all within the
+  control's spread; the indexed `CREATE` 1.049 (control 1.016; +4.0 %
+  instructions, +8.1 % cycles), the scan `SET` 1.044 (control 0.999) and
+  the bulk `SET` of wide nodes 1.022 (control 1.000, with fewer cycles than
+  3.7.0) remain above it (see **Known limits**).
 - **Streamed chain reads check for volatile functions without formatting
   the expression.** A read that streams an id-only chain (multi-hop and
   shortest-path reads; in a nested read once per outer row) first asks
