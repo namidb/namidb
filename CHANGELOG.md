@@ -2882,8 +2882,8 @@ the entries under Added, Changed and Fixed have the detail.
   29-72 % of the ceiling is in use and resident memory swings between
   about 45 % and 95 % of it, so the engine stays in that mode. Same load,
   60 minutes, on the final 3.8.0 code (three runs side by side, each
-  engine on 2 CPUs of one machine): 360,100 rows written in each, none
-  refused, no errors, no process killed; resident memory peaked at 720,
+  engine on 2 CPUs of one machine): 360,100 rows written in each, no
+  write refused, no errors, no process killed; resident memory peaked at 720,
   811 and 798 MiB, and in the third run 7 queries were stopped while
   running with a retryable 503 at the 860 MiB backstop (resident memory
   passed it between two 10-second samples). The 3.8.0 build before this
