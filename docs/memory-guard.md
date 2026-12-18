@@ -176,9 +176,7 @@ Purges run:
 - from the watchdog, when retained memory (RSS minus in use) is more than
   `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` of the ceiling (10%), at most once
   every 5 s, while the allocator returns freed memory at once (from 80% of
-  the ceiling resident, or on a small engine from 40% of it in use; then it
-  also reaches the idle blocking threads, with fewer tasks than there are
-  idle threads, so the pool does not grow; far from
+  the ceiling resident, or on a small engine from 30% of it in use; far from
   the ceiling such a purge made the next reads fault their memory in again,
   and on a large engine whose retained memory sat in huge pages it returned
   nothing every 5 s for as long as the engine was idle),
@@ -201,12 +199,12 @@ A ceiling under 8 GiB makes a small engine. Unless `NAMIDB_MEMORY_SMALL_PLAN=0`:
 
 | setting | small engine | otherwise |
 |---|---|---|
-| freed memory returned at once (purge delay 0) | from 40% of the ceiling in use (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`), until under 25% in use or no RSS sample at 60% of the ceiling for 60 s; or from 80% resident until under 75% | from 80% resident until under 75% |
+| freed memory returned at once (purge delay 0) | from 30% of the ceiling in use (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`) until under 25%, or from 80% resident until under 75% | from 80% resident until under 75% |
 | mimalloc purge delay otherwise (`MIMALLOC_PURGE_DELAY` still wins) | 10 s | 10 s |
 | a statement's guaranteed share of the shared query pool | min(per-query budget / 8, pool / 16, 64 MiB) | min(per-query budget / 8, pool / 8) |
 | cache reclaim threshold | 85% of the ceiling | 90% |
-| idle runtime thread kept for (`NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`) | 60 s | 60 s |
-| transparent huge pages (`MIMALLOC_ALLOW_THP` still wins) | under a 2 GiB ceiling off for the process; from 2 GiB off while freed memory is returned at once, the kernel's setting otherwise | the kernel's setting |
+| idle runtime thread kept for (`NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`) | 10 s | 60 s |
+| transparent huge pages (`MIMALLOC_ALLOW_THP` still wins) | off for the process | the kernel's setting |
 
 Huge pages are off because, where the kernel's mode is `always`, the
 allocator's heap is backed by 2 MiB pages: a 64 KiB stretch it gives back
@@ -230,37 +228,21 @@ fault it in again: the 3.8 release candidates did that at any level (delay
 0 at a ceiling of 1 GiB or less, 1 s up to 8 GiB), and that read took 2.1x
 3.7.0's time at 921 MiB (about 71,000 page faults per read against
 8,000-16,000) and 30-45% longer at 1.6-6.4 GiB. 3.8.0 keeps 3.7.0's 10 s
-delay, returns freed memory at once from 40% of the ceiling in use, and
-runs the busy retained purge only in prompt-return mode, where it also
-collects the heaps of idle blocking threads (bounded so that the pool does
-not grow: an unbounded sweep took it from 36 to 129 threads).
-
-The mode started by the memory in use lasts while the memory in use stays
-within 15 points of the threshold and RSS reached 60% of the ceiling in
-the last minute: a write load whose memory in use swings with each vector
-base build stays in it, and a read load leaves it once RSS settles. Very
-small ceilings are the exception: on a 410 MiB ceiling one blob-scanning
-read holds about 27% of it, so the read itself can start the mode and
-the next reads keep it (CHANGELOG, Known limits).
-
+delay and returns freed memory at once from 30% of the ceiling in use,
+and runs the busy retained purge only in prompt-return mode.
 Measured on one machine against two copies of 3.7.0 built by the same
 toolchain (every engine on its own core, at the same time; CHANGELOG,
-Fixed and Known limits): the blob-scanning read was level with 3.7.0 at
-921 MiB (fresh and warm store), 1.6 GiB and 6.4 GiB, and averaged
-87-147 ms against 87-100 ms at 410 MiB (level in two of five runs);
-point reads took 0.27-0.28 ms at the median against 0.23-0.24 ms; vector
-search at `k` = 100 was 17-33% faster than 3.7.0 at the median and
-13-27% at p99 in 1 GiB and 2 GiB containers. The sustained vector write load on
-a 1 GiB container (60 minutes, 100 rows a second): 360,100 rows in each
-run, no write refused, no process killed; RSS peaked at 720-811 MiB in
-seven runs, three of them at the defaults (the build before this rule:
-777 MiB beside them), and in four of them (one at the defaults) 1-7
-running queries got a retryable 503 at the 860 MiB
-backstop, during a large leveled compaction that overlaps vector base
-builds. On a 2 GiB
-container the same load holds 15-38% of the ceiling in use and stays out
-of the mode unless RSS reaches 80% of the ceiling: RSS peaked at
-1,309 MiB (80% of the ceiling) and nothing was refused.
+Fixed and Known limits): the blob-scanning read averaged 2-13% more than
+3.7.0 at 921 MiB, 2-8% more at 1.6 GiB and about the same at 512 MiB and
+6.4 GiB (the release candidate: 2.1x at 921 MiB); vector search at `k` = 100 was 15-44% faster
+than 3.7.0 at the median and 10-35% faster at p99 in 1 GiB, 2 GiB and 8 GiB
+containers. The sustained vector write load on a 1 GiB container
+(60 minutes, 100 rows a second) stayed in prompt-return mode: 360,100 rows,
+none refused, resident memory at most 737 MiB.
+On a 2 GiB container the same load holds 20-27% of the ceiling in use, so
+freed memory stays for the 10 s delay as on 3.7.0: resident memory peaked
+at 1,297 MiB (79% of the ceiling, where the 80% rule takes over) against
+1,071 MiB with the candidates' 1 s delay, and nothing was refused.
 
 At every ceiling a concurrent write's fork reserves at most 1/16 of the
 ceiling for its projected growth (it reserved up to the whole projection
@@ -275,8 +257,8 @@ those ceilings).
 |---|---|---|
 | `NAMIDB_MEMORY_GUARD_BASIS` | `in_use` | `in_use`: guard the memory in use, with the 105% RSS backstop. `rss`: the 3.7 guard on RSS alone; the allocator wrapper keeps counting (an inlined thread-local add per allocation and per free, cheaper than checking the switch there), but nothing reads the count. Any other value stops the start-up. |
 | `NAMIDB_MEMORY_SMALL_PLAN` | on | `0` keeps the large-engine defaults under 8 GiB. |
-| `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS` | 60 s, as in 3.7.0 | How long an idle blocking-pool thread is kept. The 3.8.0 release candidates used 10 s under an 8 GiB ceiling, so that an exiting thread gave its heap back sooner; a read load that keeps starting threads then faulted its heaps in again. In prompt-return mode the busy retained purge reaches idle threads instead. |
-| `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT` | `40` under an 8 GiB ceiling, off at 8 GiB and above or with `NAMIDB_MEMORY_SMALL_PLAN=0` | Share of the ceiling in use from which freed memory goes back at once. Started that way, it lasts while the memory in use stays within 15 points of it (at least 1%) and RSS reached 60% of the ceiling within the last minute, or while RSS is over 75%. `0`: only the 80% RSS rule. Needs the `in_use` basis. |
+| `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS` | 10 s under an 8 GiB ceiling, else 60 s | How long an idle blocking-pool thread is kept. An exiting thread gives its heap back; 60000 on a small engine made a read load that keeps starting threads level with 3.7.0, but let a 1 GiB engine under a sustained vector write load reach 780 MiB resident and refuse a statement (737 MiB and none with 10 s). |
+| `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT` | `30` under an 8 GiB ceiling, off at 8 GiB and above or with `NAMIDB_MEMORY_SMALL_PLAN=0` | Share of the ceiling in use from which freed memory goes back at once, until the memory in use is 5 points under it (at least 1%) and RSS under 75%. An engine whose caches alone hold this share stays in prompt return (reads that reuse much memory then cost up to about 2x 3.7.0's). `0`: only the 80% RSS rule. Needs the `in_use` basis. |
 | `NAMIDB_MEMORY_PURGE_IDLE_MS` | `2000` under an 8 GiB ceiling, off at 8 GiB and above or with `NAMIDB_MEMORY_SMALL_PLAN=0` | Idle time (no statement running or started) before the once-per-idle-period purge; `0` turns it off. |
 | `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT` | `10` | Retained memory (RSS minus in use), as a share of the ceiling, above which the watchdog purges while freed memory goes back at once. `0` turns it off. |
 | `NAMIDB_STATEMENT_CACHE_MAX_BYTES` | 1/16 of the ceiling, 4-64 MiB (64 MiB without one) | Process-wide budget of the parse and plan caches (3.8). `0` keeps nothing; `NAMIDB_STATEMENT_CACHE=off` turns the caches off. |

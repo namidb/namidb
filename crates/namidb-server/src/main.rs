@@ -646,8 +646,6 @@ static NORMAL_PURGE_DELAY_MS: std::sync::atomic::AtomicIsize =
 
 /// 3.7 memory governor hook (`NAMIDB_ALLOCATOR_PRESSURE_RETURN`): near the
 /// ceiling, purge freed memory at once; otherwise back to the normal delay.
-/// 3.8.0: on a 2-8 GiB ceiling also turn transparent huge pages off for the
-/// process (see [`THP_FOLLOWS_PROMPT`]).
 fn mimalloc_pressure(prompt: bool) {
     let delay = if prompt {
         0
@@ -657,50 +655,6 @@ fn mimalloc_pressure(prompt: bool) {
     // SAFETY: `mi_option_set` only stores the option's value; mimalloc reads
     // it at its next purge decision.
     unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, delay) }
-    transparent_huge_pages_follow(prompt);
-}
-
-/// Turn transparent huge pages off (`prompt`) or back to the kernel's
-/// setting when they follow the prompt-return mode.
-fn transparent_huge_pages_follow(prompt: bool) {
-    if THP_FOLLOWS_PROMPT.load(std::sync::atomic::Ordering::Relaxed) {
-        set_transparent_huge_pages_disabled(prompt);
-    }
-}
-
-/// Whether transparent huge pages follow the allocator's prompt-return
-/// mode ([`namidb_server::memory::transparent_huge_pages_follow_prompt`]):
-/// off while it is on, the kernel's setting otherwise.
-static THP_FOLLOWS_PROMPT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Set or clear `PR_SET_THP_DISABLE` for this process; whether it took.
-fn set_transparent_huge_pages_disabled(disabled: bool) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: PR_SET_THP_DISABLE only sets or clears a flag on this
-        // process's memory map; it takes no pointers.
-        let rc = unsafe {
-            libc::prctl(
-                libc::PR_SET_THP_DISABLE,
-                std::os::raw::c_ulong::from(disabled),
-                0,
-                0,
-                0,
-            )
-        };
-        if rc == 0 {
-            return true;
-        }
-        tracing::warn!(
-            disabled,
-            error = %std::io::Error::last_os_error(),
-            "could not change transparent huge pages for this process"
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = disabled;
-    false
 }
 
 /// Apply [`DEFAULT_PURGE_DELAY_MS`] unless the operator set
@@ -730,37 +684,34 @@ fn tune_allocator() {
     }
 }
 
-/// Turn transparent huge pages off for this process on a ceiling under
-/// 2 GiB ([`namidb_server::memory::transparent_huge_pages_off`]), or let
-/// them follow the allocator's prompt-return mode on a 2-8 GiB ceiling
-/// ([`namidb_server::memory::transparent_huge_pages_follow_prompt`]); an
-/// operator's `MIMALLOC_ALLOW_THP` decides instead (mimalloc reads it
-/// itself, and `0` does the same as turning them off). The kernel applies
-/// the flag to every mapping of the process from here on, including the
-/// allocator's arenas reserved before `main`. Returns whether they are now
-/// off.
+/// Turn transparent huge pages off for this process on a small plan
+/// ([`namidb_server::memory::transparent_huge_pages_off`]); an operator's
+/// `MIMALLOC_ALLOW_THP` decides instead (mimalloc reads it itself, and `0`
+/// does the same as this). The kernel applies the flag to every mapping of
+/// the process from here on, including the allocator's arenas reserved
+/// before `main`. Returns whether it is now off.
 fn limit_transparent_huge_pages(memory_max_bytes: usize) -> bool {
     let allow_thp_set = std::env::var_os("MIMALLOC_ALLOW_THP").is_some();
-    if namidb_server::memory::transparent_huge_pages_follow_prompt(memory_max_bytes, allow_thp_set)
-    {
-        THP_FOLLOWS_PROMPT.store(true, std::sync::atomic::Ordering::Relaxed);
-        tracing::info!(
-            memory_max_bytes,
-            "transparent huge pages off while freed memory goes back at once \
-             (MIMALLOC_ALLOW_THP=1 keeps them)"
-        );
-        return false;
-    }
     if !namidb_server::memory::transparent_huge_pages_off(memory_max_bytes, allow_thp_set) {
         return false;
     }
-    if set_transparent_huge_pages_disabled(true) {
-        tracing::info!(
-            memory_max_bytes,
-            "transparent huge pages off for this process (a ceiling under 2 GiB; \
-             MIMALLOC_ALLOW_THP=1 keeps them)"
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_SET_THP_DISABLE only sets a flag on this process's
+        // memory map; it takes no pointers.
+        let rc = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+        if rc == 0 {
+            tracing::info!(
+                memory_max_bytes,
+                "transparent huge pages off for this process (a ceiling under 8 GiB; \
+                 MIMALLOC_ALLOW_THP=1 keeps them)"
+            );
+            return true;
+        }
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "could not turn transparent huge pages off for this process"
         );
-        return true;
     }
     false
 }
@@ -1079,15 +1030,10 @@ mod tests {
         assert_eq!(delay, DEFAULT_PURGE_DELAY_MS);
     }
 
-    /// A ceiling under 2 GiB turns transparent huge pages off for the
-    /// process at the start; a 2-8 GiB ceiling (a 4 GiB container's 3.2 GiB)
-    /// keeps the kernel's setting and turns them off only while the
-    /// allocator returns freed memory at once; no ceiling leaves the
-    /// kernel's setting alone. Before, every ceiling under 8 GiB turned
-    /// them off at the start, and a flush with 40,000 property names at
-    /// 3.2 GiB was 4-9% slower than 3.7.0.
+    /// A small plan turns transparent huge pages off for the process; no
+    /// ceiling leaves the kernel's setting alone.
     #[test]
-    fn transparent_huge_pages_follow_the_ceiling_and_the_prompt_mode() {
+    fn a_small_plan_turns_transparent_huge_pages_off() {
         if std::env::var_os("MIMALLOC_ALLOW_THP").is_some()
             || !namidb_server::memory::small_plan(1 << 30)
         {
@@ -1096,21 +1042,10 @@ mod tests {
         assert!(!limit_transparent_huge_pages(0), "no ceiling: unchanged");
         #[cfg(target_os = "linux")]
         {
-            // SAFETY: PR_GET_THP_DISABLE takes no pointers.
-            let flag = || unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
-            assert!(set_transparent_huge_pages_disabled(false));
-            assert!(!limit_transparent_huge_pages(3_435_973_836));
-            assert_eq!(flag(), 0, "a 3.2 GiB ceiling starts with them");
-            assert!(THP_FOLLOWS_PROMPT.load(std::sync::atomic::Ordering::Relaxed));
-            transparent_huge_pages_follow(true);
-            assert_eq!(flag(), 1, "off in prompt-return mode");
-            transparent_huge_pages_follow(false);
-            assert_eq!(flag(), 0, "back when it ends");
-            THP_FOLLOWS_PROMPT.store(false, std::sync::atomic::Ordering::Relaxed);
             assert!(limit_transparent_huge_pages(858_993_459));
-            assert_eq!(flag(), 1, "a 1 GiB engine starts without them");
-            transparent_huge_pages_follow(false);
-            assert_eq!(flag(), 1, "and keeps them off");
+            // SAFETY: PR_GET_THP_DISABLE takes no pointers.
+            let off = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+            assert_eq!(off, 1, "the process flag is set");
         }
     }
 
