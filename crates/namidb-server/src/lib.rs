@@ -3978,7 +3978,8 @@ pub async fn acquire_read_admission_for_statement(
 }
 
 /// 3.8: admit one read of a statement whose time limit is `timeout`.
-/// The admission deadline is the request's, but never later than half that
+/// The admission deadline is the request's (sized from the server's limit,
+/// as in 3.7); with read load shedding on it is never later than half that
 /// limit after arrival (the request's window was sized from the server's
 /// limit before the body, and with it a smaller `timeout_ms`, was read), so
 /// an admitted read always has time to run. With read load shedding on, a
@@ -4027,12 +4028,16 @@ pub(crate) async fn admit_read(
     Ok((admission, admitted_at))
 }
 
-/// See [`admit_read`].
+/// See [`admit_read`]. The halving by the statement's own limit is part of
+/// read load shedding ([`admission::sheds_load`]): by default the window is
+/// the request's, sized from the server's limit as in 3.7, so a request
+/// with a small `timeout_ms` that waits past half of it for a slot still
+/// runs and answers when it can (3.7.0 answered it; the halving refused it).
 pub(crate) fn read_admission_deadline(
     request: &RequestAdmission,
     timeout: Duration,
 ) -> tokio::time::Instant {
-    if timeout.is_zero() {
+    if timeout.is_zero() || !admission::sheds_load() {
         return request.deadline;
     }
     let half = tokio::time::Instant::from_std(request.arrived) + timeout / 2;
