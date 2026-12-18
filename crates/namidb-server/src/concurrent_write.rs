@@ -133,7 +133,7 @@ pub(crate) fn fork_ledger_bytes() -> (usize, usize) {
 /// [`FORK_RESERVATION_FLOOR`] and, 3.8, at most a sixteenth of the
 /// process ceiling (when there is one). One fork that peaked high (a large
 /// batch) used to make every following fork reserve that peak, so on a
-/// small plan a few forks filled the ledger and statements fell back to the
+/// small engine a few forks filled the ledger and statements fell back to the
 /// writer.
 fn fork_reservation(expected: usize, ceiling: usize) -> usize {
     let capped = if ceiling > 0 {

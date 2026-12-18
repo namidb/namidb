@@ -103,7 +103,7 @@ const THREAD_KEEP_ALIVE: Duration = Duration::from_secs(60);
 /// backstop; it needs the mode for as long as the load lasts, while its
 /// resident set swings between about 45% and 95% of the ceiling. A small
 /// engine that mostly reads with its cache full holds about 30% in use
-/// (the cache budget of a hosted plan is about 31% of its ceiling) and,
+/// (for example with a cache budget of about 31% of its ceiling) and,
 /// in prompt-return mode, under 55% resident: 3.8.0 release candidates
 /// kept the mode from 30% in use alone, and that read took 1.6-1.8x
 /// 3.7.0's time on a 410 MiB ceiling with its cache full.

@@ -5,7 +5,7 @@
 //! ceiling. The resident set also holds memory the allocator keeps after it
 //! was freed (mimalloc keeps freed pages committed for its purge delay, and
 //! a thread's free pages stay in that thread's heap until it runs again), so
-//! a small plan refused or stopped statements for memory nobody was using.
+//! a small engine refused or stopped statements for memory nobody was using.
 //! [`CountingAlloc`] counts the bytes handed out and not yet returned, which
 //! is what [`crate::memory`] now guards (`NAMIDB_MEMORY_GUARD_BASIS`).
 //!

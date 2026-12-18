@@ -1813,7 +1813,7 @@ pub async fn run_with_memory_limits(
             .with_admission_wait(admission_window(config.query_timeout)),
     );
     if memory.query_memory_max_bytes() > 0 {
-        // `auto` is 50% of the process ceiling (on every plan;
+        // `auto` is 50% of the process ceiling (at every ceiling;
         // 25% of the available memory without a ceiling); log the ceiling
         // too so the ratio is visible.
         info!(
@@ -13107,7 +13107,7 @@ mod tests {
         assert_eq!(resolve("auto", big), Ok(big / 2));
         assert_eq!(resolve(" AUTO ", big), Ok(big / 2));
         assert_eq!(resolve("", big), Ok(big / 2));
-        // ... and of a small plan's (under 8 GiB) too (a
+        // ... and of a small engine's (under 8 GiB) too (a
         // quarter on 3.8 before the fix, half on 3.7.0).
         assert_eq!(resolve("auto", 1000), Ok(500));
         assert_eq!(resolve("0", 1000), Ok(0));
