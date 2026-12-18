@@ -11,8 +11,9 @@
 //!
 //! This cache keeps, per immutable segment object, the blocks already
 //! decoded and validated once: posting blocks without positions (what
-//! scoring reads; a phrase term reads its positions from the store) and
-//! dictionary blocks. An object is identified by its segment id, its
+//! scoring reads), posting blocks with positions (what a phrase term reads;
+//! 3.8, kept apart from the former so a block is cached in the form each
+//! read needs) and dictionary blocks. An object is identified by its segment id, its
 //! content digest (checked against its footer when the reader opened) and
 //! its length, and a block by its offset; a hit must also carry the raw
 //! checksum the reader's own block reference names, so an entry can only
@@ -225,6 +226,8 @@ impl BlockObject {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Slot {
     Postings(u64),
+    /// The same block decoded with its positions (3.8).
+    PositionalPostings(u64),
     Dictionary(u64),
 }
 
@@ -317,6 +320,7 @@ fn cache() -> &'static Cache {
 fn shard_of(object: &BlockObject, slot: Slot) -> usize {
     let raw = match slot {
         Slot::Postings(offset) => offset,
+        Slot::PositionalPostings(offset) => offset ^ 0x2545_f491,
         Slot::Dictionary(offset) => offset ^ 0x7f4a_7c15,
     };
     let id = object.sst_id.as_u64_pair();
@@ -463,27 +467,44 @@ impl ObjectBlocks {
         );
     }
 
-    /// The decoded postings (without positions) of the block at `offset`
-    /// whose raw bytes hash to `raw_xxh3`.
-    pub(super) fn postings(&self, offset: u64, raw_xxh3: u64) -> Option<Arc<PostingBlock>> {
-        match self.get(Slot::Postings(offset), raw_xxh3)? {
-            Cached::Postings(postings) => Some(postings),
+    fn postings_slot(offset: u64, positions: bool) -> Slot {
+        if positions {
+            Slot::PositionalPostings(offset)
+        } else {
+            Slot::Postings(offset)
+        }
+    }
+
+    /// The decoded postings of the block at `offset` whose raw bytes hash to
+    /// `raw_xxh3`, with their positions when `positions` (a phrase term's
+    /// read), otherwise without.
+    pub(super) fn postings(
+        &self,
+        offset: u64,
+        raw_xxh3: u64,
+        positions: bool,
+    ) -> Option<Arc<PostingBlock>> {
+        match self.get(Self::postings_slot(offset, positions), raw_xxh3)? {
+            Cached::Postings(postings) => {
+                (postings.has_positions() == positions).then_some(postings)
+            }
             Cached::Dictionary(_) => None,
         }
     }
 
     /// Whether the decoded postings of the block at `offset` (raw checksum
-    /// `raw_xxh3`) are cached; see [`Self::holds`].
-    pub(super) fn holds_postings(&self, offset: u64, raw_xxh3: u64) -> bool {
-        self.holds(Slot::Postings(offset), raw_xxh3)
+    /// `raw_xxh3`) are cached in the form `positions` asks for; see
+    /// [`Self::holds`].
+    pub(super) fn holds_postings(&self, offset: u64, raw_xxh3: u64, positions: bool) -> bool {
+        self.holds(Self::postings_slot(offset, positions), raw_xxh3)
     }
 
-    /// Keep a validated posting block decoded without positions.
+    /// Keep a validated posting block, under the slot of its form (with or
+    /// without positions).
     pub(super) fn keep_postings(&self, offset: u64, raw_xxh3: u64, postings: &Arc<PostingBlock>) {
-        debug_assert!(!postings.has_positions());
         let weight = postings_weight(postings);
         self.insert(
-            Slot::Postings(offset),
+            Self::postings_slot(offset, postings.has_positions()),
             raw_xxh3,
             Cached::Postings(postings.clone()),
             weight,
@@ -538,11 +559,11 @@ mod tests {
         builder.push(3, 9, 2).expect("fits");
         let postings = Arc::new(builder.finish());
         let before = text_block_cache_counts();
-        assert!(!blocks.holds_postings(128, 0xABCD));
+        assert!(!blocks.holds_postings(128, 0xABCD, false));
         blocks.keep_postings(128, 0xABCD, &postings);
-        assert!(blocks.holds_postings(128, 0xABCD));
+        assert!(blocks.holds_postings(128, 0xABCD, false));
         // Another raw checksum is another block.
-        assert!(!blocks.holds_postings(128, 0xABCE));
+        assert!(!blocks.holds_postings(128, 0xABCE, false));
         assert_eq!(text_block_cache_counts(), before);
         let shard = &cache().shards[shard_of(&blocks.object, Slot::Postings(128))];
         let entry_referenced = |shard: &Shard| {
@@ -556,16 +577,63 @@ mod tests {
         };
         assert_eq!(entry_referenced(shard), Some(false));
         assert!(Arc::ptr_eq(
-            &blocks.postings(128, 0xABCD).expect("hit"),
+            &blocks.postings(128, 0xABCD, false).expect("hit"),
             &postings
         ));
         assert_eq!(entry_referenced(shard), Some(true));
-        assert!(blocks.postings(256, 0xABCD).is_none());
+        assert!(blocks.postings(256, 0xABCD, false).is_none());
         assert_eq!(
             text_block_cache_counts(),
             (before.0 + 1, before.1 + 1),
             "one hit and one miss, summed over the shards"
         );
+        clear_text_block_cache();
+        assert_eq!(text_block_cache_bytes(), 0);
+        set_text_block_cache_for_tests(None);
+    }
+
+    /// A block decoded with its positions (a phrase term's read) is kept
+    /// apart from the same block decoded without: each read finds only the
+    /// form it asked for, and both are charged.
+    #[test]
+    fn positional_postings_are_a_separate_entry() {
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "positional_postings_are_a_separate_entry",
+        ) {
+            return;
+        }
+        set_text_block_cache_for_tests(Some(1 << 20));
+        let blocks = ObjectBlocks::for_object(BlockObject::new(Uuid::from_u128(0x39), 7, 4_096))
+            .expect("cache on");
+        let mut plain = super::super::PostingBlockBuilder::new(1, 3, 3, 2, false, 0);
+        plain.push(3, 9, 2).expect("fits");
+        let plain = Arc::new(plain.finish());
+        let mut positional = super::super::PostingBlockBuilder::new(1, 3, 3, 2, true, 2);
+        positional.push_position(1);
+        positional.push_position(5);
+        positional.push(3, 9, 2).expect("fits");
+        let positional = Arc::new(positional.finish());
+        assert!(positional.has_positions());
+
+        blocks.keep_postings(128, 0xABCD, &positional);
+        assert!(blocks.holds_postings(128, 0xABCD, true));
+        assert!(!blocks.holds_postings(128, 0xABCD, false));
+        assert!(blocks.postings(128, 0xABCD, false).is_none());
+        let hit = blocks.postings(128, 0xABCD, true).expect("positional hit");
+        assert!(Arc::ptr_eq(&hit, &positional));
+        assert_eq!(hit.positions(0), &[1, 5]);
+        let one = text_block_cache_bytes();
+        assert!(one > 0);
+
+        blocks.keep_postings(128, 0xABCD, &plain);
+        assert!(blocks.holds_postings(128, 0xABCD, false));
+        let hit = blocks.postings(128, 0xABCD, false).expect("plain hit");
+        assert!(Arc::ptr_eq(&hit, &plain));
+        assert!(!hit.has_positions());
+        assert!(text_block_cache_bytes() > one, "both forms are charged");
+        // Another raw checksum is another block, in either form.
+        assert!(blocks.postings(128, 0xABCE, true).is_none());
         clear_text_block_cache();
         assert_eq!(text_block_cache_bytes(), 0);
         set_text_block_cache_for_tests(None);

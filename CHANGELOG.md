@@ -1444,6 +1444,36 @@ the entries under Added, Changed and Fixed have the detail.
   `NAMIDB_TEXT_QUERY_PREFETCH_BYTES` (64 MiB, at most an eighth of the search
   workspace) they are read in the first round. It no longer scans every
   cursor twice per scored document to find the next due block.
+- Full-text search: a phrase query's window scorer jumps to the next
+  document that holds every phrase term. It walked the union of every
+  query term's postings and checked the phrase at each document, so a
+  phrase of a common word and a rarer one decoded, positions included,
+  every block of the common word. A document can match only at or after
+  the largest next document of the phrase terms' cursors, so every cursor
+  now moves there and drops the blocks wholly before it unread. Hits and
+  score bits are unchanged (tests compare with the exhaustive merge and
+  with the walk over every candidate). With the decoded-block change below,
+  measured paired on one 800,000-passage index written by 3.7.0 (every
+  server on the same 5 CPUs, one statement at a time, 2 passes of 100
+  two-word phrases, same toolchain): the median phrase read took 0.25 of
+  the time of the build before and 0.26 of 3.7.0's (two copies of the
+  same build: 0.99, p10-p90 0.94-1.01), with identical answers; plain and
+  prefix reads stayed inside the copies' spread.
+- Full-text search: the decoded-block cache also keeps a phrase term's
+  posting blocks decoded with their positions (3.7 cached only the blocks
+  without positions, so every phrase read decompressed and parsed its
+  phrase terms' blocks again). The two forms are separate entries under
+  the same budget, checksum check and accounting; a read finds only the
+  form it asked for. `NAMIDB_TEXT_BLOCK_CACHE=0` turns both off.
+- Full-text search over unflushed documents: the phrase check compares a
+  document's token window only where its first token matches (one slice
+  comparison per window was about a tenth of a phrase read's CPU during a
+  load).
+- Sizing estimates of a label (how a search loads its hits, how a filter
+  is resolved) read the number of unflushed node rows from a count the
+  memtable keeps up to date with every write, flush and restore, instead
+  of walking every unflushed node row on each read; the number is the
+  same.
 - Full-text search: new storage error `SearchQueryTooExpensive`
   (deterministic; change the query, do not retry), raised before any posting
   is read only when an operator opts in: when a query has more distinct
@@ -3206,9 +3236,26 @@ affects 3.7.0 unless it says otherwise.
   independent repeat on 5 CPUs had 9, 68 and 3 reads over 2 s. The largest
   cost left in a plain read there was a count of every unflushed node row,
   made to choose how hits are loaded although below 4,096 hits the count
-  cannot change the choice; it is no longer made then. With that change
-  (one run each, not paired) plain reads had none over 2 s (77,362 reads,
-  slowest 1.94 s) and phrase reads 67 (slowest 2.3 s).
+  cannot change the choice; it is no longer made then, and the count is now
+  kept by the memtable instead of walked. With that change (one run each,
+  not paired) plain reads had none over 2 s (77,362 reads, slowest 1.94 s)
+  and phrase reads 67 (slowest 2.3 s). Phrase reads were then made cheaper
+  (the window scorer's jump to documents holding every phrase term, phrase
+  blocks kept decoded with their positions, the cheaper unflushed phrase
+  check; see **Changed**). Same 5-CPU layout, same harness, same machine,
+  sequential runs: the build before served 34,469 phrase reads with 82 over
+  2 s (slowest 2.2 s) spread over the whole 300 s; with the changes three
+  runs served 130,896, 132,033 and 123,730 phrase reads with 24, 7 and 0
+  over 2 s (slowest 2.9, 2.4 and 0.8 s; p99 0.38-0.39 s). Every remaining
+  slow read fell in the first 30 s, while the load commits (one of them
+  waited on a 2.2 s carry of the unflushed-document analysis just after a
+  flush); after that no phrase read took 1 s. The load itself took 37, 34
+  and 62 s in those runs; the run with no slow read had the slowest load.
+  Plain and prefix runs of the same build had 4, 0 and 0 and 0, 0 and 0
+  reads over 2 s (slowest 2.07 and 1.79 s), and the build before had 2
+  plain reads over 2 s (slowest 2.05 s) on the same cores, all in the load's
+  first 30 s. So on 5 engine CPUs a read can still wait over 2 s while a
+  600,000-row load commits; earlier runs with 8 engine CPUs had none.
 - **A row of a long pattern compares each relationship with every earlier
   one.** Planning a pattern is linear in its steps (see **Fixed**), but
   when a hop runs it still checks the relationship it binds against each

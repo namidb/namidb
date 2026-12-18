@@ -1583,18 +1583,20 @@ impl TextV4Reader {
         block_cache::ObjectBlocks::for_object(self.block_object)
     }
 
-    /// The cached decoded postings (no positions) of `reference`, when the
-    /// cache holds that exact block and it agrees with its directory entry.
+    /// The cached decoded postings of `reference` (with positions when
+    /// `keep_positions`), when the cache holds that exact block and it
+    /// agrees with its directory entry.
     fn cached_postings(
         &self,
         blocks: Option<&block_cache::ObjectBlocks>,
         reference: &PostingBlockRef,
         keep_positions: bool,
     ) -> Option<Arc<PostingBlock>> {
-        if keep_positions {
-            return None;
-        }
-        let postings = blocks?.postings(reference.wire.offset, reference.wire.raw_xxh3)?;
+        let postings = blocks?.postings(
+            reference.wire.offset,
+            reference.wire.raw_xxh3,
+            keep_positions,
+        )?;
         (postings.len() == reference.posting_count as usize
             && postings.first_doc() == Some(reference.first_doc)
             && postings.last_doc() == Some(reference.last_doc))
@@ -1602,7 +1604,8 @@ impl TextV4Reader {
     }
 
     /// Authenticate, decompress and decode one posting block, keeping it in
-    /// the decoded-block cache when it carries no positions.
+    /// the decoded-block cache (3.8: with its positions too, when a phrase
+    /// read them).
     fn decode_postings(
         &self,
         blocks: Option<&block_cache::ObjectBlocks>,
@@ -1612,10 +1615,8 @@ impl TextV4Reader {
     ) -> Result<(Arc<PostingBlock>, usize)> {
         let raw = decode_block(compressed, &reference.wire, "posting block")?;
         let decoded = Arc::new(decode_posting_columns(&raw, reference, keep_positions)?);
-        if !keep_positions {
-            if let Some(blocks) = blocks {
-                blocks.keep_postings(reference.wire.offset, reference.wire.raw_xxh3, &decoded);
-            }
+        if let Some(blocks) = blocks {
+            blocks.keep_postings(reference.wire.offset, reference.wire.raw_xxh3, &decoded);
         }
         Ok((decoded, raw.capacity()))
     }
@@ -2549,7 +2550,42 @@ impl TextV4Reader {
             // without a pass over every cursor per scored document.
             let mut cursor_bytes = cursor_live_bytes(&cursors);
             let mut postings_scored = 0u64;
+            // A document scores only when it holds every phrase term, so the
+            // walk jumps past documents that lack one: the cursors that read
+            // positions are the phrase terms.
+            let phrase_cursors = cursors
+                .iter()
+                .enumerate()
+                .filter(|(_, cursor)| cursor.keep_positions)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            #[cfg(test)]
+            let phrase_cursors = if test_knobs::get().phrase_skip_off {
+                Vec::new()
+            } else {
+                phrase_cursors
+            };
             loop {
+                if !phrase_cursors.is_empty() {
+                    let skipped_before = posting_blocks_skipped;
+                    match skip_to_phrase_candidates(
+                        &mut cursors,
+                        &phrase_cursors,
+                        &mut posting_blocks_skipped,
+                    )? {
+                        PhraseSkip::Exhausted => break,
+                        PhraseSkip::Skipped => {
+                            rebuild_cursor_heap(&cursors, &mut merge_heap);
+                            frontier.invalidate();
+                            if posting_blocks_skipped > skipped_before {
+                                refill_hold = WINDOW_REFILL_HOLD_LOADS;
+                            }
+                            pruning_dirty = true;
+                            continue;
+                        }
+                        PhraseSkip::Stay => {}
+                    }
+                }
                 if top_k.len() == retained_k && pruning_dirty {
                     if try_prune_block_window(&mut cursors, &top_k, &mut posting_blocks_skipped)? {
                         rebuild_cursor_heap(&cursors, &mut merge_heap);
@@ -3767,8 +3803,11 @@ impl TextV4Reader {
             plan.blocks.retain(|(cursor, block)| {
                 let cursor = &cursors[*cursor];
                 let reference = &cursor.blocks[*block];
-                cursor.keep_positions
-                    || !blocks.holds_postings(reference.wire.offset, reference.wire.raw_xxh3)
+                !blocks.holds_postings(
+                    reference.wire.offset,
+                    reference.wire.raw_xxh3,
+                    cursor.keep_positions,
+                )
             });
         }
         if plan.blocks.is_empty() {
@@ -4592,11 +4631,13 @@ impl TextV4Reader {
             let Some(reference) = cursor.blocks.get(first) else {
                 continue;
             };
-            if !cursor.keep_positions
-                && blocks.is_some_and(|blocks| {
-                    blocks.holds_postings(reference.wire.offset, reference.wire.raw_xxh3)
-                })
-            {
+            if blocks.is_some_and(|blocks| {
+                blocks.holds_postings(
+                    reference.wire.offset,
+                    reference.wire.raw_xxh3,
+                    cursor.keep_positions,
+                )
+            }) {
                 continue;
             }
             let room = window - held;
@@ -5282,6 +5323,9 @@ mod test_knobs {
         /// The 3.8.0-rc cursor load: a block missing from the read-ahead
         /// queue re-reads a whole window behind the blocks still queued.
         pub(super) reread_queued: bool,
+        /// 3.8.0: the window scorer walks every candidate of a phrase query
+        /// (no skip to the next document holding every phrase term).
+        pub(super) phrase_skip_off: bool,
     }
 
     thread_local! {
@@ -5296,6 +5340,7 @@ mod test_knobs {
                 bulk_scorer: None,
                 readahead_grant: None,
                 reread_queued: false,
+                phrase_skip_off: false,
             })
         };
     }
@@ -5364,6 +5409,56 @@ fn rebuild_cursor_heap(cursors: &[PostingCursor], heap: &mut BinaryHeap<CursorHe
             });
         }
     }
+}
+
+/// What [`skip_to_phrase_candidates`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhraseSkip {
+    /// A phrase term's list is done: no later document can match.
+    Exhausted,
+    /// Every cursor moved past documents that lack a phrase term.
+    Skipped,
+    /// The next document may hold every phrase term.
+    Stay,
+}
+
+/// Move every cursor past the documents that cannot match the query's
+/// phrases. A phrase matches only in a document that holds each of its
+/// terms, and each phrase cursor's next document is at least its
+/// [`PostingCursor::potential_doc`], so no document below the largest of
+/// those can match: such a document is never scored (the phrase check
+/// rejects it), and skipping it changes neither the hits nor their scores.
+/// Blocks that lie wholly below it are dropped unread (their positions are
+/// never decoded).
+fn skip_to_phrase_candidates(
+    cursors: &mut [PostingCursor],
+    phrase_cursors: &[usize],
+    posting_blocks_skipped: &mut usize,
+) -> Result<PhraseSkip> {
+    let mut target = 0u64;
+    for &index in phrase_cursors {
+        let Some(doc) = cursors[index].potential_doc() else {
+            return Ok(PhraseSkip::Exhausted);
+        };
+        target = target.max(doc);
+    }
+    let Some(window_start) = cursors
+        .iter()
+        .filter_map(PostingCursor::potential_doc)
+        .min()
+    else {
+        return Ok(PhraseSkip::Exhausted);
+    };
+    if window_start >= target {
+        return Ok(PhraseSkip::Stay);
+    }
+    // `target > window_start >= 0`, so `target - 1` cannot underflow.
+    let through = target - 1;
+    for cursor in cursors.iter_mut() {
+        cursor.advance_loaded_through(through);
+        cursor.skip_unloaded_through(through, posting_blocks_skipped)?;
+    }
+    Ok(PhraseSkip::Skipped)
 }
 
 fn try_prune_block_window(
@@ -10460,6 +10555,150 @@ mod tests {
             assert_search_parity(&exhaustive, &refilled);
         }
 
+        /// A phrase query's window scorer jumps to the next document that
+        /// holds every phrase term: the same hits and score bits as the
+        /// exhaustive merge and as the walk over every candidate, and a
+        /// common term next to a rare one decodes a small part of the
+        /// common term's postings.
+        #[tokio::test]
+        async fn phrase_skip_keeps_answers_and_decodes_less() {
+            if !alone_without_block_cache("phrase_skip_keeps_answers_and_decodes_less") {
+                return;
+            }
+            let (source, reader) = reader(4_000, None).await;
+            // A rare content word (a handful of documents).
+            let mut rare = None;
+            for i in (0..VOCABULARY).rev() {
+                let df = reader.term_delta_df(&format!("w{i}")).await.unwrap();
+                if (2..=12).contains(&df) {
+                    rare = Some(format!("w{i}"));
+                    break;
+                }
+            }
+            let rare = rare.expect("a rare content word");
+            let texts = [
+                "\"c1 c2\"".to_string(),
+                "\"c1 c2 c3\"".to_string(),
+                "\"w0 c1\"".to_string(),
+                "\"w1 w0\"".to_string(),
+                format!("\"c3 {rare}\""),
+                format!("\"{rare} c3\""),
+                format!("\"c0 c1\" w5 {rare}"),
+                "\"c0 c1\" \"w0 c2\" w9".to_string(),
+                format!("c4 \"{rare}\""),
+            ];
+            for text in &texts {
+                let query = parse_query(text);
+                track_postings(&source, &reader, &query).await;
+                let global = base_global_stats(&reader, &query).await;
+                for k in [1usize, 10, 40] {
+                    let exhaustive = reader
+                        .search_query_exact(&query, &global, k, &[])
+                        .await
+                        .unwrap();
+                    let walked = block_max(
+                        &reader,
+                        &query,
+                        &global,
+                        k,
+                        test_knobs::Knobs {
+                            phrase_skip_off: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let skipped = block_max(&reader, &query, &global, k, Default::default())
+                        .await
+                        .unwrap();
+                    assert_search_parity(&exhaustive, &walked);
+                    assert_search_parity(&exhaustive, &skipped);
+                    assert!(
+                        skipped.postings_decoded <= walked.postings_decoded,
+                        "{text} k={k}: {} > {}",
+                        skipped.postings_decoded,
+                        walked.postings_decoded
+                    );
+                }
+            }
+            let query = parse_query(&format!("\"c3 {rare}\""));
+            let global = base_global_stats(&reader, &query).await;
+            let walked = block_max(
+                &reader,
+                &query,
+                &global,
+                10,
+                test_knobs::Knobs {
+                    phrase_skip_off: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let skipped = block_max(&reader, &query, &global, 10, Default::default())
+                .await
+                .unwrap();
+            assert!(
+                skipped.postings_decoded * 3 <= walked.postings_decoded,
+                "the common term's blocks without the rare one are skipped: \
+                 {} decoded vs {} walking every candidate",
+                skipped.postings_decoded,
+                walked.postings_decoded
+            );
+            assert!(skipped.posting_blocks_skipped > walked.posting_blocks_skipped);
+        }
+
+        /// A phrase term's blocks decoded with their positions are kept in
+        /// the decoded-block cache (3.8): a repeated phrase search reads no
+        /// posting block from the store and answers the same, bit for bit.
+        #[tokio::test]
+        async fn phrase_blocks_are_served_from_the_decoded_block_cache() {
+            if !crate::test_process::run_in_own_process(
+                module_path!(),
+                "phrase_blocks_are_served_from_the_decoded_block_cache",
+            ) {
+                return;
+            }
+            set_text_block_cache_for_tests(Some(64 << 20));
+            let (source, reader) = reader(4_000, None).await;
+            for text in ["\"c1 c2\"", "\"w0 c1\" w7", "\"c3 c4 c5\""] {
+                let query = parse_query(text);
+                track_postings(&source, &reader, &query).await;
+                let global = base_global_stats(&reader, &query).await;
+                let exhaustive = reader
+                    .search_query_exact(&query, &global, 10, &[])
+                    .await
+                    .unwrap();
+                // The exhaustive merge decoded (and kept) the same blocks.
+                clear_text_block_cache();
+                source.take();
+                let first = block_max(&reader, &query, &global, 10, Default::default())
+                    .await
+                    .unwrap();
+                let (first_rounds, first_bytes) = source.take();
+                let second = block_max(&reader, &query, &global, 10, Default::default())
+                    .await
+                    .unwrap();
+                let (second_rounds, second_bytes) = source.take();
+                assert_search_parity(&exhaustive, &first);
+                assert_search_parity(&exhaustive, &second);
+                assert!(
+                    first_rounds > 0 && first_bytes > 0,
+                    "{text}: the first search reads its blocks"
+                );
+                // Blocks read ahead and then skipped were never decoded, so
+                // the repeat reads those again; every block it scores comes
+                // from the cache.
+                assert!(
+                    second_bytes * 4 <= first_bytes,
+                    "{text}: the repeat read {second_bytes} posting bytes in \
+                     {second_rounds} rounds, the first {first_bytes} in {first_rounds}"
+                );
+            }
+            clear_text_block_cache();
+            set_text_block_cache_for_tests(None);
+        }
+
         /// The read-ahead windows share 8 MiB in proportion to each list's
         /// bytes, within their floor and ceiling and never past the list.
         #[test]
@@ -10766,6 +11005,7 @@ mod tests {
                 bulk_scorer: None,
                 readahead_grant: None,
                 reread_queued: false,
+                phrase_skip_off: false,
             };
             // Unbounded it takes many 5 ms rounds.
             source.take();

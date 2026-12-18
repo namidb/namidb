@@ -625,6 +625,11 @@ and the same scores bit for bit:
   window), unless pruning skipped blocks in the last four loads. When all of a
   query's lists fit `NAMIDB_TEXT_QUERY_PREFETCH_BYTES` (64 MiB, at most an
   eighth of the search workspace), they are read in the first round.
+  For a phrase query (3.8) every cursor also jumps past the documents that
+  lack a phrase term: a document can match only at or after the largest next
+  document of the phrase terms' cursors, so the walk visits, and decodes the
+  positions of, only the blocks that can hold such a document. Hits and score
+  bits are those of the walk over every candidate.
 
 #### Bulk MaxScore and decoded posting columns (3.8)
 
@@ -668,7 +673,10 @@ about four times as many blocks in the same budget; the search workspace models
 16 bytes per decoded posting (the widest layout). The column widths are chosen
 from the block's directory entry and a posting that does not fit them cannot
 agree with it, so such a block fails closed exactly as before. Nothing on disk
-changed.
+changed. A block a phrase term read, decoded with its positions, is kept too
+(3.8), as a separate entry under the same budget: a read finds only the form it
+asked for, so a phrase read no longer decompresses its phrase terms' blocks
+again on every statement.
 
 Two opt-in limits, off by default (`0`) as 3.7 had none: before any
 posting is read, a search fails with `SearchQueryTooExpensive` when it has

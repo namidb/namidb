@@ -3168,12 +3168,26 @@ impl<'mt> Snapshot<'mt> {
         if let Some(count) = self.metadata_node_count(Some(label)) {
             return count;
         }
-        let unflushed = self
-            .node_entries()
-            .filter(|(key, _)| matches!(key, MemKey::Node { .. }))
-            .count();
         self.live_row_estimate(label)
-            .saturating_add(u64::try_from(unflushed).unwrap_or(u64::MAX))
+            .saturating_add(u64::try_from(self.unflushed_node_rows()).unwrap_or(u64::MAX))
+    }
+
+    /// Every unflushed node row this snapshot sees (any label, live or
+    /// deleted, the staged overlay's too): exactly
+    /// `node_entries().count()`, in O(1) from the memtable's own count.
+    pub(crate) fn unflushed_node_rows(&self) -> usize {
+        self.memtable.node_row_count().saturating_add(
+            self.overlay
+                .as_ref()
+                .map_or(0, crate::memtable::MemtableSnapshot::node_row_count),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn walked_unflushed_node_rows(&self) -> usize {
+        self.node_entries()
+            .filter(|(key, _)| matches!(key, MemKey::Node { .. }))
+            .count()
     }
 
     /// Live node ids satisfying a conjunction of RANGE predicates on one
@@ -10284,7 +10298,7 @@ impl<'mt> Snapshot<'mt> {
             .into_iter()
             .map(|idx| self.manifest.manifest.ssts[idx].row_count)
             .sum::<u64>()
-            .saturating_add(self.node_entries().count() as u64);
+            .saturating_add(self.unflushed_node_rows() as u64);
         self.live_row_estimate(label)
             .saturating_add(memtable_members as u64)
             .saturating_mul(divisor)
@@ -20160,6 +20174,103 @@ pub(crate) mod tests {
             Some(&Value::Str("Alice".into()))
         );
         assert_eq!(view.properties.get("age"), Some(&Value::I64(30)));
+    }
+
+    /// The label-size estimate reads the unflushed node rows from the
+    /// memtables' own counts: the same number the walk it replaced counted,
+    /// for the committed memtable alone and with a staged overlay (which may
+    /// repeat a committed key), through deletions and releases.
+    #[tokio::test]
+    async fn unflushed_node_rows_equal_the_walk_with_an_overlay() {
+        let store = make_store();
+        let paths = make_paths("read-unflushed-count");
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let mut base = ms.bootstrap(Uuid::now_v7()).await.unwrap();
+        base.manifest_mut().label_dict.intern("Person");
+        let fence = WriterFence::new(base.manifest.epoch);
+        let schema = SchemaBuilder::new().label(person_label()).unwrap().build();
+        let mut flushed = Memtable::new();
+        flushed.apply(
+            MemKey::Node {
+                id: sorted_node_id(1),
+            },
+            10,
+            MemOp::Upsert(node_payload("Alice", Some(30))),
+        );
+        let committed = flush(&ms, &fence, &base, &flushed.freeze(), schema)
+            .await
+            .unwrap()
+            .committed;
+        let persisted_only = {
+            let empty = Memtable::new();
+            let view = empty.snapshot_view();
+            Snapshot::new(committed.clone(), &view, store.clone(), paths.clone())
+                .label_population_estimate("Person")
+        };
+
+        let mut live = Memtable::new();
+        let mut lsn = 20;
+        for i in 2..40u8 {
+            lsn += 1;
+            let op = if i % 5 == 0 {
+                MemOp::Tombstone
+            } else {
+                MemOp::Upsert(node_payload("Bob", Some(i32::from(i))))
+            };
+            live.apply(
+                MemKey::Node {
+                    id: sorted_node_id(i),
+                },
+                lsn,
+                op,
+            );
+        }
+        let checkpoint = live.checkpoint();
+        for i in 30..50u8 {
+            lsn += 1;
+            live.apply(
+                MemKey::Node {
+                    id: sorted_node_id(i),
+                },
+                lsn,
+                MemOp::Upsert(node_payload("Carol", None)),
+            );
+        }
+        let mut staged = Memtable::new();
+        for i in 45..60u8 {
+            lsn += 1;
+            staged.apply(
+                MemKey::Node {
+                    id: sorted_node_id(i),
+                },
+                lsn,
+                MemOp::Upsert(node_payload("Dan", None)),
+            );
+        }
+        for release in [false, true] {
+            if release {
+                live.release_flushed(&checkpoint);
+            }
+            let view = live.snapshot_view();
+            let snap = Snapshot::new(committed.clone(), &view, store.clone(), paths.clone());
+            assert_eq!(
+                snap.unflushed_node_rows(),
+                snap.walked_unflushed_node_rows()
+            );
+            let with_overlay =
+                Snapshot::new(committed.clone(), &view, store.clone(), paths.clone())
+                    .with_overlay(staged.snapshot_view());
+            let walked = with_overlay.walked_unflushed_node_rows();
+            assert_eq!(with_overlay.unflushed_node_rows(), walked);
+            assert_eq!(walked, view.iter_nodes().count() + 15);
+            if snap.metadata_node_count(Some("Person")).is_none() {
+                assert_eq!(
+                    with_overlay.label_population_estimate("Person"),
+                    snap.live_row_estimate("Person") + walked as u64
+                );
+            }
+            assert!(with_overlay.label_population_estimate("Person") >= persisted_only);
+        }
     }
 
     #[tokio::test]
