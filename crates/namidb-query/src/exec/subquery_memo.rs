@@ -38,6 +38,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -504,11 +505,11 @@ fn analyse(
     if names.is_empty() {
         return None;
     }
-    let mut text = format!("{subplan:?}");
-    if let Some(extra) = extra {
-        text.push_str(&format!("{extra:?}"));
-    }
-    if mentions_volatile(&text) {
+    let volatile = match extra {
+        Some(extra) => debug_mentions_volatile(&[subplan, extra]),
+        None => debug_mentions_volatile(&[subplan]),
+    };
+    if volatile {
         return None;
     }
     Some(names.into())
@@ -555,26 +556,109 @@ fn outer_bindings(plan: &LogicalPlan, reads: bool, names: &mut Vec<String>) -> b
 /// between two calls in one statement. Conservative: a variable or label of
 /// one of these names only turns the memo off.
 fn mentions_volatile(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "\"rand\"",
-        "\"randomuuid\"",
-        "\"timestamp\"",
-        "\"date\"",
-        "\"datetime\"",
-        "\"localdatetime\"",
-        "\"time\"",
-        "\"localtime\"",
-        "realtime",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    let mut scan = VolatileScan::default();
+    let _ = fmt::Write::write_str(&mut scan, text);
+    scan.found
+}
+
+/// [`mentions_volatile`] of the `Debug` texts of `parts` one after the
+/// other (as of their concatenation), without building the text: the
+/// formatter writes into [`VolatileScan`], which stops it at the first
+/// match. Statements that stream a chain ask this for every expression of
+/// the stages above it each time they run (once per outer row in a nested
+/// read), where building, lowercasing and searching the text cost about 2 %
+/// of the statement.
+fn debug_mentions_volatile(parts: &[&dyn fmt::Debug]) -> bool {
+    let mut scan = VolatileScan::default();
+    for part in parts {
+        if fmt::write(&mut scan, format_args!("{part:?}")).is_err() {
+            break;
+        }
+    }
+    scan.found
+}
+
+/// Names that [`mentions_volatile`] looks for between two double quotes
+/// (lowercase ASCII, so the text is compared case-blind).
+const VOLATILE_QUOTED: [&[u8]; 8] = [
+    b"rand",
+    b"randomuuid",
+    b"timestamp",
+    b"date",
+    b"datetime",
+    b"localdatetime",
+    b"time",
+    b"localtime",
+];
+/// Looked for anywhere ([`mentions_volatile`]).
+const VOLATILE_ANYWHERE: &[u8] = b"realtime";
+
+/// A `fmt::Write` sink that answers [`mentions_volatile`] for the text
+/// written into it, byte by byte: the text contains `"name"` for one of
+/// [`VOLATILE_QUOTED`] exactly when the bytes between two consecutive
+/// double quotes are that name (the names hold no quote), and contains
+/// [`VOLATILE_ANYWHERE`] when its matcher reaches the end (the word has no
+/// prefix that is also its suffix, so a mismatch restarts at an `r` or at
+/// nothing). ASCII letters are lowered as `to_ascii_lowercase` does; other
+/// bytes, UTF-8 ones among them, never match. Answers `Err` once it found
+/// a match, which stops the formatter.
+#[derive(Default)]
+struct VolatileScan {
+    /// Lowered bytes since the last double quote (the longest name fits).
+    segment: [u8; 16],
+    len: usize,
+    /// A double quote was seen (`segment` follows one).
+    open: bool,
+    /// The segment outgrew `segment`: it is no name.
+    long: bool,
+    /// Bytes of [`VOLATILE_ANYWHERE`] matched so far.
+    anywhere: usize,
+    found: bool,
+}
+
+impl fmt::Write for VolatileScan {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if self.found {
+            return Err(fmt::Error);
+        }
+        for byte in text.bytes() {
+            let byte = byte.to_ascii_lowercase();
+            self.anywhere = if byte == VOLATILE_ANYWHERE[self.anywhere] {
+                self.anywhere + 1
+            } else if byte == VOLATILE_ANYWHERE[0] {
+                1
+            } else {
+                0
+            };
+            if self.anywhere == VOLATILE_ANYWHERE.len() {
+                self.found = true;
+                return Err(fmt::Error);
+            }
+            if byte == b'"' {
+                if self.open && !self.long && VOLATILE_QUOTED.contains(&&self.segment[..self.len]) {
+                    self.found = true;
+                    return Err(fmt::Error);
+                }
+                self.open = true;
+                self.len = 0;
+                self.long = false;
+            } else if self.open && !self.long {
+                if self.len < self.segment.len() {
+                    self.segment[self.len] = byte;
+                    self.len += 1;
+                } else {
+                    self.long = true;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Whether `expr` may call a function whose value changes between calls
 /// (see [`mentions_volatile`]).
 pub(crate) fn volatile_expression(expr: &crate::parser::Expression) -> bool {
-    mentions_volatile(&format!("{expr:?}"))
+    debug_mentions_volatile(&[expr])
 }
 
 // ─── id-only chain walks (3.7, `exec::id_chain`) ────────────────────────
@@ -771,4 +855,149 @@ pub(crate) async fn proves_no_edge<'a>(
         ends.insert(key, next);
     }
     Ok(skip)
+}
+
+#[cfg(test)]
+mod volatile_scan_tests {
+    use super::*;
+
+    /// What [`mentions_volatile`] answered before it streamed: lowercase
+    /// the whole text, then search it.
+    fn reference(text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        [
+            "\"rand\"",
+            "\"randomuuid\"",
+            "\"timestamp\"",
+            "\"date\"",
+            "\"datetime\"",
+            "\"localdatetime\"",
+            "\"time\"",
+            "\"localtime\"",
+            "realtime",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    }
+
+    /// Feed `text` in pieces cut at `cuts` (byte offsets on char
+    /// boundaries), as a formatter does.
+    fn streamed(text: &str, cuts: &[usize]) -> bool {
+        let mut scan = VolatileScan::default();
+        let mut at = 0;
+        for &cut in cuts.iter().chain(std::iter::once(&text.len())) {
+            let cut = cut.clamp(at, text.len());
+            if !text.is_char_boundary(cut) {
+                continue;
+            }
+            if fmt::Write::write_str(&mut scan, &text[at..cut]).is_err() {
+                break;
+            }
+            at = cut;
+        }
+        scan.found
+    }
+
+    #[test]
+    fn the_streamed_scan_answers_as_the_text_search() {
+        let mut texts: Vec<String> = [
+            "",
+            "rand",
+            "\"rand\"",
+            "\"RAND\"",
+            "\"Rand\"\"",
+            "x\"rand\"y",
+            "\"rand",
+            "rand\"",
+            "\"\"rand\"\"",
+            "\"randomuuid\"",
+            "\"random\"",
+            "\"date\"time\"",
+            "\"datetime.realtime\"",
+            "\"datetime.transaction\"",
+            "\"datetime.statement\"",
+            "rrealtime",
+            "reaLTIme",
+            "realtim",
+            "realrealtime",
+            "\"localdatetime\"",
+            "\"localdatetimex\"",
+            "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"date\"",
+            "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+            "\"d\u{e9}te\"",
+            "\"time\u{2019}\"",
+            "\\\"rand\\\"",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Debug texts of parsed statements, as the executor formats them.
+        for src in [
+            "MATCH (n) WHERE n.x = rand() RETURN n",
+            "MATCH (n) RETURN datetime() AS d, n.date AS e",
+            "MATCH (n:Date {time: 1}) RETURN n.timestamp",
+            "MATCH (a)-[:KNOWS]->(b) WHERE b.name = 'rand' RETURN b",
+            "MATCH (a)-[:KNOWS]->(b) WHERE b.name = 'x\"rand\"y' RETURN b",
+            "MATCH (a)-[:KNOWS*1..3]->(b) RETURN count(b), localtime.realtime()",
+            "MATCH (p:Person {id: $id})-[:KNOWS]-(f) RETURN f.firstName, f.lastName",
+        ] {
+            let query = crate::parser::parse(src).expect("parses");
+            texts.push(format!("{query:?}"));
+        }
+        // Pseudo-random texts over the bytes that matter.
+        let alphabet: Vec<char> = "\"\\randomuidtesplcRANDOMTIMEx \u{e9}".chars().collect();
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 40) as usize;
+            texts.push(
+                (0..len)
+                    .map(|_| alphabet[(next() as usize) % alphabet.len()])
+                    .collect(),
+            );
+        }
+        for text in &texts {
+            let want = reference(text);
+            assert_eq!(mentions_volatile(text), want, "whole: {text:?}");
+            let cuts: Vec<usize> = (0..4)
+                .map(|_| (next() as usize) % (text.len() + 1))
+                .collect();
+            let mut cuts = cuts;
+            cuts.sort_unstable();
+            assert_eq!(streamed(text, &cuts), want, "cut at {cuts:?}: {text:?}");
+            let every: Vec<usize> = (0..=text.len()).collect();
+            assert_eq!(streamed(text, &every), want, "byte by byte: {text:?}");
+        }
+    }
+
+    #[test]
+    fn debug_parts_answer_as_their_concatenated_text() {
+        let query = crate::parser::parse("MATCH (n) WHERE n.v = rand() RETURN n").expect("parses");
+        let quiet = crate::parser::parse("MATCH (n) RETURN n.v").expect("parses");
+        for (parts, text) in [
+            (vec![&query as &dyn fmt::Debug], format!("{query:?}")),
+            (vec![&quiet as &dyn fmt::Debug], format!("{quiet:?}")),
+            (
+                vec![&quiet as &dyn fmt::Debug, &query],
+                format!("{quiet:?}{query:?}"),
+            ),
+            (
+                vec![&"\"da" as &dyn fmt::Debug, &"te\""],
+                format!("{:?}{:?}", "\"da", "te\""),
+            ),
+            (
+                vec![&"real" as &dyn fmt::Debug, &"time"],
+                format!("{:?}{:?}", "real", "time"),
+            ),
+        ] {
+            assert_eq!(debug_mentions_volatile(&parts), reference(&text), "{text}");
+        }
+        assert!(debug_mentions_volatile(&[&query]));
+        assert!(!debug_mentions_volatile(&[&quiet]));
+    }
 }
