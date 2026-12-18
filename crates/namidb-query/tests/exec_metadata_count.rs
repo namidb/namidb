@@ -19,7 +19,7 @@ fn schema() -> Schema {
             name: "Section".into(),
             properties: vec![
                 PropertyDef::new("n", DataType::Int64, true).unwrap(),
-                PropertyDef::new("texto", DataType::Utf8, true).unwrap(),
+                PropertyDef::new("content", DataType::Utf8, true).unwrap(),
                 PropertyDef::new("embedding", DataType::FloatVector { dim: 3 }, true).unwrap(),
             ],
         })
@@ -68,7 +68,7 @@ async fn presence_counts_follow_embedding_batches_removals_and_deletes() {
         .unwrap();
     write(
         &mut writer,
-        "UNWIND range(0, 599) AS i CREATE (:Section {n: i, texto: 'art ' + toString(i)})",
+        "UNWIND range(0, 599) AS i CREATE (:Section {n: i, content: 'art ' + toString(i)})",
     )
     .await;
     writer.flush(schema()).await.unwrap();

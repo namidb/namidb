@@ -4082,7 +4082,7 @@ async fn correlated_unique_match_set_batches_existing_node_updates() {
     write_q(
         &mut writer,
         "UNWIND range(1, 2000) AS i \
-         CREATE (:Section {key: toString(i), titulo: 'old'})",
+         CREATE (:Section {key: toString(i), title: 'old'})",
     )
     .await;
     let schema = SchemaBuilder::new()
@@ -4099,7 +4099,7 @@ async fn correlated_unique_match_set_batches_existing_node_updates() {
     let query = parse(
         "UNWIND $rows AS row \
          MATCH (a:Section {key: row.key}) \
-         SET a.embedding = row.embedding, a.titulo = row.titulo \
+         SET a.embedding = row.embedding, a.title = row.title \
          RETURN a.key AS key",
     )
     .unwrap();
@@ -4117,7 +4117,7 @@ async fn correlated_unique_match_set_batches_existing_node_updates() {
                     RuntimeValue::Vector(vec![i as f32, 1.0, -1.0]),
                 ),
                 (
-                    "titulo".into(),
+                    "title".into(),
                     RuntimeValue::String(format!("section-{i}")),
                 ),
             ]))
@@ -4149,7 +4149,7 @@ async fn correlated_unique_match_set_batches_existing_node_updates() {
         .unwrap()
         .expect("updated article");
     assert_eq!(
-        updated.properties.get("titulo"),
+        updated.properties.get("title"),
         Some(&namidb_core::Value::Str("section-200".into()))
     );
     assert_eq!(
@@ -4183,7 +4183,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
                             "embedding".into(),
                             CoreValue::Vec(vec![-(i as f32); DIMENSIONS]),
                         ),
-                        ("titulo".into(), CoreValue::Str("old".into())),
+                        ("title".into(), CoreValue::Str("old".into())),
                     ]),
                     schema_version: 1,
                     ..Default::default()
@@ -4207,7 +4207,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
                     false,
                 )
                 .unwrap(),
-                PropertyDef::new("titulo", DataType::Utf8, false).unwrap(),
+                PropertyDef::new("title", DataType::Utf8, false).unwrap(),
             ],
         })
         .unwrap()
@@ -4217,7 +4217,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
     let query = parse(
         "UNWIND $rows AS row \
          MATCH (a:Section {key: row.key}) \
-         SET a.embedding = row.embedding, a.titulo = row.titulo",
+         SET a.embedding = row.embedding, a.title = row.title",
     )
     .unwrap();
     let snapshot = writer.snapshot();
@@ -4238,7 +4238,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
                 ("key".into(), RuntimeValue::String(i.to_string())),
                 ("embedding".into(), RuntimeValue::Vector(embedding)),
                 (
-                    "titulo".into(),
+                    "title".into(),
                     RuntimeValue::String(format!("section-{i}")),
                 ),
             ]))
@@ -4254,7 +4254,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
             RuntimeValue::Vector(vec![42.0; DIMENSIONS]),
         ),
         (
-            "titulo".into(),
+            "title".into(),
             RuntimeValue::String("section-1-final".into()),
         ),
     ])));
@@ -4267,7 +4267,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
             RuntimeValue::Vector(vec![777.0; DIMENSIONS]),
         ),
         (
-            "titulo".into(),
+            "title".into(),
             RuntimeValue::String("must-not-be-written".into()),
         ),
     ])));
@@ -4347,7 +4347,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
         Some(&namidb_core::Value::Vec(expected_embedding))
     );
     assert_eq!(
-        updated.properties.get("titulo"),
+        updated.properties.get("title"),
         Some(&namidb_core::Value::Str(format!("section-{ROWS}")))
     );
 
@@ -4362,7 +4362,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
         "the final cross-chunk duplicate must win"
     );
     assert_eq!(
-        duplicate.properties.get("titulo"),
+        duplicate.properties.get("title"),
         Some(&namidb_core::Value::Str("section-1-final".into()))
     );
     drop(snapshot);
@@ -4387,7 +4387,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
     let failing_query = parse(
         "UNWIND $rows AS row \
          MATCH (a:Section {key: row.key}) \
-         SET a.embedding = row.embedding, a.titulo = toString(10 / row.divisor)",
+         SET a.embedding = row.embedding, a.title = toString(10 / row.divisor)",
     )
     .unwrap();
     let snapshot = writer.snapshot();
@@ -4451,7 +4451,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
         "an error after staging rows must not leak a partial vector rewrite"
     );
     assert_eq!(
-        rolled_back.properties.get("titulo"),
+        rolled_back.properties.get("title"),
         Some(&namidb_core::Value::Str("section-2".into()))
     );
 }
@@ -4476,7 +4476,7 @@ async fn write_only_unique_merge_updates_wide_nodes_in_bounded_chunks() {
                             "embedding".into(),
                             CoreValue::Vec(vec![-(i as f32); DIMENSIONS]),
                         ),
-                        ("titulo".into(), CoreValue::Str("old".into())),
+                        ("title".into(), CoreValue::Str("old".into())),
                         ("branch".into(), CoreValue::Str("seed".into())),
                     ]),
                     schema_version: 1,
@@ -4502,7 +4502,7 @@ async fn write_only_unique_merge_updates_wide_nodes_in_bounded_chunks() {
          MERGE (a:Section {key: row.key}) \
          ON CREATE SET a.branch = 'created' \
          ON MATCH SET a.branch = 'matched' \
-         SET a.embedding = row.embedding, a.titulo = row.titulo",
+         SET a.embedding = row.embedding, a.title = row.title",
     )
     .unwrap();
     let snapshot = writer.snapshot();
@@ -4522,7 +4522,7 @@ async fn write_only_unique_merge_updates_wide_nodes_in_bounded_chunks() {
             "embedding".into(),
             RuntimeValue::Vector(vec![7.0; DIMENSIONS]),
         ),
-        ("titulo".into(), RuntimeValue::String("new-first".into())),
+        ("title".into(), RuntimeValue::String("new-first".into())),
     ]))];
     rows.extend((1..=ROWS).map(|i| {
         RuntimeValue::Map(BTreeMap::from([
@@ -4531,7 +4531,7 @@ async fn write_only_unique_merge_updates_wide_nodes_in_bounded_chunks() {
                 "embedding".into(),
                 RuntimeValue::Vector(vec![i as f32; DIMENSIONS]),
             ),
-            ("titulo".into(), RuntimeValue::String(format!("merge-{i}"))),
+            ("title".into(), RuntimeValue::String(format!("merge-{i}"))),
         ]))
     }));
     rows.push(RuntimeValue::Map(BTreeMap::from([
@@ -4541,7 +4541,7 @@ async fn write_only_unique_merge_updates_wide_nodes_in_bounded_chunks() {
             RuntimeValue::Vector(vec![41.0; DIMENSIONS]),
         ),
         (
-            "titulo".into(),
+            "title".into(),
             RuntimeValue::String("merge-1-final".into()),
         ),
     ])));
@@ -4551,7 +4551,7 @@ async fn write_only_unique_merge_updates_wide_nodes_in_bounded_chunks() {
             "embedding".into(),
             RuntimeValue::Vector(vec![42.0; DIMENSIONS]),
         ),
-        ("titulo".into(), RuntimeValue::String("new-final".into())),
+        ("title".into(), RuntimeValue::String("new-final".into())),
     ])));
     let row_count = rows.len();
     let mut params = Params::new();
@@ -4603,7 +4603,7 @@ async fn write_only_unique_merge_updates_wide_nodes_in_bounded_chunks() {
         Some(&CoreValue::Vec(vec![41.0; DIMENSIONS]))
     );
     assert_eq!(
-        existing.properties.get("titulo"),
+        existing.properties.get("title"),
         Some(&CoreValue::Str("merge-1-final".into()))
     );
     assert_eq!(
@@ -4637,7 +4637,7 @@ async fn write_only_unique_merge_updates_wide_nodes_in_bounded_chunks() {
          MERGE (a:Section {key: row.key}) \
          ON MATCH SET a.embedding = row.embedding \
          ON CREATE SET a.embedding = row.embedding \
-         SET a.titulo = toString(10 / row.divisor)",
+         SET a.title = toString(10 / row.divisor)",
     )
     .unwrap();
     let snapshot = writer.snapshot();
@@ -4994,7 +4994,7 @@ async fn correlated_unique_match_set_preserves_duplicates_misses_and_rollback() 
     write_q(
         &mut writer,
         "UNWIND ['a', 'b'] AS key \
-         CREATE (:Section {key: key, titulo: 'original', revision: 0})",
+         CREATE (:Section {key: key, title: 'original', revision: 0})",
     )
     .await;
     let schema = SchemaBuilder::new()
@@ -5011,18 +5011,18 @@ async fn correlated_unique_match_set_preserves_duplicates_misses_and_rollback() 
     let query = parse(
         "UNWIND $rows AS row \
          MATCH (a:Section {key: row.key}) \
-         SET a.titulo = row.titulo, a.revision = a.revision + 1 \
-         RETURN a.key AS key, a.titulo AS titulo, a.revision AS revision",
+         SET a.title = row.title, a.revision = a.revision + 1 \
+         RETURN a.key AS key, a.title AS title, a.revision AS revision",
     )
     .unwrap();
     let snapshot = writer.snapshot();
     let catalog = StatsCatalog::from_manifest(&snapshot.manifest().manifest);
     drop(snapshot);
     let plan = optimize(lower(&query).unwrap(), &catalog);
-    let row = |key: &str, titulo: &str| {
+    let row = |key: &str, title: &str| {
         RuntimeValue::Map(BTreeMap::from([
             ("key".into(), RuntimeValue::String(key.into())),
-            ("titulo".into(), RuntimeValue::String(titulo.into())),
+            ("title".into(), RuntimeValue::String(title.into())),
         ]))
     };
     let params = Params::from([(
@@ -5047,12 +5047,12 @@ async fn correlated_unique_match_set_preserves_duplicates_misses_and_rollback() 
             .rows
             .iter()
             .map(
-                |row| match (row.get("key"), row.get("titulo"), row.get("revision"),) {
+                |row| match (row.get("key"), row.get("title"), row.get("revision"),) {
                     (
                         Some(RuntimeValue::String(key)),
-                        Some(RuntimeValue::String(titulo)),
+                        Some(RuntimeValue::String(title)),
                         Some(RuntimeValue::Integer(revision)),
-                    ) => (key.as_str(), titulo.as_str(), *revision),
+                    ) => (key.as_str(), title.as_str(), *revision),
                     other => panic!("expected key/title strings, got {other:?}"),
                 }
             )
@@ -5080,7 +5080,7 @@ async fn correlated_unique_match_set_preserves_duplicates_misses_and_rollback() 
             .unwrap()
             .expect("committed article survives rollback");
         assert_eq!(
-            node.properties.get("titulo"),
+            node.properties.get("title"),
             Some(&namidb_core::Value::Str("original".into())),
             "discard must restore the pre-batch record for {key}"
         );

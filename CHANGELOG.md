@@ -2098,7 +2098,7 @@ the entries under Added, Changed and Fixed have the detail.
   matches instead of building the list.** `size([(l)-[:T]->(a) | a.num])`
   and `size(COLLECT { ... RETURN e })` are planned as `COUNT { ... }` over the
   same body (`e` is still evaluated for every match, so its errors stay).
-  Measured on a local build, file store: `RETURN l.nombre, size([(l)-[:TIENE]->(a)
+  Measured on a local build, file store: `RETURN l.name, size([(l)-[:HAS]->(a)
   | a.num])` over 700 rows sharing one `l` with 700 neighbours went from
   146 ms to 8 ms.
 

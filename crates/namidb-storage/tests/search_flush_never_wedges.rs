@@ -33,7 +33,7 @@ fn schema() -> Schema {
             name: "Section".into(),
             properties: vec![
                 PropertyDef::new("embedding", DataType::FloatVector { dim: 4 }, true).unwrap(),
-                PropertyDef::new("texto", DataType::Utf8, true).unwrap(),
+                PropertyDef::new("content", DataType::Utf8, true).unwrap(),
                 PropertyDef::new("id", DataType::Utf8, true)
                     .unwrap()
                     .with_indexed(true),
@@ -46,13 +46,13 @@ fn schema() -> Schema {
         .build()
 }
 
-fn article(ordinal: u64, texto: String) -> NodeWriteRecord {
+fn article(ordinal: u64, content: String) -> NodeWriteRecord {
     let mut props = BTreeMap::new();
     props.insert(
         "embedding".into(),
         CoreValue::Vec(vec![ordinal as f32 + 1.0, 1.0, 0.0, 0.0]),
     );
-    props.insert("texto".into(), CoreValue::Str(texto));
+    props.insert("content".into(), CoreValue::Str(content));
     props.insert("id".into(), CoreValue::Str(format!("art-{ordinal:06}")));
     props.insert(
         "estado".into(),
@@ -141,7 +141,7 @@ async fn bulk_load_with_indexed_ids_and_an_oversized_document_flushes_and_compac
         .unwrap();
     writer
         .register_text_index(
-            TextIndexDescriptor::new("section_ft".into(), "Section".into(), vec!["texto".into()]),
+            TextIndexDescriptor::new("section_ft".into(), "Section".into(), vec!["content".into()]),
             false,
         )
         .await

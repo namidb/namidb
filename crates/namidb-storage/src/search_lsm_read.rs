@@ -5598,7 +5598,7 @@ mod tests {
             namidb_core::NamespaceId::new("search-lsm-text-read").unwrap(),
         );
         let index =
-            TextIndexDescriptor::new("law_text".into(), "Section".into(), vec!["texto".into()]);
+            TextIndexDescriptor::new("section_text".into(), "Section".into(), vec!["content".into()]);
         let writer_id = Uuid::from_u128(800);
         let mut manifest = Manifest::empty(crate::fence::Epoch::ZERO, writer_id);
         manifest.text_indexes.push(index.clone());
@@ -5751,7 +5751,7 @@ mod tests {
             namidb_core::NamespaceId::new("search-lsm-text-base-read").unwrap(),
         );
         let index =
-            TextIndexDescriptor::new("law_text".into(), "Section".into(), vec!["texto".into()]);
+            TextIndexDescriptor::new("section_text".into(), "Section".into(), vec!["content".into()]);
         let writer_id = Uuid::from_u128(900);
         let mut manifest = Manifest::empty(crate::fence::Epoch::ZERO, writer_id);
         manifest.text_indexes.push(index.clone());
@@ -5854,7 +5854,7 @@ mod tests {
             namidb_core::NamespaceId::new("search-lsm-text-singleton-delta").unwrap(),
         );
         let index =
-            TextIndexDescriptor::new("law_text".into(), "Section".into(), vec!["texto".into()]);
+            TextIndexDescriptor::new("section_text".into(), "Section".into(), vec!["content".into()]);
         let mut manifest = Manifest::empty(crate::fence::Epoch::ZERO, Uuid::from_u128(950));
         manifest.text_indexes.push(index.clone());
         let mut state = SearchLsmState {
@@ -5948,7 +5948,7 @@ mod tests {
             let memtable = crate::memtable::Memtable::new();
             let view = memtable.snapshot_view();
             let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
-            let mut generation = match open_text_generation(&snapshot, "law_text").await.unwrap() {
+            let mut generation = match open_text_generation(&snapshot, "section_text").await.unwrap() {
                 ActiveSearch::Ready(generation) => generation,
                 other => panic!("expected an active generation, found {other:?}"),
             };
@@ -5985,7 +5985,7 @@ mod tests {
                     };
                     assert_eq!(key(&fast.hits), key(&exhaustive.hits), "{query} k={k}");
                     let served = snapshot
-                        .text_search("law_text", "Section", &parsed, Some(k))
+                        .text_search("section_text", "Section", &parsed, Some(k))
                         .await
                         .unwrap()
                         .unwrap();
@@ -6412,7 +6412,7 @@ mod tests {
             namidb_core::NamespaceId::new("search-lsm-text-refill").unwrap(),
         );
         let index =
-            TextIndexDescriptor::new("law_text".into(), "Section".into(), vec!["texto".into()]);
+            TextIndexDescriptor::new("section_text".into(), "Section".into(), vec!["content".into()]);
         let writer_id = Uuid::from_u128(950);
         let mut manifest = Manifest::empty(crate::fence::Epoch::ZERO, writer_id);
         manifest.text_indexes.push(index.clone());
@@ -6520,7 +6520,7 @@ mod tests {
         let snapshot = Snapshot::new(loaded, &view, store, paths);
         let hits = snapshot
             .text_search(
-                "law_text",
+                "section_text",
                 "Section",
                 &crate::text::parse_query("alpha"),
                 Some(1),
@@ -6557,7 +6557,7 @@ mod tests {
             for text in ["alpha", "gamma", "alp*", "omega alpha", "beta"] {
                 let query = crate::text::parse_query(text);
                 let all = snapshot
-                    .text_search("law_text", "Section", &query, Some(100))
+                    .text_search("section_text", "Section", &query, Some(100))
                     .await
                     .unwrap()
                     .expect("the fixture serves");
@@ -6573,7 +6573,7 @@ mod tests {
                         .collect();
                     for k in [1usize, 2, 10] {
                         let got = snapshot
-                            .text_search_members("law_text", "Section", &query, k, &members)
+                            .text_search_members("section_text", "Section", &query, k, &members)
                             .await
                             .unwrap()
                             .expect("the fixture serves a member search");
@@ -6632,7 +6632,7 @@ mod tests {
         let dyn_hook: Arc<dyn crate::cancel::MemoryHook> = hook.clone();
         let served = crate::cancel::with_memory_hook(
             Some(dyn_hook),
-            snapshot.text_search_members("law_text", "Section", &query, 10, &members),
+            snapshot.text_search_members("section_text", "Section", &query, 10, &members),
         )
         .await
         .unwrap();
@@ -6650,11 +6650,11 @@ mod tests {
         // Six members over at least one segment: more probes than one.
         crate::search_tiers::set_text_member_mask_max_probes_for_tests(Some(1));
         let declined = snapshot
-            .text_search_members("law_text", "Section", &query, 10, &members)
+            .text_search_members("section_text", "Section", &query, 10, &members)
             .await;
         crate::search_tiers::set_text_member_mask_max_probes_for_tests(Some(0));
         let uncapped = snapshot
-            .text_search_members("law_text", "Section", &query, 10, &members)
+            .text_search_members("section_text", "Section", &query, 10, &members)
             .await;
         crate::search_tiers::set_text_member_mask_max_probes_for_tests(None);
         assert_eq!(
@@ -6674,7 +6674,7 @@ mod tests {
         let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
         let query = crate::text::parse_query("alpha");
         let hits = snapshot
-            .text_search("law_text", "Section", &query, Some(10))
+            .text_search("section_text", "Section", &query, Some(10))
             .await
             .unwrap()
             .expect("valid active FT4 generation");
@@ -6695,7 +6695,7 @@ mod tests {
 
         let prefix = snapshot
             .text_search(
-                "law_text",
+                "section_text",
                 "Section",
                 &crate::text::parse_query("alp*"),
                 Some(10),
@@ -6708,7 +6708,7 @@ mod tests {
         assert!(
             snapshot
                 .text_search(
-                    "law_text",
+                    "section_text",
                     "Section",
                     &crate::text::parse_query("aard*"),
                     Some(10),
@@ -6721,7 +6721,7 @@ mod tests {
 
         let filtered = snapshot
             .text_search_filter_groups(
-                "law_text",
+                "section_text",
                 "Section",
                 &query,
                 Some(10),
@@ -6742,7 +6742,7 @@ mod tests {
         let memtable = crate::memtable::Memtable::new();
         let view = memtable.snapshot_view();
         let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
-        let mut generation = match open_text_generation(&snapshot, "law_text").await.unwrap() {
+        let mut generation = match open_text_generation(&snapshot, "section_text").await.unwrap() {
             ActiveSearch::Ready(generation) => generation,
             other => panic!("expected active authoritative base, found {other:?}"),
         };
@@ -6762,7 +6762,7 @@ mod tests {
 
         let hits = snapshot
             .text_search(
-                "law_text",
+                "section_text",
                 "Section",
                 &crate::text::parse_query("rare common"),
                 Some(1),
@@ -6775,7 +6775,7 @@ mod tests {
 
         let filtered = snapshot
             .text_search_filter_groups(
-                "law_text",
+                "section_text",
                 "Section",
                 &crate::text::parse_query("common"),
                 Some(3),
@@ -6789,7 +6789,7 @@ mod tests {
 
         let all = snapshot
             .text_search(
-                "law_text",
+                "section_text",
                 "Section",
                 &crate::text::parse_query("common"),
                 None,
