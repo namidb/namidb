@@ -695,6 +695,11 @@ fn equality_label_prefilter_enabled() -> bool {
 /// on (otherwise, and below, only resident label ids filter).
 const EQUALITY_LABEL_PREFILTER_PAGED_MIN: usize = 16;
 
+/// Candidates (as posted, over every probed sidecar) at or above which a
+/// labelled equality lookup runs the label prefilter at all: a single
+/// candidate is confirmed by its record, as 3.7 did.
+const EQUALITY_LABEL_PREFILTER_MIN_CANDIDATES: usize = 2;
+
 /// Test override of [`equality_label_prefilter_paged`]: 0 none, 1 on, 2 off.
 static EQUALITY_LABEL_PREFILTER_PAGED_OVERRIDE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
@@ -6897,6 +6902,18 @@ impl<'mt> Snapshot<'mt> {
         use crate::label_members as members;
         let mut dropped: HashSet<[u8; 16]> = HashSet::new();
         if !equality_label_prefilter_enabled() || label.is_empty() || posted.is_empty() {
+            return Ok(dropped);
+        }
+        // A lookup with a single candidate keeps it unfiltered: the confirm
+        // reads its record either way when it carries the label (the usual
+        // point lookup), so the filter could only spare the read of one
+        // record of another label, and it cost every point lookup a key,
+        // a resident-set probe and three sets (about 1 % of the
+        // instructions of a one-key read).
+        let posted_ids = posted
+            .iter()
+            .fold(0_usize, |total, (_, ids)| total.saturating_add(ids.len()));
+        if posted_ids < EQUALITY_LABEL_PREFILTER_MIN_CANDIDATES {
             return Ok(dropped);
         }
         let Some(label_id) = self
