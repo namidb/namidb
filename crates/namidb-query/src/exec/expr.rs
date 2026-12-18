@@ -180,18 +180,34 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             args,
             distinct: _,
         } => {
-            let name_str = name.joined().to_ascii_lowercase();
+            // The lowercased name, without a heap allocation for the usual
+            // one-segment name (this ran on every row of every function call).
+            let mut lowered = LowercaseName::default();
+            let name_str = lowered.of(name);
+            // 3.8: the tolerant pushed copy of a filter on a computed alias
+            // (`optimize::pushdown`, `NAMIDB_PUSHDOWN_COMPUTED`). It drops a
+            // row only when its predicate is `false` or `null`; a row whose
+            // predicate raises (or yields another kind) is kept, so the
+            // original filter above decides it and raises as before.
+            if name_str == KEEP_ON_ERROR {
+                if let [predicate] = args.as_slice() {
+                    return Ok(match evaluate(predicate, row, params) {
+                        Ok(value @ (RuntimeValue::Bool(false) | RuntimeValue::Null)) => value,
+                        Ok(_) | Err(_) => RuntimeValue::Bool(true),
+                    });
+                }
+            }
             // Borrowed arguments: a function copies only what it returns.
             if let [single] = args.as_slice() {
                 let arg = evaluate_ref(single, row, params)?;
-                return call_scalar_function(&name_str, &[arg.as_ref()], span);
+                return call_scalar_function(name_str, &[arg.as_ref()], span);
             }
             let evaluated: Vec<Cow<'_, RuntimeValue>> = args
                 .iter()
                 .map(|a| evaluate_ref(a, row, params))
                 .collect::<Result<_, _>>()?;
             let refs: Vec<&RuntimeValue> = evaluated.iter().map(Cow::as_ref).collect();
-            call_scalar_function(&name_str, &refs, span)
+            call_scalar_function(name_str, &refs, span)
         }
         ExpressionKind::Case {
             scrutinee,
@@ -223,6 +239,7 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             for it in items {
                 out.push(evaluate(it, row, params)?);
             }
+            check_value_nesting(out.iter(), span)?;
             Ok(RuntimeValue::List(out))
         }
         ExpressionKind::Map(m) => {
@@ -230,6 +247,7 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
             for (k, v) in &m.entries {
                 out.insert(k.name.clone(), evaluate(v, row, params)?);
             }
+            check_value_nesting(out.values(), span)?;
             Ok(RuntimeValue::Map(out))
         }
         ExpressionKind::ListComprehension(lc) => eval_list_comprehension(lc, row, params),
@@ -240,20 +258,29 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
         // not supported yet: say so as a client-facing `unsupported`, like
         // the planner's own rejection, not as an evaluation error with
         // internal wording.
+        // 3.8: lowering hoists them out of RETURN, WITH, WHERE, ORDER BY,
+        // UNWIND, SET, CREATE / MERGE property maps and MERGE actions,
+        // inline MATCH property maps, FOREACH lists and procedure
+        // arguments, also inside CASE, function calls and list
+        // comprehensions. What is left is a reduce() body, the clauses
+        // inside a FOREACH body and DELETE targets.
         ExpressionKind::PatternComprehension(_) => Err(EvalError::unsupported(
-            "pattern comprehensions are only supported as top-level \
-             projection items (RETURN or WITH)",
+            "a pattern comprehension is not supported inside a reduce() body, a \
+             FOREACH body or a DELETE target; compute the list in a WITH first",
             span,
         )),
-        ExpressionKind::Exists(_) | ExpressionKind::ExistsSubquery(_) => Err(
-            EvalError::unsupported("EXISTS is not supported in this position", span),
-        ),
+        ExpressionKind::Exists(_) | ExpressionKind::ExistsSubquery(_) => {
+            Err(EvalError::unsupported(
+                "EXISTS is not supported inside a reduce() body, a FOREACH body or a \
+                 DELETE target; compute it in a WITH first",
+                span,
+            ))
+        }
         // Lowering hoists COUNT/COLLECT subqueries out of the positions it
         // supports; one that reaches evaluation sits elsewhere.
         ExpressionKind::Subquery(_) => Err(EvalError::unsupported(
-            "COUNT { … } / COLLECT { … } is supported in WHERE, WITH, RETURN, \
-             ORDER BY, UNWIND and SET (not inside a list comprehension, \
-             quantifier or reduce body); compute it in a WITH first",
+            "COUNT { … } / COLLECT { … } is not supported inside a reduce() body, \
+             a FOREACH body or a DELETE target; compute it in a WITH first",
             span,
         )),
     }
@@ -263,6 +290,11 @@ pub fn evaluate(expr: &Expression, row: &Row, params: &Params) -> Result<Runtime
 /// a parameter, a property of a bound node / relationship / map, or an
 /// element of a bound list or map. Anything computed comes back owned. The
 /// result is identical to `evaluate`'s; only the copy is skipped.
+/// Name of the tolerant pre-filter wrapper (3.8, see `optimize::pushdown`):
+/// `__keep_on_error(p)` is `p` when `p` evaluates to `false` or `null`, and
+/// `true` otherwise, an evaluation error included.
+pub const KEEP_ON_ERROR: &str = "__keep_on_error";
+
 pub fn evaluate_ref<'r>(
     expr: &Expression,
     row: &'r Row,
@@ -601,7 +633,12 @@ fn arith(
             Ok(RuntimeValue::Float(f_float(*x, *y as f64)))
         }
         (RuntimeValue::String(x), RuntimeValue::String(y)) if string_concat => {
-            Ok(RuntimeValue::String(format!("{}{}", x, y)))
+            // One allocation of the exact size (`format!` grew the buffer
+            // once more for the second operand).
+            let mut out = String::with_capacity(x.len().saturating_add(y.len()));
+            out.push_str(x);
+            out.push_str(y);
+            Ok(RuntimeValue::String(out))
         }
         // List `+` follows Cypher: list + list concatenates, list + element
         // appends, element + list prepends. These arms sit before the mixed
@@ -1430,9 +1467,9 @@ fn call_scalar_function(
             })
         }
         "btrim" if args.len() == 2 => match (args[0], args[1]) {
-            (RuntimeValue::String(s), RuntimeValue::String(chars)) => Ok(RuntimeValue::String(
-                s.trim_matches(|c| chars.contains(c)).to_string(),
-            )),
+            (RuntimeValue::String(s), RuntimeValue::String(chars)) => {
+                Ok(RuntimeValue::String(btrim_chars(s, chars).to_string()))
+            }
             _ => Ok(RuntimeValue::Null),
         },
         "btrim" => single_arg(name, args, span).map(|v| match v {
@@ -1760,6 +1797,144 @@ fn call_scalar_function(
                 })
         }
     }
+}
+
+/// The deepest nesting of lists and maps a list or map literal may build
+/// (the literal itself is level 1). Values are built and consumed by
+/// recursive code (serialisation over HTTP and Bolt, hashing for `DISTINCT`
+/// and grouping, comparison, drop), so a value built level by level at run
+/// time (`reduce(acc = [], i IN range(1, n) | [acc])`) aborted the process
+/// past a few tens of thousands of levels (3.7.0 from 16,384 levels over
+/// Bolt and 32,768 over HTTP). 32,768 keeps every value 3.7.0 answered.
+pub const MAX_VALUE_NESTING: usize = 32_768;
+
+/// Refuse a list or map literal whose elements `items` would make it nest
+/// more than [`MAX_VALUE_NESTING`] levels: a typed statement error (HTTP
+/// 400) instead of a stack overflow later. Iterative, and it only walks
+/// nested lists and maps, so a flat list costs one look per element.
+fn check_value_nesting<'a>(
+    items: impl Iterator<Item = &'a RuntimeValue>,
+    span: SourceSpan,
+) -> Result<(), EvalError> {
+    let nested =
+        |value: &&RuntimeValue| matches!(value, RuntimeValue::List(_) | RuntimeValue::Map(_));
+    let mut stack: Vec<(&RuntimeValue, usize)> = items.filter(nested).map(|v| (v, 2)).collect();
+    while let Some((value, level)) = stack.pop() {
+        if level > MAX_VALUE_NESTING {
+            return Err(EvalError::new(
+                format!(
+                    "a list or map nests more than {MAX_VALUE_NESTING} levels of lists and maps"
+                ),
+                span,
+            ));
+        }
+        match value {
+            RuntimeValue::List(items) => {
+                stack.extend(items.iter().filter(nested).map(|v| (v, level + 1)))
+            }
+            RuntimeValue::Map(entries) => {
+                stack.extend(entries.values().filter(nested).map(|v| (v, level + 1)))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A function name in ASCII lowercase, as [`call_scalar_function`] matches
+/// it. A one-segment name of at most [`LowercaseName::INLINE`] bytes is
+/// borrowed when already lowercase and lowercased into an inline buffer
+/// otherwise; only a longer or dotted name (`apoc.text.join`) is built on
+/// the heap, as before (`joined().to_ascii_lowercase()` cost three
+/// allocations per call, which made every row of a statement calling
+/// `toString` or `size` pay six allocations and frees).
+struct LowercaseName {
+    buf: [u8; LowercaseName::INLINE],
+    owned: String,
+}
+
+impl Default for LowercaseName {
+    #[inline]
+    fn default() -> Self {
+        LowercaseName {
+            buf: [0; LowercaseName::INLINE],
+            owned: String::new(),
+        }
+    }
+}
+
+impl LowercaseName {
+    const INLINE: usize = 48;
+
+    #[inline]
+    fn of<'a>(&'a mut self, name: &'a crate::parser::ast::QualifiedName) -> &'a str {
+        if let [single] = name.segments.as_slice() {
+            let text = single.name.as_str();
+            if !text.bytes().any(|b| b.is_ascii_uppercase()) {
+                return text;
+            }
+            if text.len() <= Self::INLINE {
+                let out = &mut self.buf[..text.len()];
+                out.copy_from_slice(text.as_bytes());
+                out.make_ascii_lowercase();
+                // ASCII lowercasing keeps valid UTF-8 valid.
+                if let Ok(lowered) = std::str::from_utf8(out) {
+                    return lowered;
+                }
+            }
+        }
+        self.owned = name.joined().to_ascii_lowercase();
+        &self.owned
+    }
+}
+
+/// `btrim(s, chars)`: `s` without the leading and trailing characters found
+/// in `chars`. Linear in `|s| + |chars|` whatever they hold (a scan
+/// of `chars` per character of `s` made 30 KB of each take 175 ms when every
+/// character of `s` was in `chars` near its end), without paying for a set
+/// on every call: like 3.7, the characters looked at are first found by a
+/// scan of `chars`, and only once those scans have read about 4 KiB of
+/// `chars` is a set built (a stack bitmap for an ASCII set).
+fn btrim_chars<'a>(s: &'a str, chars: &str) -> &'a str {
+    if chars.len() <= 16 {
+        return s.trim_matches(|c| chars.contains(c));
+    }
+    /// Bytes of `chars` scanned before the set is built.
+    const SCAN_BUDGET_BYTES: usize = 4096;
+    enum CharSet {
+        Ascii(u128),
+        Any(std::collections::HashSet<char>),
+    }
+    impl CharSet {
+        fn new(chars: &str) -> Self {
+            if chars.is_ascii() {
+                CharSet::Ascii(chars.bytes().fold(0u128, |bits, b| bits | (1u128 << b)))
+            } else {
+                CharSet::Any(chars.chars().collect())
+            }
+        }
+        fn contains(&self, c: char) -> bool {
+            match self {
+                CharSet::Ascii(bits) => (c as u32) < 128 && bits & (1u128 << (c as u32)) != 0,
+                CharSet::Any(set) => set.contains(&c),
+            }
+        }
+    }
+    let mut scans_left = (SCAN_BUDGET_BYTES / chars.len()).max(2);
+    let mut set: Option<CharSet> = None;
+    s.trim_matches(|c: char| {
+        if let Some(set) = &set {
+            return set.contains(c);
+        }
+        if scans_left > 0 {
+            scans_left -= 1;
+            return chars.contains(c);
+        }
+        let built = CharSet::new(chars);
+        let found = built.contains(c);
+        set = Some(built);
+        found
+    })
 }
 
 /// Microseconds since the Unix epoch, read from the wall clock. Shared by the
@@ -2648,6 +2823,132 @@ mod tests {
     use super::super::value::NodeValue;
     use super::*;
     use crate::parser::parse;
+
+    /// A function name is matched lowercased; the inline and borrowed
+    /// forms give the same text the heap-built one did.
+    #[test]
+    fn lowercase_name_matches_the_joined_lowercase() {
+        use crate::parser::ast::{Identifier, QualifiedName};
+        let span = crate::parser::SourceSpan::new(0, 0);
+        let long = "A".repeat(LowercaseName::INLINE + 1);
+        let names: Vec<QualifiedName> = [
+            "size",
+            "toString",
+            "TOUPPER",
+            "Größe",
+            "x".repeat(LowercaseName::INLINE).as_str(),
+            long.as_str(),
+        ]
+        .iter()
+        .map(|n| QualifiedName::single(Identifier::new(*n, span)))
+        .chain(std::iter::once(QualifiedName {
+            segments: vec![
+                Identifier::new("Apoc", span),
+                Identifier::new("text", span),
+                Identifier::new("Join", span),
+            ],
+            span,
+        }))
+        .collect();
+        for name in &names {
+            let mut lowered = LowercaseName::default();
+            assert_eq!(lowered.of(name), name.joined().to_ascii_lowercase());
+        }
+    }
+
+    /// `btrim` with a character set answers as before, with a
+    /// short set (scanned) and a long one (hashed), and a 30 KB string
+    /// whose every character is in a 30 KB set no longer costs
+    /// `|s| x |chars|` (175 ms before; generous bound for a loaded box).
+    #[test]
+    fn btrim_with_a_character_set_follows_the_size_of_its_arguments() {
+        assert_eq!(btrim_chars("xxaxx", "x"), "a");
+        assert_eq!(btrim_chars("--a-b--", "-"), "a-b");
+        assert_eq!(btrim_chars("aaa", "a"), "");
+        let long_set: String = ('a'..='z').chain('A'..='Z').collect();
+        assert_eq!(btrim_chars("abc123xyz", &long_set), "123");
+        assert_eq!(btrim_chars("ßaß", "ßxyzxyzxyzxyzxyzxyz"), "a");
+        // Long trims pass from the scan to the set (ASCII bitmap, or a hash
+        // set for other characters) and answer the same as a plain scan.
+        for set in [
+            long_set.clone(),
+            format!("{long_set}ßé€"),
+            format!("é{long_set}"),
+        ] {
+            for edge in ["ab", "Zz", "", "aé€ß"] {
+                let s = format!("{}1-2{}", edge.repeat(3_000), edge.repeat(2_000));
+                let want = s.trim_matches(|c| set.contains(c));
+                assert_eq!(btrim_chars(&s, &set), want, "set {set:?} edge {edge:?}");
+            }
+        }
+        // The highest ASCII character, past the scan into the bitmap.
+        let s = format!("{}1{}", "\u{7f}".repeat(200), "\u{7f}".repeat(200));
+        assert_eq!(btrim_chars(&s, &format!("{long_set}\u{7f}")), "1");
+        // A 30,000-character set over a 30,000-character string: a plain
+        // scan per character is 9e8 comparisons a run. Measured against
+        // the same trims with a one-character set on this machine and load
+        // (the quadratic path is about 30,000 times that), not a fixed time.
+        let s = "a".repeat(30_000);
+        let chars = format!("{}a", "b".repeat(29_999));
+        let control = {
+            let started = std::time::Instant::now();
+            for _ in 0..10 {
+                assert_eq!(btrim_chars(&s, "a"), "");
+            }
+            started.elapsed()
+        };
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            assert_eq!(btrim_chars(&s, &chars), "");
+        }
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(500).max(control * 100),
+            "10 runs took {took:?}, the one-character control {control:?}"
+        );
+    }
+
+    /// A list or map literal refuses to nest past [`MAX_VALUE_NESTING`]
+    /// levels with a statement error, and builds a value exactly that deep.
+    #[test]
+    fn list_and_map_literals_refuse_to_nest_past_the_limit() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(|| {
+                let nested = |levels: usize| {
+                    let mut value = RuntimeValue::List(Vec::new());
+                    for _ in 1..levels {
+                        value = RuntimeValue::List(vec![value]);
+                    }
+                    value
+                };
+                let eval = |query: &str, v: RuntimeValue| {
+                    let parsed = parse(&format!("RETURN {query} AS x")).unwrap();
+                    let crate::parser::Clause::Return(ret) = &parsed.head.clauses[0] else {
+                        panic!("RETURN");
+                    };
+                    let mut params = Params::new();
+                    params.insert("v".into(), v);
+                    evaluate(&ret.items[0].expression, &Row::new(), &params)
+                };
+                let max = MAX_VALUE_NESTING;
+                assert!(eval("[$v]", nested(max - 1)).is_ok());
+                assert!(eval("{a: $v}", nested(max - 1)).is_ok());
+                assert!(eval("[1, $v, 'x']", nested(max - 1)).is_ok());
+                for query in ["[$v]", "{a: $v}", "[1, $v, 'x']", "[[$v]]"] {
+                    let error = eval(query, nested(max)).unwrap_err();
+                    assert!(
+                        error.message.contains("nests more than"),
+                        "{query}: {error:?}"
+                    );
+                }
+                // Flat lists and scalars are not walked into.
+                assert!(eval("[$v, 2, 3]", RuntimeValue::Integer(1)).is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     fn row_with(bindings: &[(&str, RuntimeValue)]) -> Row {
         let mut r = Row::new();

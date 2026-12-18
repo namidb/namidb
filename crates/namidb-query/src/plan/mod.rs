@@ -11,6 +11,7 @@
 pub mod explain;
 pub mod logical;
 pub mod lower;
+pub mod unique_rels;
 
 pub use explain::{
     collect_route_notes, explain, explain_plan_lines, explain_query, explain_query_raw,
@@ -22,4 +23,8 @@ pub use logical::{
     output_columns, AggregateExpr, LogicalPlan, OrderKey, ProcNodeProjection, ProcedureLimitHint,
     ProjectionItem, RowCount, ShortestMode,
 };
-pub use lower::{lower, set_endpoint_value_hoist_for_tests, LowerError, LowerErrorKind};
+pub use lower::{
+    lower, set_endpoint_value_hoist_for_tests, set_plan_memory_limit, LowerError, LowerErrorKind,
+    PLAN_BYTES_PER_STEP, PLAN_MEMORY_FLOOR_BYTES,
+};
+pub use unique_rels::{set_pairwise_unique_rels_for_tests, UniqueRels};

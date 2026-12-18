@@ -1,4 +1,4 @@
-//! C2 (3.6 gate 3): a vector and a full-text index created back to back over
+//! A vector and a full-text index created back to back over
 //! the same label used to share one corpus scan, and a shared scan wrote no
 //! durable checkpoint, so a stop during it lost the whole build. Over a large
 //! corpus a pass now builds one scanned base, which checkpoints and resumes;
@@ -121,6 +121,7 @@ fn checkpoints(every_ids: u64, stop_after: Option<u32>) -> BuildCheckpointConfig
         ttl: Duration::from_secs(3600),
         max_resumes: 3,
         remote_runs: true,
+        min_member_bytes: 0,
         every_ids: Some(every_ids),
         stop_after,
     }

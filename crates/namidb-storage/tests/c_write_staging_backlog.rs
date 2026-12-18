@@ -1,4 +1,4 @@
-//! 3.6 c-write (CP-6): what a writer stages behind a sealed commit whose
+//! 3.6: what a writer stages behind a sealed commit whose
 //! durable I/O is still in flight is bounded in bytes; past the bound a
 //! statement fails with the retryable `StagingBacklog` error, nothing of it
 //! is staged, and staging resumes once the in-flight batch settles.

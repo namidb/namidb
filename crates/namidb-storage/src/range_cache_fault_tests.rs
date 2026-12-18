@@ -24,6 +24,22 @@ fn fault_config(path: &Path) -> RangeCacheConfig {
     config.block_size_bytes = 1024 * 1024;
     config.write_buffer_bytes = 256 * 1024;
     config.key_namespace = "test-faults".into();
+    // Extents of one 16 KiB device unit, so small reads keep this file's
+    // geometry (the default extent is the 64 KiB device minimum).
+    config.device.extent_bytes = PAGE as usize;
+    config
+}
+
+/// A device whose smallest entry (64 KiB) is above the 16 KiB fine page, so
+/// fine pages and small blocks are backed by 64 KiB extents (two per
+/// object).
+fn extent_config(path: &Path) -> RangeCacheConfig {
+    let mut config = RangeCacheConfig::hybrid(4 * 1024 * 1024, path, 32 * 1024 * 1024);
+    config.max_entry_bytes = 128 * 1024;
+    config.page_size_bytes = 64 * 1024;
+    config.block_size_bytes = 1024 * 1024;
+    config.write_buffer_bytes = 512 * 1024;
+    config.key_namespace = "test-extents".into();
     config
 }
 
@@ -811,8 +827,10 @@ async fn small_reads_come_back_from_the_device_after_eviction_and_restart() {
     let cache = ImmutableRangeCache::open(fault_config(dir.path()))
         .await
         .unwrap();
-    // First pass: GETs of 16 KiB spans (8 units, plus the crossing read's
-    // own two-unit span), shared by the reads in flight, not one per read.
+    // First pass: GETs of the 8 aligned 16 KiB extents, shared by the reads
+    // in flight, not one per read. The read that crosses a boundary uses
+    // the two extents it touches (3.7 fetched a two-unit span of its own
+    // that held the same bytes again).
     let (first, bytes) = small_reads(&fixture, &cache, &reads).await;
     assert!(
         first < (OBJECTS * reads.len()) as u64 / 2,
@@ -820,22 +838,105 @@ async fn small_reads_come_back_from_the_device_after_eviction_and_restart() {
         OBJECTS * reads.len()
     );
     assert!(bytes >= OBJECTS as u64 * 8 * PAGE);
-    assert!(cache.device_stats().small_read_span_fetches >= OBJECTS as u64 * 9);
+    assert!(cache.device_stats().small_read_span_fetches >= OBJECTS as u64 * 8);
+    // 3.8 accounting: one store fetch per GET; the reads that joined a
+    // span's GET are misses, not fetches of their own.
+    // Every read is one lookup (a read that found its span already
+    // persisted by another is a hit).
+    let stats = cache.stats();
+    assert_eq!(stats.outer_fetches, first, "{stats:?}");
+    assert_eq!(
+        stats.misses + stats.memory_hits + stats.disk_hits,
+        (OBJECTS * reads.len()) as u64,
+        "{stats:?}"
+    );
     // The RAM tier forgets everything: the device spans answer.
     cache.clear_memory();
+    let before = cache.stats();
     let (evicted, _) = small_reads(&fixture, &cache, &reads).await;
     assert_eq!(
         evicted, 0,
         "small reads went back to the store after eviction"
     );
     assert!(cache.device_stats().small_read_span_hits > 0);
+    // Each one is counted as a device hit (3.7 counted a miss and a remote
+    // fetch, so the device looked unused).
+    let after = cache.stats();
+    assert_eq!(after.outer_fetches, before.outer_fetches, "{after:?}");
+    assert_eq!(after.misses, before.misses, "{after:?}");
+    assert_eq!(
+        after.disk_hits - before.disk_hits,
+        (OBJECTS * reads.len()) as u64,
+        "{after:?}"
+    );
     // A restart: the device recovers the spans.
     let cache = reopened(dir.path(), cache).await;
     let (restarted, _) = small_reads(&fixture, &cache, &reads).await;
+    let stats = cache.stats();
     assert_eq!(
-        restarted, 0,
-        "small reads went back to the store after a restart"
+        restarted,
+        0,
+        "small reads went back to the store after a restart: {stats:?} {:?} capacity {} memory {}",
+        cache.device_stats(),
+        cache.disk_capacity_bytes(),
+        cache.memory_capacity_bytes()
     );
+    assert_eq!(
+        (stats.outer_fetches, stats.misses, stats.disk_hits),
+        (0, 0, (OBJECTS * reads.len()) as u64),
+        "{stats:?}"
+    );
+}
+
+/// Two caches in one process never share a small read's span GET. The
+/// leader of a GET writes the span to its own cache's device, so a read of
+/// another cache that joined it got its bytes but left its own device
+/// without the span: after an eviction (or a restart) that read went back
+/// to the store. Storage keys do not name the cache, and the fault tests
+/// of one process use the same key namespace, paths and e-tags, so this is
+/// what made `small_reads_come_back_from_the_device_after_eviction_and_restart`
+/// fail about one run in ten next to the other fault tests (3.7.0 too).
+/// Here the store answers each GET after 300 ms, and the second cache reads
+/// the same spans 50 ms after the first started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_caches_never_share_a_small_read_span_fetch() {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    let fixture = Fixture::new().await;
+    let slow = Fixture {
+        store: Arc::new(ThrottledStore::new(
+            fixture.store.clone(),
+            ThrottleConfig {
+                wait_get_per_call: Duration::from_millis(300),
+                ..ThrottleConfig::default()
+            },
+        )),
+        bodies: fixture.bodies[..1].to_vec(),
+    };
+    let reads = small_read_ranges();
+    let (dir_a, dir_b) = (disk_tempdir(), disk_tempdir());
+    let first = ImmutableRangeCache::open(fault_config(dir_a.path()))
+        .await
+        .unwrap();
+    let second = ImmutableRangeCache::open(fault_config(dir_b.path()))
+        .await
+        .unwrap();
+    let (_, _) = futures::join!(small_reads(&slow, &first, &reads), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        small_reads(&slow, &second, &reads).await
+    });
+    // Each cache's device holds every span its reads used.
+    for (name, cache) in [("first", &first), ("second", &second)] {
+        device_wait(cache).await;
+        cache.clear_memory();
+        let (remote, _) = small_reads(&slow, cache, &reads).await;
+        assert_eq!(
+            remote,
+            0,
+            "{name} cache: small reads went back to the store after eviction: {:?} {:?}",
+            cache.stats(),
+            cache.device_stats()
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -853,4 +954,296 @@ async fn without_small_read_spans_every_small_read_is_its_own_get() {
     let (evicted, _) = small_reads(&fixture, &cache, &reads).await;
     assert_eq!(evicted, (OBJECTS * reads.len()) as u64);
     assert_eq!(cache.device_stats().small_read_span_hits, 0);
+}
+
+/// 3.8 regression: entries handed to the device by many threads at once all
+/// come back after a restart. Foyer took an entry's sequence before handing
+/// it to its flusher, so two threads could submit out of sequence order;
+/// recovery stops reading a block at the first lower sequence, and every
+/// entry written after it in that block was lost on restart (the vendored
+/// foyer-storage now takes the sequence and submits under one lock).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_entries_written_by_many_threads_at_once_survive_a_restart() {
+    const THREADS: u64 = 8;
+    const WAVES: u64 = 24;
+    let dir = disk_tempdir();
+    let cache = ImmutableRangeCache::open(fault_config(dir.path()))
+        .await
+        .unwrap();
+    let body = |index: u64| {
+        Bytes::from(
+            (0..PAGE)
+                .map(|i| ((i * 13 + index * 101) % 251) as u8)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let handle = tokio::runtime::Handle::current();
+    for wave in 0..WAVES {
+        // One wave stays far below the submit queue, so nothing is dropped
+        // for a full queue: every entry must reach the device.
+        let barrier = std::sync::Barrier::new(THREADS as usize);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (cache, barrier, handle) = (&cache, &barrier, &handle);
+                scope.spawn(move || {
+                    let _runtime = handle.enter();
+                    let index = wave * THREADS + thread;
+                    barrier.wait();
+                    assert!(cache
+                        .insert_disk_only(
+                            "objects/order",
+                            "g1",
+                            index * PAGE..(index + 1) * PAGE,
+                            body(index),
+                        )
+                        .unwrap());
+                });
+            }
+        });
+        device_wait(&cache).await;
+    }
+    let cache = reopened(dir.path(), cache).await;
+    let mut lost = Vec::new();
+    for index in 0..WAVES * THREADS {
+        match cache
+            .get("objects/order", "g1", index * PAGE..(index + 1) * PAGE)
+            .await
+            .unwrap()
+        {
+            Some(bytes) => assert_eq!(bytes, body(index), "entry {index}"),
+            None => lost.push(index),
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "{} of {} device entries lost on restart: {lost:?}",
+        lost.len(),
+        WAVES * THREADS
+    );
+    cache.close().await.unwrap();
+}
+
+/// Small blocks of every object (about 3 KB each, one crossing the 64 KiB
+/// extent boundary), sorted.
+fn small_blocks() -> Vec<Range<u64>> {
+    let mut blocks: Vec<Range<u64>> = (0..12u64)
+        .map(|i| i * 10_000 + 500..i * 10_000 + 3_500)
+        .filter(|block| block.end <= 64 * 1024 - 2_000 || block.start >= 64 * 1024 + 2_000)
+        .collect();
+    blocks.push(64 * 1024 - 1_000..64 * 1024 + 1_000);
+    blocks.sort_by_key(|block| block.start);
+    blocks
+}
+
+/// `read_blocks_coalesced` of `blocks` from every object; returns the GETs.
+async fn coalesced_blocks(
+    fixture: &Fixture,
+    cache: &ImmutableRangeCache,
+    blocks: &[Range<u64>],
+) -> u64 {
+    let mut remote = 0;
+    for (location, body) in &fixture.bodies {
+        let meta = fixture.store.head(location).await.unwrap();
+        let source = PinnedObjectRangeSource::from_meta_with_cache(
+            fixture.store.clone(),
+            meta,
+            Some(cache.clone()),
+        )
+        .unwrap();
+        let got = source.read_blocks_coalesced(blocks).await.unwrap();
+        for (block, got) in blocks.iter().zip(got) {
+            assert_eq!(
+                got,
+                body.slice(block.start as usize..block.end as usize),
+                "{location} {block:?}"
+            );
+        }
+        remote += source.stats().remote_requests;
+        device_wait(cache).await;
+    }
+    remote
+}
+
+/// `read_fine_coalesced` of scattered 16 KiB-page rows from every object;
+/// returns the GETs.
+async fn coalesced_fine(fixture: &Fixture, cache: &ImmutableRangeCache) -> u64 {
+    let rows: Vec<Range<u64>> = [3u64, 21, 40, 77, 101, 126]
+        .iter()
+        .map(|kib| kib * 1024 + 7..kib * 1024 + 7 + 700)
+        .collect();
+    let mut remote = 0;
+    for (location, body) in &fixture.bodies {
+        let meta = fixture.store.head(location).await.unwrap();
+        let source = PinnedObjectRangeSource::from_meta_with_cache(
+            fixture.store.clone(),
+            meta,
+            Some(cache.clone()),
+        )
+        .unwrap();
+        let got = source.read_fine_coalesced(&rows).await.unwrap();
+        for (row, got) in rows.iter().zip(got) {
+            assert_eq!(
+                got,
+                body.slice(row.start as usize..row.end as usize),
+                "{location} {row:?}"
+            );
+        }
+        remote += source.stats().remote_requests;
+        device_wait(cache).await;
+    }
+    remote
+}
+
+/// 3.8: coalesced posting-block reads and fine-page re-rank reads that miss
+/// RAM are served from device extents, after an eviction and after a
+/// restart; a store read writes the extents it covers. 3.7 sent them all
+/// back to the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coalesced_block_and_fine_reads_come_back_from_device_extents() {
+    let dir = disk_tempdir();
+    let fixture = Fixture::new().await;
+    let blocks = small_blocks();
+    let cache = ImmutableRangeCache::open(extent_config(dir.path()))
+        .await
+        .unwrap();
+    assert!(cache.extents_enabled());
+    let first = coalesced_blocks(&fixture, &cache, &blocks).await;
+    assert_eq!(first, OBJECTS as u64, "one GET per object's blocks");
+    let fine_first = coalesced_fine(&fixture, &cache).await;
+    // Pages 0..4 and 4..8 of each object are already in the extents the
+    // block reads wrote.
+    assert_eq!(
+        fine_first, 0,
+        "fine pages found in the block reads' extents"
+    );
+    let device = cache.device_stats();
+    assert_eq!(device.disk_only_inserts, OBJECTS as u64 * 2, "{device:?}");
+    let reads = (OBJECTS * blocks.len()) as u64;
+    let stats = cache.stats();
+    // Every block is one lookup; each object's GET is one store fetch.
+    assert_eq!(stats.outer_fetches, first, "{stats:?}");
+
+    cache.clear_memory();
+    let before = cache.stats();
+    assert_eq!(coalesced_blocks(&fixture, &cache, &blocks).await, 0);
+    assert_eq!(coalesced_fine(&fixture, &cache).await, 0);
+    let after = cache.stats();
+    assert_eq!(after.misses, before.misses, "{after:?}");
+    assert_eq!(after.outer_fetches, before.outer_fetches, "{after:?}");
+    assert!(after.disk_hits - before.disk_hits >= reads, "{after:?}");
+    let device = cache.device_stats();
+    assert!(device.extent_hits >= OBJECTS as u64 * 2, "{device:?}");
+
+    let cache = {
+        cache.close().await.unwrap();
+        drop(cache);
+        ImmutableRangeCache::open(extent_config(dir.path()))
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        coalesced_blocks(&fixture, &cache, &blocks).await,
+        0,
+        "after a restart"
+    );
+    assert_eq!(coalesced_fine(&fixture, &cache).await, 0, "after a restart");
+    let stats = cache.stats();
+    assert_eq!((stats.misses, stats.outer_fetches), (0, 0), "{stats:?}");
+    cache.close().await.unwrap();
+
+    // 3.7 behaviour: no extents, so an evicted block is a store read.
+    let dir = disk_tempdir();
+    let mut config = extent_config(dir.path());
+    config.device.small_entry_extents = false;
+    let cache = ImmutableRangeCache::open(config).await.unwrap();
+    assert!(coalesced_blocks(&fixture, &cache, &blocks).await > 0);
+    cache.clear_memory();
+    assert_eq!(
+        coalesced_blocks(&fixture, &cache, &blocks).await,
+        OBJECTS as u64,
+        "without extents an evicted block goes back to the store"
+    );
+    cache.close().await.unwrap();
+}
+
+/// A damaged extent is never served: the read falls back to the store and
+/// returns the store's bytes, and the extent is written again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_extent_falls_back_to_the_store() {
+    let dir = disk_tempdir();
+    let fixture = Fixture::new().await;
+    let blocks = small_blocks();
+    let cache = ImmutableRangeCache::open(extent_config(dir.path()))
+        .await
+        .unwrap();
+    coalesced_blocks(&fixture, &cache, &blocks).await;
+    device_wait(&cache).await;
+    cache.clear_memory();
+    assert!(flip_bits(dir.path(), 4096) > 0);
+    // Every block still returns the store's bytes (checked inside).
+    let refetched = coalesced_blocks(&fixture, &cache, &blocks).await;
+    assert!(refetched > 0, "damaged extents were served");
+    device_wait(&cache).await;
+    cache.clear_memory();
+    assert_eq!(
+        coalesced_blocks(&fixture, &cache, &blocks).await,
+        0,
+        "the refetched extents were written again"
+    );
+    cache.close().await.unwrap();
+}
+
+/// 3.8: a small read that crosses an extent boundary and
+/// leads the GETs of both extents issues two object-store reads, and
+/// `outer_fetches` (`namidb_range_cache_remote_fetches_total`) counts both:
+/// a span GET is counted where it is issued, not once per read-through.
+/// The deterministic form of the race that made
+/// `small_reads_come_back_from_the_device_after_eviction_and_restart` fail
+/// at its `outer_fetches == first` assertion now and then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_across_two_extents_counts_both_store_reads() {
+    let dir = tempfile::Builder::new()
+        .prefix(".range-cache-two-extents-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+    let mut config = fault_config(dir.path());
+    config.key_namespace = "test-two-extent-count".into();
+    let cache = ImmutableRangeCache::open(config).await.unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let location = ObjectPath::from("objects/two-extents");
+    let body = Bytes::from(
+        (0..OBJECT_BYTES as u32)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    store
+        .put(&location, PutPayload::from(body.clone()))
+        .await
+        .unwrap();
+    let meta = store.head(&location).await.unwrap();
+    let source =
+        PinnedObjectRangeSource::from_meta_with_cache(store.clone(), meta, Some(cache.clone()))
+            .unwrap();
+    let range = 3 * PAGE - 100..3 * PAGE + 135;
+    let got = source
+        .read_range_as(range.clone(), ReadGranularity::Block)
+        .await
+        .unwrap();
+    assert_eq!(got, body.slice(range.start as usize..range.end as usize));
+    let gets = source.stats().remote_requests;
+    let stats = cache.stats();
+    assert_eq!(gets, 2, "both extents fetched: {stats:?}");
+    assert_eq!(
+        stats.outer_fetches, gets,
+        "remote fetches equal object-store reads: {stats:?}"
+    );
+    assert_eq!(stats.misses, 1, "one read, one miss: {stats:?}");
+    // Read again: served from memory or the device, no fetch counted.
+    let again = source
+        .read_range_as(range.clone(), ReadGranularity::Block)
+        .await
+        .unwrap();
+    assert_eq!(again, got);
+    assert_eq!(cache.stats().outer_fetches, gets);
+    cache.close().await.unwrap();
 }

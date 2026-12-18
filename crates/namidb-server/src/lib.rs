@@ -22,9 +22,9 @@ mod inline_reads;
 mod drop_constraint;
 // 3.6 fmw: concurrent auto-commit write statements.
 mod concurrent_write;
-// 3.6 r3-write: the pipelined committer gathers returning writers.
+// 3.6: the pipelined committer gathers returning writers.
 pub mod group_gather;
-// 3.6 c-write: min-version waits on a pending claim, oversized-body drains,
+// 3.6: min-version waits on a pending claim, oversized-body drains,
 // compact JSON parameters.
 mod claim_wait;
 mod http_oversize;
@@ -37,28 +37,36 @@ pub use isolate::running_isolated_reads;
 pub use maintenance::{configure_sweep_guards, SweepGuards};
 #[doc(hidden)]
 pub use read_body::set_read_body_on_query_thread_for_tests;
+pub(crate) mod admission; // 3.8
+#[doc(hidden)]
+pub use admission::set_live_over_for_tests;
+pub mod alloc_count; // 3.8
 mod maintenance;
 pub mod memory;
 pub mod metrics;
 pub mod panic_log;
+mod plan_cost; // 3.8
+pub mod prepare_rollback; // 3.8
 mod read_body; // 3.6 gate r4 (T03.B)
 pub mod recovery;
+pub(crate) mod refusal; // 3.8
 pub mod registry;
 pub mod replica; // 3.6 c-replica
-mod replica_answer; // 3.6 gate r3 (v3-F2, F4)
+mod replica_answer; // 3.6
 #[cfg(test)]
-mod replica_answer_tests; // 3.6 gate r3 (v3-F2, F4)
+mod replica_answer_tests; // 3.6
 #[cfg(test)]
 mod replica_tests; // 3.6 c-replica
 #[cfg(test)]
 mod rv_commit_tests;
 #[cfg(test)]
-mod s1_outcome_tests; // 3.6 S1
+mod s1_outcome_tests; // 3.6
 pub mod shared;
 #[doc(hidden)]
 pub mod short_reads;
 mod single_tenant_warm;
 pub mod statement_cache;
+mod statement_overhead;
 #[cfg(test)]
 pub(crate) mod test_process;
 // 3.6 fw2: statement lifecycle and admission (write off the runtime, cancel
@@ -447,7 +455,7 @@ pub struct AppState {
     /// Sweep settings for `POST /v0/admin/sweep` (the periodic sweep reads
     /// the same values from [`Config`]).
     pub(crate) sweep: Arc<maintenance::SweepSettings>,
-    /// 3.6 review (SRV-5): the registry incarnation a multi-tenant view
+    /// 3.6: the registry incarnation a multi-tenant view
     /// ([`Self::for_namespace`]) was built from; `None` single-tenant. The
     /// view's foreground writer locks refuse it once it is retired (or
     /// gone), as the multi-tenant HTTP path does, so a long Bolt statement
@@ -459,6 +467,9 @@ pub struct AppState {
     /// follower (`--role replica`): reads come from its cell and every
     /// write is refused.
     pub(crate) replica: Option<Arc<replica::ReplicaLink>>,
+    /// 3.8: the open-time warm-up of this namespace, reported by
+    /// `/v0/health` (`warm`) and awaited by `/v0/health?ready=warm`.
+    pub(crate) warm: Arc<namidb_storage::warm_status::WarmStatus>,
 }
 
 /// See [`AppState::backup`].
@@ -476,6 +487,9 @@ pub(crate) struct BackupHandles {
 impl AppState {
     pub fn new(writer: WriterSession, auth_token: Option<String>, namespace: String) -> Self {
         let snapshot = Arc::new(SnapshotCell::new(writer.owned_snapshot()));
+        // 3.8: what the open found among the replayed rows, for `/v0/health`.
+        let writer_health = WriterHealth::new();
+        writer_health.set_stored_values(writer.stored_value_report().map(|r| r.to_string()));
         let history = writer.manifest_store().clone();
         // A single non-empty token is read-write; `None` or an empty string is
         // open (an empty secret would otherwise be a bypass — `Bearer ` would
@@ -510,7 +524,7 @@ impl AppState {
             memtable_bytes_gauge: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             metrics: Metrics::new(env!("CARGO_PKG_VERSION"), Duration::ZERO),
             authz: Arc::new(authz::NoOpAuthz),
-            writer_health: WriterHealth::new(),
+            writer_health,
             group_commit: None,
             backup: None,
             // One namespace: the process-wide gate already caps it.
@@ -519,7 +533,41 @@ impl AppState {
             sweep: Arc::new(maintenance::SweepSettings::default()),
             incarnation: None,
             replica: None,
+            // No warm-up runs unless the server starts one (`run`).
+            warm: namidb_storage::warm_status::WarmStatus::off(),
         }
+    }
+
+    /// 3.8: start this namespace's open-time warm-up (read metadata,
+    /// vector codes, full-text metadata, label count seeds, then the
+    /// published-state follow loop) and report it in `/v0/health`; with
+    /// `NAMIDB_PREFETCH=0` or `NAMIDB_SINGLE_TENANT_WARM=0` nothing runs and
+    /// the state is `off`. Needs a Tokio runtime. `run` calls it.
+    pub fn with_warm_up(self) -> Self {
+        let warm = single_tenant_warm::status_for_open();
+        self.with_warm_status(warm)
+    }
+
+    /// [`Self::with_warm_up`] with an explicit readiness bound, for tests
+    /// (`enabled = false` is the `off` state).
+    #[doc(hidden)]
+    pub fn with_warm_up_for_tests(self, enabled: bool, max_wait: Duration) -> Self {
+        let warm = if enabled {
+            namidb_storage::warm_status::WarmStatus::started(max_wait)
+        } else {
+            namidb_storage::warm_status::WarmStatus::off()
+        };
+        self.with_warm_status(warm)
+    }
+
+    fn with_warm_status(mut self, warm: Arc<namidb_storage::warm_status::WarmStatus>) -> Self {
+        self.warm = warm;
+        single_tenant_warm::spawn(
+            Arc::clone(&self.snapshot),
+            self.namespace.clone(),
+            Arc::clone(&self.warm),
+        );
+        self
     }
 
     /// Enable RFC-034 group commit with the given coalescing window
@@ -601,6 +649,7 @@ impl AppState {
             sweep: Arc::new(shared.registry.sweep_settings()),
             incarnation: Some(Arc::downgrade(ns)),
             replica: ns.replica.clone(),
+            warm: ns.warm.clone(),
         }
     }
 
@@ -689,7 +738,9 @@ impl AppState {
     /// [`AppState::spawn_group_committer`]: it replaces the writer health
     /// handle that the committer clones.
     pub fn with_fence_policy(mut self, policy: recovery::FencePolicy) -> Self {
+        let stored_values = self.writer_health.stored_values();
         self.writer_health = WriterHealth::with_fence_policy(policy);
+        self.writer_health.set_stored_values(stored_values);
         self
     }
 
@@ -780,7 +831,7 @@ impl AppState {
         .await;
         self.metrics
             .observe_writer_lock(kind, started.elapsed(), guard.is_some());
-        // A retired incarnation is closed to writes (SRV-5): `None` answers
+        // A retired incarnation is closed to writes: `None` answers
         // like a busy writer, which the client retries on the successor.
         guard.filter(|_| !self.incarnation_retired())
     }
@@ -803,7 +854,7 @@ impl AppState {
         .await;
         self.metrics
             .observe_writer_lock(kind, started.elapsed(), guard.is_some());
-        // A retired incarnation is closed to writes (SRV-5): `None` answers
+        // A retired incarnation is closed to writes: `None` answers
         // like a busy writer, which the client retries on the successor.
         guard.filter(|_| !self.incarnation_retired())
     }
@@ -895,12 +946,60 @@ impl AppState {
 /// middleware. `/v0/livez`, `/v0/health`, `/v0/version` and `/v0/metrics` are
 /// intentionally excluded from the auth check (a healthcheck probe or a
 /// Prometheus scraper carries no token).
+/// 3.8: once the open's walk over the rows replayed from the WAL ends (it
+/// runs on a thread of its own so the server listens without waiting for
+/// it, see [`WriterSession::settle_replay_scan`]), merge it and report the
+/// stored values it found in `/v0/health` (`stored_values`). Until then the
+/// field is absent; the first write or flush merges the walk too (waiting
+/// for it), so no write is checked against a partial name count. Polls the
+/// walk every 10 ms without holding the writer while it runs; returns at
+/// once when there is no walk, outside a Tokio runtime, or once the
+/// namespace closes.
+pub(crate) fn spawn_replay_scan_report(
+    writer: std::sync::Weak<Mutex<WriterSession>>,
+    health: Arc<WriterHealth>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    drop(runtime.spawn(async move {
+        loop {
+            let Some(writer) = writer.upgrade() else {
+                return;
+            };
+            {
+                let mut w = writer.lock().await;
+                if !w.replay_scan_pending() {
+                    // Merged already (a write or a flush came first), or
+                    // there was no walk.
+                    if health.stored_values().is_none() {
+                        health.set_stored_values(w.stored_value_report().map(|r| r.to_string()));
+                    }
+                    return;
+                }
+                if w.replay_scan_finished() {
+                    w.settle_replay_scan();
+                    health.set_stored_values(w.stored_value_report().map(|r| r.to_string()));
+                    return;
+                }
+            }
+            drop(writer);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }));
+}
+
 pub fn build_router(state: AppState) -> Router {
     // The governor names the statements holding memory when it refuses an
     // admission; this is the one place where the state is final.
     state
         .memory
         .attach_query_registry(Arc::clone(state.metrics.queries()));
+    // Likewise the writer health handle `/v0/health` reads.
+    spawn_replay_scan_report(
+        Arc::downgrade(&state.writer),
+        Arc::clone(&state.writer_health),
+    );
     let public = Router::new()
         .route("/v0/livez", get(livez))
         .route("/v0/health", get(health))
@@ -910,14 +1009,22 @@ pub fn build_router(state: AppState) -> Router {
     // Cypher is the only private HTTP work that creates a query working set.
     // Admission reserves conservative Content-Length/body-limit amplification
     // before its JSON extractor and retains it through the complete response.
+    //
+    // 3.8: every layer and the handler extract their state per request,
+    // so each gets a state that is cheap to clone (one reference count)
+    // rather than a copy of the whole `AppState`.
     let admitted = Router::new()
         .route("/v0/cypher", post(cypher))
         .layer(DefaultBodyLimit::max(state.http_body_limit))
         .layer(middleware::from_fn_with_state(
-            state.clone(),
+            HttpAdmissionState::of(&state),
             require_memory_admission,
         ))
-        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state.auth),
+            require_auth,
+        ))
+        .with_state(Arc::new(state.clone()));
     // Flush is an authenticated pressure-relief operation: rejecting it at
     // the same gate as new Cypher work can leave a large memtable with no
     // operator escape hatch. It is excluded from the request timeout; the
@@ -925,8 +1032,8 @@ pub fn build_router(state: AppState) -> Router {
     // flush restores its frozen memtable on cancellation. Compaction is
     // excluded for the same reason and one more: draining a post-bulk-load L0
     // legitimately runs for minutes, so the outer 120s ceiling would cut every
-    // call that was worth making. The outer global
-    // concurrency cap bounds clients waiting for that gate.
+    // call that was worth making. Their own waiting cap
+    // ([`admin_limit_router`]) bounds clients waiting for that gate.
     let maintenance = Router::new()
         .route("/v0/admin/flush", post(admin_flush))
         .route("/v0/admin/compact", post(admin_compact))
@@ -940,22 +1047,37 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             replica::refuse_admin_single,
         ))
-        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state.auth),
+            require_auth,
+        ));
     // 3.6 c-replica: the published version, long-polled by replicas and
     // routers (both roles). Outside the request cap and timeout: waiting
     // long-polls are bounded by their own cap (`replica::head_on_cell`).
     let replication = Router::new()
         .route("/v0/replication/head", get(replica::head_single))
-        .layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state.auth),
+            require_auth,
+        ))
         .with_state(state.clone());
 
-    limit_router(
-        Router::new()
-            .merge(timeout_router(Router::new().merge(public).merge(admitted)))
-            .merge(maintenance)
-            .with_state(state),
+    // 3.8: the probes and metrics sit outside the request cap, so they
+    // answer while it is full (a full cap refuses).
+    // So do the operator routes, behind a waiting cap of
+    // their own, so listing and cancelling statements and the relief flush
+    // stay reachable while Cypher fills the request cap.
+    let probes = timeout_router(public).with_state(state.clone());
+    normalize_router(
+        limit_router(
+            Router::new()
+                .merge(timeout_router(admitted))
+                .with_state(state.clone()),
+        )
+        .merge(admin_limit_router(maintenance.with_state(state)))
+        .merge(probes)
+        .merge(replication),
     )
-    .merge(replication)
 }
 
 /// Default request-processing deadline and global in-flight cap for the HTTP
@@ -986,7 +1108,7 @@ pub(crate) fn resolve_http_request_timeout(config: &Config) -> Duration {
     });
     let resolved = match explicit {
         Some(explicit) => {
-            // 3.6 review (SRV-10): the per-request maxima too, or a request
+            // 3.6: the per-request maxima too, or a request
             // that raised its timeout is cut with a 408 (and its write
             // cancelled) before its own 504.
             for (name, budget) in [
@@ -1043,6 +1165,36 @@ fn http_request_timeout() -> Duration {
         .unwrap_or(DEFAULT_HTTP_REQUEST_TIMEOUT)
 }
 
+/// 3.8: default of `NAMIDB_HTTP_LISTEN_BACKLOG`.
+pub const DEFAULT_LISTEN_BACKLOG: u32 = 4096;
+
+/// 3.8: the accept backlog of the HTTP and Bolt listeners
+/// (`NAMIDB_HTTP_LISTEN_BACKLOG`; the kernel caps it at
+/// `net.core.somaxconn`). tokio's default of 1024 overflowed when thousands
+/// of clients connected at once, and the SYN retransmits that follow (1, 3,
+/// 7, 15 s) are waiting the engine cannot see or bound.
+pub(crate) fn listen_backlog() -> u32 {
+    std::env::var("NAMIDB_HTTP_LISTEN_BACKLOG")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_LISTEN_BACKLOG)
+}
+
+/// 3.8: bind a listener with [`listen_backlog`] (and `SO_REUSEADDR`, as
+/// `TcpListener::bind` sets it).
+pub(crate) fn bind_listener(addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(listen_backlog())
+}
+
 fn http_max_concurrency() -> usize {
     std::env::var("NAMIDB_HTTP_MAX_CONCURRENCY")
         .ok()
@@ -1072,19 +1224,120 @@ where
     ))
 }
 
-/// Keep one process-wide in-flight request cap, including maintenance.
+/// 3.8: every HTTP error answer follows the refusal contract
+/// ([`refusal::normalize`]): a `retryable` field, a code on every 5xx, a
+/// JSON body on the request-timeout 408, and `Retry-After` exactly when
+/// retryable. Outermost, so it also sees the 408 of [`timeout_router`].
+fn normalize_router(router: Router) -> Router {
+    router.layer(middleware::from_fn(refusal::normalize))
+}
+
+/// Keep one process-wide in-flight cap on the Cypher route.
 ///
-/// This bounds authenticated clients queuing behind the single-flight flush
-/// semaphore. Memory-pressure query rejections complete quickly and release
-/// their permits, so the relief route remains reachable without admitting an
-/// unbounded number of waiting tasks.
-fn limit_router<S>(router: Router<S>) -> Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    router.layer(tower::limit::GlobalConcurrencyLimitLayer::new(
-        http_max_concurrency(),
+/// By default a request over the cap waits for a permit, as in 3.7.
+/// 3.8, opt-in with `NAMIDB_HTTP_SHED=1`: a request over the cap waits for
+/// a permit at most the read admission window
+/// (`NAMIDB_QUERY_ADMISSION_WAIT_MS`; `0` refuses at once) and is then
+/// refused (503 `overloaded`, `details.gate: "http"`, `reason:
+/// "queue_full"`), instead of waiting with no bound in front of the request
+/// timeout. An immediate refusal turned away bursts over the cap that 3.7
+/// queued and served within seconds. The probes, metrics and operator
+/// routes are outside it ([`admin_limit_router`]).
+fn limit_router(router: Router) -> Router {
+    let cap = http_max_concurrency();
+    if !http_shed() {
+        return router.layer(tower::limit::GlobalConcurrencyLimitLayer::new(cap));
+    }
+    let permits = Arc::new(tokio::sync::Semaphore::new(cap));
+    router.layer(middleware::from_fn(
+        move |request: axum::extract::Request, next: middleware::Next| {
+            let permits = Arc::clone(&permits);
+            async move {
+                let permit = match Arc::clone(&permits).try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        let wait = http_cap_wait();
+                        if wait.is_zero() {
+                            None
+                        } else {
+                            tokio::time::timeout(wait, permits.acquire_owned())
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                        }
+                    }
+                };
+                match permit {
+                    Some(permit) => {
+                        let response = next.run(request).await;
+                        drop(permit);
+                        response
+                    }
+                    None => {
+                        admission::count_refusal("http", "queue_full");
+                        refusal::Refusal::new(
+                            "overloaded",
+                            format!(
+                                "too many HTTP requests in flight ({cap}; \
+                                 NAMIDB_HTTP_MAX_CONCURRENCY) — retry after Retry-After"
+                            ),
+                        )
+                        .detail("reason", "queue_full")
+                        .detail("gate", "http")
+                        .with_queue(refusal::queue_estimate())
+                        .into_response()
+                    }
+                }
+            }
+        },
     ))
+}
+
+/// How long a request over the HTTP cap waits for a permit: the read
+/// admission window, never more than the HTTP request ceiling.
+fn http_cap_wait() -> Duration {
+    let wait = read_admission_wait();
+    let ceiling = http_request_timeout();
+    if ceiling.is_zero() {
+        wait
+    } else {
+        wait.min(ceiling)
+    }
+}
+
+/// Default of `NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY`.
+pub const DEFAULT_HTTP_ADMIN_MAX_CONCURRENCY: usize = 64;
+
+fn http_admin_max_concurrency() -> usize {
+    std::env::var("NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_HTTP_ADMIN_MAX_CONCURRENCY)
+}
+
+/// The operator routes (flush, compact, sweep, backup, restore points,
+/// restore, the statement list and cancel): outside the Cypher cap, so they
+/// answer while Cypher fills it, behind a waiting cap of their
+/// own (`NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY`, default 64). It bounds the
+/// clients queuing behind the flush and compaction single-flight gates;
+/// excess requests wait, in order, as all requests did in 3.7. Not under
+/// the request timeout (a flush or compaction may run for minutes).
+fn admin_limit_router(router: Router) -> Router {
+    router.layer(tower::limit::GlobalConcurrencyLimitLayer::new(
+        http_admin_max_concurrency(),
+    ))
+}
+
+/// `NAMIDB_HTTP_SHED=1`: requests over the HTTP cap are refused once they
+/// have waited the admission window. Default off: they wait (3.7).
+fn http_shed() -> bool {
+    matches!(
+        std::env::var("NAMIDB_HTTP_SHED")
+            .map(|raw| raw.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("1" | "true" | "on" | "yes")
+    )
 }
 
 /// Build the multi-tenant router with namespace extraction.
@@ -1188,18 +1441,20 @@ pub fn build_multi_tenant_router(shared: SharedAppState) -> Router {
         ))
         .with_state(shared.clone());
 
-    limit_router(
-        Router::new()
-            .merge(timeout_router(
-                Router::new()
-                    .merge(public)
-                    .merge(namespace_public)
-                    .merge(namespace_admitted),
-            ))
-            .merge(namespace_maintenance)
-            .with_state(shared),
+    // 3.8: probes and metrics outside the request cap (see build_router),
+    // and the operator routes behind their own waiting cap.
+    let probes = timeout_router(Router::new().merge(public).merge(namespace_public))
+        .with_state(shared.clone());
+    normalize_router(
+        limit_router(
+            Router::new()
+                .merge(timeout_router(namespace_admitted))
+                .with_state(shared.clone()),
+        )
+        .merge(admin_limit_router(namespace_maintenance.with_state(shared)))
+        .merge(probes)
+        .merge(namespace_replication),
     )
-    .merge(namespace_replication)
 }
 
 /// Resolve the namespace for an unprefixed request: the `X-NamiDB-Namespace`
@@ -1378,6 +1633,34 @@ pub async fn run_with_memory_limits(
     query_memory_max_bytes: usize,
 ) -> anyhow::Result<()> {
     namidb_storage::validate_cache_configuration().map_err(anyhow::Error::msg)?;
+    // 3.8.0: the range cache's default eviction follows the kind of store
+    // (S3-FIFO in front of an object store), so record it before the cache
+    // opens.
+    namidb_storage::range_cache::note_primary_store_uri(&config.store_uri);
+    // 3.8: planning memory counts against the per-query budget too (it
+    // grows linearly with the relationship steps of the statement's
+    // patterns, charged per step).
+    namidb_query::set_plan_memory_limit(query_memory_max_bytes);
+    // 3.8: a malformed NAMIDB_SEARCH_LSM_* value
+    // stops the boot here, naming the variable, instead of failing every
+    // compaction pass (3.7 stopped the Nodes/edge merges with it, and so
+    // every write once L0 was full). An unknown name is only warned about.
+    for name in namidb_storage::validate_search_lsm_env()
+        .map_err(|error| anyhow::anyhow!("invalid search index compaction setting: {error}"))?
+    {
+        warn!(env = %name, "unknown NAMIDB_SEARCH_LSM_* variable ignored (a typo?)");
+    }
+    // 3.8: the commit acknowledgement point (one or two round trips).
+    namidb_storage::commit_ack::validate_commit_ack_env().map_err(anyhow::Error::msg)?;
+    if namidb_storage::commit_ack::body_ack_enabled() {
+        warn!(
+            commit_ack = "body",
+            storage_format = namidb_storage::format::BODY_ACK_COMMIT_FORMAT,
+            "write commits are acknowledged after the WAL segment and manifest body (one round \
+             trip; opt-in). Namespaces this server writes are stamped storage format 5: NamiDB \
+             3.7 refuses them until a 3.8 server with NAMIDB_COMMIT_ACK=pointer opened them once"
+        );
+    }
     let (flush_bytes, stall_bytes) = memtable_thresholds_within(
         config.memtable_flush_bytes,
         config.memtable_stall_bytes,
@@ -1407,7 +1690,7 @@ pub async fn run_with_memory_limits(
         );
         config.http_max_body_bytes = http_max_body_bytes;
     }
-    // 3.7 S2: size the flush build pool for this process's CPUs and memory.
+    // 3.7: size the flush build pool for this process's CPUs and memory.
     let (flush_build_threads, flush_threads_explicit) =
         namidb_storage::flush_pool::configure_flush_build_threads(memory_max_bytes);
     info!(
@@ -1525,14 +1808,16 @@ pub async fn run_with_memory_limits(
             Arc::new(authz::NoOpAuthz)
         }
     };
+    memory::set_process_ceiling(memory_max_bytes);
     let memory = Arc::new(
         memory::MemoryGovernor::new(memory_max_bytes)
             .with_query_memory_max_bytes(query_memory_max_bytes)
             .with_admission_wait(admission_window(config.query_timeout)),
     );
     if memory.query_memory_max_bytes() > 0 {
-        // `auto` is 50% of the process ceiling (25% of the available memory
-        // without one); log the ceiling too so the ratio is visible.
+        // `auto` is 50% of the process ceiling (at every ceiling;
+        // 25% of the available memory without a ceiling); log the ceiling
+        // too so the ratio is visible.
         info!(
             query_memory_max_bytes = memory.query_memory_max_bytes(),
             query_memory_pool_bytes = memory.query_memory_pool().map_or(0, |p| p.capacity_bytes()),
@@ -1551,10 +1836,21 @@ pub async fn run_with_memory_limits(
     if memory_max_bytes > 0 {
         info!(
             memory_max_bytes,
-            reclaim_at_bytes = memory_max_bytes.saturating_mul(90) / 100,
+            reclaim_at_bytes = memory.reclaim_bytes(),
             watchdog_interval_ms = 500,
-            "process resident-memory admission and watchdog enabled"
+            guard_basis = memory.basis().as_str(),
+            in_use_baseline_bytes = memory::in_use_available()
+                .then(memory::in_use_baseline_bytes)
+                .unwrap_or(0),
+            small_plan = memory::small_plan(memory_max_bytes),
+            "process memory admission and watchdog enabled"
         );
+        if memory::guard_basis() == memory::GuardBasis::InUse && !memory::in_use_available() {
+            info!(
+                "memory guard compares the resident set: this process does not count its \
+                 live heap (the namidb-server binary does)"
+            );
+        }
         let cache_max = namidb_storage::cache_max_bytes();
         if cache_max >= memory_max_bytes {
             warn!(
@@ -1606,6 +1902,16 @@ pub async fn run_with_memory_limits(
     // Process CPU sampling for load-aware reads (`NAMIDB_LOAD_AWARE=0` starts
     // nothing). Detached like the watchdog; shutdown stops it.
     drop(namidb_storage::load::spawn_cpu_sampler(shutdown_rx.clone()));
+    // 3.8: adaptive read slots and the live-memory bound of admission.
+    drop(admission::spawn_controller(
+        memory_max_bytes,
+        shutdown_rx.clone(),
+    ));
+    // 3.8: reads still running long after their deadline are logged.
+    drop(isolate::spawn_overrun_watchdog(shutdown_rx.clone()));
+    // 3.8: the elastic cache budget (lending between cache tiers, idle
+    // ageing, superseded node-view generations). One thread per process.
+    namidb_storage::cache_governor::start();
 
     // Multi-tenant mode: create a registry and build the multi-tenant router.
     // The registry lazily creates WriterSessions per namespace on first access.
@@ -1639,6 +1945,15 @@ pub async fn run_with_memory_limits(
             }
             None => store,
         };
+        // 3.8: the L0 depth at which compaction puts the merges first.
+        maintenance::configure_write_pressure_l0(
+            config.write_stall_l0,
+            effective_write_hard_stall_l0(
+                configured_write_hard_stall_l0(),
+                config.flush_interval,
+                config.compaction_l0_trigger,
+            ),
+        );
         let metrics = Metrics::new(env!("CARGO_PKG_VERSION"), config.slow_query_threshold);
         let maintenance = registry::MaintenanceConfig {
             flush_interval: config.flush_interval,
@@ -1740,7 +2055,7 @@ pub async fn run_with_memory_limits(
         });
 
         info!(multi_tenant = true, "starting multi-tenant server");
-        // 3.6 gate r3 (F4): leases go first, the drains after.
+        // 3.6: leases go first, the drains after.
         replica_answer::release_leases_on_shutdown(shutdown_rx.clone());
         let bolt_drain_rx = shutdown_rx.clone();
         let served = serve_http(app, config, tls_config, shutdown_rx).await;
@@ -1786,6 +2101,15 @@ pub async fn run_with_memory_limits(
     };
     let replica_link = replica_link.map(|(link, _)| link);
 
+    // 3.8: the L0 depth at which compaction puts the merges first.
+    maintenance::configure_write_pressure_l0(
+        config.write_stall_l0,
+        effective_write_hard_stall_l0(
+            configured_write_hard_stall_l0(),
+            config.flush_interval,
+            config.compaction_l0_trigger,
+        ),
+    );
     let state = AppState::new(writer, None, namespace)
         .with_auth(auth)
         .with_authz(authz.clone())
@@ -1846,7 +2170,8 @@ pub async fn run_with_memory_limits(
     };
     // 3.6 c-cold: warm the namespace's read metadata and follow what each
     // flush or compaction publishes, as the multi-tenant registry does.
-    single_tenant_warm::spawn(Arc::clone(&state.snapshot), state.namespace.clone());
+    // 3.8: `/v0/health` reports its phases; `?ready=warm` waits for it.
+    let state = state.with_warm_up();
 
     // Periodic flush task — keeps the WAL bounded and L0 SSTs current.
     // 3.6 c-replica: a replica runs no maintenance; it follows instead.
@@ -1913,6 +2238,12 @@ pub async fn run_with_memory_limits(
                 // neither retains a stale manifest nor allocates another task.
                 let mut segment_cap = false;
                 let should_compact = 'flush: {
+                    // One off-lock flush build at a time (a search index
+                    // DDL's flush waits for this one).
+                    let _flush_slot = state_for_flush
+                        .compaction_scheduler
+                        .flush_build_slot()
+                        .await;
                     let lock_started = std::time::Instant::now();
                     let mut w = state_for_flush.writer.lock().await;
                     state_for_flush.metrics.observe_writer_lock(
@@ -1920,6 +2251,8 @@ pub async fn run_with_memory_limits(
                         lock_started.elapsed(),
                         true,
                     );
+                    // 3.8: each locked section of the flush.
+                    let mut hold = Some(state_for_flush.metrics.writer_hold(WriterLockKind::Flush));
                     // `flush` commits a staged group batch first; settle it
                     // through the group so its waiters are ACKed now. On a
                     // failed group commit every waiter has its error and the
@@ -1957,6 +2290,7 @@ pub async fn run_with_memory_limits(
                         match w.begin_background_flush().await {
                             Ok(None) => Ok(None),
                             Ok(Some(ticket)) => {
+                                drop(hold.take());
                                 drop(w);
                                 // Writes keep committing while it builds;
                                 // the memtable's hard bound (not the writer
@@ -1969,6 +2303,11 @@ pub async fn run_with_memory_limits(
                                             WriterLockKind::Flush,
                                             lock_started.elapsed(),
                                             true,
+                                        );
+                                        let _ = hold.insert(
+                                            state_for_flush
+                                                .metrics
+                                                .writer_hold(WriterLockKind::Flush),
                                         );
                                         // Writes grouped while the flush was
                                         // built are answered through the group
@@ -1998,6 +2337,7 @@ pub async fn run_with_memory_limits(
                                             warn!(error = %e, "flush waits for a search segment compaction");
                                         } else {
                                             error!(error = %e, "periodic flush build failed");
+                                            state_for_flush.writer_health.note_flush_failed(&e);
                                         }
                                         if e.is_local_persistence() {
                                             state_for_flush
@@ -2042,6 +2382,19 @@ pub async fn run_with_memory_limits(
                             }
                             retry_after = None;
                             state_for_flush.writer_health.clear_persistence_degraded();
+                            if !matches!(
+                                installed,
+                                Some(namidb_storage::BackgroundFlushInstall::Superseded)
+                            ) {
+                                state_for_flush.writer_health.note_flush_succeeded();
+                            }
+                            // A deferred claim (the first write or flush)
+                            // completes the open's report.
+                            if state_for_flush.writer_health.stored_values().is_none() {
+                                state_for_flush.writer_health.set_stored_values(
+                                    w.stored_value_report().map(|r| r.to_string()),
+                                );
+                            }
                             state_for_flush.snapshot.store(w.owned_snapshot());
                             state_for_flush
                                 .memtable_bytes_gauge
@@ -2056,6 +2409,7 @@ pub async fn run_with_memory_limits(
                                 warn!(error = %e, "flush waits for a search segment compaction");
                             } else {
                                 error!(error = %e, "periodic flush failed");
+                                state_for_flush.writer_health.note_flush_failed(&e);
                             }
                             if e.is_local_persistence() {
                                 state_for_flush
@@ -2178,6 +2532,9 @@ pub async fn run_with_memory_limits(
             // G6: ticks counted from open; the sweep runs on the first and
             // then every `--sweep-every-ticks`.
             let mut tick_index: u64 = 0;
+            // A sweep between passes that stopped at its budget resumes on
+            // the next tick.
+            let mut resume_sweep = false;
             loop {
                 tick.tick().await;
                 tick_index += 1;
@@ -2205,20 +2562,36 @@ pub async fn run_with_memory_limits(
                     &state_for_maint.namespace,
                     None,
                 );
-                let sweep_due = sweep.sweep_due(tick_index);
-                // Sweep only after the entire active+pending burst is idle;
-                // otherwise it can race immutable outputs uploaded by the
-                // off-lock prepare before their manifest install.
-                if sweep_due {
-                    state_for_maint.compaction_scheduler.wait_idle().await;
-                }
-                // `wait_idle` is only a point-in-time observation. Take the
-                // scheduler's fair write guard as well so a reactive trigger
-                // racing this boundary either finishes before the sweep or
-                // waits until deletion has completed. A tick that only
-                // refreshes the window takes it too, so the refresh never
-                // races an admin sweep's.
-                let _sweep_guard = state_for_maint.compaction_scheduler.sweep_guard().await;
+                let sweep_due = sweep.sweep_due(tick_index) || std::mem::take(&mut resume_sweep);
+                // The scheduler's fair write guard keeps every compaction
+                // pass out while the sweep lists and deletes: a pass holds
+                // the read side from its basis to its install, so none is
+                // between an upload and its install. A sweep first waits a
+                // bounded time for the burst to drain, then for the gate
+                // between two steps (3.8: 3.7 waited for idle without a
+                // bound, and under sustained ingest the sweep never ran), and
+                // runs beside the steps in flight when the gate does not come
+                // in time, keeping what they read and write. A tick that only
+                // refreshes the window takes the sweep slot, so the refresh
+                // never races an admin sweep's.
+                let (_sweep_guard, between_passes) = if sweep_due {
+                    let entry = state_for_maint
+                        .compaction_scheduler
+                        .periodic_sweep_guard(maintenance::sweep_idle_wait())
+                        .await;
+                    entry.observe(&state_for_maint.namespace, &state_for_maint.metrics);
+                    (entry.guard, entry.between_passes)
+                } else {
+                    // A window refresh: the sweep slot only; it deletes
+                    // nothing, so compaction steps go on.
+                    (
+                        state_for_maint
+                            .compaction_scheduler
+                            .window_refresh_guard()
+                            .await,
+                        false,
+                    )
+                };
                 // Orphan sweep — no writer lock. The `max_level` arg is only a
                 // floor now: sweep_orphans scans up to the deepest level any
                 // retained manifest occupies, so L2+ compaction outputs are
@@ -2242,19 +2615,25 @@ pub async fn run_with_memory_limits(
                 // window is still refreshed every tick, so it cannot lapse.
                 let horizon = state_for_maint.snapshot.retention_horizon();
                 let options = sweep_due.then(|| {
-                    state_for_maint
-                        .compaction_scheduler
-                        .sweep_options(sweep.options(horizon))
+                    maintenance::busy_sweep_options(
+                        state_for_maint
+                            .compaction_scheduler
+                            .sweep_options(sweep.options(horizon)),
+                        between_passes,
+                        maintenance::sweep_busy_budget(),
+                    )
                 });
-                if let maintenance::GuardedCycle::Swept(Err(e)) = maintenance::guarded_cycle(
+                let cycle = maintenance::guarded_cycle(
                     &maint_manifest_store,
                     &sweep,
                     options,
+                    _sweep_guard.beside_steps(),
                     &state_for_maint.namespace,
                     &state_for_maint.metrics,
                 )
-                .await
-                {
+                .await;
+                resume_sweep = maintenance::sweep_stopped_by_budget(&cycle);
+                if let maintenance::GuardedCycle::Swept(Err(e)) = cycle {
                     error!(error = %e, "orphan sweep failed");
                 }
             }
@@ -2297,13 +2676,14 @@ pub async fn run_with_memory_limits(
         })
     });
 
+    let settle_state = state.clone();
     let app = build_router(state);
-    // 3.6 gate r3 (F4): leases go first, the drains after.
+    // 3.6: leases go first, the drains after.
     replica_answer::release_leases_on_shutdown(shutdown_rx.clone());
     let bolt_drain_rx = shutdown_rx.clone();
     let served = serve_http(app, config, tls_config, shutdown_rx).await;
     // 3.6 c-replica: let the primary's sweep move on at once.
-    // 3.6 gatefix2 (F4): an idle long-lived Bolt session holds the drain for
+    // 3.6: an idle long-lived Bolt session holds the drain for
     // its whole bound (25 s), and a supervisor's 30 s grace then killed the
     // process before the lease was deleted, pinning the primary's floor for
     // the lease TTL. Release it once the drain has run for
@@ -2329,9 +2709,79 @@ pub async fn run_with_memory_limits(
                 }
             }
         }
-        None => await_bolt_drain(bolt_task, &bolt_drain_rx).await,
+        None => {
+            await_bolt_drain(bolt_task, &bolt_drain_rx).await;
+            // No request can commit any more; let the last commit
+            // settle, as multi-tenant eviction does (a replica has no writer).
+            settle_writer_on_shutdown(&settle_state, SHUTDOWN_SETTLE_BOUND).await;
+        }
     }
     served
+}
+
+/// How long a single-tenant shutdown waits for the writer's last
+/// commit to settle, well inside the runtime's own shutdown grace (5 s) and a
+/// supervisor's (30 s). An owed pointer create retries for longer than this
+/// (eight attempts, back-off up to 2 s), so the wait has to be bounded.
+pub const SHUTDOWN_SETTLE_BOUND: Duration = Duration::from_secs(3);
+
+/// Settle the writer of a single-tenant server once the HTTP and
+/// Bolt drains are over, as the multi-tenant registry's eviction does before
+/// a namespace leaves: answer the group batch's durable waiters, let a sealed
+/// batch still in flight reach its outcome, and wait for the pointer a
+/// body-acknowledged commit (`NAMIDB_COMMIT_ACK=body`) still owes. Without
+/// it the runtime's shutdown dropped that pointer create, so replicas,
+/// backups and read-only opens missed the last acknowledged commit until a
+/// writer claimed the namespace again (nothing was lost: that claim
+/// publishes it). Bounded by `bound`; returns whether everything settled.
+#[doc(hidden)]
+pub async fn settle_writer_on_shutdown(state: &AppState, bound: Duration) -> bool {
+    let settle = async {
+        let mut writer = state.writer.lock().await;
+        if let Some(group) = &state.group_commit {
+            if state.snapshot.manifest_version() != writer.manifest_version() {
+                state.snapshot.store(writer.owned_snapshot());
+            }
+            group.settle(&writer);
+        }
+        if writer.in_flight_last_lsn().is_some() {
+            let installed = writer.settle_in_flight().await;
+            if let Some(group) = &state.group_commit {
+                match installed {
+                    Ok(_) => {
+                        state.snapshot.store(writer.owned_snapshot());
+                        group.settle(&writer);
+                    }
+                    Err(e) => group.wake_all_err(SharedCommitError(Arc::new(
+                        namidb_query::exec::ExecError::Storage(e),
+                    ))),
+                }
+            }
+        }
+        if writer.manifest_store().has_owed_pointer() {
+            if let Err(error) = writer.settle_owed_pointer().await {
+                warn!(
+                    namespace = %state.namespace,
+                    %error,
+                    "owed manifest pointer at shutdown did not land; the next claim publishes it"
+                );
+                return false;
+            }
+        }
+        true
+    };
+    match tokio::time::timeout(bound, settle).await {
+        Ok(settled) => settled,
+        Err(_) => {
+            warn!(
+                namespace = %state.namespace,
+                bound_ms = bound.as_millis() as u64,
+                "the writer did not settle within the shutdown bound; the next claim publishes \
+                 any owed manifest pointer"
+            );
+            false
+        }
+    }
 }
 
 /// How long shutdown waits for the Bolt drain before it releases a
@@ -2389,13 +2839,13 @@ async fn serve_http_with_grace(
             });
             let rustls = axum_server::tls_rustls::RustlsConfig::from_config(server_config);
             info!(addr = %config.listen, "namidb-server listening (TLS)");
-            axum_server::bind_rustls(config.listen, rustls)
+            axum_server::from_tcp_rustls(bind_listener(config.listen)?.into_std()?, rustls)
                 .handle(handle)
                 .serve(app.into_make_service())
                 .await?;
         }
         None => {
-            let listener = TcpListener::bind(config.listen).await?;
+            let listener = bind_listener(config.listen)?;
             info!(addr = %config.listen, "namidb-server listening");
             let drain_signalled = Arc::clone(&signalled);
             let mut drain_deadline = http_shutdown.clone();
@@ -2547,22 +2997,98 @@ async fn admit_http_cypher_request(
                 }),
             )
                 .into_response();
-            // 3.6 c-write (ab-11): read the body away first so the client
+            // 3.6: read the body away first so the client
             // gets the 413 instead of a broken pipe.
             return http_oversize::respond_after_drain(req, response).await;
         }
     };
     let started = std::time::Instant::now();
-    let reservation = match memory
-        .reserve_query_headroom_until(
-            estimated_http_request_memory_bytes(wire_bytes),
-            Some(admission.deadline),
-        )
+    let projected = estimated_http_request_memory_bytes(wire_bytes);
+    let mut reservation = match memory
+        .reserve_query_headroom_before_body(projected, wire_bytes, admission.deadline)
         .await
     {
         Ok(reservation) => reservation,
         Err(pressure) => return memory_pressure_observation(started, pressure).response,
     };
+    let mut req = req;
+    // 3.8: over the ceiling with nothing running, one statement at a time is
+    // admitted on the idle grant. Read the body before taking it, so that a
+    // client slow to send its body does not hold every other statement off
+    // (while the readiness probe, seeing nothing running, says ready). The
+    // body bytes count against the read-ahead of all requests as they
+    // arrive, and the read ends at the admission deadline: a client that
+    // stalls loses its place and holds nothing.
+    if let Some(mut preread) = reservation.take_idle_preread() {
+        drop(reservation);
+        let (parts, body) = req.into_parts();
+        // A body the read-ahead allowance covers only in part (a chunked
+        // one, or one declared larger than the whole allowance) is read up
+        // to the allowance; a longer one is refused for memory, as every
+        // statement over the ceiling was before idle admission.
+        let read_limit = preread.max_bytes().min(wire_bytes);
+        let bytes = match read_body_within(body, read_limit, &mut preread, admission.deadline).await
+        {
+            Ok(bytes) => bytes,
+            Err(BodyReadError::Late { observed }) => {
+                drop(preread);
+                let pressure = memory.refuse_unread_body(observed);
+                let mut response = memory_pressure_observation(started, pressure).response;
+                response.headers_mut().insert(
+                    axum::http::header::CONNECTION,
+                    axum::http::HeaderValue::from_static("close"),
+                );
+                return response;
+            }
+            Err(BodyReadError::TooLarge { observed }) if read_limit < wire_bytes => {
+                let pressure = memory.refuse_unread_body(observed);
+                let mut response = memory_pressure_observation(started, pressure).response;
+                response.headers_mut().insert(
+                    axum::http::header::CONNECTION,
+                    axum::http::HeaderValue::from_static("close"),
+                );
+                return response;
+            }
+            Err(BodyReadError::TooLarge { observed }) => {
+                let mut response = (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(ErrorBody {
+                        error: format!(
+                            "Cypher JSON body is over {observed} bytes; maximum is \
+                             {limit} bytes (NAMIDB_HTTP_MAX_BODY_BYTES); split the batch"
+                        ),
+                    }),
+                )
+                    .into_response();
+                response.headers_mut().insert(
+                    axum::http::header::CONNECTION,
+                    axum::http::HeaderValue::from_static("close"),
+                );
+                return response;
+            }
+            Err(BodyReadError::Failed) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorBody {
+                        error: "could not read the /v0/cypher request body".into(),
+                    }),
+                )
+                    .into_response();
+            }
+        };
+        req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+        reservation = match memory
+            .reserve_query_headroom_until(projected, Some(admission.deadline))
+            .await
+        {
+            Ok(reservation) => reservation,
+            Err(pressure) => return memory_pressure_observation(started, pressure).response,
+        };
+        drop(preread);
+    }
+    let mut admission = admission;
+    admission.idle_grant = reservation.holds_idle_grant();
+
     let response = admission.scope(next.run(req)).await;
     // Keep projected JSON/query amplification charged through extraction,
     // planning, execution, response construction, and every early error.
@@ -2570,8 +3096,93 @@ async fn admit_http_cypher_request(
     response
 }
 
+/// Why [`read_body_within`] did not return a body.
+#[derive(Debug)]
+enum BodyReadError {
+    /// More than the allowed bytes arrived (at least `observed`).
+    TooLarge { observed: usize },
+    /// The body (`observed` bytes of it so far) had not arrived by the
+    /// deadline, or the read-ahead of all requests had no room for it.
+    Late { observed: usize },
+    /// The body ended in an error (the client went away).
+    Failed,
+}
+
+/// How often a body read waits for room in the read-ahead of all requests.
+const PREREAD_ROOM_POLL: Duration = Duration::from_millis(10);
+
+/// 3.8: read a request body of at most `max_bytes` into memory by
+/// `deadline` (the HTTP admission reads it before taking the idle grant).
+/// Every frame is counted in `preread` as it arrives; a frame that does not
+/// fit the read-ahead of all requests waits for room until the deadline.
+async fn read_body_within(
+    mut body: axum::body::Body,
+    max_bytes: usize,
+    preread: &mut memory::IdlePreread,
+    deadline: tokio::time::Instant,
+) -> Result<axum::body::Bytes, BodyReadError> {
+    use axum::body::HttpBody;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut charged = false;
+    loop {
+        let next = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx));
+        let Ok(frame) = tokio::time::timeout_at(deadline, next).await else {
+            return Err(BodyReadError::Late {
+                observed: buf.len(),
+            });
+        };
+        match frame {
+            None => return Ok(axum::body::Bytes::from(buf)),
+            Some(Err(_)) => return Err(BodyReadError::Failed),
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    let observed = buf.len().saturating_add(data.len());
+                    if observed > max_bytes {
+                        return Err(BodyReadError::TooLarge { observed });
+                    }
+                    // The whole read limit is taken at the first byte, all
+                    // or nothing: a read that has started can always finish
+                    // (or end at its deadline), and reads waiting for room
+                    // hold nothing, so bodies that each fit never hold the
+                    // read-ahead between them half read.
+                    while !charged && !preread.try_charge(max_bytes) {
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            return Err(BodyReadError::Late {
+                                observed: buf.len(),
+                            });
+                        }
+                        tokio::time::sleep_until(deadline.min(now + PREREAD_ROOM_POLL)).await;
+                    }
+                    charged = true;
+                    buf.extend_from_slice(data);
+                }
+            }
+        }
+    }
+}
+
+/// What [`require_memory_admission`] reads, cloned per request (3.8: one
+/// reference count instead of a whole [`AppState`]).
+#[derive(Clone)]
+struct HttpAdmissionState {
+    memory: Arc<memory::MemoryGovernor>,
+    http_body_limit: usize,
+    query_timeout: Duration,
+}
+
+impl HttpAdmissionState {
+    fn of(state: &AppState) -> Self {
+        Self {
+            memory: Arc::clone(&state.memory),
+            http_body_limit: state.http_body_limit,
+            query_timeout: state.query_timeout,
+        }
+    }
+}
+
 async fn require_memory_admission(
-    State(state): State<AppState>,
+    State(state): State<HttpAdmissionState>,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
@@ -2645,12 +3256,12 @@ async fn require_auth_multi(
 }
 
 async fn require_auth(
-    State(state): State<AppState>,
+    State(auth): State<Arc<AuthConfig>>,
     mut req: axum::extract::Request,
     next: Next,
 ) -> Response {
     // Open mode: serve every request as an anonymous read-write principal.
-    if state.auth.is_open() {
+    if auth.is_open() {
         req.extensions_mut().insert(Principal::anonymous_rw());
         return next.run(req).await;
     }
@@ -2659,7 +3270,7 @@ async fn require_auth(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(strip_bearer);
-    match presented.and_then(|token| state.auth.principal_for(token)) {
+    match presented.and_then(|token| auth.principal_for(token)) {
         Some(principal) => {
             // Carry the resolved principal to the handler (write gate + authz hook).
             req.extensions_mut().insert(principal);
@@ -2704,90 +3315,24 @@ fn namespace_open_error(e: crate::registry::RegistryError) -> Response {
     ) {
         return e.into_response();
     }
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorBody {
-            error: e.to_string(),
-        }),
-    )
+    // 3.8: a machine code, retryable (the open is attempted again).
+    refusal::Refusal::new("namespace_unavailable", e.to_string())
+        .detail("reason", "open_failed")
         .into_response()
 }
 
 /// Classify an executor error for the HTTP response: the status code and the
-/// machine-readable `code`. A deliberately-unsupported feature is a 400 with
+/// machine-readable `code` ([`refusal::exec_refusal`] without statement
+/// context; 3.8 keeps this shape for the callers and tests that only need
+/// the two). A deliberately-unsupported feature is a 400 with
 /// `code: "unsupported"` (not a 500), so clients can tell "not implemented"
 /// from a genuine server bug.
+#[cfg(test)]
 fn exec_error_classification(
     e: &namidb_query::exec::ExecError,
 ) -> (StatusCode, Option<&'static str>) {
-    use namidb_query::exec::ExecError;
-    match e {
-        // A storage read that hit the query's deadline is the same timeout,
-        // however the error reached here.
-        ExecError::Timeout | ExecError::Storage(namidb_storage::Error::Timeout) => {
-            (StatusCode::GATEWAY_TIMEOUT, Some("timeout"))
-        }
-        // Retry once the index is online (SHOW INDEXES reports its progress).
-        ExecError::IndexBuilding(_) => (StatusCode::SERVICE_UNAVAILABLE, Some("index_building")),
-        ExecError::Cancelled | ExecError::Storage(namidb_storage::Error::Cancelled) => {
-            (StatusCode::CONFLICT, Some("cancelled"))
-        }
-        ExecError::RowCap(_) => (StatusCode::PAYLOAD_TOO_LARGE, Some("row_cap")),
-        // 3.6 S1: a commit whose outcome the store left ambiguous (it may
-        // already be durable), and a group ACK that timed out with its
-        // commit still in flight: unknown, not failed and not retry-safe.
-        e if is_commit_outcome_unknown(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Some(COMMIT_OUTCOME_UNKNOWN_CODE),
-        ),
-        // A grouped write whose staged rows the writer dropped before any
-        // commit: definitely not applied, so retrying it is safe (503).
-        ExecError::Runtime(m) if m == GROUP_ROWS_DROPPED => {
-            (StatusCode::SERVICE_UNAVAILABLE, Some("write_rolled_back"))
-        }
-        // Working-memory budget (#203). The query's own budget is
-        // deterministic, like the row cap: 413, do not retry unchanged. A
-        // full shared pool or the process ceiling is the same transient
-        // condition as admission's memory pressure: 503, retry later.
-        ExecError::MemoryLimit(exceeded) if exceeded.is_transient() => {
-            (StatusCode::SERVICE_UNAVAILABLE, Some("memory_pressure"))
-        }
-        ExecError::MemoryLimit(_) => (StatusCode::PAYLOAD_TOO_LARGE, Some("query_memory_limit")),
-        // A unique-constraint violation is a client error (duplicate value), not
-        // a server fault — surface it as 409 Conflict.
-        ExecError::Constraint(_) => (StatusCode::CONFLICT, Some("constraint")),
-        ExecError::Storage(namidb_storage::Error::CacheCapacity { .. }) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("search_index_cache_capacity"),
-        ),
-        // 3.6 c-write (CP-6): staged behind a commit whose I/O is slow;
-        // nothing was applied, retry (transient, like the taxonomy says).
-        ExecError::Storage(namidb_storage::Error::StagingBacklog { .. }) => {
-            (StatusCode::SERVICE_UNAVAILABLE, Some("write_backlog"))
-        }
-        ExecError::Storage(namidb_storage::Error::QueryWorkspaceExceeded { .. }) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("search_workspace_capacity"),
-        ),
-        ExecError::Storage(namidb_storage::Error::SearchResultLimitExceeded { .. }) => {
-            (StatusCode::PAYLOAD_TOO_LARGE, Some("search_result_limit"))
-        }
-        ExecError::Storage(namidb_storage::Error::SearchDocumentLimitExceeded { .. }) => {
-            (StatusCode::PAYLOAD_TOO_LARGE, Some("search_document_limit"))
-        }
-        // 3.6.1: a pair already at NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR. The
-        // statement was rolled back and fails the same way again: a client
-        // error with its own code (3.6.0: a 500 without one).
-        ExecError::Storage(namidb_storage::Error::RelationshipLimit { .. }) => {
-            (StatusCode::CONFLICT, Some("relationship_limit"))
-        }
-        other if other.is_unsupported() => (StatusCode::BAD_REQUEST, Some("unsupported")),
-        // A runtime evaluation error (division by zero, missing $parameter,
-        // type mismatch) is the caller's program being wrong, not a server
-        // fault — a 400, not a 500.
-        ExecError::Eval(_) => (StatusCode::BAD_REQUEST, Some("eval_error")),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, None),
-    }
+    let refusal = refusal::exec_refusal(e, &refusal::ExecContext::default());
+    (refusal.status(), Some(refusal.code()))
 }
 
 /// Wire-stable error taxonomy for HTTP bodies, mirroring the Bolt FAILURE
@@ -2798,41 +3343,12 @@ fn exec_error_classification(
 /// 57014 timeout, 54000 result-limit, 53000 insufficient resources, 50N42
 /// unclassified). Bolt <= 5.4 cannot carry GQLSTATUS on the wire — GQL-aware
 /// drivers polyfill every FAILURE with 50N42 — so the HTTP body is where a
-/// client reads the per-family status today.
+/// client reads the per-family status today. 3.8: read from the code's
+/// row of [`refusal::CONTRACT`].
 fn exec_error_taxonomy(e: &namidb_query::exec::ExecError) -> (&'static str, &'static str) {
-    use namidb_query::exec::ExecError;
-    match e {
-        ExecError::Timeout | ExecError::Storage(namidb_storage::Error::Timeout) => {
-            ("Neo.ClientError.Transaction.TransactionTimedOut", "57014")
-        }
-        ExecError::IndexBuilding(_) => ("Neo.TransientError.General.DatabaseUnavailable", "53000"),
-        ExecError::Cancelled | ExecError::Storage(namidb_storage::Error::Cancelled) => {
-            ("Neo.TransientError.Transaction.Terminated", "57014")
-        }
-        ExecError::RowCap(_) => ("Neo.ClientError.Statement.ResourceLimitExceeded", "54000"),
-        // 3.6 S1: an unknown commit outcome is never a TransientError (which
-        // drivers retry automatically, applying the write twice).
-        e if is_commit_outcome_unknown(e) => ("Neo.DatabaseError.General.UnknownError", "50N42"),
-        // Same class as the shared commit failure it stands next to: a
-        // transient error drivers may retry, since nothing was applied.
-        ExecError::Runtime(m) if m == GROUP_ROWS_DROPPED => {
-            ("Neo.TransientError.General.DatabaseUnavailable", "53000")
-        }
-        ExecError::MemoryLimit(exceeded) if exceeded.is_transient() => {
-            ("Neo.TransientError.General.DatabaseUnavailable", "53000")
-        }
-        ExecError::MemoryLimit(_) => ("Neo.ClientError.Statement.ResourceLimitExceeded", "54000"),
-        ExecError::Constraint(_) => ("Neo.ClientError.Schema.ConstraintValidationFailed", "23000"),
-        ExecError::Storage(
-            namidb_storage::Error::SearchResultLimitExceeded { .. }
-            | namidb_storage::Error::SearchDocumentLimitExceeded { .. }
-            | namidb_storage::Error::RelationshipLimit { .. },
-        ) => ("Neo.ClientError.Statement.ResourceLimitExceeded", "54000"),
-        ExecError::Storage(_) => ("Neo.TransientError.General.DatabaseUnavailable", "53000"),
-        other if other.is_unsupported() => ("Neo.ClientError.Statement.NotSupported", "0A000"),
-        ExecError::Eval(_) => ("Neo.ClientError.Statement.ArgumentError", "22000"),
-        ExecError::Runtime(_) => ("Neo.DatabaseError.General.UnknownError", "50N42"),
-    }
+    let refusal = refusal::exec_refusal(e, &refusal::ExecContext::default());
+    let row = refusal::lookup(refusal.code()).expect("exec refusals use table codes");
+    (row.neo4j_code, row.gql_status)
 }
 
 /// 400 response for a statement rejected before execution (parse or plan),
@@ -2864,7 +3380,22 @@ fn parse_error_response(error: String) -> Response {
     )
 }
 
+/// 3.8: the response of a statement that was not planned: the planner's
+/// error, or the planning admission's refusal.
+fn plan_failure_response(failure: statement_cache::PlanFailure) -> Response {
+    match failure {
+        statement_cache::PlanFailure::Lower(e) => plan_error_response(&e),
+        statement_cache::PlanFailure::Refused(refusal) => refusal.into_response(),
+    }
+}
+
 fn plan_error_response(e: &namidb_query::LowerError) -> Response {
+    if e.kind == namidb_query::LowerErrorKind::PlanMemoryLimit {
+        // The plan alone is past the query memory budget: the documented
+        // 413 of a statement over its budget (deterministic).
+        return refusal::Refusal::new("query_memory_limit", format!("plan error: {e}"))
+            .into_response();
+    }
     let (code, neo4j_code, gql_status) = match e.kind {
         namidb_query::LowerErrorKind::UnsupportedFeature => (
             "unsupported",
@@ -2884,7 +3415,7 @@ fn plan_error_response(e: &namidb_query::LowerError) -> Response {
 /// deliberately-unsupported feature surfaces as 400/`unsupported` instead of
 /// a bare 500. The `code` field is emitted only when classified, so existing
 /// clients that deserialize the body loosely see no change on plain 500s.
-/// Process-wide admission gate for full-scan queries (item 41).
+/// Process-wide admission gate for full-scan queries.
 ///
 /// A `NodeScan` materializes its whole label (and, through the LWW
 /// reconciliation fallback, potentially the whole store) into memory, and
@@ -2907,7 +3438,7 @@ fn plan_error_response(e: &namidb_query::LowerError) -> Response {
 fn scan_gate() -> Option<&'static tokio::sync::Semaphore> {
     static GATE: std::sync::OnceLock<Option<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     GATE.get_or_init(|| {
-        let permits = std::env::var("NAMIDB_MAX_CONCURRENT_SCANS")
+        let permits = std::env::var(SCAN_GATE_ENV)
             .ok()
             .and_then(|raw| raw.parse::<usize>().ok())
             .unwrap_or(4);
@@ -3006,17 +3537,29 @@ pub(crate) fn scan_needs_permit(
 ///
 /// `NAMIDB_MAX_CONCURRENT_QUERIES` overrides the default of
 /// [`default_max_concurrent_queries`]; `0` disables the gate.
-fn read_admission_gate() -> Option<&'static tokio::sync::Semaphore> {
+///
+/// 3.8: this is the gate's base size; the admission controller
+/// ([`admission::spawn_controller`]) adds slots above it while reads queue
+/// with the CPUs idle and takes them back.
+pub(crate) fn read_gate_semaphore() -> Option<&'static tokio::sync::Semaphore> {
     static GATE: std::sync::OnceLock<Option<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     GATE.get_or_init(|| {
-        let default = default_max_concurrent_queries(available_cpus());
-        let permits = std::env::var("NAMIDB_MAX_CONCURRENT_QUERIES")
-            .ok()
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .unwrap_or(default);
+        let (permits, _) = read_gate_base();
         (permits > 0).then(|| tokio::sync::Semaphore::new(permits))
     })
     .as_ref()
+}
+
+/// 3.8: the read gate's base size and whether the operator set it
+/// (`NAMIDB_MAX_CONCURRENT_QUERIES`).
+pub(crate) fn read_gate_base() -> (usize, bool) {
+    match std::env::var("NAMIDB_MAX_CONCURRENT_QUERIES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+    {
+        Some(permits) => (permits, true),
+        None => (default_max_concurrent_queries(available_cpus()), false),
+    }
 }
 
 /// Env knob for the per-namespace read cap in `--multi-tenant` mode, so one
@@ -3102,9 +3645,30 @@ pub fn default_max_concurrent_queries(cpus: usize) -> usize {
     cpus.saturating_mul(2).max(4)
 }
 
+/// 3.8: the blocking-thread ceiling of the server runtime. Every
+/// isolated read holds a blocking thread for its whole run, so tokio's
+/// default of 512 could be the real admission limit (and queue reads where
+/// nothing counts them) once adaptive slots and the lanes add up: at least
+/// twice the most reads that can run at once, plus room for store and
+/// file I/O.
+pub fn max_blocking_threads() -> usize {
+    let settings = admission::settings();
+    let slots = settings.max_slots.max(settings.base_slots);
+    let lanes = available_cpus().max(4).saturating_mul(2);
+    slots
+        .saturating_add(lanes)
+        .saturating_mul(2)
+        .saturating_add(128)
+        .max(512)
+}
+
 /// Default for [`read_admission_wait`]: long enough for a queue of a few
 /// dozen statements to drain on a small server, short enough that a client
 /// hears back well inside the HTTP request ceiling.
+///
+/// 30 s, as in 3.7.0 (3.8.0 candidates used 10 s together with the early
+/// refusal of [`admission`], and refused reads that 3.7.0 waited for and
+/// answered; both stay available as settings).
 pub const DEFAULT_QUERY_ADMISSION_WAIT: Duration = Duration::from_secs(30);
 
 /// How long a statement may queue for admission (a concurrency slot and
@@ -3152,6 +3716,10 @@ pub struct RequestAdmission {
     pub arrived: std::time::Instant,
     /// When its admission wait ends.
     pub deadline: tokio::time::Instant,
+    /// 3.8: the request was admitted over the memory ceiling because no
+    /// statement was running ([`memory::MemoryHeadroomReservation::holds_idle_grant`]):
+    /// the later memory checks of the same request let it through.
+    pub idle_grant: bool,
 }
 
 impl RequestAdmission {
@@ -3160,7 +3728,15 @@ impl RequestAdmission {
         Self {
             arrived: std::time::Instant::now(),
             deadline: tokio::time::Instant::now() + window,
+            idle_grant: false,
         }
+    }
+
+    /// 3.8: whether the request this task is serving holds the idle grant.
+    pub fn current_holds_idle_grant() -> bool {
+        REQUEST_ADMISSION
+            .try_with(|admission| admission.idle_grant)
+            .unwrap_or(false)
     }
 
     /// The read deadline for this statement under `query_timeout`, counted
@@ -3187,46 +3763,87 @@ tokio::task_local! {
     static REQUEST_ADMISSION: RequestAdmission;
 }
 
-/// `Retry-After` (seconds) sent with every overload refusal: the admission
-/// queue's deadline, memory pressure, a full working-memory pool. Short on
-/// purpose: by the time a refusal is sent the queue has already absorbed
-/// the burst for the whole admission window.
+/// `Retry-After` (seconds) of an overload refusal with no better estimate.
+/// 3.8: the admission queue's refusal sizes it from the queue's drain
+/// rate ([`refusal::queue_estimate`]) and memory pressure from the average
+/// statement time; this stays the default before a first measurement and
+/// for the L0 write stall without a timed compaction pass.
 pub const OVERLOAD_RETRY_AFTER_SECS: u64 = 2;
-
-/// Add `Retry-After` to an overload refusal.
-pub(crate) fn with_retry_after(mut response: Response) -> Response {
-    response.headers_mut().insert(
-        axum::http::header::RETRY_AFTER,
-        axum::http::HeaderValue::from(OVERLOAD_RETRY_AFTER_SECS),
-    );
-    response
-}
 
 /// Guards a read holds for its whole execution: the admission permit and,
 /// when the plan scans, the nested scan permit.
 #[doc(hidden)]
 pub struct ReadAdmission {
+    /// Counts this read in [`namidb_storage::load`] while it executes.
+    /// Declared first, so it is dropped first: the count falls before any
+    /// permit is released, and a read woken by the freed slot never sees
+    /// this one still counted.
+    _load: namidb_storage::load::AdmittedRead,
     /// 3.6 fw2: a storage-free read's permit on the trivial-read gate, held
-    /// instead of the read slots ([`statement::try_trivial_admission`]).
-    _trivial: Option<tokio::sync::SemaphorePermit<'static>>,
+    /// instead of the read slots ([`statement::try_trivial_admission`]),
+    /// with what admission learned of its plan.
+    _trivial: Option<(
+        tokio::sync::SemaphorePermit<'static>,
+        statement::TrivialClass,
+    )>,
     _namespace: Option<tokio::sync::OwnedSemaphorePermit>,
     _admission: Option<tokio::sync::SemaphorePermit<'static>>,
     _scan: Option<tokio::sync::SemaphorePermit<'static>>,
-    /// Counts this read in [`namidb_storage::load`] while it executes.
-    _load: namidb_storage::load::AdmittedRead,
+    /// 3.8: a long statement's permit of the long-read class.
+    _long: Option<tokio::sync::SemaphorePermit<'static>>,
     /// A short-read-lane candidate's learning ticket: records how long the
     /// read held its slot when the admission is dropped. Declared after the
     /// permits so it is dropped after them; it only measures.
     _short: Option<short_reads::Ticket>,
+    /// 3.8: records how long the statement held its admission (the
+    /// long-read class learns from it).
+    _hold: Option<admission::HoldTicket>,
+    /// 3.8: counts the read as drained from the queue when it ends (the
+    /// `overloaded` Retry-After is sized from that rate).
+    _drain: Option<refusal::DrainTick>,
 }
 
 impl ReadAdmission {
+    /// 3.8: whether this read was admitted as a storage-free trivial
+    /// read ([`statement::try_trivial_admission`]).
+    pub(crate) fn is_trivial(&self) -> bool {
+        self._trivial.is_some()
+    }
+
+    /// Whether this trivial read may run inline once it earned it:
+    /// what it costs follows the size of its parameters, not what they
+    /// hold ([`statement::TrivialClass::cost_follows_size`]).
+    pub(crate) fn trivial_cost_follows_size(&self) -> bool {
+        self._trivial
+            .as_ref()
+            .is_some_and(|(_, class)| class.cost_follows_size)
+    }
+
     /// Whether this read holds a permit of the scan gate.
     #[doc(hidden)]
     pub fn holds_scan_permit(&self) -> bool {
         self._scan.is_some()
     }
+
+    /// Give every permit back without having run: the learning
+    /// tickets (hold time, short-read streak, drain rate) record nothing.
+    fn give_back(mut self) {
+        if let Some(hold) = self._hold.take() {
+            hold.disarm();
+        }
+        if let Some(drain) = self._drain.take() {
+            drain.disarm();
+        }
+        if let Some(short) = self._short.take() {
+            short.returned_unused();
+        }
+    }
 }
+
+/// A slot wait at least this long makes the read check memory
+/// again once it has the slot (a shorter one keeps the check it passed a
+/// moment before, so the common path takes no second sample).
+const RECHECK_MEMORY_AFTER: Duration = Duration::from_millis(1);
 
 /// Admit one read: bounded wait on the namespace's own gate (when one is
 /// configured) and then the process-wide concurrency gate, then the scan
@@ -3279,8 +3896,8 @@ impl AdmissionRefused {
     }
 }
 
-/// [`acquire_read_admission_until`] that also waits, holding its slot, for
-/// memory headroom ([`memory::MemoryGovernor::await_query_headroom`]): the
+/// [`acquire_read_admission_until`] that also waits (3.8: before it
+/// takes a slot) for memory headroom ([`memory::MemoryGovernor::await_query_headroom`]): the
 /// process below its ceiling and room in the query working-memory pool.
 /// Both waits share `deadline` (the request's [`RequestAdmission`]), and a
 /// statement refused for memory gives its slot back on the way out.
@@ -3310,16 +3927,121 @@ pub async fn acquire_read_admission_for_statement(
     deadline: tokio::time::Instant,
     catalog: Option<&StatsCatalog>,
 ) -> Result<ReadAdmission, AdmissionRefused> {
-    let admission = acquire_read_slots(plan, statement_key, namespace_gate, deadline, catalog)
-        .await
-        .map_err(AdmissionRefused::Queue)?;
-    if let Some(memory) = memory {
-        memory
-            .await_query_headroom(deadline)
+    // 3.8: memory first, so a read waiting for memory headroom does not
+    // hold a read slot another read could use meanwhile.
+    // The slot wait can last the whole window, so once the slot is
+    // taken memory is checked again (without waiting); a read that fails it
+    // gives every permit back and waits for memory again, slot-less, within
+    // the same deadline.
+    let mut live_waited = false;
+    loop {
+        if let Some(memory) = memory {
+            memory
+                .await_query_headroom(deadline)
+                .await
+                .map_err(AdmissionRefused::Memory)?;
+        }
+        let live_over = !admission::live_memory_lets_admitted_read_run();
+        admission::await_live_memory(deadline, live_waited)
             .await
-            .map_err(AdmissionRefused::Memory)?;
+            .map_err(|()| AdmissionRefused::Queue(LIVE_MEMORY_KNOB))?;
+        live_waited |= live_over;
+        let slot_wait = std::time::Instant::now();
+        let admission = acquire_read_slots(plan, statement_key, namespace_gate, deadline, catalog)
+            .await
+            .map_err(AdmissionRefused::Queue)?;
+        let waited = slot_wait.elapsed() >= RECHECK_MEMORY_AFTER;
+        let memory_refused = memory.filter(|_| waited).and_then(|memory| {
+            memory
+                .headroom_after_slot_wait()
+                .err()
+                .map(|pressure| (memory, pressure))
+        });
+        let live_refused = !admission::live_memory_lets_admitted_read_run()
+            // 3.8: without load shedding a read whose window is spent is
+            // not refused for live memory alone (3.7 had no such bound).
+            && (admission::sheds_load() || tokio::time::Instant::now() < deadline);
+        if memory_refused.is_none() && !live_refused {
+            return Ok(admission);
+        }
+        admission.give_back();
+        if tokio::time::Instant::now() >= deadline {
+            return Err(match memory_refused {
+                Some((memory, pressure)) => {
+                    AdmissionRefused::Memory(memory.refuse_after_recheck(pressure))
+                }
+                None => AdmissionRefused::Queue(LIVE_MEMORY_KNOB),
+            });
+        }
+        live_waited |= live_refused;
     }
-    Ok(admission)
+}
+
+/// 3.8: admit one read of a statement whose time limit is `timeout`.
+/// The admission deadline is the request's (sized from the server's limit,
+/// as in 3.7); with read load shedding on it is never later than half that
+/// limit after arrival (the request's window was sized from the server's
+/// limit before the body, and with it a smaller `timeout_ms`, was read), so
+/// an admitted read always has time to run. With read load shedding on, a
+/// read whose wait left it less than [`MIN_EXECUTION_LEFT`] is refused as
+/// `overloaded` (`reason: deadline_in_queue`) instead of running into a 504
+/// (by default it runs with what is left, as in 3.7); one whose
+/// own limit was shorter than that before any wait runs and times out as
+/// before. Returns when it was admitted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn admit_read(
+    plan: &namidb_query::LogicalPlan,
+    statement_key: Option<u64>,
+    namespace_gate: Option<&Arc<tokio::sync::Semaphore>>,
+    memory: Option<&Arc<memory::MemoryGovernor>>,
+    request: &RequestAdmission,
+    timeout: Duration,
+    catalog: Option<&StatsCatalog>,
+) -> Result<(ReadAdmission, std::time::Instant), AdmissionRefused> {
+    let deadline = read_admission_deadline(request, timeout);
+    let query_deadline = request.query_deadline(timeout);
+    // A statement whose own limit leaves less than MIN_EXECUTION_LEFT before
+    // any wait (a tiny `timeout_ms`) runs into its own 504 as before: only
+    // time lost in the queue makes it `overloaded`.
+    let enough_before_wait = query_deadline.is_some_and(|deadline| {
+        deadline.saturating_duration_since(std::time::Instant::now()) >= MIN_EXECUTION_LEFT
+    });
+    let admission = acquire_read_admission_for_statement(
+        plan,
+        statement_key,
+        namespace_gate,
+        memory,
+        deadline,
+        catalog,
+    )
+    .await?;
+    let admitted_at = std::time::Instant::now();
+    // Read load shedding only: by default the read runs with what is left,
+    // as in 3.7 (a fast read may still answer; one that cannot gets its 504).
+    if let Some(query_deadline) = query_deadline.filter(|_| admission::sheds_load()) {
+        if enough_before_wait
+            && query_deadline.saturating_duration_since(admitted_at) < MIN_EXECUTION_LEFT
+        {
+            return Err(AdmissionRefused::Queue(DEADLINE_IN_QUEUE));
+        }
+    }
+    Ok((admission, admitted_at))
+}
+
+/// See [`admit_read`]. The halving by the statement's own limit is part of
+/// read load shedding ([`admission::sheds_load`]): by default the window is
+/// the request's, sized from the server's limit as in 3.7, so a request
+/// with a small `timeout_ms` that waits past half of it for a slot still
+/// runs and answers when it can (3.7.0 answered it; the halving refused it).
+pub(crate) fn read_admission_deadline(
+    request: &RequestAdmission,
+    timeout: Duration,
+) -> tokio::time::Instant {
+    if timeout.is_zero() || !admission::sheds_load() {
+        return request.deadline;
+    }
+    let half = tokio::time::Instant::from_std(request.arrived) + timeout / 2;
+    request.deadline.min(half)
 }
 
 async fn acquire_read_slots(
@@ -3336,11 +4058,92 @@ async fn acquire_read_slots(
             _namespace: None,
             _admission: None,
             _scan: None,
+            _long: None,
             _load: namidb_storage::load::AdmittedRead::enter(),
             _short: None,
+            _hold: None,
+            _drain: None,
         });
     }
+    let waited_from = std::time::Instant::now();
+    // Whether the plan may take the point-read lane is asked only when the
+    // answer matters (a refusal or a long-class permit at stake, or every
+    // read slot taken), as 3.7 did: the check walks the plan's serialized
+    // form, about 10 microseconds per read, which an uncontended short read
+    // must not pay.
+    let mut point_lane_memo = None;
     let mut short = short_reads::Ticket::for_plan(plan, statement_key);
+    // 3.8: a read that will have to queue for a slot (no lane to take
+    // instead) is refused now when it cannot be admitted in time, or the
+    // queue is at its bound, instead of after waiting out the window.
+    let short_lane_eligible = short_reads::short_read_gate().is_some()
+        && short.as_ref().is_some_and(short_reads::Ticket::eligible);
+    if !short_lane_eligible {
+        if let Some(early) = admission::early_refusal(deadline)
+            .filter(|_| point_lane_of(&mut point_lane_memo, plan).is_none())
+        {
+            return Err(match early {
+                admission::EarlyRefusal::ExpectedWait => EXPECTED_WAIT_KNOB,
+                admission::EarlyRefusal::QueueFull | admission::EarlyRefusal::ColdQueueFull => {
+                    QUEUE_FULL_KNOB
+                }
+            });
+        }
+    }
+    // 3.8: the scan permit first. Taken after the read slot (3.7), a scan
+    // waiting behind the scan gate's few permits held a read slot that
+    // other reads could have used for its whole wait.
+    // The wait has no bound of its own unless load shedding is on, as in
+    // 3.7 (the read's time limit and the HTTP request ceiling bound it);
+    // with shedding on it ends with a refusal at the admission deadline.
+    // 3.7 took its read slot before this wait, so by default the time spent
+    // waiting for the scan permit does not shorten the window of the gates
+    // that follow.
+    let shed = admission::sheds_load();
+    let scan_wait_from = tokio::time::Instant::now();
+    let scan = acquire_scan_permit_until(plan, catalog, shed.then_some(deadline))
+        .await
+        .map_err(|()| SCAN_GATE_ENV)?;
+    let deadline = if shed {
+        deadline
+    } else {
+        deadline + scan_wait_from.elapsed()
+    };
+    // 3.8: a statement that recently held its slot long takes a permit of
+    // the long-read class first, so long statements leave a reserve of read
+    // slots to the short ones.
+    let long = match (admission::long_gate(), statement_key) {
+        (Some(gate), Some(key))
+            if admission::is_long(key) && point_lane_of(&mut point_lane_memo, plan).is_none() =>
+        {
+            let sem = gate.semaphore();
+            match sem.try_acquire() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let _queued = queued_read();
+                    let waiting = admission::Waiting::enter(admission::Queue::Long);
+                    match tokio::time::timeout_at(deadline, sem.acquire()).await {
+                        Ok(permit) => {
+                            waiting.done();
+                            Some(permit.expect("long-read gate is never closed"))
+                        }
+                        // Without load shedding a read that waited out its
+                        // window for the long-read class goes on to the read
+                        // slots without it (3.7 had no such class).
+                        Err(_) if !shed => {
+                            waiting.done();
+                            None
+                        }
+                        Err(_) => {
+                            waiting.done();
+                            return Err(LONG_SLOTS_KNOB);
+                        }
+                    }
+                }
+            }
+        }
+        _ => None,
+    };
     let mut on_short_lane = false;
     // A read counts as queued (`namidb_storage::load`) only while it
     // actually waits: a gate with a free permit hands it over at once.
@@ -3349,29 +4152,37 @@ async fn acquire_read_slots(
         Some(gate) => match gate.clone().try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => {
-                let _queued = namidb_storage::load::QueuedRead::enter();
+                let _queued = queued_read();
+                let waiting = admission::Waiting::enter(admission::Queue::Lane);
                 match tokio::time::timeout_at(deadline, gate.clone().acquire_owned()).await {
-                    Ok(permit) => Some(permit.expect("namespace query gate is never closed")),
-                    Err(_) => return Err(PER_NAMESPACE_QUERIES_ENV),
+                    Ok(permit) => {
+                        waiting.done();
+                        Some(permit.expect("namespace query gate is never closed"))
+                    }
+                    Err(_) => {
+                        waiting.done();
+                        return Err(PER_NAMESPACE_QUERIES_ENV);
+                    }
                 }
             }
         },
     };
-    let admission = match read_admission_gate() {
+    let admission = match read_gate_semaphore() {
         None => None,
         Some(gate) => match gate.try_acquire() {
             Ok(permit) => Some(permit),
             // Every read slot is taken: a bounded point read takes a slot
             // of the point-read lane instead, now or as soon as either a
             // read slot or a lane slot frees up.
-            Err(_) => match statement::point_read_lane(plan) {
+            Err(_) => match point_lane_of(&mut point_lane_memo, plan) {
                 Some(lane) => match lane.try_acquire() {
                     Ok(permit) => {
                         statement::count_point_read_on_lane();
                         Some(permit)
                     }
                     Err(_) => {
-                        let _queued = namidb_storage::load::QueuedRead::enter();
+                        let _queued = queued_read();
+                        let waiting = admission::Waiting::enter(admission::Queue::Lane);
                         let either = async {
                             tokio::select! {
                                 permit = gate.acquire() => permit,
@@ -3381,7 +4192,9 @@ async fn acquire_read_slots(
                                 }
                             }
                         };
-                        match tokio::time::timeout_at(deadline, either).await {
+                        let outcome = tokio::time::timeout_at(deadline, either).await;
+                        waiting.done();
+                        match outcome {
                             Ok(permit) => {
                                 Some(permit.expect("read admission gates are never closed"))
                             }
@@ -3400,14 +4213,17 @@ async fn acquire_read_slots(
                             Some(permit)
                         }
                         Err(_) => {
-                            let _queued = namidb_storage::load::QueuedRead::enter();
+                            let _queued = queued_read();
+                            let waiting = admission::Waiting::enter(admission::Queue::Lane);
                             let either = async {
                                 tokio::select! {
                                     permit = gate.acquire() => (permit, false),
                                     permit = lane.acquire() => (permit, true),
                                 }
                             };
-                            match tokio::time::timeout_at(deadline, either).await {
+                            let outcome = tokio::time::timeout_at(deadline, either).await;
+                            waiting.done();
+                            match outcome {
                                 Ok((permit, lane)) => {
                                     on_short_lane = lane;
                                     Some(permit.expect("read admission gates are never closed"))
@@ -3417,8 +4233,11 @@ async fn acquire_read_slots(
                         }
                     },
                     None => {
-                        let _queued = namidb_storage::load::QueuedRead::enter();
-                        match tokio::time::timeout_at(deadline, gate.acquire()).await {
+                        let _queued = queued_read();
+                        let waiting = admission::Waiting::enter(admission::Queue::ReadSlots);
+                        let outcome = tokio::time::timeout_at(deadline, gate.acquire()).await;
+                        waiting.done();
+                        match outcome {
                             Ok(permit) => {
                                 Some(permit.expect("read admission gate is never closed"))
                             }
@@ -3429,18 +4248,36 @@ async fn acquire_read_slots(
             },
         },
     };
-    let scan = acquire_scan_permit(plan, catalog).await;
     if let Some(short) = short.as_mut() {
         short.admitted(on_short_lane);
     }
+    admission::observe_wait(waited_from.elapsed());
     Ok(ReadAdmission {
         _trivial: None,
         _namespace: namespace,
         _admission: admission,
         _scan: scan,
+        _long: long,
         _load: namidb_storage::load::AdmittedRead::enter(),
         _short: short,
+        _hold: statement_key.map(admission::HoldTicket::new),
+        _drain: Some(refusal::DrainTick::new()),
     })
+}
+
+/// [`statement::point_read_lane`] of `plan`, asked at most once per read.
+fn point_lane_of(
+    memo: &mut Option<Option<&'static tokio::sync::Semaphore>>,
+    plan: &namidb_query::LogicalPlan,
+) -> Option<&'static tokio::sync::Semaphore> {
+    *memo.get_or_insert_with(|| statement::point_read_lane(plan))
+}
+
+/// A read starts waiting for admission: counted as queued, and the moment
+/// the drain-rate estimate behind an `overloaded` Retry-After is refreshed.
+fn queued_read() -> namidb_storage::load::QueuedRead {
+    refusal::sample_drain();
+    namidb_storage::load::QueuedRead::enter()
 }
 
 /// Message for a read turned away by the gate whose knob is `gate`.
@@ -3473,38 +4310,134 @@ pub(crate) fn admission_exhausted_observation(
         kind: Some(QueryKind::Read),
         ok: false,
         elapsed: started.elapsed(),
-        response: with_retry_after(
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": admission_exhausted_message(gate),
-                    "code": "overloaded",
-                    "neo4j_code": "Neo.TransientError.General.DatabaseUnavailable",
-                    "gql_status": "53000",
-                })),
-            )
-                .into_response(),
-        ),
+        response: admission_exhausted_refusal(gate).into_response(),
     }
 }
+
+/// 3.8: the gate a knob of [`AdmissionRefused::Queue`] names, for the
+/// refusal's `details.gate`.
+fn admission_gate_name(knob: &str) -> &'static str {
+    match knob {
+        PER_NAMESPACE_QUERIES_ENV => "namespace",
+        SCAN_GATE_ENV => "scan",
+        LONG_SLOTS_KNOB => "long",
+        LIVE_MEMORY_KNOB => "memory",
+        _ => "read_slots",
+    }
+}
+
+/// 3.8: pseudo-knobs of the early refusals and the live-memory bound
+/// ([`admission`]).
+pub(crate) const EXPECTED_WAIT_KNOB: &str = "expected_wait";
+pub(crate) const QUEUE_FULL_KNOB: &str = "queue_full";
+pub(crate) const LIVE_MEMORY_KNOB: &str = "live_memory";
+/// 3.8: the knob of the long-read class.
+pub(crate) const LONG_SLOTS_KNOB: &str = admission::LONG_SLOTS_ENV;
+
+/// 3.8: the `overloaded` refusal of a read that left the admission queue
+/// without a slot, with its queue time and a `Retry-After` from the queue's
+/// drain rate (both protocols).
+/// 3.8: also the early refusals (`details.reason` `expected_wait` or
+/// `queue_full`, answered before any wait) and the live-memory bound
+/// (`memory_pressure`, reason `live_memory`).
+pub(crate) fn admission_exhausted_refusal(gate: &str) -> refusal::Refusal {
+    let queued = RequestAdmission::current_or_now(Duration::ZERO)
+        .arrived
+        .elapsed();
+    let queued_ms = u64::try_from(queued.as_millis()).unwrap_or(u64::MAX);
+    let gate_name = admission_gate_name(gate);
+    if gate == LIVE_MEMORY_KNOB {
+        admission::count_refusal("memory", "live_memory");
+        let (live, limit, _) = admission::live_memory();
+        return refusal::Refusal::new(
+            "memory_pressure",
+            format!(
+                "process memory pressure: {live} bytes of live memory (resident outside the \
+                 caches) reached the read bound of {limit} bytes \
+                 ({}); no running read finished within the admission window — retry",
+                admission::LIVE_MEMORY_PERCENT_ENV
+            ),
+        )
+        .detail("reason", "live_memory")
+        .detail("live_bytes", live as u64)
+        .detail("limit_bytes", limit as u64)
+        .detail("queued_ms", queued_ms)
+        .retry_after(refusal::memory_retry_after());
+    }
+    let (reason, message) = match gate {
+        DEADLINE_IN_QUEUE => (
+            "deadline_in_queue",
+            "the statement's time limit was nearly spent when a read slot freed up; retry"
+                .to_string(),
+        ),
+        EXPECTED_WAIT_KNOB => (
+            "expected_wait",
+            "too many concurrent queries: at the rate reads are finishing, no read slot \
+             would free up for this statement within its admission window — retry after \
+             Retry-After"
+                .to_string(),
+        ),
+        QUEUE_FULL_KNOB => (
+            "queue_full",
+            format!(
+                "too many concurrent queries: the read queue is full (raise {} or \
+                 NAMIDB_MAX_CONCURRENT_QUERIES) — retry after Retry-After",
+                admission::QUEUE_MAX_ENV
+            ),
+        ),
+        _ => ("window", admission_exhausted_message(gate)),
+    };
+    admission::count_refusal(gate_name, reason);
+    refusal::Refusal::new("overloaded", message)
+        .detail("reason", reason)
+        .detail("gate", gate_name)
+        .detail("queued_ms", queued_ms)
+        .with_queue(refusal::queue_estimate())
+}
+
+/// 3.8: the pseudo-knob of a read admitted with less than
+/// [`MIN_EXECUTION_LEFT`] of its time limit left: with read load shedding
+/// on, refused as `overloaded` (`reason: deadline_in_queue`), never run into
+/// a 504.
+pub(crate) const DEADLINE_IN_QUEUE: &str = "deadline_in_queue";
+
+/// 3.8: the least time a read must have left when it is admitted.
+pub(crate) const MIN_EXECUTION_LEFT: Duration = Duration::from_millis(20);
+
+/// 3.8: the env knob of the scan gate.
+pub(crate) const SCAN_GATE_ENV: &str = "NAMIDB_MAX_CONCURRENT_SCANS";
 
 /// Acquire a scan permit when the plan needs one ([`scan_needs_permit`]).
 /// Holding the returned guard for the duration of execution is the whole
 /// contract.
-pub(crate) async fn acquire_scan_permit(
+/// 3.8: the wait ends at `deadline` when one is given; `Err` when it
+/// passed first.
+pub(crate) async fn acquire_scan_permit_until(
     plan: &namidb_query::LogicalPlan,
     catalog: Option<&StatsCatalog>,
-) -> Option<tokio::sync::SemaphorePermit<'static>> {
-    let gate = scan_gate()?;
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Option<tokio::sync::SemaphorePermit<'static>>, ()> {
+    let Some(gate) = scan_gate() else {
+        return Ok(None);
+    };
     if !scan_needs_permit(plan, catalog, scan_gate_min_rows()) {
-        return None;
+        return Ok(None);
     }
     // The semaphore is never closed, so acquire cannot fail.
     match gate.try_acquire() {
-        Ok(permit) => Some(permit),
+        Ok(permit) => Ok(Some(permit)),
         Err(_) => {
-            let _queued = namidb_storage::load::QueuedRead::enter();
-            gate.acquire().await.ok()
+            let _queued = queued_read();
+            let waiting = admission::Waiting::enter(admission::Queue::Scan);
+            let outcome = match deadline {
+                None => Ok(gate.acquire().await.ok()),
+                Some(deadline) => match tokio::time::timeout_at(deadline, gate.acquire()).await {
+                    Ok(permit) => Ok(permit.ok()),
+                    Err(_) => Err(()),
+                },
+            };
+            waiting.done();
+            outcome
         }
     }
 }
@@ -3563,42 +4496,21 @@ pub(crate) fn explain_plan_lines(
 }
 
 fn exec_failure_response(prefix: &str, e: &namidb_query::exec::ExecError) -> Response {
-    let (status, code) = exec_error_classification(e);
-    let (neo4j_code, gql_status) = exec_error_taxonomy(e);
-    let error = format!("{prefix}: {e}");
-    // `code` stays absent on unclassified 500s (loose clients see no new
-    // requirement there); the taxonomy fields are additive everywhere.
-    let body = match code {
-        // 3.6 S1: say outright that the write may have been applied.
-        Some(c @ COMMIT_OUTCOME_UNKNOWN_CODE) => Json(serde_json::json!({
-            "error": error,
-            "code": c,
-            "neo4j_code": neo4j_code,
-            "gql_status": gql_status,
-            "committed": "unknown",
-        })),
-        Some(c) => Json(serde_json::json!({
-            "error": error,
-            "code": c,
-            "neo4j_code": neo4j_code,
-            "gql_status": gql_status,
-        })),
-        None => Json(serde_json::json!({
-            "error": error,
-            "neo4j_code": neo4j_code,
-            "gql_status": gql_status,
-        })),
-    };
-    let response = (status, body).into_response();
-    // A full working-memory pool / process ceiling or a full search
-    // workspace is load, not a fault of the statement: tell the client when
-    // to come back.
-    match code {
-        Some("memory_pressure" | "search_workspace_capacity" | "search_index_cache_capacity") => {
-            with_retry_after(response)
-        }
-        _ => response,
-    }
+    exec_failure_response_in(prefix, e, refusal::ExecContext::current())
+}
+
+/// [`exec_failure_response`] with what the server knows of the statement
+/// (3.8): a read's admission timing for the 504's details, and whether its
+/// deadline passed while it waited (then a retryable `overloaded` or
+/// `warming`, not a 504).
+fn exec_failure_response_in(
+    prefix: &str,
+    e: &namidb_query::exec::ExecError,
+    ctx: refusal::ExecContext,
+) -> Response {
+    refusal::exec_refusal(e, &ctx)
+        .prefixed(prefix)
+        .into_response()
 }
 
 /// Bounded writer-mutex acquisition for foreground request paths. A zero
@@ -3642,7 +4554,7 @@ fn soft_flush_enabled() -> bool {
 }
 
 /// The memtable size at which a committed write starts a flush (`0` =
-/// never): `--memtable-flush-bytes`, and (3.7 S2) at the latest half of the
+/// never): `--memtable-flush-bytes`, and (3.7 at the latest half of the
 /// hard bound, so a flush is under way well before writes have to wait for
 /// one, also when the byte trigger is off or set above the stall threshold.
 pub(crate) fn memtable_flush_trigger(flush_bytes: usize, stall_bytes: usize, soft: bool) -> usize {
@@ -3749,6 +4661,13 @@ where
     let started = std::time::Instant::now();
     let mut warned = false;
     let mut l0_waited = false;
+    // 3.8: a statement waiting here uses no CPU and
+    // waits for maintenance (a flush or a compaction pass), so it does not
+    // hold maintenance at the foreground duty cycle.
+    let _parked = namidb_storage::background::Parked::new();
+    // 3.8: when this write last woke the flush loop
+    // over L0 debt.
+    let mut l0_notified: Option<std::time::Instant> = None;
     loop {
         let remaining = if timeout.is_zero() {
             Duration::ZERO
@@ -3790,7 +4709,15 @@ where
         // A flush pass also re-checks the L0 high-water mark and asks the
         // compaction worker for a pass: waking it is how a write held back by
         // L0 debt gets compaction going even when no other write flushes.
-        flush_notify.notify_one();
+        // Over L0 debt alone, once, then every `L0_STALL_RENOTIFY`: the worker
+        // is already running its pass, and a wake every poll only turned into
+        // coalesced compaction requests (68,543 in one three-node load test).
+        if memtable_full || l0_notified.is_none_or(|at| at.elapsed() >= L0_STALL_RENOTIFY) {
+            flush_notify.notify_one();
+            if l0_full {
+                l0_notified = Some(std::time::Instant::now());
+            }
+        }
         if l0_full && !l0_waited {
             l0_waited = true;
             tracing::warn!(
@@ -3818,6 +4745,10 @@ where
 
 /// How often a write held back by L0 debt re-checks it.
 const WRITE_HARD_STALL_POLL: Duration = Duration::from_millis(250);
+
+/// How often a write held back by L0 debt wakes the flush loop again after
+/// its first wake (3.8).
+const L0_STALL_RENOTIFY: Duration = Duration::from_secs(5);
 
 /// Default L0 SSTs per bucket at which data writes stop being admitted
 /// (`NAMIDB_WRITE_HARD_STALL_L0`).
@@ -3908,10 +4839,10 @@ pub(crate) enum GroupAck {
 pub(crate) const GROUP_ACK_INDETERMINATE: &str = "group commit still in flight past the write \
      timeout; outcome unknown — the write may yet become durable, verify before retrying";
 
-/// 3.6 S1: the HTTP `code` of a write whose outcome is unknown.
+/// 3.6: the HTTP `code` of a write whose outcome is unknown.
 pub(crate) const COMMIT_OUTCOME_UNKNOWN_CODE: &str = "commit_outcome_unknown";
 
-/// Whether `e` reports a write whose outcome is unknown (3.6 S1): a commit
+/// Whether `e` reports a write whose outcome is unknown (3.6: a commit
 /// the store left ambiguous ([`namidb_storage::Error::CommitOutcomeUnknown`])
 /// or a group ACK that timed out with the commit in flight
 /// ([`GROUP_ACK_INDETERMINATE`]). Never a retryable class.
@@ -3934,6 +4865,10 @@ pub(crate) async fn bounded_group_ack(
     ack: tokio::sync::oneshot::Receiver<Result<(), SharedCommitError>>,
     deadline: Option<std::time::Instant>,
 ) -> GroupAck {
+    // 3.8: waiting for the group's commit is the `commit_wait` phase.
+    let _commit_wait = namidb_storage::op_timing::PhaseTimer::start(
+        namidb_storage::op_timing::WritePhase::CommitWait,
+    );
     let wait = async move {
         match ack.await {
             Ok(Ok(())) => GroupAck::Committed,
@@ -3971,7 +4906,7 @@ pub(crate) struct GroupCommit {
     pub(crate) window: Duration,
     notify: tokio::sync::Notify,
     waiters: std::sync::Mutex<Vec<GroupWaiter>>,
-    /// 3.6 r3-write (FIELD2-4): arrivals and acknowledgements the
+    /// 3.6: arrivals and acknowledgements the
     /// pipelined committer gathers on ([`group_gather`]).
     pub(crate) gather: Arc<group_gather::GatherState>,
 }
@@ -4023,7 +4958,7 @@ impl GroupCommit {
         }
     }
 
-    /// 3.6 r3-write: a write statement took the writer; it departs (drop)
+    /// 3.6: a write statement took the writer; it departs (drop)
     /// when it registers with the group or fails.
     pub(crate) fn arrive(&self) -> group_gather::Arrival {
         self.gather.arrive()
@@ -4106,7 +5041,7 @@ impl GroupCommit {
             // 3.6 fw1: a drop only removes rows above its floor (a discard
             // with a batch in flight keeps the sealed rows).
             if writer.rows_dropped_since(waiter.dropped_batches, waiter.lsn) {
-                // rv-commit CP-1: rows of a failed in-flight commit that some
+                // Rows of a failed in-flight commit that some
                 // other path (a DDL, a maintenance install, a reopen) settled
                 // get that commit's error, as the committer would have sent:
                 // its outcome may be unknown, so "rolled back" would be a lie.
@@ -4179,7 +5114,7 @@ pub(crate) async fn commit_group_locked(
     // path that installed the in-flight batch (a DDL or maintenance install
     // that then changed nothing) may not have republished: republish first,
     // so an acknowledged write is visible to the next read (RFC-021,
-    // rv-commit CP-2), as `seal_group_locked` does.
+    // ), as `seal_group_locked` does.
     if snapshot.manifest_version() != writer.manifest_version() {
         snapshot.store(writer.owned_snapshot());
     }
@@ -4246,7 +5181,7 @@ pub(crate) async fn install_in_flight_locked(
     }
 }
 
-/// The install half of [`seal_group_locked`] (3.6 r3-write): republish if
+/// The install half of [`seal_group_locked`] (3.6): republish if
 /// another holder installed, answer settled waiters, install the batch in
 /// flight. `Err` when that install failed (its waiters were answered).
 async fn install_group_locked(
@@ -4345,7 +5280,7 @@ pub(crate) async fn group_committer_loop(
         }
         // Coalesce: writes arriving inside the window join this group. The
         // sleep happens OFF the writer lock, so stagers keep making
-        // progress while the group accumulates. 3.6 r3-write: adaptive, it
+        // progress while the group accumulates. 3.6: adaptive, it
         // waits only while some statement is on its way to the group.
         let adaptive = group_gather::adaptive();
         if !handles.group.window.is_zero() {
@@ -4362,7 +5297,7 @@ pub(crate) async fn group_committer_loop(
             // pass is not cancelled midway: eviction waits for it.
             loop {
                 let mut writer = handles.writer.lock().await;
-                // 3.6 r3-write (FIELD2-4): install the batch in flight
+                // 3.6: install the batch in flight
                 // first, then let the writers it acknowledged come back
                 // (bounded, off the writer) before the next seal.
                 if adaptive && writer.in_flight_last_lsn().is_some() {
@@ -4455,12 +5390,10 @@ pub(crate) fn persistence_degraded_reason(e: &namidb_storage::Error) -> String {
 /// balancers can tell "stop sending writes, the disk is the problem" apart
 /// from the transient 503 "writer is busy; retry".
 fn persistence_degraded_response(reason: &str) -> Response {
-    (
-        StatusCode::INSUFFICIENT_STORAGE,
-        Json(ErrorBody {
-            error: format!("namespace degraded: {reason}"),
-        }),
-    )
+    // 3.8: `storage_degraded`, not retryable: the same write fails until
+    // an operator frees the disk.
+    refusal::Refusal::new("storage_degraded", format!("namespace degraded: {reason}"))
+        .field("applied", false)
         .into_response()
 }
 
@@ -4482,30 +5415,65 @@ fn write_intake_rejection(health: &recovery::WriterHealth) -> Option<Response> {
 
 /// The uniform 503 body for a foreground writer-lock timeout.
 fn writer_busy_response() -> Response {
-    with_retry_after(
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorBody {
-                error: "writer is busy: could not acquire the write lock within the \
-                        configured bound; retry"
-                    .into(),
-            }),
-        )
-            .into_response(),
+    writer_busy_refusal().into_response()
+}
+
+/// 3.8: the `writer_busy` refusal (both protocols): nothing was applied.
+pub(crate) fn writer_busy_refusal() -> refusal::Refusal {
+    refusal::Refusal::new(
+        "writer_busy",
+        "writer is busy: could not acquire the write lock within the configured bound; retry",
     )
+    .field("applied", false)
+}
+
+/// The refusal of a data write that did not get the writer with memtable and
+/// L0 room within its bound (3.8): when the
+/// namespace's deepest L0 bucket is at the hard bound now, a 503 that says so
+/// (`code: "write_stall_l0"`), with a `Retry-After` from the running
+/// compaction pass's expected time to room; otherwise the writer-busy 503.
+pub(crate) fn write_refusal_response(
+    snapshot: &SnapshotCell,
+    hard_l0: usize,
+    scheduler: &CompactionScheduler,
+) -> Response {
+    if hard_l0 > 0 {
+        let l0 = maintenance::max_l0_bucket_len(&snapshot.load().manifest().manifest);
+        if l0 >= hard_l0 {
+            return l0_stall_response(l0, hard_l0, scheduler.l0_stall_retry_after_secs());
+        }
+    }
+    writer_busy_response()
+}
+
+/// The 503 of a data write held back by L0 debt (see
+/// [`write_refusal_response`]).
+fn l0_stall_response(l0: usize, hard_l0: usize, retry_after_secs: u64) -> Response {
+    refusal::Refusal::new(
+        "write_stall_l0",
+        format!(
+            "writes are paused while compaction catches up: an L0 bucket holds {l0} \
+             files (hard bound {hard_l0}); retry after {retry_after_secs} s"
+        ),
+    )
+    .field("l0_files", l0)
+    .field("l0_hard_bound", hard_l0)
+    .field("applied", false)
+    .retry_after(Duration::from_secs(retry_after_secs))
+    .into_response()
 }
 
 /// The uniform 503 body returned when a multi-tenant request waited on a
 /// namespace incarnation that was retired by eviction. Clients may safely
 /// retry: the registry will route the next attempt to the live incarnation.
 fn namespace_retired_response() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorBody {
-            error: "namespace was evicted while waiting for its writer; retry".into(),
-        }),
+    refusal::Refusal::new(
+        "namespace_unavailable",
+        "namespace was evicted while waiting for its writer; retry",
     )
-        .into_response()
+    .detail("reason", "evicted")
+    .field("applied", false)
+    .into_response()
 }
 
 #[derive(Serialize)]
@@ -4543,6 +5511,88 @@ struct HealthResponse {
     /// The namespace's storage format stamp (3.7; `null` for a manifest
     /// written before stamps existed).
     namespace_storage_format: Option<StorageFormatStamp>,
+    /// 3.8: the open-time warm-up (state, phases, bytes, time to ready).
+    /// `/v0/health?ready=warm` answers 503 `warming` until it is ready.
+    warm: namidb_storage::warm_status::WarmReport,
+    /// 3.8: present while the namespace's flushes fail: how many in a row,
+    /// since when, and the last error. Absent once a flush lands. The rows
+    /// stay readable and durable in the WAL meanwhile; this does not change
+    /// `status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flush: Option<recovery::FlushFailure>,
+    /// 3.8: what the namespace's open found among the rows replayed from
+    /// its WAL that the current write checks refuse (values an earlier
+    /// release acknowledged): which rows and why. They are kept and flushed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stored_values: Option<String>,
+}
+
+/// 3.8: `GET /v0/health` query. `?ready=warm` also waits for the
+/// namespace's warm-up (503 `warming` until then, bounded by
+/// `NAMIDB_READY_MAX_WAIT`); without it the probe answers as before.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct HealthQuery {
+    ready: Option<String>,
+}
+
+impl HealthQuery {
+    pub(crate) fn wants_warm(&self) -> bool {
+        self.ready
+            .as_deref()
+            .is_some_and(|ready| ready.trim().eq_ignore_ascii_case("warm"))
+    }
+}
+
+/// 3.8: the 503 `warming` of `?ready=warm` while the warm-up holds
+/// readiness, `None` once it does not (or when not asked).
+pub(crate) fn warming_refusal(
+    namespace: &str,
+    warm: &namidb_storage::warm_status::WarmStatus,
+    wants_warm: bool,
+) -> Option<Response> {
+    if !wants_warm {
+        return None;
+    }
+    let verdict = warm.readiness();
+    if verdict.ready {
+        return None;
+    }
+    let report = warm.report();
+    let running: Vec<&str> = report
+        .phases
+        .iter()
+        .filter(|phase| {
+            phase.before_ready
+                && matches!(
+                    phase.state,
+                    namidb_storage::warm_status::PhaseState::Pending
+                        | namidb_storage::warm_status::PhaseState::Running
+                )
+        })
+        .map(|phase| phase.name)
+        .collect();
+    let message = format!(
+        "namespace `{namespace}` is warming up ({} ms so far; waiting for: {}); retry",
+        report.elapsed_ms,
+        if running.is_empty() {
+            "shared builds".to_string()
+        } else {
+            running.join(", ")
+        }
+    );
+    let warm_json = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+    Some(
+        refusal::Refusal::new("warming", message)
+            .detail("what", "namespace_warm_up")
+            .detail("waiting_for", running)
+            .detail("elapsed_ms", report.elapsed_ms)
+            .detail("max_wait_ms", report.max_wait_ms)
+            .field("status", "warming")
+            .field("namespace", namespace)
+            .field("warm", warm_json)
+            .retry_after(verdict.retry_after)
+            .into_response(),
+    )
 }
 
 /// One entry of [`HealthResponse::search_builds_in_flight`].
@@ -4577,11 +5627,20 @@ fn health_response(
     writer_health: &WriterHealth,
     memtable_bytes: Option<usize>,
     memory: &memory::MemoryGovernor,
+    warm: &namidb_storage::warm_status::WarmStatus,
+    wants_warm: bool,
 ) -> Response {
     let writer_error = writer_health.degraded_reason();
     let writer_degraded = writer_error.is_some();
-    let memory_pressure = memory.over_limit();
+    // 3.8: not while nothing is running (the guard reclaims and admits).
+    let memory_pressure = memory.refusing_for_memory();
     let degraded = writer_degraded || memory_pressure;
+    // 3.8: a degraded namespace answers its own 503 first.
+    if !degraded {
+        if let Some(warming) = warming_refusal(&namespace, warm, wants_warm) {
+            return warming;
+        }
+    }
     let body = HealthResponse {
         status: if degraded { "degraded" } else { "ok" },
         namespace,
@@ -4595,6 +5654,9 @@ fn health_response(
         memory_pressure,
         search_builds_in_flight: search_builds_in_flight(),
         namespace_storage_format: StorageFormatStamp::of(manifest),
+        warm: warm.report(),
+        flush: writer_health.flush_failure(),
+        stored_values: writer_health.stored_values(),
     };
     let code = if degraded {
         StatusCode::SERVICE_UNAVAILABLE
@@ -4620,10 +5682,14 @@ async fn livez() -> impl IntoResponse {
 /// ([`WriterHealth`]) rides along: a fenced/poisoned writer whose automatic
 /// reopen has not yet landed turns the probe 503 so writes are not routed
 /// to a server that can only fail them.
-async fn health(State(state): State<AppState>) -> impl IntoResponse {
+async fn health(
+    State(state): State<AppState>,
+    query: Option<axum::extract::Query<HealthQuery>>,
+) -> impl IntoResponse {
+    let wants_warm = query.is_some_and(|query| query.wants_warm());
     // 3.6 c-replica: readiness of a replica is its bounded staleness.
     if let Some(link) = &state.replica {
-        return replica::health_response(link, &state.memory).await;
+        return replica::health_response(link, &state.memory, &state.warm, wants_warm).await;
     }
     let _ = state.memory.sample();
     let owned = state.snapshot.load();
@@ -4638,6 +5704,8 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
                 .load(std::sync::atomic::Ordering::Relaxed),
         ),
         &state.memory,
+        &state.warm,
+        wants_warm,
     )
 }
 
@@ -4667,6 +5735,10 @@ struct VersionResponse {
     storage_format: u32,
     /// Deprecated alias of `build_newest_storage_format`.
     newest_storage_format: u32,
+    /// 3.8: where this process acknowledges write commits
+    /// (`NAMIDB_COMMIT_ACK`): `pointer` (two round trips) or `body` (one;
+    /// namespaces it writes are stamped storage format 5).
+    build_commit_ack: &'static str,
 }
 
 /// A namespace's storage format stamp (`namidb_storage::StorageFormat`), as
@@ -4706,6 +5778,7 @@ fn version_response(namespace: Option<&Manifest>) -> VersionResponse {
         build_base_storage_format: base,
         storage_format: base,
         newest_storage_format: newest,
+        build_commit_ack: namidb_storage::commit_ack::commit_ack().as_str(),
     }
 }
 
@@ -4724,12 +5797,14 @@ async fn version_multi() -> impl IntoResponse {
 /// needs no bearer token.
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     let _ = state.memory.sample();
+    let mut text = state.metrics.render_with_memory(&state.memory);
+    metrics::render_warm_state(&mut text, &[state.warm.report()]);
     (
         [(
             axum::http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
         )],
-        state.metrics.render_with_memory(&state.memory),
+        text,
     )
 }
 
@@ -4738,17 +5813,25 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
 struct CypherRequest {
     query: String,
     /// Shared, not copied: every statement of a list that uses the
-    /// top-level `params` points at the same parsed tree (3.6 review: a
+    /// top-level `params` points at the same parsed tree (3.6: a
     /// deep copy per statement let one small request ask for statements x
     /// params bytes at once).
-    /// 3.6 c-write: number arrays parsed flat ([`json_params`]).
+    /// 3.6: number arrays parsed flat ([`json_params`]).
     params: Arc<json_params::ParamMap>,
     /// Per-request statement timeout in milliseconds (3.6): lowers the
     /// server's read/write timeout, or raises it up to
     /// `NAMIDB_QUERY_TIMEOUT_MAX` / `NAMIDB_WRITE_TIMEOUT_MAX`. Absent or `0`
     /// = the server's.
     timeout_ms: Option<u64>,
+    /// 3.8: `"stats": true` on a single read statement adds the
+    /// [`STATEMENT_STATS_HEADER`] response header.
+    stats: bool,
 }
+
+/// Response header with a read statement's CPU time and waits, in
+/// microseconds (`cpu_us=..; workspace_wait_us=..; store_wait_us=..;
+/// object_gate_wait_us=..`), when the request asked with `"stats": true`.
+pub const STATEMENT_STATS_HEADER: &str = "namidb-statement-stats";
 
 #[derive(Serialize)]
 struct CypherResponse {
@@ -4794,26 +5877,6 @@ fn memory_pressure_observation(
     started: std::time::Instant,
     pressure: memory::MemoryPressure,
 ) -> ObservedQuery {
-    let projected = pressure
-        .resident_bytes
-        .saturating_add(pressure.requested_headroom_bytes);
-    let error = if pressure.requested_headroom_bytes == 0 {
-        format!(
-            "process memory pressure: resident {} bytes reached configured maximum {} bytes; \
-             reconstructible caches were reclaimed, retry after memory falls",
-            pressure.resident_bytes, pressure.max_bytes
-        )
-    } else {
-        format!(
-            "process memory pressure: resident {} bytes plus {} bytes of projected request \
-             headroom would reach {} bytes, at or above configured maximum {} bytes; split the \
-             request or retry after memory falls",
-            pressure.resident_bytes,
-            pressure.requested_headroom_bytes,
-            projected,
-            pressure.max_bytes
-        )
-    };
     ObservedQuery {
         kind: None,
         ok: false,
@@ -4821,19 +5884,69 @@ fn memory_pressure_observation(
         // Same machine-readable fields as a running query stopped by the
         // memory budget's pressure scopes (#203), so clients handle both
         // with one rule.
-        response: with_retry_after(
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": error,
-                    "code": "memory_pressure",
-                    "neo4j_code": "Neo.TransientError.General.DatabaseUnavailable",
-                    "gql_status": "53000",
-                })),
-            )
-                .into_response(),
-        ),
+        response: memory_pressure_refusal(pressure).into_response(),
     }
+}
+
+/// 3.8: below this much projected headroom, "split the request" is no
+/// advice (the request is not what is large).
+const SPLIT_ADVICE_MIN_HEADROOM: u64 = 1024 * 1024;
+
+/// The `memory_pressure` refusal of a statement refused at admission (both
+/// protocols), with a `Retry-After` from the average statement time.
+pub(crate) fn memory_pressure_refusal(pressure: memory::MemoryPressure) -> refusal::Refusal {
+    let projected = pressure
+        .resident_bytes
+        .saturating_add(pressure.requested_headroom_bytes);
+    let error = if pressure.requested_headroom_bytes == 0 {
+        // 3.8: say which measure reached its limit.
+        match pressure.basis {
+            memory::PressureBasis::InUse => format!(
+                "process memory pressure: memory in use {} bytes (resident {}) reached \
+                 configured maximum {} bytes; reconstructible caches were reclaimed, retry \
+                 after memory falls",
+                pressure.resident_bytes, pressure.rss_bytes, pressure.max_bytes
+            ),
+            memory::PressureBasis::RssBackstop => format!(
+                "process memory pressure: resident {} bytes stayed at or above {}% of \
+                 configured maximum {} bytes after the allocator returned its free memory; \
+                 retry after memory falls",
+                pressure.rss_bytes,
+                memory::BACKSTOP_PERCENT,
+                pressure.max_bytes
+            ),
+            memory::PressureBasis::Rss => format!(
+                "process memory pressure: resident {} bytes reached configured maximum {} \
+                 bytes; reconstructible caches were reclaimed, retry after memory falls",
+                pressure.resident_bytes, pressure.max_bytes
+            ),
+        }
+    } else {
+        let advice = if (pressure.requested_headroom_bytes as u64) >= SPLIT_ADVICE_MIN_HEADROOM {
+            "split the request or retry after memory falls"
+        } else {
+            "retry after memory falls"
+        };
+        format!(
+            "process memory pressure: resident {} bytes plus {} bytes of projected request \
+             headroom would reach {} bytes, at or above configured maximum {} bytes; {advice}",
+            pressure.resident_bytes,
+            pressure.requested_headroom_bytes,
+            projected,
+            pressure.max_bytes
+        )
+    };
+    refusal::Refusal::new("memory_pressure", error)
+        .detail("reason", "process_ceiling")
+        .detail("basis", pressure.basis.as_str())
+        .detail("rss_bytes", pressure.rss_bytes as u64)
+        .detail("resident_bytes", pressure.resident_bytes as u64)
+        .detail("max_bytes", pressure.max_bytes as u64)
+        .detail(
+            "requested_headroom_bytes",
+            pressure.requested_headroom_bytes as u64,
+        )
+        .retry_after(refusal::memory_retry_after())
 }
 
 fn namespace_retired_observation(started: std::time::Instant) -> ObservedQuery {
@@ -4885,6 +5998,215 @@ fn vector_index_descriptor_from(
     }
 }
 
+/// `NAMIDB_INDEX_DDL_FLUSH_FIRST` (default on): a `CREATE FULLTEXT INDEX` /
+/// `CREATE VECTOR INDEX` that creates an index flushes the memtable before it
+/// commits (3.8).
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+const INDEX_DDL_FLUSH_FIRST_ENV: &str = "NAMIDB_INDEX_DDL_FLUSH_FIRST";
+/// `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES` (default 128 MiB): a memtable larger
+/// than this is not flushed by the DDL; the periodic flush takes it as in
+/// 3.7. The flush runs without the writer,
+/// so the bound no longer limits how long writes wait: it bounds how long
+/// the DDL statement itself takes, well below the memtable stall bound.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+const INDEX_DDL_FLUSH_MAX_BYTES_ENV: &str = "NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES";
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+const DEFAULT_INDEX_DDL_FLUSH_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// What the flush before a search index DDL did, for the log line of the DDL.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+#[derive(Debug, Default, Clone, Copy)]
+struct SearchDdlFlush {
+    flushed_bytes: usize,
+    flush_ms: u64,
+    skipped_bytes: usize,
+}
+
+/// A flush built for a search index DDL that creates an index (3.8),
+/// ready to install under the DDL's own writer lock. See
+/// [`begin_flush_before_search_index_ddl`].
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+#[derive(Debug, Default)]
+pub(crate) struct SearchDdlPreflush {
+    built: Option<namidb_storage::BuiltBackgroundFlush>,
+    bytes: usize,
+    skipped_bytes: usize,
+    started: Option<std::time::Instant>,
+    /// The namespace's flush build slot, held until the install.
+    _slot: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// The flush build slot ([`CompactionScheduler::flush_build_slot`]) for a
+/// search index DDL, taken before its writer lock: it waits for a periodic
+/// flush in flight to install, so the two never build the same memtable
+/// . Taken only when the published snapshot says the DDL
+/// creates an index and the flush is on, so an `IF NOT EXISTS` no-op never
+/// waits for a flush. Without the slot the DDL does not flush.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+pub(crate) async fn search_ddl_flush_slot(
+    scheduler: &CompactionScheduler,
+    may_create: bool,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if !may_create || !env_flag_on(INDEX_DDL_FLUSH_FIRST_ENV) {
+        return None;
+    }
+    Some(scheduler.flush_build_slot().await)
+}
+
+/// Before a search index DDL that creates an index commits (3.8): flush
+/// the memtable so that every existing row is in a Nodes SST. The index's
+/// Building generation then starts at once over a complete corpus and the
+/// base build covers every row; in 3.7 the first flush after the DDL built
+/// a full-text or vector delta of every unflushed row (about a minute for
+/// 200,000 passages), which the base then replaced. Best effort: a failed,
+/// superseded or skipped flush leaves the 3.7 behaviour.
+///
+/// The flush runs WITHOUT the writer:
+/// it takes the caller's guard only to cut the off-lock flush
+/// ([`WriterSession::begin_background_flush`]), drops it, and builds the
+/// SSTs and the search deltas of the indexes that already exist with no lock
+/// held, the way the periodic flush does. Writes keep committing meanwhile.
+/// The caller installs the result under the DDL's own lock
+/// ([`install_flush_before_search_index_ddl`]); rows written after the cut
+/// stay in the memtable and reach the new index through its next flush, as
+/// in 3.7. The caller holds the namespace's flush build slot
+/// ([`search_ddl_flush_slot`]), so no periodic flush builds the same rows
+/// beside it; a flush under the writer lock that commits meanwhile (an
+/// admin flush) supersedes it through the flush lineage, and the DDL goes on.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+pub(crate) async fn begin_flush_before_search_index_ddl(
+    mut guard: tokio::sync::MutexGuard<'_, WriterSession>,
+    creates: bool,
+    slot: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> SearchDdlPreflush {
+    let mut outcome = SearchDdlPreflush::default();
+    let bytes = guard.memtable_bytes();
+    if !creates || bytes == 0 || slot.is_none() || !env_flag_on(INDEX_DDL_FLUSH_FIRST_ENV) {
+        return outcome;
+    }
+    outcome._slot = slot;
+    let max = std::env::var(INDEX_DDL_FLUSH_MAX_BYTES_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_INDEX_DDL_FLUSH_MAX_BYTES);
+    if bytes > max {
+        outcome.skipped_bytes = bytes;
+        return outcome;
+    }
+    let started = std::time::Instant::now();
+    let ticket = match guard.begin_background_flush().await {
+        Ok(Some(ticket)) => ticket,
+        Ok(None) => return outcome,
+        Err(error) => {
+            tracing::warn!(%error, "flush before the search index DDL failed; the DDL goes on");
+            return outcome;
+        }
+    };
+    drop(guard);
+    match ticket.build().await {
+        Ok(built) => {
+            outcome.built = Some(built);
+            outcome.bytes = bytes;
+            outcome.started = Some(started);
+        }
+        Err(error) => {
+            // Nothing changed: the rows are still in the memtable and WAL.
+            tracing::warn!(%error, "flush before the search index DDL failed; the DDL goes on");
+        }
+    }
+    outcome
+}
+
+/// Install, under the DDL's writer lock, the flush
+/// [`begin_flush_before_search_index_ddl`] built. A superseded flush (a
+/// compaction, a periodic flush or other DDL committed meanwhile) changes
+/// nothing; its uploads are left for the sweep. A failure that leaves the
+/// session fenced or poisoned is returned, so the DDL answers it and the
+/// caller recovers the writer; any other failure is logged and the DDL goes
+/// on, as before.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+async fn install_flush_before_search_index_ddl(
+    writer: &mut WriterSession,
+    preflush: SearchDdlPreflush,
+) -> Result<SearchDdlFlush, namidb_storage::Error> {
+    let mut outcome = SearchDdlFlush {
+        skipped_bytes: preflush.skipped_bytes,
+        ..SearchDdlFlush::default()
+    };
+    let Some(built) = preflush.built else {
+        return Ok(outcome);
+    };
+    match writer.install_background_flush(built).await {
+        Ok(namidb_storage::BackgroundFlushInstall::Installed(_)) => {
+            outcome.flushed_bytes = preflush.bytes;
+            outcome.flush_ms = preflush
+                .started
+                .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or_default();
+        }
+        Ok(namidb_storage::BackgroundFlushInstall::Superseded) => {
+            tracing::info!("flush before the search index DDL was superseded; the DDL goes on");
+        }
+        Err(error) => {
+            if error.requires_writer_reopen() || writer.is_poisoned() {
+                return Err(error);
+            }
+            tracing::warn!(%error, "flush before the search index DDL failed; the DDL goes on");
+        }
+    }
+    Ok(outcome)
+}
+
+/// Whether `CREATE VECTOR INDEX` `cvi` would create an index (not an
+/// `IF NOT EXISTS` no-op or a duplicate).
+#[cfg(feature = "vector-index")]
+fn vector_index_ddl_creates(
+    manifest: &namidb_storage::manifest::Manifest,
+    cvi: &namidb_query::parser::ast::CreateVectorIndexClause,
+) -> bool {
+    let desc = vector_index_descriptor_from(cvi);
+    !manifest.vector_indexes.iter().any(|existing| {
+        existing.name == desc.name || existing.matches(&desc.label, &desc.property, desc.metric)
+    })
+}
+
+/// Whether `CREATE FULLTEXT INDEX` `cfi` would create an index.
+#[cfg(feature = "text-index")]
+fn text_index_ddl_creates(
+    manifest: &namidb_storage::manifest::Manifest,
+    cfi: &namidb_query::parser::ast::CreateFulltextIndexClause,
+) -> bool {
+    let desc = text_index_descriptor_from(cfi);
+    !manifest.text_indexes.iter().any(|existing| {
+        existing.name == desc.name || existing.matches(&desc.label, &desc.properties)
+    })
+}
+
+/// After a search index DDL committed (3.8): start the Building
+/// generation of every index created over existing nodes now, instead of at
+/// the next flush tick, when the memtable is empty (no flush would start it
+/// otherwise). Best effort, like [`begin_flush_before_search_index_ddl`].
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+async fn start_search_generations_after_ddl(writer: &mut WriterSession) {
+    if writer.memtable_bytes() != 0 {
+        return;
+    }
+    if let Err(error) = writer.start_idle_search_generations().await {
+        tracing::warn!(%error, "starting the new search index generation failed; the next flush starts it");
+    }
+}
+
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+/// `0`, `false`, `off` or `no` turn a default-on flag off.
+fn env_flag_on(name: &str) -> bool {
+    !matches!(
+        std::env::var(name)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    )
+}
+
 /// Build the descriptor, commit it via the writer (metadata-only), and
 /// republish the snapshot so subsequent reads see the new index. Shared by
 /// the HTTP and Bolt DDL paths.
@@ -4893,14 +6215,32 @@ async fn apply_create_vector_index(
     writer: &mut WriterSession,
     snapshot: &SnapshotCell,
     cvi: &namidb_query::parser::ast::CreateVectorIndexClause,
+    preflush: SearchDdlPreflush,
 ) -> Result<u64, namidb_storage::Error> {
     let desc = vector_index_descriptor_from(cvi);
+    let creates = vector_index_ddl_creates(&writer.snapshot().manifest().manifest, cvi);
+    let flush = install_flush_before_search_index_ddl(writer, preflush).await?;
     let version = writer
         .register_vector_index(desc, cvi.if_not_exists)
         .await?;
+    if creates {
+        start_search_generations_after_ddl(writer).await;
+        log_search_ddl(&cvi.name.name, flush);
+    }
     // Refresh the published snapshot (catalog_for rebuilds on version bump).
     snapshot.store(writer.owned_snapshot());
     Ok(version)
+}
+
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn log_search_ddl(index: &str, flush: SearchDdlFlush) {
+    tracing::info!(
+        index,
+        flushed_bytes = flush.flushed_bytes,
+        flush_ms = flush.flush_ms,
+        unflushed_bytes_left = flush.skipped_bytes,
+        "search index created; its base build is scheduled now"
+    );
 }
 
 /// HTTP shape for a `CREATE VECTOR INDEX`: classify (write), gate on role,
@@ -4917,6 +6257,8 @@ async fn run_create_vector_index(
     namespace: &str,
     namespace_state: Option<&NamespaceState>,
     authz: &Arc<dyn authz::AuthzHook>,
+    compaction_scheduler: &Arc<CompactionScheduler>,
+    metrics: &Arc<metrics::Metrics>,
     cvi: &namidb_query::parser::ast::CreateVectorIndexClause,
     principal: &Principal,
     started: std::time::Instant,
@@ -4965,12 +6307,23 @@ async fn run_create_vector_index(
             response: rejection,
         };
     }
-    let mut w = writer.lock().await;
-    if namespace_state.is_some_and(NamespaceState::is_retired) {
+    // The flush before the DDL runs without the writer,
+    // one off-lock flush build of the namespace at a time.
+    let may_create = vector_index_ddl_creates(&snapshot.load().arc().manifest().manifest, cvi);
+    let slot = search_ddl_flush_slot(compaction_scheduler, may_create).await;
+    let w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
         drop(w);
         return namespace_retired_observation(started);
     }
-    let result = apply_create_vector_index(&mut w, snapshot, cvi).await;
+    let creates = vector_index_ddl_creates(&w.snapshot().manifest().manifest, cvi);
+    let preflush = begin_flush_before_search_index_ddl(w, creates, slot).await;
+    let mut w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
+        drop(w);
+        return namespace_retired_observation(started);
+    }
+    let result = apply_create_vector_index(&mut w, snapshot, cvi, preflush).await;
     if let Err(e) = &result {
         // A fenced/poisoned session would fail every later write; reopen it
         // in place under the lock we already hold (no-op for user errors
@@ -4980,6 +6333,19 @@ async fn run_create_vector_index(
         }
     }
     drop(w);
+    if result.is_ok() {
+        // 3.8: the new index's base build is scheduled now, not at the
+        // next maintenance tick or flush.
+        maintenance::schedule_new_search_index_build(
+            compaction_scheduler,
+            writer,
+            snapshot,
+            writer_health,
+            namespace,
+            metrics,
+            namespace_state,
+        );
+    }
     let elapsed = started.elapsed();
     match result {
         Ok(_) => ObservedQuery {
@@ -5038,9 +6404,16 @@ async fn apply_create_fulltext_index(
     writer: &mut WriterSession,
     snapshot: &SnapshotCell,
     cfi: &namidb_query::parser::ast::CreateFulltextIndexClause,
+    preflush: SearchDdlPreflush,
 ) -> Result<u64, namidb_storage::Error> {
     let desc = text_index_descriptor_from(cfi);
+    let creates = text_index_ddl_creates(&writer.snapshot().manifest().manifest, cfi);
+    let flush = install_flush_before_search_index_ddl(writer, preflush).await?;
     let version = writer.register_text_index(desc, cfi.if_not_exists).await?;
+    if creates {
+        start_search_generations_after_ddl(writer).await;
+        log_search_ddl(&cfi.name.name, flush);
+    }
     snapshot.store(writer.owned_snapshot());
     Ok(version)
 }
@@ -5058,6 +6431,8 @@ async fn run_create_fulltext_index(
     namespace: &str,
     namespace_state: Option<&NamespaceState>,
     authz: &Arc<dyn authz::AuthzHook>,
+    compaction_scheduler: &Arc<CompactionScheduler>,
+    metrics: &Arc<metrics::Metrics>,
     cfi: &namidb_query::parser::ast::CreateFulltextIndexClause,
     principal: &Principal,
     started: std::time::Instant,
@@ -5104,12 +6479,23 @@ async fn run_create_fulltext_index(
             response: rejection,
         };
     }
-    let mut w = writer.lock().await;
-    if namespace_state.is_some_and(NamespaceState::is_retired) {
+    // The flush before the DDL runs without the writer,
+    // one off-lock flush build of the namespace at a time.
+    let may_create = text_index_ddl_creates(&snapshot.load().arc().manifest().manifest, cfi);
+    let slot = search_ddl_flush_slot(compaction_scheduler, may_create).await;
+    let w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
         drop(w);
         return namespace_retired_observation(started);
     }
-    let result = apply_create_fulltext_index(&mut w, snapshot, cfi).await;
+    let creates = text_index_ddl_creates(&w.snapshot().manifest().manifest, cfi);
+    let preflush = begin_flush_before_search_index_ddl(w, creates, slot).await;
+    let mut w = writer.lock().await;
+    if namespace_state.is_some_and(|ns| ns.is_retired()) {
+        drop(w);
+        return namespace_retired_observation(started);
+    }
+    let result = apply_create_fulltext_index(&mut w, snapshot, cfi, preflush).await;
     if let Err(e) = &result {
         // A fenced/poisoned session would fail every later write; reopen it
         // in place under the lock we already hold (no-op for user errors
@@ -5119,6 +6505,19 @@ async fn run_create_fulltext_index(
         }
     }
     drop(w);
+    if result.is_ok() {
+        // 3.8: the new index's base build is scheduled now, not at the
+        // next maintenance tick or flush.
+        maintenance::schedule_new_search_index_build(
+            compaction_scheduler,
+            writer,
+            snapshot,
+            writer_health,
+            namespace,
+            metrics,
+            namespace_state,
+        );
+    }
     let elapsed = started.elapsed();
     match result {
         Ok(_) => ObservedQuery {
@@ -5372,6 +6771,210 @@ async fn run_drop_fulltext_index(
         }
     }
     drop(w);
+    let elapsed = started.elapsed();
+    match result {
+        Ok(_) => ObservedQuery {
+            kind: Some(QueryKind::Write),
+            ok: true,
+            elapsed,
+            response: Json(CypherResponse {
+                columns: vec![],
+                rows: vec![],
+                write_outcome: None,
+            })
+            .into_response(),
+        },
+        Err(e) => {
+            let status = match &e {
+                namidb_storage::Error::Precondition(_) | namidb_storage::Error::Invariant(_) => {
+                    StatusCode::BAD_REQUEST
+                }
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            ObservedQuery {
+                kind: Some(QueryKind::Write),
+                ok: false,
+                elapsed,
+                response: (
+                    status,
+                    Json(ErrorBody {
+                        error: e.to_string(),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
+    }
+}
+
+/// `SHOW INDEXES` rows with this process's re-analysis state overlaid on the
+/// `analyzerState` of full-text indexes (`MIGRATING`, `MIGRATION_FAILED`,
+/// `MIGRATION_OFF`; see `namidb_query::show_indexes_rows_with`).
+pub(crate) fn show_indexes_rows_live(
+    manifest: &namidb_storage::manifest::Manifest,
+    scheduler: &CompactionScheduler,
+    namespace: &str,
+) -> Vec<namidb_query::Row> {
+    #[cfg(feature = "text-index")]
+    {
+        namidb_query::show_indexes_rows_with(manifest, &|name| {
+            manifest
+                .text_indexes
+                .iter()
+                .find(|descriptor| descriptor.name == name)
+                .and_then(|descriptor| {
+                    maintenance::text_reanalysis_state(scheduler, namespace, descriptor)
+                })
+        })
+    }
+    #[cfg(not(feature = "text-index"))]
+    {
+        let _ = (scheduler, namespace);
+        namidb_query::show_indexes_rows(manifest)
+    }
+}
+
+/// Run an `ALTER FULLTEXT INDEX` (3.8) and republish the snapshot. Shared by
+/// the HTTP and Bolt DDL paths. Resolves the options against the analyzer the
+/// index serves with now ([`AlterFulltextIndexClause::resolve`]), refuses a
+/// change while `NAMIDB_TEXT_REANALYSIS=0` keeps the rebuild from running,
+/// and clears this process's failure count for the index so the new rebuild
+/// is tried at once.
+///
+/// [`AlterFulltextIndexClause::resolve`]: namidb_query::parser::ast::AlterFulltextIndexClause::resolve
+#[cfg(feature = "text-index")]
+async fn apply_alter_fulltext_index(
+    writer: &mut WriterSession,
+    snapshot: &SnapshotCell,
+    namespace: &str,
+    afi: &namidb_query::parser::ast::AlterFulltextIndexClause,
+) -> Result<(u64, namidb_storage::TextAnalyzerChange), namidb_storage::Error> {
+    let name = afi.name.name.as_str();
+    let Some(current) = writer
+        .current_manifest()
+        .text_indexes
+        .iter()
+        .find(|descriptor| descriptor.name == name)
+        .map(|descriptor| descriptor.effective_analyzer())
+    else {
+        return Err(namidb_storage::Error::precondition(format!(
+            "no text index named `{name}` exists"
+        )));
+    };
+    let target = afi
+        .resolve(current)
+        .map_err(namidb_storage::Error::precondition)?;
+    if target != current && !maintenance::text_reanalysis_enabled() {
+        return Err(namidb_storage::Error::precondition(format!(
+            "full-text re-analysis is disabled on this server ({}=0), and switching index \
+             `{name}` from '{}' to '{}' needs it; enable it, or DROP and CREATE the index",
+            maintenance::TEXT_REANALYSIS_ENV,
+            current.as_str(),
+            target.as_str()
+        )));
+    }
+    let (version, change) = writer.alter_text_index_analyzer(name, target).await?;
+    if change != namidb_storage::TextAnalyzerChange::Unchanged {
+        snapshot.store(writer.owned_snapshot());
+    }
+    maintenance::reset_text_reanalysis_failures(namespace, name);
+    tracing::info!(
+        namespace,
+        index = name,
+        analyzer = target.as_str(),
+        stopwords = target.stopwords(),
+        change = change.as_str(),
+        version,
+        "ALTER FULLTEXT INDEX"
+    );
+    Ok((version, change))
+}
+
+/// HTTP shape for an `ALTER FULLTEXT INDEX` (3.8): gate on role + authz, run
+/// the DDL, return an empty `CypherResponse` on success, and start the
+/// background re-analysis it asked for. Mirrors `run_drop_fulltext_index`.
+#[cfg(feature = "text-index")]
+// The DDL params are all distinct (session, publish cell, health, authz,
+// clause, principal, clock); bundling them would not aid readability.
+#[allow(clippy::too_many_arguments)]
+async fn run_alter_fulltext_index(
+    writer: &Arc<tokio::sync::Mutex<WriterSession>>,
+    snapshot: &Arc<SnapshotCell>,
+    writer_health: &Arc<WriterHealth>,
+    namespace: &str,
+    namespace_state: Option<&NamespaceState>,
+    authz: &Arc<dyn authz::AuthzHook>,
+    compaction_scheduler: &Arc<CompactionScheduler>,
+    afi: &namidb_query::parser::ast::AlterFulltextIndexClause,
+    principal: &Principal,
+    started: std::time::Instant,
+) -> ObservedQuery {
+    if !principal.allows_write() {
+        return ObservedQuery {
+            kind: Some(QueryKind::Write),
+            ok: false,
+            elapsed: started.elapsed(),
+            response: (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: "this token is read-only; schema commands are forbidden".into(),
+                }),
+            )
+                .into_response(),
+        };
+    }
+    let op = authz::SchemaOp::AlterFulltextIndex {
+        name: &afi.name.name,
+        analyzer: afi.analyzer.map_or("", |analyzer| analyzer.as_str()),
+    };
+    if let Err(denied) = authz.check_schema(principal, namespace, op).await {
+        return ObservedQuery {
+            kind: None,
+            ok: false,
+            elapsed: started.elapsed(),
+            response: (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: denied.to_string(),
+                }),
+            )
+                .into_response(),
+        };
+    }
+    if let Some(rejection) = write_intake_rejection(writer_health) {
+        return ObservedQuery {
+            kind: None,
+            ok: false,
+            elapsed: started.elapsed(),
+            response: rejection,
+        };
+    }
+    let mut w = writer.lock().await;
+    if namespace_state.is_some_and(NamespaceState::is_retired) {
+        drop(w);
+        return namespace_retired_observation(started);
+    }
+    let result = apply_alter_fulltext_index(&mut w, snapshot, namespace, afi).await;
+    if let Err(e) = &result {
+        // A fenced/poisoned session would fail every later write; reopen it
+        // in place under the lock we already hold (no-op for user errors
+        // like a duplicate index name).
+        if !namespace_state.is_some_and(NamespaceState::is_retired) {
+            recovery::recover_writer_if_needed(&mut w, snapshot, writer_health, namespace, e).await;
+        }
+    }
+    drop(w);
+    if let Ok((_, namidb_storage::TextAnalyzerChange::Pending)) = &result {
+        // Start the rebuild now rather than at the next maintenance tick.
+        let _ = maintenance::maybe_start_text_reanalysis(
+            compaction_scheduler,
+            writer,
+            snapshot,
+            writer_health,
+            namespace,
+            None,
+        );
+    }
     let elapsed = started.elapsed();
     match result {
         Ok(_) => ObservedQuery {
@@ -5831,10 +7434,11 @@ async fn run_create_property_ddl(
                 // new index requires. Without this request, materialization
                 // waits for the next periodic tick — or never happens when
                 // periodic compaction is disabled — leaving the "index" at
-                // full-scan speed on already-loaded data (item 38). An
+                // full-scan speed on already-loaded data. An
                 // IF NOT EXISTS no-op re-request is harmless: the pass gates on
-                // metadata and answers Noop.
-                let _ = request_compaction(
+                // metadata and answers Noop. The worker belongs to the
+                // incarnation the DDL ran on.
+                let _ = maintenance::request_owned_compaction(
                     &compaction_scheduler,
                     CompactionTrigger::Ddl,
                     &writer,
@@ -5842,7 +7446,7 @@ async fn run_create_property_ddl(
                     &writer_health,
                     &namespace,
                     &metrics,
-                    None,
+                    namespace_state.as_deref(),
                 );
             }
             end
@@ -5891,13 +7495,13 @@ async fn run_create_property_ddl(
 }
 
 async fn cypher(
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     headers: axum::http::HeaderMap,
     Json(envelope): Json<multi_statement::CypherEnvelope>,
 ) -> Response {
     let requests = envelope.split();
-    // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+    // 3.6: what a replica read was admitted against.
     let mut ticket = None;
     // 3.6 p2: a primary is at its own head; the token is only counted.
     // 3.6 c-replica: a replica waits for it (bounded) and checks staleness.
@@ -5923,7 +7527,7 @@ async fn cypher(
         }
         ticket = Some(link.ticket());
     } else {
-        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        // 3.6: unless its writer claim is still pending.
         version_token::await_min_version(&headers, &state.snapshot).await;
     }
     let ticket = ticket.as_ref();
@@ -5957,15 +7561,24 @@ async fn cypher_one(
     // 3.7 o-replica: the snapshot a replica read moves to once it has its
     // read slot.
     let repin = replica_answer::RepinSlot::default();
-    let obs = namidb_storage::cancel::with_cancel_flag(
-        registered.cancel_flag(),
-        repin.scope(run_cypher(state, &req, principal)),
-    )
-    .await;
+    // 3.8: boxed, so the extra task-local scope does not grow the
+    // caller's frame by a whole statement future (see bolt.rs, 3.6 c-int2).
+    let obs = registered
+        .scope(Box::pin(namidb_storage::cancel::with_cancel_flag(
+            registered.cancel_flag(),
+            repin.scope(run_cypher(state, &req, principal)),
+        )))
+        .await;
+    let trace = registered.trace();
     drop(registered);
-    state
-        .metrics
-        .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
+    state.metrics.observe_query_traced(
+        Protocol::Http,
+        obs.kind,
+        obs.ok,
+        obs.elapsed,
+        &req.query,
+        Some(&trace),
+    );
     let ticket = ticket.map(|admitted| repin.ticket(admitted));
     // Read after the statement finished: at or above the version a write
     // committed or a read served.
@@ -5974,6 +7587,25 @@ async fn cypher_one(
         state.replica.as_ref(),
         ticket.as_ref(),
     )
+}
+
+/// Spawn a shielded write section ([`run_write_section`],
+/// [`run_write_section_multi`]) for the current statement.
+///
+/// The section carries the statement's foreground count
+/// ([`namidb_storage::background::carry_statement`]): when it waits for the
+/// writer or for room (a `Parked` wait) it cancels its own statement's count,
+/// and it keeps that count alive while it runs. Without it, a section whose
+/// handler was dropped (client disconnect, request timeout) went on waiting
+/// as `Parked` with no `Foreground` behind it and cancelled the count of
+/// another, running statement, so maintenance ran unthrottled beside that
+/// statement.
+pub(crate) fn spawn_write_section<F>(section: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(namidb_storage::background::carry_statement(section))
 }
 
 /// Outcome of the shielded write section.
@@ -6022,7 +7654,7 @@ async fn run_write_section(
     let Some(writer) = writer else {
         return WriteSection::Busy;
     };
-    // 3.6 r3-write: on its way to the group until it registers or fails.
+    // 3.6: on its way to the group until it registers or fails.
     let arrival = state.group_commit.as_ref().map(|group| group.arrive());
     // 3.6 fmw: an eligible statement first executes against a fork of the
     // writer, without holding it; the writer is held again below either way.
@@ -6058,7 +7690,7 @@ async fn run_write_section(
         }
     };
     // The statement's timeout counts from when it first held the writer
-    // (3.6 r3-write FIELD2-9: one deadline for every attempt; `prepare`
+    // (3.6: one deadline for every attempt; `prepare`
     // hands back what is left of it).
     let deadline = run_deadline;
     let (result, stall, progress) = if let Some(group) = state.group_commit.clone() {
@@ -6073,7 +7705,7 @@ async fn run_write_section(
             &state.namespace,
         )
         .await;
-        // rv-commit CP-5: other requests' inline group commit is not charged
+        // Other requests' inline group commit is not charged
         // to this statement's write timeout.
         let deadline = concurrent_write::after_inline_commit(
             deadline,
@@ -6238,7 +7870,12 @@ async fn run_write_section(
 /// parse/plan/execute logic is intentionally parallel.
 async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal) -> ObservedQuery {
     let started = std::time::Instant::now();
-
+    // 3.8: the read's phases, from the request's arrival (a
+    // later statement of a list, from the end of the one before it).
+    let mut clock = statement_overhead::Clock::since(statement_overhead::intake_from(
+        RequestAdmission::current_or_now(admission_window(state.query_timeout)).arrived,
+    ));
+    clock.lap(statement_overhead::Phase::Intake);
     let parsed = match state.statement_cache.parse(&req.query) {
         Ok(p) => p,
         Err(errs) => {
@@ -6254,6 +7891,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             };
         }
     };
+    clock.lap(statement_overhead::Phase::Parse);
 
     let params = match req.params.to_runtime() {
         Ok(p) => p,
@@ -6266,6 +7904,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             };
         }
     };
+    clock.lap(statement_overhead::Phase::Params);
 
     // 3.6 c-replica: a read replica refuses schema DDL and batched write
     // transactions before anything runs.
@@ -6281,41 +7920,45 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
     // `CREATE VECTOR INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "vector-index")]
     if let Some(cvi) = parsed.as_create_vector_index() {
-        return run_create_vector_index(
+        return Box::pin(run_create_vector_index(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
             &state.namespace,
             None,
             &state.authz,
+            &state.compaction_scheduler,
+            &state.metrics,
             cvi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `CREATE FULLTEXT INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "text-index")]
     if let Some(cfi) = parsed.as_create_fulltext_index() {
-        return run_create_fulltext_index(
+        return Box::pin(run_create_fulltext_index(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
             &state.namespace,
             None,
             &state.authz,
+            &state.compaction_scheduler,
+            &state.metrics,
             cfi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `DROP VECTOR INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "vector-index")]
     if let Some(dvi) = parsed.as_drop_vector_index() {
-        return run_drop_vector_index(
+        return Box::pin(run_drop_vector_index(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6325,14 +7968,14 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             dvi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `DROP INDEX` / `DROP FULLTEXT INDEX` is schema DDL: intercept pre-plan.
     #[cfg(feature = "text-index")]
     if let Some(dfi) = parsed.as_drop_fulltext_index() {
-        return run_drop_fulltext_index(
+        return Box::pin(run_drop_fulltext_index(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6342,14 +7985,32 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             dfi,
             principal,
             started,
-        )
+        ))
+        .await;
+    }
+
+    // 3.8: `ALTER FULLTEXT INDEX` is schema DDL: intercept pre-plan.
+    #[cfg(feature = "text-index")]
+    if let Some(afi) = parsed.as_alter_fulltext_index() {
+        return Box::pin(run_alter_fulltext_index(
+            &state.writer,
+            &state.snapshot,
+            &state.writer_health,
+            &state.namespace,
+            None,
+            &state.authz,
+            &state.compaction_scheduler,
+            afi,
+            principal,
+            started,
+        ))
         .await;
     }
 
     // `CREATE CONSTRAINT` / `CREATE INDEX` are schema DDL: intercept pre-plan.
     if let Some(c) = parsed.as_create_constraint() {
         let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
-        return run_create_property_ddl(
+        return Box::pin(run_create_property_ddl(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6366,12 +8027,12 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             c.if_not_exists,
             principal,
             started,
-        )
+        ))
         .await;
     }
     // 3.6 fddl: `DROP CONSTRAINT` is schema DDL: intercept pre-plan.
     if let Some(c) = parsed.as_drop_constraint() {
-        return drop_constraint::run_drop_constraint(
+        return Box::pin(drop_constraint::run_drop_constraint(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6381,12 +8042,12 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             c,
             principal,
             started,
-        )
+        ))
         .await;
     }
     if let Some(c) = parsed.as_create_index() {
         let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
-        return run_create_property_ddl(
+        return Box::pin(run_create_property_ddl(
             &state.writer,
             &state.snapshot,
             &state.writer_health,
@@ -6403,7 +8064,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             c.if_not_exists,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
@@ -6417,7 +8078,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 namidb_query::show_constraints_rows(&manifest.schema)
             }
             namidb_query::parser::ast::ShowKind::Indexes => {
-                namidb_query::show_indexes_rows(manifest)
+                show_indexes_rows_live(manifest, &state.compaction_scheduler, &state.namespace)
             }
         };
         let json_rows = row_values(&rows);
@@ -6441,25 +8102,33 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
     // 3.6 fcy: `CALL { … } IN TRANSACTIONS` runs batch by batch, each batch
     // its own write statement.
     if let Some(prepared) = in_transactions::prepare(&parsed, &params) {
-        return in_transactions::run_http(state, prepared, &params, principal, started).await;
+        return Box::pin(in_transactions::run_http(
+            state, prepared, &params, principal, started,
+        ))
+        .await;
     }
 
     // Plan against the latest published snapshot — no writer lock yet.
     let owned = state.snapshot.load();
     let catalog = state.catalog_for(&owned.manifest().manifest);
-    let plan = match state.statement_cache.plan(
-        &req.query,
-        &parsed,
-        owned.manifest().manifest.version,
-        &catalog,
-    ) {
+    let plan = match state
+        .statement_cache
+        .plan_admitted(
+            &req.query,
+            &parsed,
+            owned.manifest().manifest.version,
+            &catalog,
+            &state.memory,
+        )
+        .await
+    {
         Ok(p) => p,
         Err(e) => {
             return ObservedQuery {
                 kind: None,
                 ok: false,
                 elapsed: started.elapsed(),
-                response: plan_error_response(&e),
+                response: plan_failure_response(e),
             };
         }
     };
@@ -6481,6 +8150,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 .into_response(),
         };
     }
+    clock.lap(statement_overhead::Phase::Plan);
 
     if parsed.explain {
         return explain_observation(&parsed, &plan, &owned, &catalog, started);
@@ -6533,7 +8203,11 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                     kind: Some(QueryKind::Write),
                     ok: false,
                     elapsed: started.elapsed(),
-                    response: writer_busy_response(),
+                    response: write_refusal_response(
+                        &state.snapshot,
+                        state.write_hard_stall_l0,
+                        &state.compaction_scheduler,
+                    ),
                 };
             };
             Some(writer)
@@ -6559,7 +8233,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         let section = {
             let state = state.clone();
             let plan = (*plan).clone();
-            tokio::spawn(namidb_storage::cancel::with_cancel_flag(
+            spawn_write_section(namidb_storage::cancel::with_cancel_flag(
                 cancel_flag,
                 run_write_section(state, plan, params, writer, write_timeout),
             ))
@@ -6580,7 +8254,11 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                     kind: Some(QueryKind::Write),
                     ok: false,
                     elapsed: started.elapsed(),
-                    response: writer_busy_response(),
+                    response: write_refusal_response(
+                        &state.snapshot,
+                        state.write_hard_stall_l0,
+                        &state.compaction_scheduler,
+                    ),
                 };
             }
             Err(join_error) => (
@@ -6637,21 +8315,26 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         // the admission gates allow.
         let request = RequestAdmission::current_or_now(admission_window(state.query_timeout));
         let statement_key = short_reads::statement_key(&req.query);
-        let admission = Arc::new(
-            match acquire_read_admission_for_statement(
-                &plan,
-                Some(statement_key),
-                state.query_gate.as_ref(),
-                Some(&state.memory),
-                request.deadline,
-                Some(&catalog),
-            )
-            .await
-            {
-                Ok(admission) => admission,
-                Err(refusal) => return admission_refused_observation(started, refusal),
-            },
+        let read_timeout = statement::effective_timeout(
+            req.timeout_ms,
+            state.query_timeout,
+            statement::query_timeout_max(),
         );
+        let (admission, admitted_at) = match admit_read(
+            &plan,
+            Some(statement_key),
+            state.query_gate.as_ref(),
+            Some(&state.memory),
+            &request,
+            read_timeout,
+            Some(&catalog),
+        )
+        .await
+        {
+            Ok(admitted) => admitted,
+            Err(refusal) => return admission_refused_observation(started, refusal),
+        };
+        let admission = Arc::new(admission);
         // 3.7 o-replica: a replica read that waited for its slot moves to
         // the snapshot published now (`replica_answer::newer_snapshot`).
         let (owned, plan) = match replica_answer::newer_snapshot(
@@ -6664,7 +8347,14 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 let catalog = state.catalog_for(manifest);
                 match state
                     .statement_cache
-                    .plan(&req.query, &parsed, manifest.version, &catalog)
+                    .plan_admitted(
+                        &req.query,
+                        &parsed,
+                        manifest.version,
+                        &catalog,
+                        &state.memory,
+                    )
+                    .await
                 {
                     // The plan it runs is the one the authorization hook
                     // judged: a re-planned read is checked again, and keeps
@@ -6686,6 +8376,7 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
             }
             None => (owned, plan),
         };
+        clock.lap(statement_overhead::Phase::Admit);
         // Working-memory budget (#203): held until the response body is
         // built below, which charges its own copies of the result.
         let budget = state.memory.query_budget();
@@ -6694,35 +8385,54 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
         let hints = namidb_query::AutoIndexHints::new();
         // 3.7 (`inline_reads`): a statement whose recent runs were very
         // short runs on this worker; every other read on its own thread.
-        let inline = inline_reads::try_inline(&plan, statement_key);
+        // 3.8: so does a trivial read (storage-free, bounded
+        // expressions) with small parameters, once a run of it was short
+        // (measured, like an anchored read).
+        // A trivial read is learned per statement and parameter size class,
+        // and one whose cost depends on what its parameters hold (`=~`,
+        // `split`, ...) never runs inline.
+        let trivial = admission.is_trivial();
+        let (inline, inline_key) = if trivial {
+            let key = inline_reads::trivial_key(statement_key, &params);
+            let slot = admission
+                .trivial_cost_follows_size()
+                .then(|| inline_reads::try_inline_trivial(key))
+                .flatten();
+            (slot, key.key)
+        } else {
+            (
+                inline_reads::try_inline(&plan, statement_key),
+                statement_key,
+            )
+        };
         let read = {
             let plan = Arc::clone(&plan);
             let budget = budget.clone();
             // Counted from arrival: queueing is part of the read budget.
-            let deadline = request.query_deadline(statement::effective_timeout(
-                req.timeout_ms,
-                state.query_timeout,
-                statement::query_timeout_max(),
-            ));
+            let deadline = request.query_deadline(read_timeout);
             let row_cap = state.query_row_cap();
             let admission = Arc::clone(&admission);
             let hints = hints.clone();
             let body_on_thread = read_body::on_query_thread();
             async move {
                 let _admission = admission;
-                let timing = inline_reads::Timing::start(&plan, statement_key);
+                let mut laps = statement_overhead::ThreadLaps::enter();
+                let timing = inline_reads::Timing::start(&plan, inline_key, trivial);
                 let rows = {
                     let snap = owned.borrow();
-                    namidb_query::with_auto_index_hints(
+                    // 3.8: boxed, so the request's own future stays
+                    // small (it is built, moved and boxed on every request).
+                    Box::pin(namidb_query::with_auto_index_hints(
                         hints,
                         namidb_query::with_query_memory(
                             budget.clone(),
                             execute_with_limits(&plan, &snap, &params, deadline, row_cap),
                         ),
-                    )
+                    ))
                     .await
-                }
-                .and_then(|rows| charge_json_response(budget.as_deref(), rows));
+                };
+                laps.executed();
+                let rows = rows.and_then(|rows| charge_json_response(budget.as_deref(), rows));
                 let elapsed = started.elapsed();
                 // 3.6 gate r4 (T03.B): the body is built here, on the
                 // query's thread (`read_body`).
@@ -6731,27 +8441,54 @@ async fn run_cypher(state: &AppState, req: &CypherRequest, principal: &Principal
                 if let Some(timing) = timing {
                     timing.finish();
                 }
-                (elapsed, output)
+                laps.leave();
+                (elapsed, output, laps)
             }
         };
-        let result = match inline {
-            Some(_slot) => read.await,
-            None => isolate::run_read_isolated(read).await,
+        clock.skip();
+        let spawned = std::time::Instant::now();
+        let (result, cost) = match inline {
+            Some(_slot) => isolate::run_read_inline_measured(read).await,
+            None => {
+                isolate::run_read_isolated_measured(request.query_deadline(read_timeout), read)
+                    .await
+            }
         };
+        let (elapsed, result, laps) = result;
+        laps.note(&mut clock, spawned);
         auto_index::offer(&state.auto_index_target(), hints.take());
-        let (elapsed, result) = result;
         match result {
-            Ok(output) => ObservedQuery {
-                kind: Some(QueryKind::Read),
-                ok: true,
-                elapsed,
-                response: output.into_response(&plan),
-            },
+            Ok(output) => {
+                let mut response = output.into_response(&plan);
+                // 3.8: `"stats": true` asks for the statement's CPU and
+                // waits in a response header.
+                if req.stats {
+                    if let Ok(value) = HeaderValue::from_str(&cost.header_value()) {
+                        response.headers_mut().insert(STATEMENT_STATS_HEADER, value);
+                    }
+                }
+                clock.lap(statement_overhead::Phase::Body);
+                clock.commit();
+                ObservedQuery {
+                    kind: Some(QueryKind::Read),
+                    ok: true,
+                    elapsed,
+                    response,
+                }
+            }
             Err(e) => ObservedQuery {
                 kind: Some(QueryKind::Read),
                 ok: false,
                 elapsed,
-                response: exec_failure_response("read execution failed", &e),
+                response: exec_failure_response_in(
+                    "read execution failed",
+                    &e,
+                    refusal::ExecContext::current().with_timing(refusal::ReadTiming::since(
+                        request.arrived,
+                        admitted_at,
+                        read_timeout,
+                    )),
+                ),
             },
         }
     }
@@ -6764,7 +8501,7 @@ struct FlushResponse {
     manifest_version: u64,
 }
 
-/// `GET /v0/admin/queries` — the in-flight query list (item 56). Role-gated
+/// `GET /v0/admin/queries` — the in-flight query list. Role-gated
 /// like the other admin routes, and NEVER on the unauthenticated /v0/metrics:
 /// entries carry statement text.
 async fn admin_queries(
@@ -7193,13 +8930,14 @@ async fn await_writer_claim(target: &AdminSweepTarget<'_>) -> Result<(), Respons
         namespace = %target.namespace,
         "admin sweep refused: this engine does not hold the writer claim"
     );
-    Err((
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorBody {
-            error: "writer_not_claimed".into(),
-        }),
+    // 3.8: `code: "writer_unavailable"`; the `error` text stays the
+    // 3.7 marker operators match on.
+    Err(
+        refusal::Refusal::new("writer_unavailable", "writer_not_claimed")
+            .detail("reason", "not_claimed")
+            .field("applied", false)
+            .into_response(),
     )
-        .into_response())
 }
 
 /// Run one sweep for a namespace on behalf of `POST /v0/admin/sweep`: wait
@@ -7226,6 +8964,7 @@ async fn admin_sweep_run(
         target.history,
         &settings,
         Some(options),
+        _sweep_guard.beside_steps(),
         target.namespace,
         target.metrics,
     )
@@ -7506,7 +9245,7 @@ async fn admin_backup(
     }
     // Single-flight with a bounded wait: this route sits outside the request
     // timeout, so unbounded waiters would pin global concurrency slots
-    // (item 40's slot economy).
+    // (the read slot economy).
     let Ok(Ok(_permit)) = tokio::time::timeout(ADMIN_FLUSH_WAIT, backup.permit.acquire()).await
     else {
         return backup_busy_response();
@@ -8205,6 +9944,8 @@ async fn run_admin_flush(state: AppState) -> Response {
     let Some(mut w) = lock_writer_bounded(&state.writer, bound).await else {
         return writer_busy_response();
     };
+    // 3.8: the admin flush's hold of the writer.
+    let hold = state.metrics.writer_hold(WriterLockKind::Flush);
     // Settle a staged group batch before `flush` commits it (see
     // `commit_group_locked`).
     if let Some(group) = &state.group_commit {
@@ -8224,6 +9965,12 @@ async fn run_admin_flush(state: AppState) -> Response {
     match w.flush(schema).await {
         Ok(outcome) => {
             state.writer_health.clear_persistence_degraded();
+            state.writer_health.note_flush_succeeded();
+            if state.writer_health.stored_values().is_none() {
+                state
+                    .writer_health
+                    .set_stored_values(w.stored_value_report().map(|r| r.to_string()));
+            }
             state.snapshot.store(w.owned_snapshot());
             state
                 .memtable_bytes_gauge
@@ -8238,6 +9985,7 @@ async fn run_admin_flush(state: AppState) -> Response {
             // process RSS indefinitely. Drop the writer lock before asking the
             // allocator to return wholly free pages, and keep that potentially
             // expensive operation off the async serving workers.
+            drop(hold);
             drop(w);
             if flush_needs_allocator_trim(outcome.ssts_written) {
                 trim_allocator_after_flush(Arc::clone(&state.memory), flush_permit).await;
@@ -8245,6 +9993,9 @@ async fn run_admin_flush(state: AppState) -> Response {
             Json(response).into_response()
         }
         Err(e) => {
+            if !e.is_search_segment_cap() {
+                state.writer_health.note_flush_failed(&e);
+            }
             recovery::recover_writer_if_needed(
                 &mut w,
                 &state.snapshot,
@@ -8306,8 +10057,10 @@ async fn livez_multi() -> impl IntoResponse {
 async fn health_multi(
     Path(namespace): Path<String>,
     State(shared): State<SharedAppState>,
+    query: Option<axum::extract::Query<HealthQuery>>,
 ) -> Response {
-    dispatch_health_multi(&shared, namespace).await
+    let wants_warm = query.is_some_and(|query| query.wants_warm());
+    dispatch_health_multi(&shared, namespace, wants_warm).await
 }
 
 /// Unprefixed readiness probe: resolve the namespace from the
@@ -8315,13 +10068,28 @@ async fn health_multi(
 async fn health_multi_unprefixed(
     State(shared): State<SharedAppState>,
     headers: axum::http::HeaderMap,
+    query: Option<axum::extract::Query<HealthQuery>>,
 ) -> Response {
-    dispatch_health_multi(&shared, namespace_from_header(&shared, &headers)).await
+    let wants_warm = query.is_some_and(|query| query.wants_warm());
+    dispatch_health_multi(
+        &shared,
+        namespace_from_header(&shared, &headers),
+        wants_warm,
+    )
+    .await
 }
 
-async fn dispatch_health_multi(shared: &SharedAppState, namespace: String) -> Response {
+async fn dispatch_health_multi(
+    shared: &SharedAppState,
+    namespace: String,
+    wants_warm: bool,
+) -> Response {
     let _ = shared.memory.sample();
-    if shared.memory.over_limit() {
+    // 3.8: an open namespace answers while nothing is running (the guard
+    // reclaims and then admits); opening one waits for memory.
+    if shared.memory.refusing_for_memory()
+        || (shared.memory.over_limit() && shared.registry.get_if_open(&namespace).await.is_none())
+    {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ErrorBody {
@@ -8339,14 +10107,23 @@ async fn dispatch_health_multi(shared: &SharedAppState, namespace: String) -> Re
         Ok(ns_state) => {
             // 3.6 c-replica: readiness of a replica is its bounded staleness.
             if let Some(link) = &ns_state.replica {
-                return replica::health_response(link, &shared.memory).await;
+                return replica::health_response(link, &shared.memory, &ns_state.warm, wants_warm)
+                    .await;
             }
             // Opening/recovery can itself move RSS over the limit. Refresh the
             // gauge so readiness reports that immediately.
             let _ = shared.memory.sample();
             let owned = ns_state.snapshot.load();
             let m = &owned.manifest().manifest;
-            health_response(namespace, m, &ns_state.writer_health, None, &shared.memory)
+            health_response(
+                namespace,
+                m,
+                &ns_state.writer_health,
+                None,
+                &shared.memory,
+                &ns_state.warm,
+                wants_warm,
+            )
         }
         Err(e) => namespace_open_error(e),
     }
@@ -8410,6 +10187,13 @@ async fn dispatch_cypher_multi(
 ) -> Response {
     let _in_flight = shared.metrics.track_in_flight();
 
+    // 3.8: a request admitted over the ceiling because nothing was running
+    // serves an open namespace; it does not recover a cold one.
+    if RequestAdmission::current_holds_idle_grant()
+        && shared.registry.get_if_open(namespace).await.is_none()
+    {
+        return memory_pressure_refusal(shared.memory.refuse_cold_open()).into_response();
+    }
     // Get or create the namespace state.
     let ns_state = match shared.registry.get_or_open(namespace).await {
         Ok(ns) => ns,
@@ -8429,10 +10213,10 @@ async fn dispatch_cypher_multi(
             return refusal.into_response();
         }
     } else {
-        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        // 3.6: unless its writer claim is still pending.
         version_token::await_min_version(headers, &ns_state.snapshot).await;
     }
-    // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+    // 3.6: what a replica read was admitted against.
     let ticket = ns_state.replica.as_ref().map(|link| link.ticket());
 
     let registered = shared
@@ -8442,15 +10226,24 @@ async fn dispatch_cypher_multi(
     // 3.7 o-replica: the snapshot a replica read moves to once it has its
     // read slot.
     let repin = replica_answer::RepinSlot::default();
-    let obs = namidb_storage::cancel::with_cancel_flag(
-        registered.cancel_flag(),
-        repin.scope(run_cypher_multi(&ns_state, shared, &req, principal)),
-    )
-    .await;
+    // 3.8: boxed, so the extra task-local scope does not grow the
+    // caller's frame by a whole statement future (see bolt.rs, 3.6 c-int2).
+    let obs = registered
+        .scope(Box::pin(namidb_storage::cancel::with_cancel_flag(
+            registered.cancel_flag(),
+            repin.scope(run_cypher_multi(&ns_state, shared, &req, principal)),
+        )))
+        .await;
+    let trace = registered.trace();
     drop(registered);
-    shared
-        .metrics
-        .observe_query(Protocol::Http, obs.kind, obs.ok, obs.elapsed, &req.query);
+    shared.metrics.observe_query_traced(
+        Protocol::Http,
+        obs.kind,
+        obs.ok,
+        obs.elapsed,
+        &req.query,
+        Some(&trace),
+    );
     let ticket = ticket.map(|admitted| repin.ticket(&admitted));
     replica::stamp_read(
         version_token::stamp_version(obs.response, ns_state.snapshot.manifest_version()),
@@ -8568,7 +10361,7 @@ async fn run_write_section_multi(
         drop(writer);
         return WriteSectionMulti::Retired;
     }
-    // 3.6 r3-write: on its way to the group until it registers or fails.
+    // 3.6: on its way to the group until it registers or fails.
     let arrival = ns_state.group_commit.as_ref().map(|group| group.arrive());
     // 3.6 fmw: an eligible statement first executes against a fork of the
     // writer, without holding it (see the single-tenant section). A retaken
@@ -8614,7 +10407,7 @@ async fn run_write_section_multi(
         }
     };
     // The statement's timeout counts from when it first held the writer
-    // (3.6 r3-write FIELD2-9: one deadline for every attempt).
+    // (3.6: one deadline for every attempt).
     let deadline = run_deadline;
     let (result, stall, progress) = if let Some(group) = ns_state.group_commit.clone() {
         // A group whose window has passed is committed now rather than after
@@ -8628,7 +10421,7 @@ async fn run_write_section_multi(
             &ns_state.namespace,
         )
         .await;
-        // rv-commit CP-5: other requests' inline group commit is not charged
+        // Other requests' inline group commit is not charged
         // to this statement's write timeout.
         let deadline = concurrent_write::after_inline_commit(
             deadline,
@@ -8851,41 +10644,45 @@ async fn run_cypher_multi(
     // `CREATE VECTOR INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "vector-index")]
     if let Some(cvi) = parsed.as_create_vector_index() {
-        return run_create_vector_index(
+        return Box::pin(run_create_vector_index(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
             &ns_state.namespace,
             Some(ns_state),
             &shared.authz,
+            &ns_state.compaction_scheduler,
+            &shared.metrics,
             cvi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `CREATE FULLTEXT INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "text-index")]
     if let Some(cfi) = parsed.as_create_fulltext_index() {
-        return run_create_fulltext_index(
+        return Box::pin(run_create_fulltext_index(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
             &ns_state.namespace,
             Some(ns_state),
             &shared.authz,
+            &ns_state.compaction_scheduler,
+            &shared.metrics,
             cfi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `DROP VECTOR INDEX` is schema DDL: intercept before planning.
     #[cfg(feature = "vector-index")]
     if let Some(dvi) = parsed.as_drop_vector_index() {
-        return run_drop_vector_index(
+        return Box::pin(run_drop_vector_index(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -8895,14 +10692,14 @@ async fn run_cypher_multi(
             dvi,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
     // `DROP INDEX` / `DROP FULLTEXT INDEX` is schema DDL: intercept pre-plan.
     #[cfg(feature = "text-index")]
     if let Some(dfi) = parsed.as_drop_fulltext_index() {
-        return run_drop_fulltext_index(
+        return Box::pin(run_drop_fulltext_index(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -8912,14 +10709,32 @@ async fn run_cypher_multi(
             dfi,
             principal,
             started,
-        )
+        ))
+        .await;
+    }
+
+    // 3.8: `ALTER FULLTEXT INDEX` is schema DDL: intercept pre-plan.
+    #[cfg(feature = "text-index")]
+    if let Some(afi) = parsed.as_alter_fulltext_index() {
+        return Box::pin(run_alter_fulltext_index(
+            &ns_state.writer,
+            &ns_state.snapshot,
+            &ns_state.writer_health,
+            &ns_state.namespace,
+            Some(ns_state),
+            &shared.authz,
+            &ns_state.compaction_scheduler,
+            afi,
+            principal,
+            started,
+        ))
         .await;
     }
 
     // `CREATE CONSTRAINT` / `CREATE INDEX` are schema DDL: intercept pre-plan.
     if let Some(c) = parsed.as_create_constraint() {
         let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
-        return run_create_property_ddl(
+        return Box::pin(run_create_property_ddl(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -8936,12 +10751,12 @@ async fn run_cypher_multi(
             c.if_not_exists,
             principal,
             started,
-        )
+        ))
         .await;
     }
     // 3.6 fddl: `DROP CONSTRAINT` is schema DDL: intercept pre-plan.
     if let Some(c) = parsed.as_drop_constraint() {
-        return drop_constraint::run_drop_constraint(
+        return Box::pin(drop_constraint::run_drop_constraint(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -8951,12 +10766,12 @@ async fn run_cypher_multi(
             c,
             principal,
             started,
-        )
+        ))
         .await;
     }
     if let Some(c) = parsed.as_create_index() {
         let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
-        return run_create_property_ddl(
+        return Box::pin(run_create_property_ddl(
             &ns_state.writer,
             &ns_state.snapshot,
             &ns_state.writer_health,
@@ -8973,7 +10788,7 @@ async fn run_cypher_multi(
             c.if_not_exists,
             principal,
             started,
-        )
+        ))
         .await;
     }
 
@@ -8986,9 +10801,11 @@ async fn run_cypher_multi(
             namidb_query::parser::ast::ShowKind::Constraints => {
                 namidb_query::show_constraints_rows(&manifest.schema)
             }
-            namidb_query::parser::ast::ShowKind::Indexes => {
-                namidb_query::show_indexes_rows(manifest)
-            }
+            namidb_query::parser::ast::ShowKind::Indexes => show_indexes_rows_live(
+                manifest,
+                &ns_state.compaction_scheduler,
+                &ns_state.namespace,
+            ),
         };
         let json_rows = row_values(&rows);
         return ObservedQuery {
@@ -9018,7 +10835,10 @@ async fn run_cypher_multi(
             shared,
             started,
         };
-        return in_transactions::run_http(&host, prepared, &params, principal, started).await;
+        return Box::pin(in_transactions::run_http(
+            &host, prepared, &params, principal, started,
+        ))
+        .await;
     }
 
     // Plan against the latest published snapshot. The optimizer catalog is
@@ -9026,19 +10846,24 @@ async fn run_cypher_multi(
     // O(ssts)), so a read-heavy namespace does not rebuild it every query.
     let owned = ns_state.snapshot.load();
     let catalog = ns_state.catalog_for(&owned.manifest().manifest);
-    let plan = match ns_state.statement_cache.plan(
-        &req.query,
-        &parsed,
-        owned.manifest().manifest.version,
-        &catalog,
-    ) {
+    let plan = match ns_state
+        .statement_cache
+        .plan_admitted(
+            &req.query,
+            &parsed,
+            owned.manifest().manifest.version,
+            &catalog,
+            &shared.memory,
+        )
+        .await
+    {
         Ok(p) => p,
         Err(e) => {
             return ObservedQuery {
                 kind: None,
                 ok: false,
                 elapsed: started.elapsed(),
-                response: plan_error_response(&e),
+                response: plan_failure_response(e),
             };
         }
     };
@@ -9110,7 +10935,11 @@ async fn run_cypher_multi(
                     kind: Some(QueryKind::Write),
                     ok: false,
                     elapsed: started.elapsed(),
-                    response: writer_busy_response(),
+                    response: write_refusal_response(
+                        &ns_state.snapshot,
+                        shared.write_hard_stall_l0,
+                        &ns_state.compaction_scheduler,
+                    ),
                 };
             };
             Some(writer)
@@ -9130,7 +10959,7 @@ async fn run_cypher_multi(
             let ns_state = Arc::clone(ns_state);
             let shared = shared.clone();
             let plan = (*plan).clone();
-            tokio::spawn(namidb_storage::cancel::with_cancel_flag(
+            spawn_write_section(namidb_storage::cancel::with_cancel_flag(
                 cancel_flag,
                 run_write_section_multi(ns_state, shared, plan, params, writer, write_timeout),
             ))
@@ -9151,7 +10980,11 @@ async fn run_cypher_multi(
                     kind: Some(QueryKind::Write),
                     ok: false,
                     elapsed: started.elapsed(),
-                    response: writer_busy_response(),
+                    response: write_refusal_response(
+                        &ns_state.snapshot,
+                        shared.write_hard_stall_l0,
+                        &ns_state.compaction_scheduler,
+                    ),
                 };
             }
             Ok(WriteSectionMulti::Retired) => return namespace_retired_observation(started),
@@ -9203,21 +11036,26 @@ async fn run_cypher_multi(
         // actually stopped, so disconnect churn cannot run more reads than
         // the admission gates allow.
         let request = RequestAdmission::current_or_now(admission_window(shared.query_timeout));
-        let admission = Arc::new(
-            match acquire_read_admission_for_statement(
-                &plan,
-                Some(short_reads::statement_key(&req.query)),
-                ns_state.query_gate.as_ref(),
-                Some(&shared.memory),
-                request.deadline,
-                Some(&catalog),
-            )
-            .await
-            {
-                Ok(admission) => admission,
-                Err(refusal) => return admission_refused_observation(started, refusal),
-            },
+        let read_timeout = statement::effective_timeout(
+            req.timeout_ms,
+            shared.query_timeout,
+            statement::query_timeout_max(),
         );
+        let (admission, admitted_at) = match admit_read(
+            &plan,
+            Some(short_reads::statement_key(&req.query)),
+            ns_state.query_gate.as_ref(),
+            Some(&shared.memory),
+            &request,
+            read_timeout,
+            Some(&catalog),
+        )
+        .await
+        {
+            Ok(admitted) => admitted,
+            Err(refusal) => return admission_refused_observation(started, refusal),
+        };
+        let admission = Arc::new(admission);
         // 3.7 o-replica: a replica read that waited for its slot moves to
         // the snapshot published now (`replica_answer::newer_snapshot`).
         let (owned, plan) = match replica_answer::newer_snapshot(
@@ -9230,7 +11068,14 @@ async fn run_cypher_multi(
                 let catalog = ns_state.catalog_for(manifest);
                 match ns_state
                     .statement_cache
-                    .plan(&req.query, &parsed, manifest.version, &catalog)
+                    .plan_admitted(
+                        &req.query,
+                        &parsed,
+                        manifest.version,
+                        &catalog,
+                        &shared.memory,
+                    )
+                    .await
                 {
                     // A re-planned read is authorized again (see
                     // `run_cypher`).
@@ -9257,15 +11102,11 @@ async fn run_cypher_multi(
         // On a thread of its own: a client that disconnects (or the request
         // timeout) drops this future, which cancels the query.
         let hints = namidb_query::AutoIndexHints::new();
-        let result = isolate::run_read_isolated({
+        let result = isolate::run_read_isolated_until(request.query_deadline(read_timeout), {
             let plan = Arc::clone(&plan);
             let budget = budget.clone();
             // Counted from arrival: queueing is part of the read budget.
-            let deadline = request.query_deadline(statement::effective_timeout(
-                req.timeout_ms,
-                shared.query_timeout,
-                statement::query_timeout_max(),
-            ));
+            let deadline = request.query_deadline(read_timeout);
             let row_cap = shared.query_row_cap();
             let admission = Arc::clone(&admission);
             let hints = hints.clone();
@@ -9274,13 +11115,14 @@ async fn run_cypher_multi(
                 let _admission = admission;
                 let rows = {
                     let snap = owned.borrow();
-                    namidb_query::with_auto_index_hints(
+                    // 3.8: boxed, as on the single-tenant path.
+                    Box::pin(namidb_query::with_auto_index_hints(
                         hints,
                         namidb_query::with_query_memory(
                             budget.clone(),
                             execute_with_limits(&plan, &snap, &params, deadline, row_cap),
                         ),
-                    )
+                    ))
                     .await
                 }
                 .and_then(|rows| charge_json_response(budget.as_deref(), rows));
@@ -9316,7 +11158,15 @@ async fn run_cypher_multi(
                 kind: Some(QueryKind::Read),
                 ok: false,
                 elapsed,
-                response: exec_failure_response("read execution failed", &e),
+                response: exec_failure_response_in(
+                    "read execution failed",
+                    &e,
+                    refusal::ExecContext::current().with_timing(refusal::ReadTiming::since(
+                        request.arrived,
+                        admitted_at,
+                        read_timeout,
+                    )),
+                ),
             },
         }
     }
@@ -9405,6 +11255,8 @@ async fn run_admin_flush_multi(shared: SharedAppState, namespace: String) -> Res
         drop(w);
         return namespace_retired_response();
     }
+    // 3.8: the admin flush's hold of the writer.
+    let hold = shared.metrics.writer_hold(WriterLockKind::Flush);
     // Settle a staged group batch before `flush` commits it (see
     // `commit_group_locked`).
     if let Some(group) = &ns_state.group_commit {
@@ -9424,12 +11276,14 @@ async fn run_admin_flush_multi(shared: SharedAppState, namespace: String) -> Res
     match w.flush(schema).await {
         Ok(outcome) => {
             ns_state.writer_health.clear_persistence_degraded();
+            ns_state.writer_health.note_flush_succeeded();
             ns_state.snapshot.store(w.owned_snapshot());
             let response = FlushResponse {
                 ssts_written: outcome.ssts_written,
                 bloom_sidecars_written: outcome.bloom_sidecars_written,
                 manifest_version: outcome.committed.manifest.version,
             };
+            drop(hold);
             drop(w);
             if flush_needs_allocator_trim(outcome.ssts_written) {
                 trim_allocator_after_flush(Arc::clone(&shared.memory), flush_permit).await;
@@ -9437,6 +11291,9 @@ async fn run_admin_flush_multi(shared: SharedAppState, namespace: String) -> Res
             Json(response).into_response()
         }
         Err(e) => {
+            if !e.is_search_segment_cap() {
+                ns_state.writer_health.note_flush_failed(&e);
+            }
             if !ns_state.is_retired() {
                 recovery::recover_writer_if_needed(
                     &mut w,
@@ -9468,12 +11325,14 @@ async fn run_admin_flush_multi(shared: SharedAppState, namespace: String) -> Res
 /// Prometheus metrics handler in multi-tenant mode.
 async fn metrics_handler_multi(State(shared): State<SharedAppState>) -> impl IntoResponse {
     let _ = shared.memory.sample();
+    let mut text = shared.metrics.render_with_memory(&shared.memory);
+    metrics::render_warm_state(&mut text, &shared.registry.warm_reports().await);
     (
         [(
             axum::http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
         )],
-        shared.metrics.render_with_memory(&shared.memory),
+        text,
     )
 }
 
@@ -9550,8 +11409,13 @@ fn charge_json_rows(
     rows: &Vec<namidb_query::Row>,
 ) -> Result<(), namidb_query::exec::ExecError> {
     if let Some(budget) = budget {
-        use namidb_query::exec::memory::{estimate_row_vec_bytes, estimate_rows_text_bytes};
-        let bytes = estimate_row_vec_bytes(rows).saturating_add(estimate_rows_text_bytes(rows));
+        // 3.8: per holder, whatever the executor charged once: the
+        // JSON tree copies a shared node for every row that holds it.
+        use namidb_query::exec::memory::{
+            estimate_row_vec_bytes_per_holder, estimate_rows_text_bytes,
+        };
+        let bytes =
+            estimate_row_vec_bytes_per_holder(rows).saturating_add(estimate_rows_text_bytes(rows));
         budget
             .charge(bytes)
             .map_err(namidb_query::exec::ExecError::MemoryLimit)?;
@@ -10745,17 +12609,30 @@ mod tests {
     async fn real_rss_ceiling_rejects_queries_and_recovers() {
         let (store, paths) = namidb_storage::parse_uri("memory://rss-ceiling").unwrap();
         let writer = WriterSession::open(store, paths).await.unwrap();
-        let tiny = Arc::new(memory::MemoryGovernor::new(64 * 1024));
+        // 1 MiB of resident set: under the process's, but over what one
+        // small request asks for (a request larger than the whole ceiling
+        // is refused even when nothing runs).
+        let tiny = Arc::new(
+            memory::MemoryGovernor::new(1 << 20).with_guard_basis(memory::GuardBasis::Rss),
+        );
         if tiny.sample().is_none() {
             // Platform without a resident-set source: nothing real to test.
             return;
         }
         assert!(
             tiny.over_limit(),
-            "a 64 KiB ceiling must sit below any real process RSS"
+            "a 1 MiB ceiling must sit below any real process RSS"
         );
         let state = AppState::new(writer, None, "rss-ceiling".into())
             .with_memory_governor(Arc::clone(&tiny));
+        // 3.8: with nothing running the guard admits one statement at a
+        // time over the ceiling (below); with a statement running it
+        // refuses.
+        let running = state.metrics.queries().register(
+            metrics::Protocol::Http,
+            "rss-ceiling",
+            "MATCH (n) RETURN n",
+        );
         let app = build_router(state);
         let body = serde_json::to_vec(&serde_json::json!({"query": "RETURN 1 AS v"})).unwrap();
         let response = app
@@ -10786,6 +12663,28 @@ mod tests {
             .starts_with("process memory pressure"));
         assert!(tiny.rejected_queries() > 0, "the rejection must be counted");
 
+        // 3.8: nothing running any more: admitted after the reclaim.
+        drop(running);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v0/cypher")
+                    .header("content-type", "application/json")
+                    .header(axum::http::header::CONTENT_LENGTH, body.len().to_string())
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "an idle engine over its ceiling admits one statement at a time"
+        );
+        assert!(tiny.idle_grants() > 0);
+
         // Recovery: the same server shape under a sane ceiling serves.
         let (store, paths) = namidb_storage::parse_uri("memory://rss-ceiling-ok").unwrap();
         let writer = WriterSession::open(store, paths).await.unwrap();
@@ -10806,6 +12705,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "a sane ceiling serves");
+    }
+
+    /// A shielded write section that waits
+    /// for the writer takes a `Parked` guard, which cancels one foreground
+    /// statement. Its handler holds the statement's `Foreground`; once the
+    /// handler is gone (client disconnect, request timeout) the section goes
+    /// on waiting, and it must not cancel the count of another statement
+    /// that runs meanwhile. (The counters are process-global: other tests
+    /// can only add to the foreground side, never make this assertion
+    /// fail.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_section_waiting_after_its_handler_left_cancels_no_running_statement() {
+        let (store, paths) = namidb_storage::parse_uri("memory://section-parked").unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        let state = AppState::new(writer, None, "section-parked".into())
+            .with_writer_lock_timeout(Duration::from_secs(20));
+        // Another statement holds the writer, so the section parks.
+        let held = state.writer.lock().await;
+        let parked_before = namidb_storage::background::parked_statements();
+        let query = "CREATE (:Parked {k: 1})";
+        let plan = namidb_query::lower(&namidb_query::parse(query).unwrap()).unwrap();
+        let handler = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let registered = state.metrics.queries().register(
+                    metrics::Protocol::Http,
+                    &state.namespace,
+                    query,
+                );
+                registered
+                    .scope(async {
+                        // As `run_cypher` spawns the section.
+                        let section = spawn_write_section(run_write_section(
+                            state.clone(),
+                            plan,
+                            namidb_query::Params::new(),
+                            None,
+                            Duration::from_secs(20),
+                        ));
+                        section.await
+                    })
+                    .await
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while namidb_storage::background::parked_statements() <= parked_before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the write section never parked on write admission"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The handler goes away; its section waits on.
+        handler.abort();
+        match handler.await {
+            Err(error) => assert!(error.is_cancelled(), "{error}"),
+            Ok(_) => panic!("the handler ended before it was dropped"),
+        }
+        // A read statement runs now.
+        let statement = namidb_storage::background::Foreground::new();
+        assert!(
+            namidb_storage::background::foreground_active(),
+            "a write section parked after its handler left cancelled a running statement: \
+             maintenance would run unthrottled beside it"
+        );
+        drop(statement);
+        drop(held);
+        // The section reaches its outcome (the write commits).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let owned = state.snapshot.load();
+            let rows = namidb_query::execute(
+                &namidb_query::lower(
+                    &namidb_query::parse("MATCH (p:Parked) RETURN p.k AS k").unwrap(),
+                )
+                .unwrap(),
+                &owned.borrow(),
+                &namidb_query::Params::new(),
+            )
+            .await
+            .unwrap();
+            if rows.len() == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the abandoned section never committed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn post_cypher_json(app: &Router, query: &str) -> (StatusCode, serde_json::Value) {
@@ -10926,8 +12915,28 @@ mod tests {
     /// whose execution fits but whose response does not is refused with the
     /// deterministic 413 and leaves nothing committed, on the inline and on
     /// the group-commit path.
-    #[tokio::test]
-    async fn write_response_copies_are_charged_before_commit() {
+    ///
+    /// The statement chains 16 `WITH` clauses; like every statement it runs
+    /// on a 16 MiB stack, as on the server's runtime threads (`main.rs`),
+    /// not on the test harness's 2 MiB thread, which a debug build of the
+    /// featured write path no longer fits into at that depth.
+    #[test]
+    fn write_response_copies_are_charged_before_commit() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(write_response_copies_are_charged_before_commit_body())
+            })
+            .unwrap()
+            .join()
+            .expect("the test thread panicked");
+    }
+
+    async fn write_response_copies_are_charged_before_commit_body() {
         // Four 1 MiB columns: the executor's working set is a few MiB, the
         // JSON copies (the rows again plus their escaped text) add ~12 MiB.
         let doubling = " WITH s + s AS s".repeat(16);
@@ -11029,6 +13038,45 @@ mod tests {
         assert_eq!(charge_json_response(None, rows).unwrap().len(), 1000);
     }
 
+    /// 3.8: the executor charges a node value shared by many rows
+    /// once, but the JSON body copies it for every row, so the response
+    /// charge still counts it per holder.
+    #[tokio::test]
+    async fn json_response_charges_a_shared_node_per_holder() {
+        use namidb_query::exec::memory::{
+            estimate_row_vec_bytes, estimate_row_vec_bytes_per_holder,
+        };
+        let budget = std::sync::Arc::new(namidb_query::QueryMemoryBudget::new(usize::MAX));
+        namidb_query::with_query_memory(Some(std::sync::Arc::clone(&budget)), async {
+            let node = std::sync::Arc::new(namidb_query::exec::NodeValue::new(
+                namidb_core::id::NodeId::new(),
+                ["Big".to_string()]
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into(),
+                [("s".to_string(), RuntimeValue::String("x".repeat(1 << 20)))]
+                    .into_iter()
+                    .collect(),
+            ));
+            let rows: Vec<namidb_query::Row> = (0..100)
+                .map(|i| {
+                    namidb_query::Row::new()
+                        .with("h", RuntimeValue::Node(std::sync::Arc::clone(&node)))
+                        .with("i", RuntimeValue::Integer(i))
+                })
+                .collect();
+            let executor = estimate_row_vec_bytes(&rows);
+            assert!(executor < 1 << 20, "the rows hold references: {executor}");
+            assert!(budget.node_bytes() > 1 << 20, "the node is charged once");
+            let per_holder = estimate_row_vec_bytes_per_holder(&rows);
+            assert!(per_holder > 100 << 20, "{per_holder}");
+            let response = namidb_query::QueryMemoryBudget::new(50 << 20);
+            let err = charge_json_response(Some(&response), rows).unwrap_err();
+            assert!(matches!(err, namidb_query::exec::ExecError::MemoryLimit(_)));
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn memory_limit_responses_expose_taxonomy_fields() {
         use namidb_query::{QueryMemoryExceeded, QueryMemoryScope};
@@ -11087,10 +13135,15 @@ mod tests {
             "no ceiling and unknown memory: off"
         );
         assert_eq!(resolve_with("0", 0, Some(1000)), Ok(0));
-        assert_eq!(resolve_with("auto", 1000, Some(1 << 40)), Ok(500));
+        // Half of a ceiling above the 3.8 small-plan range ...
+        let big = 1000usize << 30;
+        assert_eq!(resolve_with("auto", big, Some(1 << 50)), Ok(big / 2));
+        assert_eq!(resolve("auto", big), Ok(big / 2));
+        assert_eq!(resolve(" AUTO ", big), Ok(big / 2));
+        assert_eq!(resolve("", big), Ok(big / 2));
+        // ... and of a small engine's (under 8 GiB) too (a
+        // quarter on 3.8 before the fix, half on 3.7.0).
         assert_eq!(resolve("auto", 1000), Ok(500));
-        assert_eq!(resolve(" AUTO ", 1000), Ok(500));
-        assert_eq!(resolve("", 1000), Ok(500));
         assert_eq!(resolve("0", 1000), Ok(0));
         assert_eq!(resolve("4096", 0), Ok(4096));
         assert!(resolve("64MiB", 0)
@@ -11298,6 +13351,14 @@ mod tests {
     /// one of them; the limit derived from the memory limit admits them.
     #[tokio::test]
     async fn chunked_requests_are_admitted_under_a_modest_memory_limit() {
+        // The ceiling is the process's resident memory plus a margin: other
+        // tests of this binary move it while they run.
+        if !crate::test_process::run_in_own_process(
+            module_path!(),
+            "chunked_requests_are_admitted_under_a_modest_memory_limit",
+        ) {
+            return;
+        }
         async fn chunked_status(limit: usize, governor: Arc<memory::MemoryGovernor>) -> StatusCode {
             let (store, paths) = namidb_storage::parse_uri("memory://chunked-admission").unwrap();
             let writer = WriterSession::open(store, paths).await.unwrap();
@@ -11364,7 +13425,7 @@ mod tests {
         assert_eq!(memtable_thresholds_within(0, 0, max), (0, 0));
     }
 
-    /// 3.7 S2: a flush starts at the latest at half of the hard bound.
+    /// 3.7: a flush starts at the latest at half of the hard bound.
     #[test]
     fn memtable_flush_trigger_is_at_most_half_the_hard_bound() {
         const MIB: usize = 1024 * 1024;
@@ -11453,8 +13514,10 @@ mod tests {
         }
     }
 
+    /// 3.8: a configuration problem, not load: 500, not retryable (3.7:
+    /// a retryable 503).
     #[test]
-    fn search_index_capacity_is_retryable_http_503() {
+    fn search_index_capacity_is_a_non_retryable_http_500() {
         let error = namidb_query::exec::ExecError::Storage(namidb_storage::Error::CacheCapacity {
             index_kind: "vector",
             path: "tenants/test/sst/search.vg".into(),
@@ -11464,14 +13527,16 @@ mod tests {
         assert_eq!(
             exec_error_classification(&error),
             (
-                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 Some("search_index_cache_capacity")
             )
         );
     }
 
+    /// 3.8: one search needs more than the whole pool: 413, not
+    /// retryable (3.7: a retryable 503).
     #[test]
-    fn search_workspace_capacity_is_retryable_http_503() {
+    fn search_workspace_capacity_is_a_non_retryable_http_413() {
         let error =
             namidb_query::exec::ExecError::Storage(namidb_storage::Error::QueryWorkspaceExceeded {
                 operation: "exact full-text fallback",
@@ -11481,7 +13546,7 @@ mod tests {
         assert_eq!(
             exec_error_classification(&error),
             (
-                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::PAYLOAD_TOO_LARGE,
                 Some("search_workspace_capacity")
             )
         );
@@ -11859,6 +13924,13 @@ mod tests {
         let state = AppState::new(writer, None, "memory-test".into())
             .with_memory_governor(Arc::clone(&governor));
         let app = build_router(state.clone());
+        // 3.8: a statement running, so the guard refuses (with nothing
+        // running it would admit one statement at a time).
+        let _running = state.metrics.queries().register(
+            metrics::Protocol::Http,
+            "memory-test",
+            "MATCH (n) RETURN n",
+        );
 
         // Malformed JSON would be a 400 if the handler's Json extractor ran.
         let malformed = app
@@ -11900,6 +13972,566 @@ mod tests {
             1,
             "watchdog/admin maintenance must not be counted as rejected queries"
         );
+    }
+
+    /// Idle admission (3.8): a request whose body has not arrived must not
+    /// keep the idle grant from every other request. The engine is over its
+    /// ceiling with nothing running; one client sends its headers and holds
+    /// its body; a `RETURN 1` from another client is still admitted. Before
+    /// the fix the first request took the grant before its body was read and
+    /// held it until the body came: `RETURN 1` got 503 while `/v0/health`
+    /// answered 200.
+    #[tokio::test]
+    async fn a_request_waiting_for_its_body_does_not_hold_the_idle_grant() {
+        let (store, paths) = namidb_storage::parse_uri("memory://idle-grant-slow-body").unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        // The memory sampled is twice the ceiling: the engine is over its
+        // ceiling for the whole test, with nothing running.
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .without_running_probe(),
+        );
+        let state = AppState::new(writer, None, "idle-grant-slow-body".into())
+            .with_memory_governor(Arc::clone(&governor));
+        let app = build_router(state.clone());
+        let slow = tokio::spawn({
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v0/cypher")
+                        .header("content-type", "application/json")
+                        .header("content-length", "40")
+                        .body(Body::from_stream(futures::stream::pending::<
+                            Result<bytes::Bytes, std::io::Error>,
+                        >()))
+                        .unwrap(),
+                )
+                .await
+            }
+        });
+        // Let the slow request pass its admission and start on its body.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!slow.is_finished(), "the slow request waits for its body");
+        let _ = governor.sample();
+        assert!(governor.over_limit(), "the engine is over its ceiling");
+        let quick = post_cypher(&app, None, "RETURN 1 AS one").await;
+        let quick_status = quick.status();
+        let quick_body = to_bytes(quick.into_body(), 4096).await.unwrap();
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v0/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let health_status = health.status();
+        let still_waiting = !slow.is_finished();
+        let slow_answer = if still_waiting {
+            slow.abort();
+            String::new()
+        } else {
+            match slow.await {
+                Ok(Ok(response)) => {
+                    let status = response.status();
+                    let body = to_bytes(response.into_body(), 4096)
+                        .await
+                        .unwrap_or_default();
+                    format!("{status} {}", String::from_utf8_lossy(&body))
+                }
+                other => format!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            quick_status,
+            StatusCode::OK,
+            "a request still reading its body kept the idle grant: {}",
+            String::from_utf8_lossy(&quick_body)
+        );
+        assert_eq!(
+            governor.idle_grants(),
+            1,
+            "only the statement that ran took the grant"
+        );
+        assert_eq!(health_status, StatusCode::OK, "nothing is running");
+        assert!(
+            still_waiting,
+            "the slow request was answered before its body came: {slow_answer}"
+        );
+    }
+
+    /// Why the admission tests above turn the running probe off: with a
+    /// sampler that keeps the process over its ceiling, a statement admitted
+    /// by the idle grant is stopped by the running probe once it runs past
+    /// the probe's 10 ms interval. A quick `RETURN 1` kept that long by a
+    /// loaded host failed that way (1 in 61 suite runs); here a statement
+    /// that always runs longer shows it deterministically, and that
+    /// `without_running_probe` leaves only admission to the sampler.
+    #[tokio::test]
+    async fn the_running_probe_stops_an_idle_grant_statement_unless_turned_off() {
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        const LONG: &str = "UNWIND range(1, 3000000) AS x RETURN count(x) AS c";
+        for probe in [true, false] {
+            let label = format!("idle-running-probe-{probe}");
+            let (store, paths) = namidb_storage::parse_uri(&format!("memory://{label}")).unwrap();
+            let writer = WriterSession::open(store, paths).await.unwrap();
+            let mut governor = memory::MemoryGovernor::new(1 << 30).with_resident_sampler(over);
+            if !probe {
+                governor = governor.without_running_probe();
+            }
+            let governor = Arc::new(governor);
+            let state = AppState::new(writer, None, label)
+                .with_memory_governor(Arc::clone(&governor))
+                .with_query_timeout(std::time::Duration::from_secs(60));
+            let app = build_router(state);
+            let response = post_cypher(&app, None, LONG).await;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(
+                governor.idle_grants(),
+                1,
+                "admitted by the idle grant: {body}"
+            );
+            if probe {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+                assert!(body.contains("while the query was running"), "{body}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(body.contains("3000000"), "{body}");
+            }
+        }
+    }
+
+    /// The slow-body case of the idle grant with bodies the read-ahead
+    /// allowance does not cover: `slow_requests` requests (with
+    /// `content_length`, or chunked when `None`) send nothing of their body,
+    /// then a quick `RETURN 1` and the health probe are asked.
+    async fn idle_grant_with_slow_requests(
+        label: &str,
+        slow_requests: usize,
+        content_length: Option<&str>,
+    ) -> (StatusCode, String, StatusCode, u64) {
+        let (store, paths) = namidb_storage::parse_uri(&format!("memory://{label}")).unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        // Over the ceiling at every sample: what is tested is admission (the
+        // quick statement takes the idle grant while the slow requests
+        // wait for their bodies). Without the running probe, an admitted
+        // statement that a loaded host keeps past the probe's 10 ms
+        // interval is not stopped by the same fixed sample (it failed once
+        // in 61 suite runs that way: 503 'while the query was running').
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .without_running_probe(),
+        );
+        let state =
+            AppState::new(writer, None, label.into()).with_memory_governor(Arc::clone(&governor));
+        let app = build_router(state.clone());
+        let mut slow = Vec::new();
+        for _ in 0..slow_requests {
+            let app = app.clone();
+            let content_length = content_length.map(str::to_owned);
+            slow.push(tokio::spawn(async move {
+                let mut builder = Request::builder()
+                    .method("POST")
+                    .uri("/v0/cypher")
+                    .header("content-type", "application/json");
+                if let Some(length) = content_length {
+                    builder = builder.header("content-length", length);
+                }
+                app.oneshot(
+                    builder
+                        .body(Body::from_stream(futures::stream::pending::<
+                            Result<bytes::Bytes, std::io::Error>,
+                        >()))
+                        .unwrap(),
+                )
+                .await
+            }));
+            let gap = if slow_requests > 8 { 2 } else { 100 };
+            tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let quick = post_cypher(&app, None, "RETURN 1 AS one").await;
+        let quick_status = quick.status();
+        let quick_body = to_bytes(quick.into_body(), 4096).await.unwrap();
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v0/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        for task in slow {
+            task.abort();
+        }
+        (
+            quick_status,
+            String::from_utf8_lossy(&quick_body).into_owned(),
+            health.status(),
+            governor.idle_grants(),
+        )
+    }
+
+    /// A chunked request (no Content-Length) is sized at the body limit
+    /// (16 MiB by default), over the 4 MiB read-ahead allowance: it must not
+    /// take the idle grant before its body, or one slow chunked client
+    /// would hold every other statement off while health says 200.
+    #[tokio::test]
+    async fn a_slow_chunked_request_does_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-chunked", 1, None).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// The read-ahead allowance is shared (4 MiB in all): two slow clients
+    /// of 2,000,000 bytes each spend most of it; the third must wait for
+    /// room instead of taking the idle grant before its body.
+    #[tokio::test]
+    async fn three_slow_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-three", 3, Some("2000000")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Control: two slow clients fit the allowance; RETURN 1 is answered.
+    #[tokio::test]
+    async fn two_slow_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-two", 2, Some("2000000")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Four slow clients declaring 1 MiB each declare the whole 4 MiB
+    /// read-ahead; it counts bytes as they arrive, so a short statement
+    /// is still answered (it waited out its admission and was refused 503
+    /// while health said 200 when the declared size was counted).
+    #[tokio::test]
+    async fn four_slow_requests_declaring_a_mebibyte_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-four-mib", 4, Some("1048576")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Five slow chunked clients (each may read 1 MiB ahead) do not hold a
+    /// short statement off.
+    #[tokio::test]
+    async fn five_slow_chunked_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-five-chunked", 5, None).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Five slow clients declaring bodies larger than the whole read-ahead
+    /// (8 MiB each) do not hold a short statement off.
+    #[tokio::test]
+    async fn five_slow_large_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-five-large", 5, Some("8388608")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Two hundred slow clients with small bodies (32 KiB declared each,
+    /// 6.25 MiB together; 128 of them declare the whole read-ahead) do not
+    /// hold a short statement off.
+    #[tokio::test]
+    async fn many_slow_small_requests_do_not_hold_the_idle_grant() {
+        let (status, body, health, grants) =
+            idle_grant_with_slow_requests("idle-slow-many-small", 200, Some("32768")).await;
+        assert_eq!(
+            (status, health),
+            (StatusCode::OK, StatusCode::OK),
+            "RETURN 1 refused while health said {health} (grants {grants}): {body}"
+        );
+    }
+
+    /// Clients that send part of their body and stall hold at most the
+    /// 4 MiB read-ahead together, and only until their admission deadline:
+    /// each is then refused (503, connection closed) and its bytes are
+    /// given back, so a statement that arrives meanwhile is answered.
+    #[tokio::test]
+    async fn stalled_bodies_lose_their_read_ahead_at_the_admission_deadline() {
+        use futures::StreamExt;
+        let label = "idle-stalled-bodies";
+        let (store, paths) = namidb_storage::parse_uri(&format!("memory://{label}")).unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .without_running_probe(),
+        );
+        // An admission window of 500 ms (half the read timeout).
+        let state = AppState::new(writer, None, label.into())
+            .with_memory_governor(Arc::clone(&governor))
+            .with_query_timeout(std::time::Duration::from_secs(1));
+        let app = build_router(state.clone());
+        let mut stalled = Vec::new();
+        for _ in 0..5 {
+            let app = app.clone();
+            stalled.push(tokio::spawn(async move {
+                let sent: Vec<Result<bytes::Bytes, std::io::Error>> =
+                    vec![Ok(bytes::Bytes::from(vec![b' '; 1 << 20]))];
+                let body = futures::stream::iter(sent).chain(futures::stream::pending());
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v0/cypher")
+                        .header("content-type", "application/json")
+                        .header("content-length", "2097152")
+                        .body(Body::from_stream(body))
+                        .unwrap(),
+                )
+                .await
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let held = governor.idle_preread_bytes();
+        assert!(
+            held <= memory::IDLE_PREREAD_MAX_BYTES,
+            "read-ahead held {held} bytes"
+        );
+        // Arrives while the read-ahead is full; answered once the stalled
+        // requests' deadlines pass.
+        let quick = post_cypher(&app, None, "RETURN 1 AS one").await;
+        let quick_status = quick.status();
+        let quick_body = to_bytes(quick.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            quick_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&quick_body)
+        );
+        for task in stalled {
+            let response = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                .await
+                .expect("a stalled body is answered at its deadline")
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::CONNECTION)
+                    .map(|v| v.as_bytes().to_vec()),
+                Some(b"close".to_vec())
+            );
+            let text = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            assert!(String::from_utf8_lossy(&text).contains("memory_pressure"));
+        }
+        assert_eq!(governor.idle_preread_bytes(), 0, "every byte given back");
+        assert_eq!(governor.idle_grants(), 1, "only RETURN 1 took the grant");
+    }
+
+    /// Several clients that send whole bodies at once, each inside the
+    /// read-ahead but together over it, must all be answered: one whose
+    /// body has arrived takes the grant and gives its bytes back, so the
+    /// others get room. Counting bytes as they arrive must not let
+    /// half-read bodies hold the whole read-ahead between them until every
+    /// one of them is refused at its deadline.
+    #[tokio::test]
+    async fn concurrent_whole_bodies_over_the_read_ahead_are_all_answered() {
+        use futures::StreamExt;
+        let label = "idle-concurrent-whole-bodies";
+        let (store, paths) = namidb_storage::parse_uri(&format!("memory://{label}")).unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        // The default admission wait (10 s); the request's own window is 2 s.
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .without_running_probe()
+                .with_admission_wait(std::time::Duration::from_secs(10)),
+        );
+        let state = AppState::new(writer, None, label.into())
+            .with_memory_governor(Arc::clone(&governor))
+            .with_query_timeout(std::time::Duration::from_secs(4));
+        let app = build_router(state.clone());
+        const BODY: usize = 1_000_000;
+        let json = serde_json::json!({ "query": "RETURN 1 AS one" }).to_string();
+        let mut whole = vec![b' '; BODY - json.len()];
+        whole.extend_from_slice(json.as_bytes());
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let app = app.clone();
+            let chunks: Vec<bytes::Bytes> = whole
+                .chunks(64 << 10)
+                .map(bytes::Bytes::copy_from_slice)
+                .collect();
+            tasks.push(tokio::spawn(async move {
+                // Each chunk arrives after the others had a turn, as frames
+                // of concurrent connections do.
+                let body = futures::stream::iter(chunks).then(|chunk| async move {
+                    tokio::task::yield_now().await;
+                    Ok::<_, std::io::Error>(chunk)
+                });
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v0/cypher")
+                        .header("content-type", "application/json")
+                        .header("content-length", BODY.to_string())
+                        .body(Body::from_stream(body))
+                        .unwrap(),
+                )
+                .await
+            }));
+        }
+        let mut statuses = Vec::new();
+        for task in tasks {
+            let response = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                .await
+                .expect("answered")
+                .unwrap()
+                .unwrap();
+            let status = response.status();
+            let text = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            statuses.push((status, String::from_utf8_lossy(&text).into_owned()));
+        }
+        assert!(
+            statuses.iter().all(|(status, _)| *status == StatusCode::OK),
+            "whole bodies refused (grants {}): {statuses:#?}",
+            governor.idle_grants()
+        );
+    }
+
+    /// Idle admission (3.8) with a body that does arrive: read first, then
+    /// admitted on the grant, and answered.
+    #[tokio::test]
+    async fn an_idle_engine_over_its_ceiling_reads_the_body_then_admits() {
+        let (store, paths) = namidb_storage::parse_uri("memory://idle-grant-body-read").unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .without_running_probe(),
+        );
+        let state = AppState::new(writer, None, "idle-grant-body-read".into())
+            .with_memory_governor(Arc::clone(&governor));
+        let app = build_router(state.clone());
+        let body = serde_json::json!({ "query": "RETURN 41 + 1 AS answer" }).to_string();
+        let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = body
+            .as_bytes()
+            .chunks(5)
+            .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+            .collect();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v0/cypher")
+                    .header("content-type", "application/json")
+                    .body(Body::from_stream(futures::stream::iter(chunks)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&text));
+        assert!(String::from_utf8_lossy(&text).contains("42"));
+        assert_eq!(governor.idle_grants(), 1);
+    }
+
+    /// Idle admission with a chunked body longer than the read-ahead a
+    /// request of unknown size may take ([`memory::IDLE_PREREAD_UNSIZED_BYTES`]):
+    /// refused for memory, as before idle admission, without the grant.
+    #[tokio::test]
+    async fn an_idle_engine_over_its_ceiling_refuses_a_long_chunked_body() {
+        let (store, paths) = namidb_storage::parse_uri("memory://idle-grant-long-chunked").unwrap();
+        let writer = WriterSession::open(store, paths).await.unwrap();
+        fn over() -> Option<usize> {
+            Some(2 << 30)
+        }
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 30)
+                .with_resident_sampler(over)
+                .without_running_probe(),
+        );
+        let state = AppState::new(writer, None, "idle-grant-long-chunked".into())
+            .with_memory_governor(Arc::clone(&governor));
+        let app = build_router(state.clone());
+        let padding = " ".repeat(memory::IDLE_PREREAD_UNSIZED_BYTES);
+        let body = format!("{{\"query\": \"RETURN 1 AS one\"{padding}}}");
+        let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = body
+            .as_bytes()
+            .chunks(64 << 10)
+            .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+            .collect();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v0/cypher")
+                    .header("content-type", "application/json")
+                    .body(Body::from_stream(futures::stream::iter(chunks)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&text)
+        );
+        assert!(String::from_utf8_lossy(&text).contains("memory_pressure"));
+        assert_eq!(governor.idle_grants(), 0, "no grant before the body");
+        // A short request is still admitted on the grant afterwards.
+        let quick = post_cypher(&app, None, "RETURN 1 AS one").await;
+        assert_eq!(quick.status(), StatusCode::OK);
     }
 
     const ROLE_TOKENS: &str = r#"{ "tokens": [
@@ -12330,13 +14962,22 @@ mod tests {
             .iter()
             .map(|c| c.as_str().unwrap())
             .collect();
+        assert_eq!(
+            cols[5..8],
+            ["state", "populationPercent", "migrationPercent"],
+            "{cols:?}"
+        );
+        // 3.8 appends the analyzer columns after them.
         assert!(
-            cols.ends_with(&["state", "populationPercent", "migrationPercent"]),
+            cols.ends_with(&["analyzer", "analyzerState", "options"]),
             "{cols:?}"
         );
         assert_eq!(doc["state"], "ONLINE");
         assert_eq!(doc["populationPercent"], 100.0);
         assert!(doc["migrationPercent"].is_null());
+        assert!(doc["analyzer"].is_null());
+        assert!(doc["analyzerState"].is_null());
+        assert_eq!(doc["options"]["indexProvider"], "range-1.0");
     }
 
     #[cfg(feature = "text-index")]
@@ -12749,7 +15390,7 @@ mod tests {
         }
     }
 
-    /// S5: `thin_accelerators` on an admin sweep. With the server's flag off
+    /// `thin_accelerators` on an admin sweep. With the server's flag off
     /// a dry run may ask for the thinning report (and writes no mark), a
     /// deleting sweep may not (400, nothing runs); with the flag on the
     /// deleting sweep marks.
@@ -13327,7 +15968,7 @@ mod tests {
     }
 
     /// Keep the committer's group window open, as a statement on its way to
-    /// the group does (3.6 r3-write): the adaptive window
+    /// the group does (3.6): the adaptive window
     /// (`NAMIDB_GROUP_COMMIT_ADAPTIVE`, default on) is only waited out while
     /// some statement is arriving, so a lone test write would otherwise
     /// commit at once and the race under test (a flush, a discard, a BEGIN
@@ -14297,6 +16938,92 @@ mod tests {
         assert!(body.contains("\"c\":0"), "the abandoned write ran: {body}");
     }
 
+    /// 3.8: a write refused at the L0 hard bound
+    /// says so (`code: "write_stall_l0"`) with a `Retry-After` from the
+    /// running pass, and a held write wakes the flush loop once, not every
+    /// poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_refused_at_the_l0_bound_says_so_and_wakes_the_flush_loop_once() {
+        const HARD_L0: usize = 3;
+        let (store, paths) = namidb_storage::parse_uri("memory://test-l0-stall-refusal").unwrap();
+        let state = AppState::new(
+            WriterSession::open(store, paths).await.unwrap(),
+            None,
+            "t".into(),
+        )
+        .with_write_hard_stall_l0(HARD_L0)
+        .with_writer_lock_timeout(Duration::from_millis(1500));
+        flush_l0_files(&state.writer, HARD_L0).await;
+        {
+            let w = state.writer.lock().await;
+            state.snapshot.store(w.owned_snapshot());
+        }
+
+        // Count the flush-loop wakes of one held write.
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = {
+            let state = state.clone();
+            let wakes = Arc::clone(&wakes);
+            tokio::spawn(async move {
+                loop {
+                    state.flush_notify.notified().await;
+                    wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+        tokio::task::yield_now().await;
+        let refused = lock_writer_with_room(
+            &state.writer,
+            Duration::from_millis(1500),
+            0,
+            HARD_L0,
+            &state.flush_notify,
+        )
+        .await;
+        assert!(refused.is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        counter.abort();
+        assert_eq!(
+            wakes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "about six polls, one wake"
+        );
+
+        // The refusal names the stall, with the overload default before any
+        // pass was measured...
+        let response =
+            write_refusal_response(&state.snapshot, HARD_L0, &state.compaction_scheduler);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()[axum::http::header::RETRY_AFTER],
+            OVERLOAD_RETRY_AFTER_SECS.to_string().as_str()
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "write_stall_l0");
+        assert_eq!(body["l0_files"], HARD_L0);
+        // ...and the writer-busy 503 below the bound.
+        let response =
+            write_refusal_response(&state.snapshot, HARD_L0 + 1, &state.compaction_scheduler);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("writer is busy"));
+
+        // Through HTTP.
+        let app = build_router(state.clone());
+        let (status, body) = post_json(
+            &app,
+            "/v0/cypher",
+            serde_json::json!({ "query": "CREATE (:Held {k: 1}) RETURN 1 AS ok" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("write_stall_l0"), "{body}");
+    }
+
     #[tokio::test]
     async fn byte_threshold_nudges_flush_and_publishes_gauge() {
         // A committed write at/above `memtable_flush_bytes` must leave a
@@ -14816,6 +17543,8 @@ mod tests {
         assert_eq!(fresh["build_newest_storage_format"], newest);
         assert_eq!(fresh["build_base_storage_format"], base);
         assert_eq!(fresh["build_writes_storage_format"], writes);
+        // 3.8: the commit acknowledgement point (tests never set it).
+        assert_eq!(fresh["build_commit_ack"], "pointer");
         // The 3.6 names keep their values.
         assert_eq!(fresh["storage_format"], base);
         assert_eq!(fresh["newest_storage_format"], newest);
@@ -15019,7 +17748,7 @@ mod tests {
     async fn unsupported_function_is_typed_400_not_500() {
         // An unknown function is a deliberately-unsupported feature, not an
         // internal bug — it must surface as 400 with code:"unsupported", not
-        // a bare 500 (item 11: typed "not supported" errors).
+        // a bare 500 (typed "not supported" errors).
         let app = fixture(None).await;
         let resp = app
             .oneshot(
@@ -15481,7 +18210,11 @@ mod tests {
             metrics.clone(),
             registry::MaintenanceConfig::default(),
         ));
-        let governor = Arc::new(memory::MemoryGovernor::new(1));
+        // Under the process's resident set, over what one small request asks
+        // for (3.8: such a request alone is refused even when nothing runs).
+        let governor = Arc::new(
+            memory::MemoryGovernor::new(1 << 20).with_guard_basis(memory::GuardBasis::Rss),
+        );
         let shared = SharedAppState::new_with_memory(
             Arc::clone(&registry),
             Arc::new(AuthConfig::open()),
@@ -15496,6 +18229,11 @@ mod tests {
             Arc::clone(&governor),
             Duration::ZERO,
             "default".to_string(),
+        );
+        let running = shared.metrics.queries().register(
+            metrics::Protocol::Http,
+            "busy",
+            "MATCH (n) RETURN n",
         );
         let app = build_multi_tenant_router(shared);
 
@@ -15520,6 +18258,32 @@ mod tests {
         );
         assert_eq!(governor.rejected_queries(), 1);
 
+        // 3.8: with nothing running the guard admits one statement at a
+        // time over the ceiling, but such a statement does not recover a
+        // cold namespace either.
+        drop(running);
+        let body = serde_json::to_vec(&serde_json::json!({"query": "RETURN 1 AS v"})).unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cold/v0/cypher")
+                    .header("content-type", "application/json")
+                    .header(axum::http::header::CONTENT_LENGTH, body.len().to_string())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(governor.idle_grants() > 0);
+        assert!(
+            registry.is_empty().await,
+            "an idle admission must not recover/open a cold namespace"
+        );
+        assert_eq!(governor.rejected_queries(), 2);
+
         let flush = app
             .oneshot(
                 Request::builder()
@@ -15537,7 +18301,7 @@ mod tests {
         );
         assert_eq!(
             governor.rejected_queries(),
-            1,
+            2,
             "admin maintenance is not a rejected query"
         );
     }
@@ -15644,6 +18408,7 @@ mod tests {
             query: "CREATE (:Person {name: 'must-not-commit'})".to_string(),
             params: Arc::new(json_params::ParamMap::default()),
             timeout_ms: None,
+            stats: false,
         };
         let principal = Principal::anonymous_rw();
         let queued = run_cypher_multi(&state, &shared, &request, &principal);
@@ -15739,6 +18504,67 @@ mod tests {
         let health: serde_json::Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(health["writer"], "ok");
+    }
+
+    /// 3.8: a multi-tenant namespace's probe reports its warm-up, and
+    /// `?ready=warm` answers 200 once the warm-up is done (503 `warming`
+    /// before that, never another status).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_tenant_health_reports_the_warm_up() {
+        let app = multi_tenant_app_auth(Arc::new(AuthConfig::open()), "default").await;
+        assert_eq!(
+            mt_cypher(&app, "/w8mt/v0/cypher", None, "CREATE (:P {n: 1}) RETURN 1").await,
+            StatusCode::OK
+        );
+        let started = std::time::Instant::now();
+        let health = loop {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/w8mt/v0/health?ready=warm")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            match status {
+                StatusCode::OK => break body,
+                StatusCode::SERVICE_UNAVAILABLE => assert_eq!(body["code"], "warming", "{body}"),
+                other => panic!("unexpected {other}: {body}"),
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "{body}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(health["warm"]["ready"], true, "{health}");
+        assert_eq!(health["warm"]["state"], "warm", "{health}");
+        // 3.8: the open-time filter partitions are a phase
+        // `?ready=warm` waits for (`filter_sets`, skipped here: no vector
+        // index).
+        let phases = health["warm"]["phases"].as_array().unwrap();
+        assert_eq!(phases.len(), 6, "{health}");
+        assert!(
+            phases
+                .iter()
+                .any(|phase| phase["name"] == "filter_sets" && phase["before_ready"] == true),
+            "{health}"
+        );
+        // The unprefixed probe resolves the namespace from the header.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v0/health?ready=warm")
+                    .header("x-namidb-namespace", "w8mt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     async fn multi_tenant_app_auth(auth: Arc<AuthConfig>, default_ns: &str) -> Router {
@@ -16002,7 +18828,7 @@ mod tests {
         assert!(none.is_none(), "errors carry no version");
     }
 
-    /// 3.6 review (SRV-7): the inline group commit judges only waiters
+    /// 3.6: the inline group commit judges only waiters
     /// whose rows are not in the batch already being committed.
     #[test]
     fn group_waiter_age_skips_the_in_flight_batch() {

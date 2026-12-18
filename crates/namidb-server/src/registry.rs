@@ -605,6 +605,9 @@ impl NamespaceRegistry {
         // Create the snapshot from the writer's owned snapshot (required by
         // SnapshotCell::new).
         let snapshot = Arc::new(SnapshotCell::new(writer.owned_snapshot()));
+        // 3.8: what the open found among the replayed rows, for `/v0/health`.
+        let writer_health = WriterHealth::with_fence_policy(self.maintenance.fence_policy);
+        writer_health.set_stored_values(writer.stored_value_report().map(|r| r.to_string()));
 
         let state = Arc::new(NamespaceState {
             namespace: namespace.to_string(),
@@ -619,7 +622,7 @@ impl NamespaceRegistry {
             maintenance_tasks: std::sync::Mutex::new(Vec::new()),
             retired: std::sync::atomic::AtomicBool::new(false),
             quiesced: tokio::sync::OnceCell::new(),
-            writer_health: WriterHealth::with_fence_policy(self.maintenance.fence_policy),
+            writer_health,
             flush_notify: Arc::new(tokio::sync::Notify::new()),
             query_gate: (self.maintenance.max_concurrent_queries_per_namespace > 0).then(|| {
                 Arc::new(tokio::sync::Semaphore::new(
@@ -632,6 +635,7 @@ impl NamespaceRegistry {
                 ))
             }),
             replica: None,
+            warm: namidb_storage::warm_status::WarmStatus::for_open(metadata_prefetch_enabled()),
         });
 
         if claim_pending {
@@ -641,7 +645,7 @@ impl NamespaceRegistry {
             let guard = Arc::clone(&state.writer)
                 .try_lock_owned()
                 .expect("a new namespace's writer mutex is free");
-            // 3.6 c-write (SRV-8): reads asking for a newer version wait for
+            // 3.6: reads asking for a newer version wait for
             // the claim; the marker is released when the claim task ends.
             let pending = crate::claim_wait::register(&state.snapshot);
             let claim_state = Arc::clone(&state);
@@ -650,6 +654,13 @@ impl NamespaceRegistry {
                 complete_deferred_claim(claim_state, guard).await;
             });
         }
+        // 3.8: `/v0/health` reports the stored values the open's walk over
+        // the replayed rows finds once it ends (after the claim above, which
+        // holds the writer first).
+        crate::spawn_replay_scan_report(
+            Arc::downgrade(&state.writer),
+            Arc::clone(&state.writer_health),
+        );
 
         // Spawn per-namespace background maintenance (flush / compaction /
         // orphan sweep) so a multi-tenant namespace is as durable and
@@ -735,6 +746,7 @@ impl NamespaceRegistry {
             }),
             group_commit: None,
             replica: Some(Arc::clone(&link)),
+            warm: namidb_storage::warm_status::WarmStatus::for_open(metadata_prefetch_enabled()),
         });
         let follow = crate::replica::spawn_follow_loop(link, state.cancel_tx.subscribe());
         if let Some(late) = state.track_maintenance_task(follow) {
@@ -830,6 +842,9 @@ impl NamespaceRegistry {
                     // worker, including for its one pending follow-up.
                     let mut segment_cap = false;
                     let should_compact = 'flush: {
+                        // One off-lock flush build at a time (a search index
+                        // DDL's flush waits for this one).
+                        let _flush_slot = s.compaction_scheduler.flush_build_slot().await;
                         let lock_started = Instant::now();
                         let mut w = s.writer.lock().await;
                         metrics.observe_writer_lock(
@@ -837,6 +852,8 @@ impl NamespaceRegistry {
                             lock_started.elapsed(),
                             true,
                         );
+                        // 3.8: each locked section of the flush.
+                        let mut hold = Some(metrics.writer_hold(WriterLockKind::Flush));
                         // Eviction marks retirement before it cancels this
                         // task. If the flush worker was already queued on the
                         // writer, abort without touching the old incarnation
@@ -878,6 +895,7 @@ impl NamespaceRegistry {
                             match w.begin_background_flush().await {
                                 Ok(None) => Ok(None),
                                 Ok(Some(ticket)) => {
+                                    drop(hold.take());
                                     drop(w);
                                     match ticket.build().await {
                                         Ok(built) => {
@@ -888,6 +906,8 @@ impl NamespaceRegistry {
                                                 lock_started.elapsed(),
                                                 true,
                                             );
+                                            let _ = hold
+                                                .insert(metrics.writer_hold(WriterLockKind::Flush));
                                             if s.is_retired() {
                                                 drop(w);
                                                 return;
@@ -915,6 +935,7 @@ impl NamespaceRegistry {
                                                 warn!(namespace = %ns, error = %e, "flush waits for a search segment compaction");
                                             } else {
                                                 error!(namespace = %ns, error = %e, "periodic flush build failed");
+                                                s.writer_health.note_flush_failed(&e);
                                             }
                                             if e.is_local_persistence() {
                                                 s.writer_health.mark_persistence_degraded(
@@ -952,6 +973,12 @@ impl NamespaceRegistry {
                                 }
                                 retry_after = None;
                                 s.writer_health.clear_persistence_degraded();
+                                if !matches!(
+                                    installed,
+                                    Some(namidb_storage::BackgroundFlushInstall::Superseded)
+                                ) {
+                                    s.writer_health.note_flush_succeeded();
+                                }
                                 s.snapshot.store(w.owned_snapshot());
                                 (l0_trigger > 0 && w.max_l0_bucket_len() >= l0_trigger)
                                     || w.search_compaction_due()
@@ -963,6 +990,7 @@ impl NamespaceRegistry {
                                     warn!(namespace = %ns, error = %e, "flush waits for a search segment compaction");
                                 } else {
                                     error!(namespace = %ns, error = %e, "periodic flush failed");
+                                    s.writer_health.note_flush_failed(&e);
                                 }
                                 if e.is_local_persistence() {
                                     s.writer_health.mark_persistence_degraded(
@@ -1115,6 +1143,9 @@ impl NamespaceRegistry {
                 // G6: ticks counted from open; the sweep runs on the first
                 // and then every `--sweep-every-ticks`.
                 let mut tick_index: u64 = 0;
+                // A sweep between passes that stopped at its budget resumes
+                // on the next tick.
+                let mut resume_sweep = false;
                 loop {
                     tokio::select! {
                         biased;
@@ -1156,40 +1187,54 @@ impl NamespaceRegistry {
                             let _ = handle.await;
                         }
                     }
-                    if sweep.sweep_due(tick_index) {
-                        // Do not sweep immutable compaction outputs while an
-                        // active or pending pass can still be between upload
-                        // and manifest install.
-                        s.compaction_scheduler.wait_idle().await;
-                        // A trigger can arrive immediately after `wait_idle`.
-                        // The fair write guard closes that race: compaction
-                        // holds a read guard across prepare+install, so no
-                        // unreferenced output can be uploaded while deletion
-                        // is in progress.
-                        let _sweep_guard = s.compaction_scheduler.sweep_guard().await;
+                    if sweep.sweep_due(tick_index) || std::mem::take(&mut resume_sweep) {
+                        // The fair write guard keeps every compaction pass
+                        // out while the sweep deletes: a pass holds the read
+                        // side across prepare+install, so no unreferenced
+                        // output can be uploaded meanwhile. The sweep waits
+                        // a bounded time for the burst to drain and then
+                        // runs between two passes (3.8: an unbounded
+                        // wait for idle never ended under sustained ingest).
+                        let entry = s
+                            .compaction_scheduler
+                            .periodic_sweep_guard(crate::maintenance::sweep_idle_wait())
+                            .await;
+                        entry.observe(&ns, &metrics);
+                        let between_passes = entry.between_passes;
+                        let sweep_guard = entry.guard;
                         // Orphan sweep — no writer lock; the retention horizon
                         // (RFC-027) keeps it from deleting a body a live
                         // reader still references. The clock probe, then the
                         // window refresh, run first (G2).
                         let horizon = s.snapshot.retention_horizon();
-                        if let crate::maintenance::GuardedCycle::Swept(Err(e)) =
-                            crate::maintenance::guarded_cycle(
-                                &ms,
-                                &sweep,
-                                Some(s.compaction_scheduler.sweep_options(sweep.options(horizon))),
-                                &ns,
-                                &metrics,
-                            )
-                            .await
-                        {
+                        let options = crate::maintenance::busy_sweep_options(
+                            s.compaction_scheduler.sweep_options(sweep.options(horizon)),
+                            between_passes,
+                            crate::maintenance::sweep_busy_budget(),
+                        );
+                        let cycle = crate::maintenance::guarded_cycle(
+                            &ms,
+                            &sweep,
+                            Some(options),
+                            sweep_guard.beside_steps(),
+                            &ns,
+                            &metrics,
+                        )
+                        .await;
+                        drop(sweep_guard);
+                        resume_sweep = crate::maintenance::sweep_stopped_by_budget(&cycle);
+                        if let crate::maintenance::GuardedCycle::Swept(Err(e)) = cycle {
                             error!(namespace = %ns, error = %e, "orphan sweep failed");
                         }
                     } else {
                         // Between sweeps the window lease is still refreshed
-                        // every tick, under the sweep guard like every refresh.
-                        let _sweep_guard = s.compaction_scheduler.sweep_guard().await;
-                        let _ = crate::maintenance::guarded_cycle(&ms, &sweep, None, &ns, &metrics)
-                            .await;
+                        // every tick, under the sweep slot like every refresh
+                        // (it deletes nothing, so compaction steps go on).
+                        let _sweep_guard = s.compaction_scheduler.window_refresh_guard().await;
+                        let _ = crate::maintenance::guarded_cycle(
+                            &ms, &sweep, None, None, &ns, &metrics,
+                        )
+                        .await;
                     }
                     // Read-side fence probe (RFC-027): drop readiness if a
                     // peer writer's epoch has fenced this namespace, so a
@@ -1248,6 +1293,19 @@ impl NamespaceRegistry {
             .values()
             .filter(|slot| slot.initialized())
             .count()
+    }
+
+    /// The warm-up state of every open namespace (3.8: the
+    /// `namidb_warm_*` metrics).
+    pub(crate) async fn warm_reports(&self) -> Vec<namidb_storage::warm_status::WarmReport> {
+        let states: Vec<Arc<NamespaceState>> = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter_map(|slot| slot.get().cloned())
+            .collect();
+        states.iter().map(|state| state.warm.report()).collect()
     }
 
     /// `true` when no namespaces are open.
@@ -1313,6 +1371,9 @@ pub struct NamespaceState {
     /// 3.6 c-replica: the follower this namespace is served from on a read
     /// replica; `None` on a primary.
     pub(crate) replica: Option<Arc<crate::replica::ReplicaLink>>,
+    /// 3.8: the open-time warm-up, reported by this namespace's
+    /// `/v0/health` and awaited by `?ready=warm`.
+    pub(crate) warm: Arc<namidb_storage::warm_status::WarmStatus>,
 }
 
 impl NamespaceState {
@@ -1324,7 +1385,24 @@ impl NamespaceState {
     pub(crate) fn mark_retired(&self) {
         self.retired
             .store(true, std::sync::atomic::Ordering::Release);
+        // No task of this incarnation may reopen its writer from now on.
+        self.writer_health.mark_retired();
         self.cancel_maintenance();
+    }
+
+    /// A receiver of this incarnation's maintenance cancellation, for a task
+    /// started on its behalf outside the maintenance loops (3.8's search
+    /// index base build).
+    pub(crate) fn maintenance_cancel(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+
+    /// Track a task started on behalf of this incarnation, so eviction
+    /// cancels and joins it; aborted at once when eviction already fired.
+    pub(crate) fn adopt_maintenance_task(&self, handle: JoinHandle<()>) {
+        if let Some(late) = self.track_maintenance_task(handle) {
+            late.abort();
+        }
     }
 
     /// Wait until no one holds the writer mutex that was holding it when
@@ -1384,7 +1462,7 @@ impl NamespaceState {
                     // or not a batch is still in flight: a DDL, a flush or a
                     // maintenance install may have installed the batch the
                     // aborted committer sealed without acknowledging it
-                    // (rv-commit CP-7).
+                    //.
                     if let Some(group) = &self.group_commit {
                         if self.snapshot.manifest_version() != writer.manifest_version() {
                             self.snapshot.store(writer.owned_snapshot());
@@ -1407,6 +1485,20 @@ impl NamespaceState {
                                     namidb_query::exec::ExecError::Storage(e),
                                 ))),
                             }
+                        }
+                    }
+                    // 3.8: with `NAMIDB_COMMIT_ACK=body` the last
+                    // commit's pointer may still be owed: let it land, so
+                    // the next incarnation's claim does not wait for its
+                    // stall repair (nothing is lost either way).
+                    if writer.manifest_store().has_owed_pointer() {
+                        if let Err(error) = writer.settle_owed_pointer().await {
+                            warn!(
+                                namespace = %self.namespace,
+                                %error,
+                                "owed manifest pointer at eviction did not land; the next claim \
+                                 publishes it"
+                            );
                         }
                     }
                     // 3.7: the claim and the last commit or flush leave their
@@ -1664,6 +1756,10 @@ async fn complete_deferred_claim(
         match writer.complete_claim().await {
             Ok(()) => {
                 state.snapshot.store(writer.owned_snapshot());
+                // The claim counted the flushed property names too.
+                state
+                    .writer_health
+                    .set_stored_values(writer.stored_value_report().map(|r| r.to_string()));
                 let report = *writer.open_report();
                 observe_namespace_open(NamespaceOpenPhase::Claim, report.claim);
                 observe_namespace_open(NamespaceOpenPhase::WalList, report.wal_list);
@@ -1707,12 +1803,17 @@ async fn complete_deferred_claim(
 /// start or wake do not pay those round trips one at a time. Reads metadata
 /// only and stops on eviction.
 fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
-    if !metadata_prefetch_enabled() {
+    if !metadata_prefetch_enabled() || !state.warm.is_on() {
         return;
     }
     let snapshot = state.snapshot.load();
     let namespace = state.namespace.clone();
     let mut cancel = state.cancel_tx.subscribe();
+    let status = Arc::clone(&state.warm);
+    // 3.8: label count seeds, from the namespace's current snapshot.
+    // Held weakly, like the follow loop.
+    let seed_state = Arc::downgrade(state);
+    let mut partitions_cancel = state.cancel_tx.subscribe();
     // 3.6 fcold: after the open-time warm-up, keep warming what each flush
     // or compaction publishes (`NAMIDB_WARM_PUBLISHED`). Held weakly: the
     // loop never keeps an evicted namespace alive.
@@ -1724,7 +1825,15 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
         let owned = snapshot.arc();
         let work = async {
             let snapshot = owned.borrow();
-            snapshot.prefetch_read_metadata().await
+            let (prefetched, ()) = tokio::join!(
+                snapshot.prefetch_read_metadata_with(Some(&status)),
+                namidb_storage::warm_status::warm_count_seeds(
+                    move || seed_state.upgrade().map(|state| state.snapshot.load()),
+                    &status,
+                    namidb_storage::warm_status::CountSeedBudget::from_env(),
+                )
+            );
+            prefetched
         };
         tokio::select! {
             biased;
@@ -1746,12 +1855,43 @@ fn spawn_metadata_prefetch(state: &Arc<NamespaceState>) {
                     deferred_ms = summary.deferred.as_millis() as u64,
                     "prefetched namespace read metadata"
                 ),
-                Err(error) => tracing::warn!(
-                    namespace = %namespace,
-                    error = %error,
-                    "namespace metadata prefetch stopped"
-                ),
+                Err(error) => {
+                    status.fail_unfinished(
+                        namidb_storage::warm_status::PREFETCH_PHASES,
+                        &error.to_string(),
+                    );
+                    tracing::warn!(
+                        namespace = %namespace,
+                        error = %error,
+                        "namespace metadata prefetch stopped"
+                    );
+                }
             },
+        }
+        // 3.8: then the partitions of every vector-index filter
+        // property (`NAMIDB_WARM_FILTER_SETS`), on a task of their own that
+        // eviction stops (its builds are cancelled with the namespace too).
+        // Over the flushed corpus only: it pins no memtable.
+        // 3.8: it is the warm-up's `filter_sets` phase, which
+        // holds readiness (bounded); never left pending.
+        if *cancel.borrow() {
+            status.skip(
+                namidb_storage::warm_status::PHASE_FILTER_SETS,
+                "namespace closed",
+            );
+        } else {
+            let partitions = namidb_query::filter_partition_warm(&owned.borrow());
+            let status = Arc::clone(&status);
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = partitions_cancel.changed() => status.skip(
+                        namidb_storage::warm_status::PHASE_FILTER_SETS,
+                        "namespace closed",
+                    ),
+                    () = crate::single_tenant_warm::warm_filter_sets(partitions, &status) => {}
+                }
+            });
         }
         // The follow loop below must not keep this snapshot (its memtable)
         // alive: it loads the current one on every poll.
@@ -3238,6 +3378,307 @@ mod tests {
             } else {
                 assert!(puts_twelfth < puts_every, "{measured:?}");
             }
+        }
+    }
+
+    /// A compaction a DDL requests on behalf of an evicted
+    /// incarnation (the property-index DDL, the search index DDL) starts no
+    /// worker, so nothing of the old incarnation runs against its writer.
+    #[tokio::test]
+    async fn an_owned_compaction_request_starts_nothing_for_a_retired_incarnation() {
+        let reg = evicting_registry("owned-compaction-retired", MaintenanceConfig::default());
+        let acme = reg.get_or_open("acme").await.expect("open acme");
+        acme.mark_retired();
+        let started = crate::maintenance::request_owned_compaction(
+            &acme.compaction_scheduler,
+            crate::metrics::CompactionTrigger::Ddl,
+            &acme.writer,
+            &acme.snapshot,
+            &acme.writer_health,
+            &acme.namespace,
+            &reg.metrics,
+            Some(&acme),
+        );
+        assert!(!started, "a worker started for a retired incarnation");
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                acme.compaction_scheduler.wait_idle()
+            )
+            .await
+            .is_ok(),
+            "the retired incarnation's scheduler has a worker"
+        );
+    }
+
+    /// The compaction worker a FULLTEXT/VECTOR DDL starts
+    /// for the new index's base (3.8) belongs to the incarnation the DDL
+    /// ran on. Eviction cancels and joins it like every maintenance task, so
+    /// it neither outlives the incarnation nor reopens the retired writer
+    /// and fences the replacement.
+    #[cfg(feature = "text-index")]
+    mod ddl_build_ownership {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use async_trait::async_trait;
+        use namidb_core::{NodeId, Schema, Value};
+        use namidb_storage::manifest::TextIndexDescriptor;
+        use namidb_storage::NodeWriteRecord;
+        use object_store::ObjectStore;
+        use tokio::sync::Notify;
+
+        use super::super::*;
+
+        /// Holds the first SST GET after `armed` is set, until `released`.
+        #[derive(Debug)]
+        struct GateSstGet {
+            inner: Arc<dyn ObjectStore>,
+            armed: AtomicBool,
+            started: Notify,
+            release: Notify,
+            released: AtomicBool,
+        }
+
+        impl std::fmt::Display for GateSstGet {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "GateSstGet({})", self.inner)
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for GateSstGet {
+            async fn put_opts(
+                &self,
+                location: &object_store::path::Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                location: &object_store::path::Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+            async fn get_opts(
+                &self,
+                location: &object_store::path::Path,
+                options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                if location.as_ref().contains("/sst/") && self.armed.swap(false, Ordering::SeqCst) {
+                    self.started.notify_one();
+                    while !self.released.load(Ordering::SeqCst) {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(50),
+                            self.release.notified(),
+                        )
+                        .await;
+                    }
+                }
+                self.inner.get_opts(location, options).await
+            }
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locations)
+            }
+        }
+
+        async fn load_docs(state: &NamespaceState) {
+            for flush in 0..2 {
+                let mut writer = state.writer.lock().await;
+                for n in 0..50 {
+                    writer
+                        .upsert_node(
+                            "Doc",
+                            NodeId::new(),
+                            &NodeWriteRecord {
+                                properties: BTreeMap::from([(
+                                    "body".into(),
+                                    Value::Str(format!("pension {flush} {n}")),
+                                )]),
+                                schema_version: 0,
+                                labels: vec![],
+                            },
+                        )
+                        .unwrap();
+                }
+                writer.commit_batch().await.unwrap();
+                writer.flush(Schema::empty()).await.unwrap();
+                state.snapshot.store(writer.owned_snapshot());
+            }
+        }
+
+        /// Only a namespace without live readers is evictable. A
+        /// maintenance read of `state` may still be running when the test
+        /// evicts it: in a test process shared with other tests, the
+        /// process-wide build slots and foreground duty cycle slow such reads
+        /// down. Wait for them to end instead of racing them.
+        async fn wait_for_no_live_readers(state: &NamespaceState) {
+            let quiet_by = tokio::time::Instant::now() + Duration::from_secs(30);
+            while state.snapshot.has_live_readers() {
+                assert!(
+                    tokio::time::Instant::now() < quiet_by,
+                    "{:?} still has live readers after 30 s",
+                    state.namespace
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_ddl_started_base_build_does_not_outlive_eviction() {
+            let (inner, _) = namidb_storage::parse_uri("memory://xconc-evict").unwrap();
+            let gate = Arc::new(GateSstGet {
+                inner,
+                armed: AtomicBool::new(false),
+                started: Notify::new(),
+                release: Notify::new(),
+                released: AtomicBool::new(false),
+            });
+            let store: Arc<dyn ObjectStore> = gate.clone();
+            let metrics = Metrics::new(env!("CARGO_PKG_VERSION"), Duration::ZERO);
+            let reg = Arc::new(NamespaceRegistry::new(
+                store,
+                String::new(),
+                1,
+                Duration::ZERO,
+                metrics,
+                MaintenanceConfig::default(),
+            ));
+            let acme = reg.get_or_open("acme").await.expect("open acme");
+            load_docs(&acme).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            // The DDL, as `apply_create_fulltext_index` runs it, then its
+            // base build, owned by this incarnation (as the DDL handlers pass).
+            {
+                let mut writer = acme.writer.lock().await;
+                writer
+                    .register_text_index(
+                        TextIndexDescriptor::new(
+                            "doc_ft".into(),
+                            "Doc".into(),
+                            vec!["body".into()],
+                        ),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                writer.start_idle_search_generations().await.unwrap();
+                acme.snapshot.store(writer.owned_snapshot());
+            }
+            gate.armed.store(true, Ordering::SeqCst);
+            crate::maintenance::schedule_new_search_index_build(
+                &acme.compaction_scheduler,
+                &acme.writer,
+                &acme.snapshot,
+                &acme.writer_health,
+                &acme.namespace,
+                &reg.metrics,
+                Some(&acme),
+            );
+            tokio::time::timeout(Duration::from_secs(10), gate.started.notified())
+                .await
+                .expect("the DDL-started pass reaches its first SST GET");
+            let old_scheduler = Arc::clone(&acme.compaction_scheduler);
+
+            // Evict acme (cap 1): open beta. Eviction quiesces acme.
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            // The blocked GET holds no reader of acme.
+            wait_for_no_live_readers(&acme).await;
+            let beta = tokio::time::timeout(Duration::from_secs(10), reg.get_or_open("beta"))
+                .await
+                .expect("eviction finished while the DDL build is blocked")
+                .expect("open beta");
+            assert!(acme.is_retired(), "acme was evicted");
+            let still_active =
+                tokio::time::timeout(Duration::from_millis(500), old_scheduler.wait_idle())
+                    .await
+                    .is_err();
+            assert!(
+                !still_active,
+                "the DDL-started worker of the retired incarnation outlived eviction"
+            );
+
+            // Reopen acme: the replacement incarnation claims the namespace.
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            wait_for_no_live_readers(&beta).await;
+            drop(beta);
+            let acme2 = tokio::time::timeout(Duration::from_secs(10), reg.get_or_open("acme"))
+                .await
+                .expect("reopen")
+                .expect("reopen acme");
+            let old_epoch = acme.writer.lock().await.current_manifest().epoch.as_u64();
+
+            // Release the held GET: the retired incarnation must neither
+            // install nor reopen its writer (which would fence the live
+            // one). The live incarnation's own maintenance may commit.
+            gate.released.store(true, Ordering::SeqCst);
+            gate.release.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            assert_eq!(
+                acme.writer.lock().await.current_manifest().epoch.as_u64(),
+                old_epoch,
+                "the retired incarnation reopened its writer after its replacement opened"
+            );
+
+            // The live incarnation writes, and all 100 documents are there.
+            let write = {
+                let mut writer = acme2.writer.lock().await;
+                writer
+                    .upsert_node(
+                        "Doc",
+                        NodeId::new(),
+                        &NodeWriteRecord {
+                            properties: BTreeMap::from([(
+                                "body".into(),
+                                Value::Str("after".into()),
+                            )]),
+                            schema_version: 0,
+                            labels: vec![],
+                        },
+                    )
+                    .unwrap();
+                writer.commit_batch().await
+            };
+            assert!(write.is_ok(), "the live incarnation was fenced: {write:?}");
+            let docs = {
+                let writer = acme2.writer.lock().await;
+                writer.snapshot().scan_label("Doc").await.unwrap().len()
+            };
+            assert_eq!(docs, 101, "every document survives");
         }
     }
 }

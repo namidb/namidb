@@ -1,4 +1,4 @@
-//! 3.6 r3-write (FIELD2-5): a compaction finished its merged SST's sidecars
+//! 3.6: a compaction finished its merged SST's sidecars
 //! (unique and equality postings, sorted and written through spool files)
 //! inline in its async prepare. On a large merge that held a runtime worker
 //! for seconds, and on a two-CPU server nothing else was answered meanwhile:

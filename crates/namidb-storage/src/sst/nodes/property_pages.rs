@@ -782,6 +782,132 @@ fn append_canonical_value(
     Ok(ValueExtent { offset, len, crc32 })
 }
 
+/// Refuse, before a node write is staged, a property value the property
+/// pages would refuse at flush ([`Error::PropertyKeyLimit`], naming the
+/// ceiling and its setting): a Map key longer than the property name limit,
+/// more elements than the element limit, or an encoded value larger than the
+/// value limit. 3.7.0 acknowledged such a value, then failed every flush of
+/// the namespace. The same bounded measure the flush runs (it stops at the
+/// first ceiling crossed, and encodes nothing), under the same settings.
+pub fn check_node_property_values(properties: &BTreeMap<String, Value>) -> Result<()> {
+    for (name, value) in properties {
+        check_node_property_value(name, value)?;
+    }
+    Ok(())
+}
+
+/// [`check_node_property_values`] for one property.
+pub fn check_node_property_value(name: &str, value: &Value) -> Result<()> {
+    static CONFIG: std::sync::OnceLock<NodePropertyPageConfig> = std::sync::OnceLock::new();
+    let config = CONFIG.get_or_init(|| NodePropertyPageConfig::from_env().unwrap_or_default());
+    // `Value::Stored` is a value an earlier release acknowledged, carried
+    // unchanged by an update of the node's other properties or labels
+    // (see `crate::flush::check_value_depth`); it never comes from a
+    // statement.
+    if matches!(
+        value,
+        Value::Stored(_)
+            | Value::Null
+            | Value::Bool(_)
+            | Value::I64(_)
+            | Value::F64(_)
+            | Value::Date(_)
+            | Value::DateTime(_)
+    ) {
+        return Ok(());
+    }
+    // A value decoded from a stored record nested past the decode cut
+    // holds one below its top: acknowledged too, and carried as is.
+    if crate::flush::holds_stored(value) {
+        return Ok(());
+    }
+    let mut elements = 0u64;
+    let Err(error) = measure_value(value, 0, &mut elements, config) else {
+        return Ok(());
+    };
+    let text = error.to_string();
+    let (setting, limit) = if text.contains("Map key") {
+        (
+            "NAMIDB_NODE_PROPERTY_MAX_NAME_BYTES",
+            config.max_property_name_bytes as u64,
+        )
+    } else if text.contains("elements exceed") {
+        (
+            "NAMIDB_NODE_PROPERTY_MAX_VALUE_ELEMENTS",
+            config.max_value_elements,
+        )
+    } else if text.contains("depth exceeds") {
+        (
+            "NAMIDB_NODE_PROPERTY_MAX_VALUE_DEPTH",
+            u64::from(config.max_value_depth),
+        )
+    } else {
+        (
+            "NAMIDB_NODE_PROPERTY_MAX_VALUE_BYTES",
+            config.max_value_bytes as u64,
+        )
+    };
+    Err(Error::PropertyKeyLimit {
+        detail: format!("node property `{name}` cannot be stored: {text}"),
+        limit,
+        setting,
+    })
+}
+
+/// The page limits [`node_properties_unstorable`] checks against (the
+/// environment's, read once).
+fn unstorable_check_config() -> &'static NodePropertyPageConfig {
+    static CONFIG: std::sync::OnceLock<NodePropertyPageConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| NodePropertyPageConfig::from_env().unwrap_or_default())
+}
+
+/// Whether no limit [`node_properties_unstorable`] checks is set below its
+/// default (value depth, elements, value bytes, name bytes). A row short
+/// enough to fit every default limit can then be skipped without decoding;
+/// with a lowered limit every row has to be checked.
+pub fn unstorable_limits_at_least_default() -> bool {
+    static AT_LEAST_DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AT_LEAST_DEFAULT.get_or_init(|| {
+        let config = unstorable_check_config();
+        let defaults = NodePropertyPageConfig::default();
+        config.max_value_depth >= defaults.max_value_depth
+            && config.max_value_elements >= defaults.max_value_elements
+            && config.max_value_bytes >= defaults.max_value_bytes
+            && config.max_property_name_bytes >= defaults.max_property_name_bytes
+    })
+}
+
+/// Why the property pages cannot store `properties` (a name or a value past
+/// a ceiling of the configured [`NodePropertyPageConfig`]), or `None`. The
+/// same checks the page builder runs, without encoding anything.
+pub fn node_properties_unstorable(properties: &BTreeMap<String, Value>) -> Option<String> {
+    let config = unstorable_check_config();
+    for (name, value) in properties {
+        if name.is_empty() || name.len() > config.max_property_name_bytes {
+            return Some(format!(
+                "property name of {} bytes (names of 1 to {} bytes can be stored)",
+                name.len(),
+                config.max_property_name_bytes
+            ));
+        }
+        if matches!(value, Value::Null) {
+            continue;
+        }
+        let mut elements = 0u64;
+        match measure_value(value, 0, &mut elements, config) {
+            Ok(len) if len > 0 && len <= config.max_value_bytes => {}
+            Ok(len) => {
+                return Some(format!(
+                    "property `{name}`: encoded value requires {len} bytes, above {}",
+                    config.max_value_bytes
+                ))
+            }
+            Err(error) => return Some(format!("property `{name}`: {error}")),
+        }
+    }
+    None
+}
+
 fn measure_value(
     value: &Value,
     depth: u16,
@@ -804,6 +930,14 @@ fn measure_value(
         )));
     }
     let len = match value {
+        // Kept as its stored text because it nests past the decode cut, so
+        // deeper than the pages keep.
+        Value::Stored(_) => {
+            return Err(Error::precondition(format!(
+                "node property Value depth exceeds {}",
+                config.max_value_depth
+            )))
+        }
         Value::Null => 1,
         Value::Bool(_) => 2,
         Value::I64(_) | Value::F64(_) | Value::DateTime(_) => 9,
@@ -930,6 +1064,11 @@ fn encode_value_streaming<W: Write>(
     output: &mut CanonicalValueWriter<'_, W>,
 ) -> Result<()> {
     match value {
+        Value::Stored(_) => {
+            return Err(Error::precondition(
+                "node property Value depth exceeds what the pages keep",
+            ))
+        }
         Value::Null => output.write(&[0])?,
         Value::Bool(value) => output.write(&[1, u8::from(*value)])?,
         Value::I64(value) => {
@@ -1056,6 +1195,59 @@ pub(crate) fn canonical_map_has_non_null(bytes: &[u8], key: &str) -> Result<bool
         decoder.skip(1)?;
     }
     Ok(false)
+}
+
+/// Hand every property name of a canonical property map (the property cell
+/// of a binary node record) to `name` with its position in the map, decoding
+/// no value. Answers `true` only when every property also passes
+/// [`node_properties_unstorable`] under the configured limits (name length,
+/// and each value's depth, elements, nested key length and encoded bytes,
+/// the same quantities it measures), so a caller can skip decoding the row;
+/// `false` means "decode the row to know", also for a cell that does not
+/// walk cleanly. Nothing is allocated: reading the names of a replayed node
+/// costs a walk over its bytes, not a decoded property tree.
+pub(crate) fn canonical_map_names_storable<'a>(
+    bytes: &'a [u8],
+    mut name: impl FnMut(usize, &'a str),
+) -> bool {
+    let config = unstorable_check_config();
+    let mut walker = ValueDecoder {
+        bytes,
+        cursor: 0,
+        elements: 0,
+        config,
+    };
+    if walker.read_u8().ok() != Some(11) {
+        return false;
+    }
+    let Ok(count) = walker.read_array::<4>().map(u32::from_le_bytes) else {
+        return false;
+    };
+    for index in 0..count as usize {
+        let Some(key) = bytes
+            .get(walker.cursor..)
+            .and_then(|rest| rest.get(..4))
+            .map(|len| u32::from_le_bytes(len.try_into().expect("four bytes")) as usize)
+            .and_then(|len| bytes.get(walker.cursor + 4..walker.cursor + 4 + len))
+        else {
+            return false;
+        };
+        if key.is_empty() || key.len() > config.max_property_name_bytes {
+            return false;
+        }
+        let Ok(key) = std::str::from_utf8(key) else {
+            return false;
+        };
+        walker.cursor += 4 + key.len();
+        name(index, key);
+        // Each property is measured on its own, as `measure_value` does.
+        walker.elements = 0;
+        let start = walker.cursor;
+        if walker.skip_value(0, true).is_err() || walker.cursor - start > config.max_value_bytes {
+            return false;
+        }
+    }
+    walker.cursor == bytes.len()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1472,6 +1664,22 @@ pub struct NodePropertyPageBuilder {
     last_ordinal: Option<u64>,
     node_count: u64,
     cell_count: u64,
+    /// Why these pages cannot be built ([`Self::push_sorted_or_refuse`]):
+    /// a stored row holds a name or value past the pages' ceilings.
+    refused: Option<String>,
+}
+
+/// What [`NodePropertyPageBuilder::finish_or_refuse`] produced.
+#[derive(Debug)]
+pub enum NodePropertyPagesBuild {
+    /// The pages, ready to upload.
+    Pages(NodePropertyPageUpload),
+    /// A row of the SST holds a property name or value the pages cannot
+    /// store (one that an earlier release acknowledged, or more names than
+    /// the catalog holds): the SST is written without pages, and readers take
+    /// every property from its Parquet body, which holds them exactly (as for
+    /// an SST written before the pages existed). The text says which ceiling.
+    Refused(String),
 }
 
 impl NodePropertyPageBuilder {
@@ -1490,6 +1698,7 @@ impl NodePropertyPageBuilder {
             last_ordinal: None,
             node_count: 0,
             cell_count: 0,
+            refused: None,
         })
     }
 
@@ -1557,6 +1766,69 @@ impl NodePropertyPageBuilder {
         self.last_node_id = Some(node_id);
         self.last_ordinal = Some(ordinal);
         Ok(())
+    }
+
+    /// [`Self::push_sorted`] for a flush or a compaction, which must write
+    /// every stored row whatever it holds: a row whose property name or value
+    /// the pages cannot store (a ceiling of [`NodePropertyPageConfig`])
+    /// abandons the pages instead of failing, and [`Self::finish_or_refuse`]
+    /// then says why. Out-of-order rows and I/O failures still fail.
+    pub fn push_sorted_or_refuse(
+        &mut self,
+        node_id: [u8; 16],
+        ordinal: u64,
+        properties: &BTreeMap<String, Value>,
+    ) -> Result<()> {
+        if self
+            .last_node_id
+            .is_some_and(|previous| node_id <= previous)
+        {
+            return Err(Error::precondition(
+                "node property rows must be strictly NodeId-sorted",
+            ));
+        }
+        if self
+            .last_ordinal
+            .is_some_and(|previous| ordinal <= previous)
+        {
+            return Err(Error::precondition(
+                "node property ordinals must be strictly ascending",
+            ));
+        }
+        if self.refused.is_none() {
+            match self.push_sorted(node_id, ordinal, properties) {
+                Ok(()) => return Ok(()),
+                // Every content ceiling of the pages is a precondition; the
+                // order was checked above.
+                Err(Error::Precondition(reason)) => {
+                    // Free the scratch the abandoned pages held.
+                    self.sorter = CellSorter::new(self.config.sort_memory_bytes);
+                    self.refused = Some(reason);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.node_count = self
+            .node_count
+            .checked_add(1)
+            .ok_or_else(|| Error::invariant("node property node count exceeds u64"))?;
+        self.last_node_id = Some(node_id);
+        self.last_ordinal = Some(ordinal);
+        Ok(())
+    }
+
+    /// [`Self::finish`] for a builder fed by [`Self::push_sorted_or_refuse`]:
+    /// the pages, or why the SST goes without them (a row past a ceiling, or
+    /// a catalog past its name count or bytes).
+    pub fn finish_or_refuse(self) -> Result<NodePropertyPagesBuild> {
+        if let Some(reason) = self.refused {
+            return Ok(NodePropertyPagesBuild::Refused(reason));
+        }
+        match self.finish() {
+            Ok(upload) => Ok(NodePropertyPagesBuild::Pages(upload)),
+            Err(Error::Precondition(reason)) => Ok(NodePropertyPagesBuild::Refused(reason)),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn finish(self) -> Result<NodePropertyPageUpload> {
@@ -3553,6 +3825,13 @@ impl ValueDecoder<'_> {
     /// Advance past one encoded value with the same bounds checks as
     /// [`Self::decode`], building nothing.
     fn skip(&mut self, depth: u16) -> Result<()> {
+        self.skip_value(depth, false)
+    }
+
+    /// [`Self::skip`], also refusing a nested map key longer than the
+    /// configured name ceiling when `check_keys` is set (as
+    /// [`Self::decode`] and `measure_value` do).
+    fn skip_value(&mut self, depth: u16, check_keys: bool) -> Result<()> {
         if depth > self.config.max_value_depth {
             return Err(corrupted(format!(
                 "node property Value depth exceeds {}",
@@ -3601,15 +3880,20 @@ impl ValueDecoder<'_> {
                 let count = self.read_collection_count()?;
                 self.require_future_elements(count)?;
                 for _ in 0..count {
-                    self.skip(depth + 1)?;
+                    self.skip_value(depth + 1, check_keys)?;
                 }
             }
             11 => {
                 let count = self.read_collection_count()?;
                 self.require_future_elements(count)?;
                 for _ in 0..count {
-                    self.read_length_prefixed()?;
-                    self.skip(depth + 1)?;
+                    let key = self.read_length_prefixed()?;
+                    if check_keys && key.len() > self.config.max_property_name_bytes {
+                        return Err(corrupted(
+                            "node property Map key exceeds configured name ceiling",
+                        ));
+                    }
+                    self.skip_value(depth + 1, check_keys)?;
                 }
             }
             other => {
@@ -3621,6 +3905,7 @@ impl ValueDecoder<'_> {
         Ok(())
     }
 
+    #[inline(always)]
     fn read_u8(&mut self) -> Result<u8> {
         let byte = *self
             .bytes
@@ -3630,6 +3915,7 @@ impl ValueDecoder<'_> {
         Ok(byte)
     }
 
+    #[inline(always)]
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self
             .read_exact(N)?
@@ -3637,6 +3923,7 @@ impl ValueDecoder<'_> {
             .expect("exact node property slice length"))
     }
 
+    #[inline(always)]
     fn read_exact(&mut self, len: usize) -> Result<&[u8]> {
         let end = self
             .cursor
@@ -3650,11 +3937,13 @@ impl ValueDecoder<'_> {
         Ok(bytes)
     }
 
+    #[inline(always)]
     fn read_length_prefixed(&mut self) -> Result<&[u8]> {
         let len = u32::from_le_bytes(self.read_array()?) as usize;
         self.read_exact(len)
     }
 
+    #[inline(always)]
     fn read_collection_count(&mut self) -> Result<usize> {
         let count = u32::from_le_bytes(self.read_array()?) as usize;
         if count as u64 > self.config.max_value_elements {
@@ -3666,6 +3955,7 @@ impl ValueDecoder<'_> {
         Ok(count)
     }
 
+    #[inline(always)]
     fn require_future_elements(&self, count: usize) -> Result<()> {
         if self
             .elements
@@ -3680,6 +3970,7 @@ impl ValueDecoder<'_> {
         Ok(())
     }
 
+    #[inline(always)]
     fn consume_leaf_elements(&mut self, count: usize) -> Result<()> {
         self.elements = self
             .elements
@@ -4010,6 +4301,100 @@ mod tests {
     use object_store::path::Path;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
+    /// The names walk of a binary property cell names every property in
+    /// order and answers `true` only for a cell whose values all pass the
+    /// page checks; anything else (a value past a limit, a malformed cell)
+    /// answers `false`, so the caller decodes that row.
+    #[test]
+    fn canonical_map_names_walk_matches_the_page_checks() {
+        let walk = |cell: &[u8]| {
+            let mut names = Vec::new();
+            let storable = canonical_map_names_storable(cell, |index, name| {
+                names.push((index, name.to_string()))
+            });
+            (storable, names)
+        };
+        let properties = BTreeMap::from([
+            ("a".to_string(), Value::I64(1)),
+            (
+                "l".to_string(),
+                Value::List((0..1_000).map(Value::I64).collect()),
+            ),
+            (
+                "m".to_string(),
+                Value::Map(BTreeMap::from([
+                    ("x".to_string(), Value::Null),
+                    ("y".to_string(), Value::List(vec![Value::Str("z".into())])),
+                ])),
+            ),
+            ("n".to_string(), Value::Null),
+            ("v".to_string(), Value::Vec(vec![0.5; 16])),
+        ]);
+        let cell = encode_canonical_value(&Value::Map(properties.clone())).unwrap();
+        let (storable, names) = walk(&cell);
+        assert!(storable);
+        assert_eq!(node_properties_unstorable(&properties), None);
+        let want: Vec<(usize, String)> = properties.keys().cloned().enumerate().collect();
+        assert_eq!(names, want);
+
+        // Cells built by hand, past one limit each.
+        fn cell_of(entries: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+            let mut cell = vec![11];
+            cell.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (name, value) in entries {
+                cell.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                cell.extend_from_slice(name);
+                cell.extend_from_slice(value);
+            }
+            cell
+        }
+        let int = |value: i64| {
+            let mut out = vec![2];
+            out.extend_from_slice(&value.to_le_bytes());
+            out
+        };
+        let mut nested_key = vec![11];
+        nested_key.extend_from_slice(&1u32.to_le_bytes());
+        nested_key.extend_from_slice(&1025u32.to_le_bytes());
+        nested_key.extend_from_slice(&[b'k'; 1025]);
+        nested_key.extend_from_slice(&int(1));
+        let mut deep = Vec::new();
+        for _ in 0..=NodePropertyPageConfig::default().max_value_depth {
+            deep.push(10);
+            deep.extend_from_slice(&1u32.to_le_bytes());
+        }
+        deep.extend_from_slice(&int(1));
+        let long_name = vec![b'n'; 1025];
+        // A string one byte past the value ceiling, and a list one element
+        // past the element ceiling (each refused by the page checks).
+        let config = unstorable_check_config();
+        let mut too_long = vec![4];
+        too_long.extend_from_slice(&(config.max_value_bytes as u32).to_le_bytes());
+        too_long.resize(5 + config.max_value_bytes, b's');
+        let mut too_many = vec![10];
+        too_many.extend_from_slice(&(config.max_value_elements as u32).to_le_bytes());
+        too_many.resize(too_many.len() + config.max_value_elements as usize, 0);
+        let plain = cell_of(&[(b"a", int(1))]);
+        assert!(walk(&plain).0);
+        for (case, cell) in [
+            (
+                "nested map key of 1,025 bytes",
+                cell_of(&[(b"a", nested_key)]),
+            ),
+            ("value past the depth limit", cell_of(&[(b"a", deep)])),
+            ("name of 1,025 bytes", cell_of(&[(&long_name, int(1))])),
+            ("empty name", cell_of(&[(b"", int(1))])),
+            ("truncated", plain[..plain.len() - 1].to_vec()),
+            ("trailing byte", [plain.as_slice(), &[0]].concat()),
+            ("not a map", int(1)),
+            ("name not UTF-8", cell_of(&[(&[0xff], int(1))])),
+            ("value past the byte limit", cell_of(&[(b"a", too_long)])),
+            ("value past the element limit", cell_of(&[(b"a", too_many)])),
+        ] {
+            assert!(!walk(&cell).0, "{case}");
+        }
+    }
+
     fn node_id(value: u64) -> [u8; 16] {
         let mut id = [0u8; 16];
         id[8..].copy_from_slice(&value.to_be_bytes());
@@ -4203,7 +4588,7 @@ mod tests {
                     "embedding".into(),
                     Value::Vec((0..1024).map(|value| value as f32 + row as f32).collect()),
                 ),
-                ("title".into(), Value::Str(format!("Articulo {row}"))),
+                ("title".into(), Value::Str(format!("Section {row}"))),
             ]);
             builder
                 .push_sorted(node_id(row + 1), row, &properties)
@@ -4218,7 +4603,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows[0].properties["title"],
-            PropertyCell::Value(Value::Str("Articulo 49".into()))
+            PropertyCell::Value(Value::Str("Section 49".into()))
         );
         assert_eq!(stats.payload_pages, 1);
         assert!(
@@ -4310,7 +4695,7 @@ mod tests {
             .push_sorted(
                 node_id(1),
                 1,
-                &BTreeMap::from([("title".into(), Value::Str("Ley".into()))]),
+                &BTreeMap::from([("title".into(), Value::Str("Doc".into()))]),
             )
             .unwrap();
         let (sst_id, body, _) = collect_upload(builder.finish().unwrap());
@@ -4353,7 +4738,7 @@ mod tests {
                     &BTreeMap::from([
                         ("embedding".into(), Value::Vec(vec![row as f32; 64])),
                         ("flag".into(), Value::Bool(row % 2 == 0)),
-                        ("title".into(), Value::Str(format!("Articulo {row}"))),
+                        ("title".into(), Value::Str(format!("Section {row}"))),
                     ]),
                 )
                 .unwrap();

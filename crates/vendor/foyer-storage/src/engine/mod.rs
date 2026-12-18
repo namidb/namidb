@@ -192,6 +192,24 @@ where
     ///
     /// `close` will wait for all ongoing flush and reclaim tasks to finish.
     fn close(&self) -> BoxFuture<'static, Result<()>>;
+
+    /// namidb patch: entries the engine's in-memory index holds now and an
+    /// estimate of that index's heap bytes, for engines that keep one.
+    fn index_usage(&self) -> Option<IndexUsage> {
+        None
+    }
+}
+
+/// namidb patch: size of a disk cache engine's in-memory index (see
+/// [`Engine::index_usage`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexUsage {
+    /// Entries the index holds (addresses and tombstones).
+    pub entries: usize,
+    /// Estimated heap bytes of the index tables, from their allocated
+    /// capacity (a table never shrinks, so this can exceed what `entries`
+    /// alone would need).
+    pub heap_bytes: usize,
 }
 
 pub mod block;

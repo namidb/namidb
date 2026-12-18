@@ -412,6 +412,35 @@ impl DecodedPage {
             Self::Values(_) | Self::Typed(_) => {}
         }
     }
+
+    /// [`Self::fill_map`] keeping only the properties named in `keys`
+    /// (sorted): a shredded page reads only those columns, a map page
+    /// clones only those values (3.8 relationship projection).
+    fn fill_keys(&self, at: usize, keys: &[String], out: &mut BTreeMap<String, Value>) {
+        match self {
+            Self::Maps(rows) => {
+                if let Some(Some(map)) = rows.get(at) {
+                    for key in keys {
+                        if let Some(value) = map.get(key) {
+                            out.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            Self::Shredded(columns) => {
+                for key in keys {
+                    if let Ok(index) =
+                        columns.binary_search_by(|(name, _)| name.as_ref().cmp(key.as_str()))
+                    {
+                        if let Some(value) = columns[index].1.get(at) {
+                            out.insert(key.clone(), value);
+                        }
+                    }
+                }
+            }
+            Self::Values(_) | Self::Typed(_) => {}
+        }
+    }
 }
 
 /// Whether pages are held typed (`NAMIDB_EDGE_PROPERTY_TYPED_PAGES`).
@@ -430,7 +459,9 @@ fn type_rows(rows: Vec<Option<String>>, overflow: bool, typed: bool) -> Option<D
         for row in rows {
             out.push(match row {
                 None => None,
-                Some(json) => Some(serde_json::from_str::<BTreeMap<String, Value>>(&json).ok()?),
+                Some(json) => {
+                    Some(crate::flush::json_from_str_deep::<BTreeMap<String, Value>>(&json).ok()?)
+                }
             });
         }
         Some(if typed {
@@ -443,7 +474,7 @@ fn type_rows(rows: Vec<Option<String>>, overflow: bool, typed: bool) -> Option<D
         for row in rows {
             out.push(match row {
                 None => None,
-                Some(json) => Some(serde_json::from_str::<Value>(&json).ok()?),
+                Some(json) => Some(crate::flush::json_from_str_deep::<Value>(&json).ok()?),
             });
         }
         Some(if typed {
@@ -731,6 +762,14 @@ impl PageColumn {
             page.fill_map(at, out);
         }
     }
+
+    /// [`Self::fill_map`] keeping only the properties named in `keys`
+    /// (sorted).
+    pub(crate) fn fill_keys(&self, row: u64, keys: &[String], out: &mut BTreeMap<String, Value>) {
+        if let Some((at, page)) = self.page(row) {
+            page.fill_keys(at, keys, out);
+        }
+    }
 }
 
 /// One stream's load: absent from the SST, decoded, or not cacheable (read
@@ -915,6 +954,26 @@ impl TypedEdgeColumns {
             column.fill_map(row, &mut out);
         }
         for (name, column) in &self.declared {
+            if let Some(value) = column.value(row) {
+                out.insert(name.clone(), value);
+            }
+        }
+        out
+    }
+
+    /// [`Self::properties`] restricted to the properties named in `keys`
+    /// (sorted): the same values for those keys, built without the others
+    /// (3.8 relationship projection). The caller loads only the declared
+    /// streams it keeps.
+    pub(crate) fn properties_keys(&self, row: u64, keys: &[String]) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        if let Some(column) = &self.overflow {
+            column.fill_keys(row, keys, &mut out);
+        }
+        for (name, column) in &self.declared {
+            if keys.binary_search(name).is_err() {
+                continue;
+            }
             if let Some(value) = column.value(row) {
                 out.insert(name.clone(), value);
             }

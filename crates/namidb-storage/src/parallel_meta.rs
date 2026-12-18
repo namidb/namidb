@@ -247,7 +247,7 @@ pub(crate) fn note_commit<'a>(
     }
 }
 
-/// 3.6 cf-writes (WP-3): `NAMIDB_REPLICA_CARRY_TOLERATES_PARALLEL_SEQ`
+/// 3.6: `NAMIDB_REPLICA_CARRY_TOLERATES_PARALLEL_SEQ`
 /// (default on): a replica keeps its carried caches across a commit that
 /// only moved a maintained type's `last_seq` (every commit that writes a
 /// parallel relationship does); readers use only which types are
@@ -393,12 +393,12 @@ impl ParallelMetaCollector {
             return Ok(());
         }
         let mut properties: BTreeMap<String, Value> = match &record.overflow_json {
-            Some(json) => serde_json::from_str(json)?,
+            Some(json) => crate::flush::json_from_str_deep(json)?,
             None => BTreeMap::new(),
         };
         for (name, encoded) in self.declared.iter().zip(&record.declared_properties) {
             if let Some(encoded) = encoded {
-                properties.insert(name.clone(), serde_json::from_str(encoded)?);
+                properties.insert(name.clone(), crate::flush::json_from_str_deep(encoded)?);
             }
         }
         let Some(ordinals) = live_ordinals(properties)? else {

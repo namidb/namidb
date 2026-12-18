@@ -30,6 +30,7 @@ use namidb_storage::Snapshot;
 
 use super::expr::{evaluate, Params};
 use super::row::Row;
+use super::value::RuntimeValue;
 use super::walker::{execute_inner_with_routing, ExecError, PlanRouting};
 use crate::parser::{Expression, ExpressionKind};
 use crate::plan::LogicalPlan;
@@ -53,6 +54,31 @@ pub(crate) fn args_read_row(args: &[Expression]) -> bool {
 /// A `CallProcedure` whose arguments read the input row.
 pub(crate) fn is_row_procedure(plan: &LogicalPlan) -> bool {
     matches!(plan, LogicalPlan::CallProcedure { args, .. } if args_read_row(args))
+}
+
+/// 3.8: the subplan of an `OPTIONAL CALL proc(...) YIELD ... [WHERE ...]`,
+/// `Filter*(CallProcedure)`, whatever its arguments read. Every such
+/// subplan runs here: the YIELD WHERE may read the input row, which the
+/// procedure's records do not carry.
+pub(crate) fn is_optional_procedure(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Filter { input, .. } => is_optional_procedure(input),
+        LogicalPlan::CallProcedure { .. } => true,
+        _ => false,
+    }
+}
+
+/// The `CallProcedure` under the filters of `plan`, and the filters'
+/// predicates in evaluation order (innermost first).
+fn peel_filters(plan: &LogicalPlan) -> (&LogicalPlan, Vec<&Expression>) {
+    let mut predicates = Vec::new();
+    let mut cursor = plan;
+    while let LogicalPlan::Filter { input, predicate } = cursor {
+        predicates.push(predicate);
+        cursor = input;
+    }
+    predicates.reverse();
+    (cursor, predicates)
 }
 
 /// `args` with each argument that reads `row` replaced by a hidden parameter
@@ -98,24 +124,33 @@ fn invocation_key(args: &[Expression], row: &Row, params: &Params) -> Result<Str
     Ok(key)
 }
 
-/// The per-row `Apply` of a procedure whose arguments read the row. See the
-/// module docs.
+/// The per-row `Apply` of a procedure whose arguments read the row, or of
+/// an `OPTIONAL CALL` (`optional`: the YIELD names a row without a record
+/// gets as NULL). See the module docs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_procedure_rows(
     rows: Vec<Row>,
     subplan: &LogicalPlan,
+    optional: Option<&[String]>,
     snapshot: &Snapshot<'_>,
     params: &Params,
     routing: &PlanRouting,
     cap: Option<usize>,
 ) -> Result<Vec<Row>, ExecError> {
+    let (call, predicates) = peel_filters(subplan);
     let LogicalPlan::CallProcedure {
         namespace, args, ..
-    } = subplan
+    } = call
     else {
         return Err(ExecError::Runtime(
             "procedure apply over a non-procedure subplan".into(),
         ));
     };
+    let subplan = call;
+    // Arguments that read nothing: one invocation answers every row of the
+    // statement, not one per window.
+    let constant = !args_read_row(args);
+    let mut constant_records: Option<Vec<Row>> = None;
     let concurrency = match namespace.as_deref() {
         Some("search") | Some("db.index.vector") => RETRIEVAL_CONCURRENCY,
         _ => 1,
@@ -151,8 +186,25 @@ pub(crate) async fn apply_procedure_rows(
             }
             slots.push(slot);
         }
-        calls = calls.saturating_add(representatives.len());
         let mut results: Vec<Vec<Row>> = Vec::with_capacity(representatives.len());
+        if constant {
+            if constant_records.is_none() {
+                calls = calls.saturating_add(1);
+                constant_records = Some(
+                    execute_inner_with_routing(
+                        subplan,
+                        snapshot,
+                        params,
+                        Some(&window[0]),
+                        routing,
+                    )
+                    .await?,
+                );
+            }
+            results.push(constant_records.clone().unwrap_or_default());
+        } else {
+            calls = calls.saturating_add(representatives.len());
+        }
         let mut pending: FuturesOrdered<BoxFuture<'_, Result<Vec<Row>, ExecError>>> =
             FuturesOrdered::new();
         let mut started = 0usize;
@@ -172,17 +224,42 @@ pub(crate) async fn apply_procedure_rows(
                 None => break,
             }
         }
-        for (row, slot) in window.iter().zip(&slots) {
+        'rows: for (row, slot) in window.iter().zip(&slots) {
+            let mut matched = false;
             for record in &results[*slot] {
                 guard.tick()?;
                 if cap.is_some_and(|cap| out.len() >= cap) {
-                    break;
+                    break 'rows;
                 }
                 let mut merged = row.clone();
                 for (k, v) in &record.bindings {
                     merged.set(k.clone(), v.clone());
                 }
-                out.push(merged);
+                // `OPTIONAL CALL … YIELD … WHERE`: the filter belongs to the
+                // optional part and sees the input row.
+                let mut keep = true;
+                for predicate in &predicates {
+                    if evaluate(predicate, &merged, params)?.as_bool() != Some(true) {
+                        keep = false;
+                        break;
+                    }
+                }
+                if keep {
+                    matched = true;
+                    out.push(merged);
+                }
+            }
+            if !matched {
+                if let Some(pad) = optional {
+                    if cap.is_some_and(|cap| out.len() >= cap) {
+                        break 'rows;
+                    }
+                    let mut padded = row.clone();
+                    for name in pad {
+                        padded.set(name.clone(), RuntimeValue::Null);
+                    }
+                    out.push(padded);
+                }
             }
             meter.observe(&out)?;
         }

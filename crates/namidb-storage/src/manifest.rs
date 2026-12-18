@@ -250,6 +250,8 @@ impl Manifest {
         // pass on a claim that every SST of a type has one.
         crate::parallel_meta::drop_claims_when_disabled(&mut next);
         crate::format::stamp_feature_formats(&mut next);
+        // 3.8: format 5 while commits are acknowledged on the body.
+        crate::format::apply_commit_ack_format(&mut next);
         next
     }
 }
@@ -801,6 +803,15 @@ pub struct NodeLocatorDescriptor {
     pub entry_count: u64,
     #[serde(default)]
     pub property_pages: Option<NodePropertyPagesDescriptor>,
+    /// Why this SST has no property pages although it was written with them
+    /// on (3.8): a row holds a property name or value the pages cannot store
+    /// (acknowledged by an earlier release), or more names than their
+    /// catalog holds. Readers take every property from the Parquet body, as
+    /// they do for an SST written before the pages existed, and compaction
+    /// does not try to add pages to this SST on its own. Absent (and not
+    /// written) otherwise, so such a manifest reads as before in 3.7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_pages_refused: Option<String>,
 }
 
 /// Optional, range-readable schemaless property pages bound to one Nodes SST.
@@ -833,6 +844,16 @@ impl NodePropertyPagesDescriptor {
             && self.node_count == parent.row_count
             && self.size_bytes >= 272
     }
+}
+
+/// Why a Nodes SST was written without property pages, when a row held a
+/// property the pages cannot store (see
+/// [`NodeLocatorDescriptor::property_pages_refused`]).
+pub fn node_property_pages_refused(descriptor: &SstDescriptor) -> Option<&str> {
+    descriptor
+        .node_locator
+        .as_ref()
+        .and_then(|locator| locator.property_pages_refused.as_deref())
 }
 
 /// Discover the optional property object owned by a Nodes SST.
@@ -967,6 +988,13 @@ pub struct TextIndexDescriptor {
     /// manifest and refuse it by its storage-format stamp, never by a parse
     /// error.
     pub analyzer: Option<TextAnalyzer>,
+    /// 3.8: the analyzer an `ALTER FULLTEXT INDEX … SET OPTIONS` asked for,
+    /// while the background re-analysis that switches the index to it has
+    /// not installed yet. The index keeps serving with [`Self::analyzer`]
+    /// meanwhile; the install commit moves this value into `analyzer` and
+    /// clears it. Releases before 3.8 ignore the field and drop it when they
+    /// rewrite the manifest, which only cancels the pending change.
+    pub pending_analyzer: Option<TextAnalyzer>,
 }
 
 /// On-disk shape of a [`TextIndexDescriptor`].
@@ -997,6 +1025,11 @@ struct TextIndexDescriptorWire {
     /// any language index raises the storage format past it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopword_gaps: bool,
+    /// 3.8: see [`TextIndexDescriptor::pending_analyzer`]. Written in the
+    /// analyzer's own variant name (`spanish_stopword_gaps`, …): only 3.8+
+    /// reads it, and older releases ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_analyzer: Option<TextAnalyzer>,
 }
 
 /// The stemming language of a full-text index, as stored.
@@ -1027,6 +1060,7 @@ impl From<TextIndexDescriptorWire> for TextIndexDescriptor {
             label: wire.label,
             properties: wire.properties,
             analyzer,
+            pending_analyzer: wire.pending_analyzer,
         }
     }
 }
@@ -1056,6 +1090,7 @@ impl From<TextIndexDescriptor> for TextIndexDescriptorWire {
             language,
             stopwords: descriptor.analyzer.is_some_and(TextAnalyzer::stopwords),
             stopword_gaps: descriptor.analyzer.is_some_and(TextAnalyzer::stopword_gaps),
+            pending_analyzer: descriptor.pending_analyzer,
         }
     }
 }
@@ -1083,6 +1118,7 @@ impl TextIndexDescriptor {
             label,
             properties,
             analyzer: Some(analyzer),
+            pending_analyzer: None,
         }
     }
 
@@ -1098,6 +1134,24 @@ impl TextIndexDescriptor {
     /// background analyzer migration may rebuild it with the folded one.
     pub fn is_legacy_analyzer(&self) -> bool {
         self.analyzer.is_none()
+    }
+
+    /// The analyzer a background re-analysis should rebuild this index with,
+    /// if one is due: the one an `ALTER FULLTEXT INDEX` asked for
+    /// ([`Self::pending_analyzer`]), or the folded analyzer for a legacy
+    /// index nobody chose an analyzer for.
+    pub fn reanalysis_target(&self) -> Option<TextAnalyzer> {
+        match self.pending_analyzer {
+            Some(target) => Some(target),
+            None if self.is_legacy_analyzer() => Some(TextAnalyzer::Folded),
+            None => None,
+        }
+    }
+
+    /// Whether a background re-analysis is due for this index (see
+    /// [`Self::reanalysis_target`]).
+    pub fn needs_reanalysis(&self) -> bool {
+        self.reanalysis_target().is_some()
     }
 
     /// `true` iff this index covers `label` over exactly the `properties` set
@@ -1169,6 +1223,22 @@ pub struct ManifestStore {
     /// The advisory `current.json` this store has written and the one it
     /// still owes (see [`Self::cas_pointer_deferring_advisory`]).
     advisory: Arc<std::sync::Mutex<AdvisoryState>>,
+    /// 3.8: the pointer a body-acknowledged commit still owes (see
+    /// [`crate::commit_ack`]), shared by every clone of this store.
+    owed: Arc<std::sync::Mutex<OwedPointerState>>,
+}
+
+/// The owed pointer's completion: `Err` carries the reason it never landed.
+type OwedPointerDone =
+    futures::future::Shared<futures::future::BoxFuture<'static, std::result::Result<(), Arc<str>>>>;
+
+#[derive(Default)]
+struct OwedPointerState {
+    /// The version whose pointer create is in flight, and its completion.
+    owed: Option<(u64, OwedPointerDone)>,
+    /// A pointer that could not be published: every later commit on this
+    /// store fails (the session must be reopened; the claim publishes it).
+    failed: Option<(u64, Arc<str>)>,
 }
 
 #[derive(Debug, Default)]
@@ -1276,6 +1346,7 @@ impl ManifestStore {
             store,
             paths,
             advisory: Arc::new(std::sync::Mutex::new(AdvisoryState::default())),
+            owed: Arc::default(),
         }
     }
 
@@ -2136,6 +2207,9 @@ impl ManifestStore {
         pointer: ManifestPointer,
         defer_advisory: bool,
     ) -> Result<LoadedManifest> {
+        // 3.8: `p<v>` never lands before an owed `p<v-1>` (the family
+        // stays contiguous for the forward probes).
+        self.settle_owed_pointer().await?;
         let pointer_path = self.paths.pointer_version(pointer.version);
         let pointer_bytes: Bytes = serde_json::to_vec(&pointer)?.into();
         let put_res = match self.put_create(&pointer_path, pointer_bytes.clone()).await {
@@ -2147,7 +2221,7 @@ impl ManifestStore {
                 // deterministic), and a create whose response was lost is
                 // retried by the client into `AlreadyExists` too. Our commit
                 // is then durable and must be reported as committed, not as a
-                // CAS loss or fence (3.6 S1, outcome classification).
+                // CAS loss or fence (3.6, outcome classification).
                 let lost_to = if commit_outcome_check_enabled() {
                     self.pointer_create_lost_to(&pointer_path, &pointer, &pointer_bytes)
                         .await?
@@ -2255,7 +2329,7 @@ impl ManifestStore {
     }
 
     /// Classify a fence or CAS loss reported for a commit whose WAL segment
-    /// and manifest body at `version` both landed (3.6 S1): `Ok(())` when the
+    /// and manifest body at `version` both landed (3.6: `Ok(())` when the
     /// loss is definitive (the published pointer names another body, or the
     /// body there is another writer's), so `error` stands and a retry is
     /// safe; otherwise [`Error::CommitOutcomeUnknown`], since a pointer to our
@@ -2474,7 +2548,7 @@ impl ManifestStore {
                                     return Err(Error::OrphanManifestBody { version: next });
                                 }
                                 repair_passes += 1;
-                                // 3.6 gatefix2 (stress-r2-1): an adopted
+                                // 3.6: an adopted
                                 // orphan is the next base as published (its
                                 // pointer and body are in hand), so the
                                 // claim does not pay a LIST of the pointer
@@ -2597,7 +2671,7 @@ impl ManifestStore {
     ///   any in-flight commit window.
     ///
     /// Returns the adopted manifest, as loaded from its new pointer, when
-    /// this call published it (3.6 gatefix2: the caller claims on it without
+    /// this call published it (3.6: the caller claims on it without
     /// resolving the pointer again); `None` when the caller must reload.
     async fn repair_stalled_commit(&self, base: &LoadedManifest) -> Result<Option<LoadedManifest>> {
         let version = base.pointer.version.saturating_add(1);
@@ -2987,6 +3061,191 @@ impl ManifestStore {
         }
     }
 
+    /// 3.8: the error every commit on this store returns once an owed
+    /// pointer could not be published (`None` while none failed).
+    pub(crate) fn owed_pointer_failure(&self) -> Option<Error> {
+        let state = self
+            .owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .failed
+            .as_ref()
+            .map(|(version, reason)| owed_pointer_error(*version, reason))
+    }
+
+    /// Whether a body-acknowledged commit's pointer is still in flight.
+    pub fn has_owed_pointer(&self) -> bool {
+        self.owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owed
+            .is_some()
+    }
+
+    /// 3.8: wait until the pointer a body-acknowledged commit owes has
+    /// landed (`Ok` at once when none is owed). Every pointer create runs it
+    /// first, and the next body-acknowledged commit runs it beside its own
+    /// first round. Cancel-safe: the pointer create is its own task, and the
+    /// owed entry stays until a settle sees it finish.
+    ///
+    /// An owed pointer that could not be published fails this and every
+    /// later call with [`Error::CommitOutcomeUnknown`]: the commit it belongs
+    /// to is durable (its body and WAL segment landed) and the next claim's
+    /// stall repair publishes it, but this session must not commit on top.
+    pub async fn settle_owed_pointer(&self) -> Result<()> {
+        let (version, done) = {
+            let state = self
+                .owed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((version, reason)) = &state.failed {
+                return Err(owed_pointer_error(*version, reason));
+            }
+            match &state.owed {
+                Some((version, done)) => (*version, done.clone()),
+                None => return Ok(()),
+            }
+        };
+        let started = std::time::Instant::now();
+        let outcome = done.await;
+        crate::commit_ack::note_wait(started.elapsed());
+        let mut state = self
+            .owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .owed
+            .as_ref()
+            .is_some_and(|(owed, _)| *owed == version)
+        {
+            state.owed = None;
+        }
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(reason) => {
+                if state.failed.is_none() {
+                    state.failed = Some((version, reason.clone()));
+                }
+                Err(owed_pointer_error(version, &reason))
+            }
+        }
+    }
+
+    /// 3.8: a body-acknowledged commit at `pointer.version` owes its
+    /// pointer: create it in its own task (in the commit zone, retried, never
+    /// resolved by deleting the body) and register it as owed. The caller
+    /// settled the previous owed pointer and holds this version's
+    /// create-only body, so the advisory still owed now (the previous
+    /// version's) is proven the newest and rides beside the create, as in
+    /// the 3.7 commit.
+    pub(crate) fn owe_pointer(&self, pointer: &ManifestPointer) -> Result<()> {
+        let bytes: Bytes = serde_json::to_vec(pointer)?.into();
+        let version = pointer.version;
+        let advisory = self.pending_advisory();
+        let this = self.clone();
+        let task = tokio::spawn(crate::store_limit::commit_zone(async move {
+            let created = this.publish_owed_pointer(version, bytes.clone());
+            let advisory = async {
+                match advisory {
+                    Some((owed, owed_bytes)) => this.write_advisory_current(owed, owed_bytes).await,
+                    None => Ok(()),
+                }
+            };
+            let (created, advisory) = tokio::join!(created, advisory);
+            if let Err(error) = advisory {
+                warn!(
+                    error = %error,
+                    "advisory current.json PUT failed; it stays owed to the next commit"
+                );
+            }
+            created?;
+            this.defer_advisory(version, bytes);
+            Ok::<(), Error>(())
+        }));
+        let done: OwedPointerDone = futures::FutureExt::shared(Box::pin(async move {
+            match task.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(Arc::<str>::from(error.to_string())),
+                Err(join) => Err(Arc::<str>::from(format!(
+                    "the pointer task failed ({join})"
+                ))),
+            }
+        })
+            as futures::future::BoxFuture<'static, _>);
+        let mut state = self
+            .owed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        debug_assert!(
+            state.owed.is_none(),
+            "a body-acknowledged commit owes a pointer while another is still owed"
+        );
+        state.owed = Some((version, done));
+        Ok(())
+    }
+
+    /// Create the owed pointer `p<version>` with `bytes`, retrying transport
+    /// errors. `AlreadyExists` with the same bytes is success (a peer's stall
+    /// repair published this commit, or an earlier attempt landed with its
+    /// answer lost); with other bytes it is a terminal error (only a
+    /// namespace dropped and recreated under the same name can do that).
+    async fn publish_owed_pointer(&self, version: u64, bytes: Bytes) -> Result<()> {
+        use crate::op_timing::{timed_commit_io, CommitIoPart};
+        let path = self.paths.pointer_version(version);
+        let mut backoff = crate::commit_ack::OWED_POINTER_FIRST_BACKOFF;
+        let mut last: Option<Error> = None;
+        for attempt in 0..crate::commit_ack::owed_pointer_attempts() {
+            if attempt > 0 {
+                crate::commit_ack::note_retry();
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(crate::commit_ack::OWED_POINTER_MAX_BACKOFF);
+            }
+            match timed_commit_io(
+                CommitIoPart::PointerCas,
+                self.put_create(&path, bytes.clone()),
+            )
+            .await
+            {
+                Ok(_) => {
+                    crate::commit_ack::note_published(false);
+                    return Ok(());
+                }
+                Err(Error::ObjectStore(object_store::Error::AlreadyExists { .. })) => {
+                    let existing = match self.store.get(&path).await {
+                        Ok(got) => got.bytes().await,
+                        Err(error) => Err(error),
+                    };
+                    match existing {
+                        Ok(existing) if existing == bytes => {
+                            crate::commit_ack::note_published(true);
+                            return Ok(());
+                        }
+                        Ok(_) => {
+                            crate::commit_ack::note_failure();
+                            return Err(Error::invariant(format!(
+                                "the pointer p{version} of a body-acknowledged commit exists with \
+                                 other bytes (was the namespace dropped and recreated?)"
+                            )));
+                        }
+                        Err(error) => last = Some(Error::ObjectStore(error)),
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        version,
+                        attempt,
+                        error = %error,
+                        "owed manifest pointer create failed; retrying"
+                    );
+                    last = Some(error);
+                }
+            }
+        }
+        crate::commit_ack::note_failure();
+        Err(last.unwrap_or_else(|| Error::invariant("owed pointer create never ran")))
+    }
+
     fn pending_advisory(&self) -> Option<(u64, Bytes)> {
         self.advisory
             .lock()
@@ -3021,7 +3280,20 @@ pub fn commit_outcome_unknown(version: u64, detail: String) -> Error {
     }
 }
 
-/// 3.6 S1: `NAMIDB_COMMIT_OUTCOME_CHECK` (default on). A pointer create
+/// 3.8: the error of a commit made on a store whose owed pointer (of
+/// the body-acknowledged commit at `version`) could not be published.
+fn owed_pointer_error(version: u64, reason: &str) -> Error {
+    Error::CommitOutcomeUnknown {
+        version,
+        detail: format!(
+            "the pointer of the body-acknowledged commit at version {version} could not be \
+             published ({reason}); that commit is durable and the next claim publishes it, but \
+             this writer session must be reopened"
+        ),
+    }
+}
+
+/// 3.6: `NAMIDB_COMMIT_OUTCOME_CHECK` (default on). A pointer create
 /// that answers `AlreadyExists` reads the pointer back and is a success when
 /// it holds this commit's exact bytes (a peer's stall repair published it),
 /// and a fence or CAS loss after the commit's WAL segment and body landed is
@@ -3035,7 +3307,7 @@ pub fn commit_outcome_check_enabled() -> bool {
     })
 }
 
-/// 3.6 gatefix2 (stress-r2-1): whether a claim that adopted an orphan body
+/// 3.6: whether a claim that adopted an orphan body
 /// claims on it as published instead of resolving the pointer family again
 /// (a LIST that grows with retention). `NAMIDB_CLAIM_ADOPTED_BASE=0`
 /// reloads, as 3.6.0-rc2 did.
@@ -3934,7 +4206,7 @@ mod tests {
         assert!(report.rounds <= 3, "{} claim rounds", report.rounds);
     }
 
-    /// 3.6 gatefix2 (stress-r2-1): the repair hands the adopted manifest
+    /// 3.6: the repair hands the adopted manifest
     /// back exactly as a load of the new pointer returns it, so the claim
     /// builds on it without a LIST of the pointer family.
     #[tokio::test]
@@ -4015,6 +4287,7 @@ mod tests {
                 page_count: 1,
                 content_xxh3: 7,
             }),
+            property_pages_refused: None,
         });
         orphan.ssts.push(descriptor);
         store
@@ -4521,7 +4794,7 @@ mod tests {
 
     #[tokio::test]
     async fn cas_pointer_create_conflict_with_our_bytes_is_our_commit() {
-        // 3.6 S1: the pointer already holds exactly the bytes this create
+        // 3.6: the pointer already holds exactly the bytes this create
         // sends (a peer's stall repair published our body, or a retried
         // create): the commit is durable and is reported as committed.
         let (store, paths) = store();
@@ -4952,6 +5225,7 @@ mod tests {
                 page_count: 6,
                 content_xxh3: 0xA11C_E55A_1234_5678,
             }),
+            property_pages_refused: None,
         });
         let s = serde_json::to_string(&d).unwrap();
         let back: SstDescriptor = serde_json::from_str(&s).unwrap();
@@ -4972,6 +5246,7 @@ mod tests {
             size_bytes: 4096,
             entry_count: descriptor.row_count,
             property_pages: None,
+            property_pages_refused: None,
         });
         let mut value = serde_json::to_value(descriptor).unwrap();
         value["node_locator"]

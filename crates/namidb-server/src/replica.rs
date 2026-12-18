@@ -259,6 +259,12 @@ static BOOT: OnceLock<Option<ReplicaSettings>> = OnceLock::new();
 /// Set this process's role before [`crate::run`] (the binary calls it from
 /// its `--role` flag). Without a call, `NAMIDB_ROLE` decides.
 pub fn configure(role: Role, settings: ReplicaSettings) {
+    // 3.8: a replica process hosts follower namespaces only, so its
+    // followers' private node-view caches take the node-view tier's place
+    // inside the cache maximum (`namidb_storage::set_replica_process`). Set
+    // here, by the binary at boot, before storage opens; in-process tests
+    // that run a primary next to followers never call this.
+    namidb_storage::set_replica_process(role == Role::Replica);
     let _ = BOOT.set((role == Role::Replica).then_some(settings));
 }
 
@@ -321,7 +327,7 @@ static COUNTERS: Counters = Counters {
 /// Every live link, for the metrics page (pruned as links drop).
 static LINKS: Mutex<Vec<Weak<ReplicaLink>>> = Mutex::new(Vec::new());
 
-// 3.6 gate r3 (F4)
+// 3.6
 /// Every live link (shutdown releases their leases).
 pub(crate) fn live_links() -> Vec<Arc<ReplicaLink>> {
     let mut links = LINKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -347,7 +353,7 @@ pub(crate) enum Refusal {
 const NOT_PRIMARY_MESSAGE: &str =
     "this server is a read replica and does not accept writes; send writes to the primary";
 
-// 3.6 gate r3 (F6)
+// 3.6
 /// The Bolt refusal names the remedy: a driver connected with `bolt://`
 /// straight to a replica retries `NotALeader` inside managed transactions
 /// until its retry window ends.
@@ -371,51 +377,38 @@ impl Refusal {
     /// `replica_stale`, each with `X-NamiDB-Role: replica`.
     pub(crate) fn into_response(self) -> Response {
         self.count();
+        // 3.8: built from the refusal contract (retryable, Retry-After
+        // only on the two retryable codes: 1 s behind, 2 s stale).
         let mut response = match self {
-            Refusal::NotPrimary => (
-                StatusCode::MISDIRECTED_REQUEST,
-                Json(serde_json::json!({
-                    "error": NOT_PRIMARY_MESSAGE,
-                    "code": "not_primary",
-                })),
-            )
-                .into_response(),
+            Refusal::NotPrimary => {
+                crate::refusal::Refusal::new("not_primary", NOT_PRIMARY_MESSAGE).into_response()
+            }
             Refusal::Behind { version, wanted } => {
-                let mut response = crate::with_retry_after(
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(serde_json::json!({
-                            "error": format!(
-                                "this read replica is at version {version}, below the requested \
-                                 minimum {wanted}; retry, or read from the primary"
-                            ),
-                            "code": "replica_behind",
-                            "version": version,
-                            "min_version": wanted,
-                        })),
-                    )
-                        .into_response(),
-                );
+                let mut response = crate::refusal::Refusal::new(
+                    "replica_behind",
+                    format!(
+                        "this read replica is at version {version}, below the requested \
+                         minimum {wanted}; retry, or read from the primary"
+                    ),
+                )
+                .field("version", version)
+                .field("min_version", wanted)
+                .into_response();
                 response.headers_mut().insert(
                     crate::version_token::VERSION_HEADER,
                     HeaderValue::from(version),
                 );
                 response
             }
-            Refusal::Stale { lag_ms } => crate::with_retry_after(
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({
-                        "error": format!(
-                            "this read replica could not confirm the latest version for \
-                             {lag_ms} ms; retry, or read from the primary"
-                        ),
-                        "code": "replica_stale",
-                        "lag_ms": lag_ms,
-                    })),
-                )
-                    .into_response(),
-            ),
+            Refusal::Stale { lag_ms } => crate::refusal::Refusal::new(
+                "replica_stale",
+                format!(
+                    "this read replica could not confirm the latest version for \
+                     {lag_ms} ms; retry, or read from the primary"
+                ),
+            )
+            .field("lag_ms", lag_ms)
+            .into_response(),
         };
         response
             .headers_mut()
@@ -448,6 +441,7 @@ pub(crate) fn refuses_before_plan(parsed: &CypherQuery) -> bool {
         || parsed.as_create_fulltext_index().is_some()
         || parsed.as_drop_vector_index().is_some()
         || parsed.as_drop_fulltext_index().is_some()
+        || parsed.as_alter_fulltext_index().is_some()
         || parsed.as_create_constraint().is_some()
         || parsed.as_drop_constraint().is_some()
         || parsed.as_create_index().is_some()
@@ -504,7 +498,7 @@ pub struct ReplicaLink {
     /// Unix ms of the last read served (drives the idle poll interval).
     last_read_ms: AtomicU64,
     http: Option<reqwest::Client>,
-    // 3.6 gate r3 (v3-F2)
+    // 3.6
     /// Whether the replica's store answers (`None`: not watched).
     pub(crate) liveness: Option<Arc<namidb_storage::replica_liveness::StoreLiveness>>,
 }
@@ -653,7 +647,7 @@ impl ReplicaLink {
             // version wait cannot cancel.
             let since = now_ms();
             let refresh = self.follower.refresh_unless_confirmed_since(since);
-            // 3.6 gate r3 (v3-F2): a store declared unreachable gets one
+            // 3.6: a store declared unreachable gets one
             // short look (enough for one that has just come back), not the
             // whole budget.
             let budget = crate::replica_answer::stale_refresh_budget(self);
@@ -926,7 +920,7 @@ pub(crate) fn stamp(mut response: Response, link: Option<&Arc<ReplicaLink>>) -> 
     response
 }
 
-/// 3.6 gatefix2 (F2): [`stamp`] for a read's answer. A read admitted fresh
+/// 3.6: [`stamp`] for a read's answer. A read admitted fresh
 /// whose run outlasted the staleness bound while the head could not be
 /// confirmed (a store outage hung it) is answered 503 `replica_stale`
 /// instead of 200 past the bound. `NAMIDB_REPLICA_STALE_AT_RESPONSE=0`
@@ -936,7 +930,7 @@ pub(crate) fn stamp_read(
     link: Option<&Arc<ReplicaLink>>,
     ticket: Option<&crate::replica_answer::ReadTicket>,
 ) -> Response {
-    // 3.6 gate r3 (v3-F2): bound by the age of the read's own snapshot.
+    // 3.6: bound by the age of the read's own snapshot.
     if let (Some(link), Some(ticket)) = (link, ticket) {
         if crate::replica_answer::snapshot_age_enabled() {
             return crate::replica_answer::answer_http(response, link, ticket);
@@ -969,6 +963,8 @@ pub(crate) fn stale_at_response_enabled() -> bool {
 pub(crate) async fn health_response(
     link: &Arc<ReplicaLink>,
     memory: &crate::memory::MemoryGovernor,
+    warm: &namidb_storage::warm_status::WarmStatus,
+    wants_warm: bool,
 ) -> Response {
     let _ = memory.sample();
     // 3.6 cf-replica (REP-3): single-flight, with a non-zero budget.
@@ -982,8 +978,16 @@ pub(crate) async fn health_response(
     {
         Ok(()) | Err(_) => link.follower.head_age() <= link.settings.max_staleness,
     };
-    let memory_pressure = memory.over_limit();
+    // 3.8: not while nothing is running (the guard reclaims and admits).
+    let memory_pressure = memory.refusing_for_memory();
     let ready = fresh && !memory_pressure;
+    // 3.8: a replica that has not warmed up yet answers `warming` to
+    // `?ready=warm` (a stale or memory-pressed one answers its own 503).
+    if ready {
+        if let Some(warming) = crate::warming_refusal(&link.namespace, warm, wants_warm) {
+            return stamp(warming, Some(link));
+        }
+    }
     // 3.7: the stamp of the version this replica serves.
     let storage_format =
         crate::StorageFormatStamp::of(&link.follower.snapshot().manifest().manifest);
@@ -999,6 +1003,7 @@ pub(crate) async fn health_response(
         "memory_max_bytes": memory.max_bytes(),
         "memory_pressure": memory_pressure,
         "namespace_storage_format": storage_format,
+        "warm": warm.report(),
     });
     let code = if ready {
         StatusCode::OK
@@ -1209,7 +1214,7 @@ pub(crate) async fn refuse_admin_multi(
 }
 
 /// Wrap a store for a replica.
-/// 3.6 gate r3 (v3-F2): its reads are watched
+/// 3.6: its reads are watched
 /// ([`namidb_storage::replica_liveness`]).
 pub(crate) fn replica_store(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
     crate::replica_answer::watched_replica_store(store, crate::replica_answer::store_silence())

@@ -141,7 +141,7 @@ async fn cas_loss_under_concurrent_commits() {
     // Both tasks observe the same base manifest and race to commit v1 with
     // different content (as two batches differ by their WAL segment). Two
     // byte-identical commits would both be reported committed since 3.6.1:
-    // the durable body and pointer are then exactly each one's (S1).
+    // the durable body and pointer are then exactly each one's.
     let next_a = base.manifest.next_version(writer);
     let mut next_b = base.manifest.next_version(writer);
     next_b

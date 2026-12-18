@@ -2298,7 +2298,7 @@ pub(crate) mod tests {
 
     fn write_body(key_count: u64, degree: u64, fence_stride: u32) -> Bytes {
         let mut options =
-            EdgeSstWriterOptions::new(EdgeDirection::Forward, "CITES", "Articulo", "Articulo");
+            EdgeSstWriterOptions::new(EdgeDirection::Forward, "CITES", "Section", "Section");
         options.fence_threshold = 4;
         options.fence_stride = fence_stride;
         let mut writer = EdgeSstWriter::new(options);
@@ -2322,7 +2322,7 @@ pub(crate) mod tests {
 
     fn write_body_with_property() -> Bytes {
         let mut options =
-            EdgeSstWriterOptions::new(EdgeDirection::Forward, "CITES", "Articulo", "Articulo");
+            EdgeSstWriterOptions::new(EdgeDirection::Forward, "CITES", "Section", "Section");
         options.fence_threshold = 4;
         options.fence_stride = 2;
         options.compress_property_streams = false;
@@ -2994,7 +2994,7 @@ pub(crate) mod tests {
     /// and `codigo` property streams are Arrow IPC, as before 2.1.0.
     pub(crate) fn legacy_arrow_property_body(keys: u64, degree: u64) -> Bytes {
         let mut options =
-            EdgeSstWriterOptions::new(EdgeDirection::Forward, "CITES", "Articulo", "Articulo");
+            EdgeSstWriterOptions::new(EdgeDirection::Forward, "CITES", "Section", "Section");
         options.declared_properties = vec!["codigo".into()];
         let mut writer = EdgeSstWriter::new(options);
         for key_index in 0..keys {

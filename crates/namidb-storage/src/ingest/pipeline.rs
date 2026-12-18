@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use super::*;
+use crate::op_timing::{timed_commit_io, CommitIoPart};
 use crate::property_index::{MemtableClaimantDelta, NodeCountChanges, NodeCountState};
 
 /// Commits made durable off the writer lock by [`WriterSession::seal_commit`].
@@ -95,7 +96,7 @@ pub fn unique_point_seeds() -> u64 {
     UNIQUE_POINT_SEEDS.load(Ordering::Relaxed)
 }
 
-/// 3.6 c-write (CP-6): `NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES` (default
+/// 3.6: `NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES` (default
 /// 256 MiB): the most a writer stages (WAL record plus row, bytes) behind a
 /// sealed commit whose durable I/O is still in flight. A statement that
 /// would pass it fails with the retryable [`Error::StagingBacklog`] instead
@@ -131,7 +132,7 @@ pub fn staging_backlog_refusals() -> u64 {
     STAGING_BACKLOG_REFUSALS.load(Ordering::Relaxed)
 }
 
-/// 3.6 c-write (CP-6): `NAMIDB_STAGED_DURING_COMMIT_TOTAL_MAX_BYTES`
+/// 3.6: `NAMIDB_STAGED_DURING_COMMIT_TOTAL_MAX_BYTES`
 /// (default 1 GiB; `0` = no process-wide bound): what every writer of the
 /// process together stages behind commits in flight.
 pub fn staging_during_commit_total_cap_bytes() -> usize {
@@ -166,11 +167,11 @@ pub fn set_staging_during_commit_total_cap_for_tests(cap: Option<usize>) {
     STAGING_TOTAL_CAP_OVERRIDE.store(cap.unwrap_or(usize::MAX), Ordering::Relaxed);
 }
 
-/// 3.6 cf-writes: writers holding a non-zero [`StagedBehind`] (the fair
+/// 3.6: writers holding a non-zero [`StagedBehind`] (the fair
 /// share of [`staging_during_commit_total_cap_bytes`] divides by it).
 static STAGERS_BEHIND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// 3.6 cf-writes (WP-1): `NAMIDB_STAGED_DURING_COMMIT_REQUEST_EXEMPT`
+/// 3.6: `NAMIDB_STAGED_DURING_COMMIT_REQUEST_EXEMPT`
 /// (default on): once a statement (a staged request) is admitted behind an
 /// in-flight commit, or nothing is staged ahead of it, its own rows are not
 /// refused by the staging caps: the in-flight commit cannot settle while
@@ -184,7 +185,7 @@ fn request_exempt() -> bool {
     })
 }
 
-/// 3.6 cf-writes (WP-2): `NAMIDB_STAGED_DURING_COMMIT_ROLLBACK_RELEASE`
+/// 3.6: `NAMIDB_STAGED_DURING_COMMIT_ROLLBACK_RELEASE`
 /// (default on): a rolled-back statement's bytes leave the staging counters
 /// with its rows. `0` keeps them counted until the next seal (3.6 pre-fix).
 fn rollback_releases() -> bool {
@@ -194,7 +195,7 @@ fn rollback_releases() -> bool {
     })
 }
 
-/// 3.6 cf-writes (WP-2): `NAMIDB_STAGED_DURING_COMMIT_FAIR_SHARE` (default
+/// 3.6: `NAMIDB_STAGED_DURING_COMMIT_FAIR_SHARE` (default
 /// on): the process-wide cap refuses only a writer whose own staged bytes
 /// are over its share of it (the cap divided by the writers staging behind
 /// a commit), so a writer that staged little is never refused for others'
@@ -208,7 +209,7 @@ fn process_fair_share() -> bool {
 /// Statements admitted past the staging caps by [`request_exempt`].
 static STAGING_REQUEST_EXEMPTIONS: AtomicU64 = AtomicU64::new(0);
 
-/// 3.6 cf-writes: staged requests that took what is staged behind an
+/// 3.6: staged requests that took what is staged behind an
 /// in-flight commit past `NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES` because
 /// they were already admitted (or had nothing ahead of them).
 pub fn staging_request_exemptions() -> u64 {
@@ -258,10 +259,10 @@ impl Drop for StagedBehind {
 #[derive(Debug, Default)]
 pub(super) struct PipelineState {
     in_flight: Option<InFlight>,
-    /// 3.6 c-write (CP-6): bytes staged since the in-flight batch was
+    /// 3.6: bytes staged since the in-flight batch was
     /// sealed.
     staged_since_seal: StagedBehind,
-    /// 3.6 cf-writes: `staged_since_seal` when the open staged request
+    /// 3.6: `staged_since_seal` when the open staged request
     /// began (`None` outside a request): the bytes ahead of it.
     request_base: Option<usize>,
     /// Point seeds taken by unique checks since the staged batch began.
@@ -291,8 +292,7 @@ pub(super) struct DropRecord {
     count: u64,
     /// The drop removed only staged rows with an LSN above `floor`.
     floor: u64,
-    /// Set when the drop followed a failed in-flight commit (rv-commit
-    /// CP-1): the rows in `(floor, sealed_last_lsn]` were in that commit,
+    /// Set when the drop followed a failed in-flight commit: the rows in `(floor, sealed_last_lsn]` were in that commit,
     /// whose outcome may be unknown (a lost pointer-CAS response, a
     /// panicked I/O task). Their waiters must get the commit's error, never
     /// "rolled back, safe to retry".
@@ -305,7 +305,7 @@ pub(super) struct CommitFailure {
     /// `Some(m)` when the error was `Error::Precondition(m)`: rebuilt as the
     /// same variant.
     precondition: Option<String>,
-    /// `Some((version, detail))` when the outcome was unknown (3.6 S1): the
+    /// `Some((version, detail))` when the outcome was unknown (3.6: the
     /// waiters get the same indeterminate error, never "rolled back".
     unknown: Option<(u64, String)>,
     display: String,
@@ -545,18 +545,51 @@ impl DurableIo {
         // the next manifest commit overwrites the reference, and the janitor
         // sweeps the orphan.
         let next = self.next(base_seq);
-        let (wal_result, body_result) = tokio::join!(
-            self.wal_store
-                .append_encoded(base_seq, self.segment.clone()),
-            self.manifest_store.put_body(&self.fence, &self.base, &next),
+        // 3.8: with `NAMIDB_COMMIT_ACK=body` the commit is acknowledged
+        // once the WAL segment and the body landed; the pointer the previous
+        // such commit still owes is settled in this same round.
+        let body_ack = crate::commit_ack::body_ack_enabled();
+        if let Some(error) = self.manifest_store.owed_pointer_failure() {
+            // A previous commit's pointer never landed: commit nothing on
+            // top of it (the reopen's claim publishes it).
+            self.poisoned = true;
+            return Err(error);
+        }
+        let owed = async {
+            if body_ack {
+                self.manifest_store.settle_owed_pointer().await
+            } else {
+                Ok(())
+            }
+        };
+        // 3.8: each request of the two round trips is timed
+        // (`namidb_commit_io_seconds`).
+        let (wal_result, body_result, owed_result) = tokio::join!(
+            timed_commit_io(
+                CommitIoPart::WalPut,
+                self.wal_store
+                    .append_encoded(base_seq, self.segment.clone()),
+            ),
+            timed_commit_io(
+                CommitIoPart::BodyPut,
+                self.manifest_store.put_body(&self.fence, &self.base, &next),
+            ),
+            owed,
         );
+        if let Err(error) = owed_result {
+            // This commit's own WAL segment and body may have landed on top
+            // of the unpublished one: the claim's repair would publish both,
+            // so its outcome is unknown.
+            self.poisoned = true;
+            return Err(error);
+        }
         // Inspect `wal_result` by value WITHOUT `?` so an orphan-WAL
         // `Precondition` routes to the retry instead of propagating.
         match wal_result {
             Ok(_) => {
                 let pointer = match body_result {
                     Ok(pointer) => pointer,
-                    // 3.6 S1: the WAL landed and the body create's answer was
+                    // 3.6: the WAL landed and the body create's answer was
                     // lost: if the body landed too, a peer's stall repair
                     // publishes this commit. Not a failure to retry.
                     Err(Error::ObjectStore(error))
@@ -571,6 +604,20 @@ impl DurableIo {
                     }
                     Err(error) => return Err(error),
                 };
+                if body_ack {
+                    // 3.8: the body owns the version and the WAL segment
+                    // matches it, so the commit is durable now (a claim's
+                    // stall repair publishes exactly this pointer). The
+                    // pointer is created off the acknowledgement path.
+                    if let Err(error) = self.manifest_store.owe_pointer(&pointer) {
+                        return Err(self.unknown_outcome(
+                            next.version,
+                            format!("the owed pointer could not be scheduled ({error})"),
+                        ));
+                    }
+                    crate::commit_ack::note_body_ack();
+                    return Ok((base_seq, LoadedManifest::new(pointer, None, None, next)));
+                }
                 let version = next.version;
                 let probe = PointerCasProbe::for_manifest(&next);
                 // Two round trips, not three: the advisory for this version is
@@ -581,11 +628,14 @@ impl DurableIo {
                 // version).
                 let owed_advisory = self.manifest_store.publish_pending_advisory_unchecked();
                 let (cas_result, advisory_result) = tokio::join!(
-                    self.manifest_store.cas_pointer_deferring_advisory(
-                        &self.fence,
-                        &self.base,
-                        next,
-                        pointer
+                    timed_commit_io(
+                        CommitIoPart::PointerCas,
+                        self.manifest_store.cas_pointer_deferring_advisory(
+                            &self.fence,
+                            &self.base,
+                            next,
+                            pointer
+                        ),
                     ),
                     owed_advisory,
                 );
@@ -644,7 +694,7 @@ impl DurableIo {
                     }
                 }
             }
-            // 3.6 S1: a WAL PUT whose answer was lost next to a body that
+            // 3.6: a WAL PUT whose answer was lost next to a body that
             // landed (or whose answer was lost too) may still be adopted by
             // a peer's stall repair: indeterminate.
             Err(Error::ObjectStore(error))
@@ -672,8 +722,8 @@ impl DurableIo {
 
     /// A fence or CAS loss of the pointer create after this commit's WAL
     /// segment and manifest body both landed: definitive only when the store
-    /// shows another commit owns the version, indeterminate otherwise (3.6
-    /// S1). `NAMIDB_COMMIT_OUTCOME_CHECK=0` reports `err` as is (3.6.0).
+    /// shows another commit owns the version, indeterminate otherwise (3.6).
+    /// `NAMIDB_COMMIT_OUTCOME_CHECK=0` reports `err` as is (3.6.0).
     async fn lost_after_first_round(&mut self, version: u64, err: Error) -> Error {
         if !crate::manifest::commit_outcome_check_enabled() {
             return err;
@@ -695,23 +745,25 @@ impl DurableIo {
     /// then the WAL segment at `seq`, then the pointer CAS.
     async fn commit_body_first(&mut self, next: Manifest, seq: u64) -> Result<LoadedManifest> {
         let version = next.version;
-        let pointer = match self
-            .manifest_store
-            .put_body(&self.fence, &self.base, &next)
-            .await
+        let pointer = match timed_commit_io(
+            CommitIoPart::BodyPut,
+            self.manifest_store.put_body(&self.fence, &self.base, &next),
+        )
+        .await
         {
             Ok(pointer) => pointer,
             // The body may have landed with its answer lost; without a WAL
             // segment no repair can adopt it, so this stays a plain failure.
             Err(error) => return Err(error),
         };
-        match self
-            .wal_store
-            .append_encoded(seq, self.segment.clone())
-            .await
+        match timed_commit_io(
+            CommitIoPart::WalPut,
+            self.wal_store.append_encoded(seq, self.segment.clone()),
+        )
+        .await
         {
             Ok(_) => {}
-            // 3.6 S1: the body landed and the WAL answer was lost: a repair
+            // 3.6: the body landed and the WAL answer was lost: a repair
             // adopts the commit if the segment landed too.
             Err(Error::ObjectStore(error)) if crate::manifest::commit_outcome_check_enabled() => {
                 return Err(self.unknown_outcome(
@@ -722,10 +774,12 @@ impl DurableIo {
             Err(error) => return Err(error),
         }
         let probe = PointerCasProbe::for_manifest(&next);
-        match self
-            .manifest_store
-            .cas_pointer(&self.fence, &self.base, next, pointer)
-            .await
+        match timed_commit_io(
+            CommitIoPart::PointerCas,
+            self.manifest_store
+                .cas_pointer(&self.fence, &self.base, next, pointer),
+        )
+        .await
         {
             Ok(current) => Ok(current),
             Err(err @ (Error::Fenced { .. } | Error::ManifestCommitCas { .. })) => {
@@ -767,7 +821,7 @@ impl DurableIo {
         };
         if reloaded.manifest.epoch > self.fence.epoch {
             self.poisoned = true;
-            // 3.6 S1: a claim on top of this commit does not prove it lost:
+            // 3.6: a claim on top of this commit does not prove it lost:
             // the create may have landed (or a repair published it) first.
             let fenced = Error::Fenced {
                 mine: self.fence.epoch.as_u64(),
@@ -795,7 +849,7 @@ impl DurableIo {
                 expected: probe.version.saturating_sub(1),
                 found: reloaded.manifest.version,
             };
-            // 3.6 S1: only definitive when the store shows another commit
+            // 3.6: only definitive when the store shows another commit
             // owns the version.
             return Err(self.lost_after_first_round(probe.version, lost).await);
         }
@@ -1200,7 +1254,7 @@ impl WriterSession {
         if self.pending_payloads.is_empty() {
             self.reset_request_parallel_bytes();
         }
-        // 3.6 review: only the rows staged after the seal still count
+        // 3.6: only the rows staged after the seal still count
         // against the batch's parallel-row byte cap.
         self.recount_parallel_staging(false);
         // A node commit makes every cached value→NodeId map stale. Clear it
@@ -1237,6 +1291,7 @@ impl WriterSession {
             self.unique_index.commit_sealed();
         }
         self.pending_types.commit_prefix(records);
+        self.node_keys.commit_prefix(records);
 
         // Auto-snapshot tick. Best effort: a snapshot is a cache.
         self.commits_since_snapshot = self.commits_since_snapshot.saturating_add(1);
@@ -1287,6 +1342,7 @@ impl WriterSession {
         self.reset_request_parallel_bytes();
         self.unique_index.rollback_all();
         self.pending_types.rollback_to(0);
+        self.node_keys.rollback_to(0);
     }
 
     /// Start making the whole staged batch durable WITHOUT holding the
@@ -1325,7 +1381,7 @@ impl WriterSession {
         });
         PIPELINED_COMMITS.fetch_add(1, Ordering::Relaxed);
         self.fw1.reset_staged_behind();
-        // 3.6 cf-writes: a request never straddles a seal; a scope still
+        // 3.6: a request never straddles a seal; a scope still
         // open here was abandoned and must not exempt later staging.
         self.fw1.request_base = None;
         self.fw1.in_flight = Some(InFlight {
@@ -1356,7 +1412,7 @@ impl WriterSession {
             .in_flight
             .take()
             .expect("in-flight batch present while settling");
-        // 3.6 c-write (CP-6): what was staged behind it is no longer behind
+        // 3.6: what was staged behind it is no longer behind
         // a commit in flight.
         self.fw1.reset_staged_behind();
         let durable = match joined {
@@ -1425,7 +1481,8 @@ impl WriterSession {
         // Restores the layer staged after the seal; the sealed layer stays.
         self.unique_index.rollback_staged();
         self.pending_types.rollback_to(records);
-        // 3.6 review: types only the dropped rows wrote parallel rows for
+        self.node_keys.rollback_to(records);
+        // 3.6: types only the dropped rows wrote parallel rows for
         // must not reach the next commit (the sealed prefix keeps its own).
         self.recount_parallel_staging(true);
         self.reset_request_parallel_bytes();
@@ -1461,7 +1518,7 @@ impl WriterSession {
             return Ok(false);
         }
         self.note_point_seed();
-        crate::deferred_counters::add(&UNIQUE_POINT_SEEDS, 1); // 3.6 c-write: FMW-7
+        crate::deferred_counters::add(&UNIQUE_POINT_SEEDS, 1); // 3.6
                                                                // Boxed: keeps the layout of every caller's future (each unique check
                                                                // of a write plan) shallow.
         let single = [value.to_string()];
@@ -1500,12 +1557,12 @@ impl WriterSession {
         if unknown.is_empty() || !self.snapshot().has_string_sidecar_coverage(label, property) {
             return Ok(0);
         }
-        crate::deferred_counters::add(&UNIQUE_POINT_SEEDS, 1); // 3.6 c-write: FMW-7
+        crate::deferred_counters::add(&UNIQUE_POINT_SEEDS, 1); // 3.6
         Box::pin(self.seed_unique_string_candidates(label, property, &unknown)).await?;
         Ok(unknown.len())
     }
 
-    /// 3.6 c-write (CP-6): admit `bytes` more staging. Unbounded when no
+    /// 3.6: admit `bytes` more staging. Unbounded when no
     /// batch is in flight (the commit then holds the writer, as before);
     /// behind an in-flight batch, bounded by
     /// [`staging_during_commit_cap_bytes`].
@@ -1514,7 +1571,7 @@ impl WriterSession {
             return Ok(());
         }
         let staged = self.fw1.staged_since_seal.0;
-        // 3.6 cf-writes (WP-1): a request is checked once, at its first row
+        // 3.6: a request is checked once, at its first row
         // behind the seal; nothing ahead of it means nothing to wait for.
         if let Some(base) = self.fw1.request_base.filter(|_| request_exempt()) {
             if staged > base || base == 0 {
@@ -1533,7 +1590,7 @@ impl WriterSession {
         let over_process = total_cap > 0
             && staged_during_commit_bytes().saturating_add(bytes) > total_cap
             && (!process_fair_share() || {
-                // 3.6 cf-writes (WP-2): only a writer over its fair share.
+                // 3.6: only a writer over its fair share.
                 let stagers = STAGERS_BEHIND
                     .load(Ordering::Relaxed)
                     .saturating_add(usize::from(staged == 0))
@@ -1555,14 +1612,14 @@ impl WriterSession {
         Ok(())
     }
 
-    /// 3.6 cf-writes: a staged request begins (see
+    /// 3.6: a staged request begins (see
     /// [`Self::admit_staging_during_commit`]).
     pub(super) fn note_staged_request_begin(&mut self) {
         self.fw1.request_base = Some(self.fw1.staged_since_seal.0);
     }
 
-    /// 3.6 cf-writes: the staged request ended; `rolled_back` releases the
-    /// bytes it staged behind the in-flight commit (WP-2).
+    /// 3.6: the staged request ended; `rolled_back` releases the
+    /// bytes it staged behind the in-flight commit.
     pub(super) fn note_staged_request_end(&mut self, rolled_back: bool) {
         if let Some(base) = self.fw1.request_base.take() {
             if rolled_back && rollback_releases() {

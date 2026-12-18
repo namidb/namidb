@@ -1235,7 +1235,7 @@ fn encode_point_properties(
     overflow_json: Option<&str>,
 ) -> Result<Bytes> {
     let mut properties: BTreeMap<String, Value> = match overflow_json {
-        Some(json) => serde_json::from_str(json)
+        Some(json) => crate::flush::json_from_str_deep(json)
             .map_err(|error| Error::invariant(format!("edge overflow decode: {error}")))?,
         None => BTreeMap::new(),
     };
@@ -1243,7 +1243,7 @@ fn encode_point_properties(
         let Some(encoded) = encoded else {
             continue;
         };
-        let value: Value = serde_json::from_str(encoded).map_err(|error| {
+        let value: Value = crate::flush::json_from_str_deep(encoded).map_err(|error| {
             Error::invariant(format!("edge declared property '{name}' decode: {error}"))
         })?;
         properties.insert(name.clone(), value);
@@ -1746,7 +1746,7 @@ mod tests {
     #[test]
     fn spooled_high_degree_100k_round_trips() {
         let mut opts =
-            EdgeSstWriterOptions::new(EdgeDirection::Inverse, "CITES", "Articulo", "Articulo");
+            EdgeSstWriterOptions::new(EdgeDirection::Inverse, "CITES", "Section", "Section");
         opts.skew_threshold = Some(1024);
         let mut writer = EdgeSstWriter::new(opts);
         let hub = [0x44; 16];
@@ -1774,7 +1774,7 @@ mod tests {
     #[test]
     fn large_vector_like_properties_are_paged_and_round_trip() {
         let mut opts =
-            EdgeSstWriterOptions::new(EdgeDirection::Inverse, "SIMILAR", "Articulo", "Articulo");
+            EdgeSstWriterOptions::new(EdgeDirection::Inverse, "SIMILAR", "Section", "Section");
         opts.declared_properties = vec!["embedding_json".into()];
         let mut writer = EdgeSstWriter::new(opts);
         let large = format!(r#""{}""#, "0.125,".repeat(1_500));

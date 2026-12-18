@@ -1,4 +1,4 @@
-//! 3.6 c-write (stress-5): after many level-0 flushes the manifest carries
+//! 3.6: after many level-0 flushes the manifest carries
 //! one real NDV sketch per `(label, property)` among the level-0 node SSTs,
 //! the body a commit rewrites shrinks accordingly, and the planner's NDV is
 //! the same union of every value it was before.

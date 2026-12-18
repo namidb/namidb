@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use namidb_storage::read::SnapshotCell;
+use namidb_storage::warm_status::{self, WarmStatus};
 
 /// Env knob: `0` (or `off`/`false`/`no`) restores the single-tenant start
 /// without any warm-up.
@@ -35,12 +36,21 @@ pub fn single_tenant_warm_enabled() -> bool {
     !env_off(SINGLE_TENANT_WARM_ENV) && !env_off("NAMIDB_PREFETCH")
 }
 
-/// Start the warm-up for the single-tenant namespace behind `cell`. Reads
-/// metadata only, in the background; never delays a statement (the bulk
-/// tiers yield to running statements, see `namidb_storage::warm`). The
-/// follow loop holds the cell for the process lifetime, as the server does.
-pub fn spawn(cell: Arc<SnapshotCell>, namespace: String) {
-    if !single_tenant_warm_enabled() {
+/// The warm-up state a single-tenant server reports in `/v0/health`
+/// (3.8): `off` when the warm-up does not run.
+pub fn status_for_open() -> Arc<WarmStatus> {
+    WarmStatus::for_open(single_tenant_warm_enabled())
+}
+
+/// Start the warm-up for the single-tenant namespace behind `cell`,
+/// recording its phases on `status` (from [`status_for_open`]). Reads
+/// metadata and, within their RAM budgets, the vector codes and full-text
+/// metadata; seeds the label counts the manifest cannot answer (bounded,
+/// see `namidb_storage::warm_status::CountSeedBudget`). Never delays a
+/// statement; `/v0/health?ready=warm` waits for it. The follow loop holds
+/// the cell for the process lifetime, as the server does.
+pub fn spawn(cell: Arc<SnapshotCell>, namespace: String, status: Arc<WarmStatus>) {
+    if !single_tenant_warm_enabled() || !status.is_on() {
         return;
     }
     crate::metrics::count_single_tenant_warm("started");
@@ -53,11 +63,28 @@ pub fn spawn(cell: Arc<SnapshotCell>, namespace: String) {
         // The open-time pass must not pin this snapshot's memtable for
         // longer than it runs.
         drop(pinned);
-        let outcome = {
+        let seed_cell = Arc::clone(&cell);
+        let (outcome, ()) = {
             let snapshot = owned.borrow();
-            snapshot.prefetch_read_metadata().await
+            tokio::join!(
+                snapshot.prefetch_read_metadata_with(Some(&status)),
+                warm_status::warm_count_seeds(
+                    move || Some(seed_cell.load()),
+                    &status,
+                    warm_status::CountSeedBudget::from_env(),
+                )
+            )
         };
+        // 3.8: then the partitions of every vector-index filter
+        // property (`NAMIDB_WARM_FILTER_SETS`), on a task of their own so the
+        // published-state follow below starts now. Over the flushed corpus
+        // only: it pins no memtable.
+        let partitions = namidb_query::filter_partition_warm(&owned.borrow());
         drop(owned);
+        {
+            let status = Arc::clone(&status);
+            tokio::spawn(async move { warm_filter_sets(partitions, &status).await });
+        }
         match outcome {
             Ok(summary) => {
                 crate::metrics::count_single_tenant_warm("warmed");
@@ -78,6 +105,7 @@ pub fn spawn(cell: Arc<SnapshotCell>, namespace: String) {
             }
             Err(error) => {
                 crate::metrics::count_single_tenant_warm("failed");
+                status.fail_unfinished(warm_status::PREFETCH_PHASES, &error.to_string());
                 tracing::warn!(
                     namespace = %namespace,
                     error = %error,
@@ -95,4 +123,49 @@ pub fn spawn(cell: Arc<SnapshotCell>, namespace: String) {
         )
         .await;
     });
+}
+
+/// 3.8: the open-time filter membership partitions as the
+/// [`warm_status::PHASE_FILTER_SETS`] phase of `status`: readiness waits for
+/// them for at most `NAMIDB_WARM_FILTER_SETS_MAX_WAIT` (then they go on in
+/// the background), so `/v0/health?ready=warm` does not answer 200 while the
+/// first filtered vector searches would still wait on a partition build.
+/// `None` (turned off, no vector-index filter property): the phase is
+/// skipped. Never left pending: a caller that drops this future records the
+/// phase itself (the registry skips it when the namespace closes).
+pub(crate) async fn warm_filter_sets(
+    partitions: Option<namidb_query::FilterPartitionWarm>,
+    status: &WarmStatus,
+) {
+    const PHASE: &str = warm_status::PHASE_FILTER_SETS;
+    let Some(partitions) = partitions else {
+        status.skip(
+            PHASE,
+            "no vector-index filter property to partition (or NAMIDB_WARM_FILTER_SETS=0)",
+        );
+        return;
+    };
+    status.begin(PHASE);
+    let max_wait = warm_status::filter_sets_max_wait();
+    let run = partitions.run();
+    tokio::pin!(run);
+    let summary = tokio::select! {
+        summary = &mut run => summary,
+        () = tokio::time::sleep(max_wait) => {
+            status.release(PHASE);
+            tracing::info!(
+                max_wait_ms = max_wait.as_millis() as u64,
+                "filter-set warm-up past its readiness wait; it goes on in the background"
+            );
+            run.await
+        }
+    };
+    status.progress(PHASE, 0, summary.built as u64);
+    status.finish_with(
+        PHASE,
+        format!(
+            "built {}, skipped {}, failed {}",
+            summary.built, summary.skipped, summary.failed
+        ),
+    );
 }

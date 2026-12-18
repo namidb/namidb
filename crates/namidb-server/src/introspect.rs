@@ -560,7 +560,7 @@ async fn sample_label(snap: &Snapshot<'_>, label: &str) -> (i64, BTreeMap<String
                         continue;
                     }
                     props
-                        .entry(name.clone())
+                        .entry(name.to_string())
                         .or_insert_with(|| value_type_name(value).to_string());
                 }
             }
@@ -581,7 +581,7 @@ async fn sample_edge_type(snap: &Snapshot<'_>, edge_type: &str) -> BTreeMap<Stri
                         continue;
                     }
                     props
-                        .entry(name.clone())
+                        .entry(name.to_string())
                         .or_insert_with(|| value_type_name(value).to_string());
                 }
             }

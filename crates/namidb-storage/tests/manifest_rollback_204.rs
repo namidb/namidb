@@ -129,8 +129,8 @@ fn manifest_205_round_trips_through_the_204_wire_prefix() {
     let node_body = "sst/level1/nodes-articles.parquet";
     let edge_body = "sst/level1/cita.ep.csr";
     let inverse_edge_body = "sst/level1/cita-inverse.csr";
-    let vector_body = "sst/level1/articulo-embedding.vg";
-    let text_body = "sst/level1/articulo-texto.ft";
+    let vector_body = "sst/level1/section-embedding.vg";
+    let text_body = "sst/level1/section-text.ft";
     let legacy_unique = "sst/level1/nodes-articles-key.uidx.bin";
     let legacy_equality = "sst/level1/nodes-articles-vigente.eqidx.bin";
 
@@ -188,6 +188,7 @@ fn manifest_205_round_trips_through_the_204_wire_prefix() {
         size_bytes: 256,
         entry_count: 17,
         property_pages: None,
+        property_pages_refused: None,
     });
     // 3.6.1: the SST's property-key set is an unknown field to older
     // decoders and must not break them.
@@ -211,7 +212,7 @@ fn manifest_205_round_trips_through_the_204_wire_prefix() {
     let vector = descriptor(
         4,
         SstKind::VectorGraph,
-        "articulo_embedding",
+        "section_embedding",
         vector_body,
         KindSpecificStats::VectorGraph {
             dim: 3,
@@ -226,7 +227,7 @@ fn manifest_205_round_trips_through_the_204_wire_prefix() {
     let text = descriptor(
         5,
         SstKind::TextIndex,
-        "articulo_texto",
+        "section_text",
         text_body,
         KindSpecificStats::TextIndex {
             doc_count: 17,
@@ -246,8 +247,8 @@ fn manifest_205_round_trips_through_the_204_wire_prefix() {
         xxh3: Some(0xfeed_beef),
     }];
     current.vector_indexes = vec![VectorIndexDescriptor {
-        name: "articulo_embedding".into(),
-        label: "Articulo".into(),
+        name: "section_embedding".into(),
+        label: "Section".into(),
         property: "embedding".into(),
         dim: 3,
         metric: VectorMetric::Cosine,
@@ -257,20 +258,20 @@ fn manifest_205_round_trips_through_the_204_wire_prefix() {
         quantization: VectorQuantization::None,
     }];
     current.text_indexes = vec![TextIndexDescriptor::new(
-        "articulo_texto".into(),
-        "Articulo".into(),
+        "section_text".into(),
+        "Section".into(),
         vec!["titulo".into(), "texto".into()],
     )];
     current.search_index_builds = vec![
         SearchIndexBuildState {
             kind: SstKind::VectorGraph,
-            name: "articulo_embedding".into(),
+            name: "section_embedding".into(),
             catalog_signature: r#"{"dim":3,"metric":"cosine"}"#.into(),
             max_node_lsn: 200,
         },
         SearchIndexBuildState {
             kind: SstKind::TextIndex,
-            name: "articulo_texto".into(),
+            name: "section_text".into(),
             catalog_signature: r#"{"properties":["texto","titulo"]}"#.into(),
             max_node_lsn: 200,
         },

@@ -146,6 +146,10 @@ pub enum Scenario {
     Bulk,
     Vectors,
     VectorSearch,
+    /// 3.8: the fixed cost of a statement: `RETURN 1`, the same with a
+    /// `dim`-float list parameter, and a point read of a `Doc` by its id,
+    /// `queries` times each at `concurrency` connections.
+    FixedCost,
 }
 
 /// Options of `http-load`.
@@ -192,6 +196,8 @@ pub struct LoadReport {
 
 struct Client {
     http: reqwest::Client,
+    /// The server's root URL (`/v0/metrics` lives under it in both modes).
+    base: String,
     endpoint: String,
     counters_file: Option<PathBuf>,
 }
@@ -215,6 +221,7 @@ impl Client {
             .build()?;
         Ok(Self {
             http,
+            base: base.to_string(),
             endpoint,
             counters_file: config.counters_file.clone(),
         })
@@ -366,7 +373,7 @@ fn doc_row(seed: u64, i: usize, node_bytes: usize) -> Value {
             "source": WORDS[i % WORDS.len()],
             "rank": (i % 1000) as i64,
             "score": rng.gen::<f64>(),
-            "active": i % 3 != 0,
+            "active": !i.is_multiple_of(3),
         }
     })
 }
@@ -506,8 +513,143 @@ pub async fn http_load(config: LoadConfig) -> Result<LoadReport> {
             insert_sustained(&mut report, "vectors_per_sec", &sustained);
         }
         Scenario::VectorSearch => vector_search(&client, &config, &mut report).await?,
+        Scenario::FixedCost => fixed_cost(&client, &config, &mut report).await?,
     }
     Ok(report)
+}
+
+/// The `namidb_statement_overhead_seconds` sums and counts of a server, by
+/// phase (empty for a server without the family).
+async fn overhead_phases(client: &Client) -> BTreeMap<String, (f64, f64)> {
+    let url = format!("{}/v0/metrics", client.base);
+    let Ok(response) = client.http.get(url).send().await else {
+        return BTreeMap::new();
+    };
+    let text = response.text().await.unwrap_or_default();
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        for (field, slot) in [("_sum{phase=\"", 0), ("_count{phase=\"", 1)] {
+            let Some(rest) = line
+                .strip_prefix("namidb_statement_overhead_seconds")
+                .and_then(|rest| rest.strip_prefix(field))
+            else {
+                continue;
+            };
+            let Some((phase, value)) = rest.split_once("\"} ") else {
+                continue;
+            };
+            let value: f64 = value.trim().parse().unwrap_or(0.0);
+            let entry = out.entry(phase.to_string()).or_insert((0.0, 0.0));
+            if slot == 0 {
+                entry.0 = value;
+            } else {
+                entry.1 = value;
+            }
+        }
+    }
+    out
+}
+
+/// The parameters of a fixed-cost statement's `i`-th run.
+type ParamsOf = Box<dyn Fn(usize) -> Value + Send + Sync>;
+
+/// 3.8: see [`Scenario::FixedCost`]. With `--setup` it first loads
+/// `count` small `Doc` nodes (and the schema's `Doc.id` index) to read.
+async fn fixed_cost(
+    client: &Arc<Client>,
+    config: &LoadConfig,
+    report: &mut LoadReport,
+) -> Result<()> {
+    if config.setup {
+        let docs = config.count.max(1);
+        for start in (0..docs).step_by(config.batch.max(1)) {
+            let rows: Vec<Value> = (start..(start + config.batch.max(1)).min(docs))
+                .map(|i| json!({ "id": format!("doc-{i}"), "props": { "n": i } }))
+                .collect();
+            client.ok(MERGE_DOCS, json!({ "rows": rows })).await?;
+        }
+    }
+    let docs = config.count.max(1);
+    let list: Vec<f64> = VectorGen::new(config.dim.max(1), config.clusters.max(1), config.seed)
+        .query(0)
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    let cases: Vec<(&str, &str, ParamsOf)> = vec![
+        ("return1", "RETURN 1 AS x", Box::new(|_| json!({}))),
+        (
+            "return1_list",
+            "RETURN 1 AS x",
+            Box::new(move |_| json!({ "q": list.clone() })),
+        ),
+        (
+            "point_read",
+            "MATCH (d:Doc {id: $id}) RETURN d.id AS id",
+            Box::new(move |i| json!({ "id": format!("doc-{}", (i * 7919) % docs) })),
+        ),
+    ];
+    let per_case = config.queries.max(1);
+    let concurrency = config.concurrency.max(1);
+    for (name, query, params) in cases {
+        let params = Arc::new(params);
+        // Warm-up, not measured: the statement and plan caches fill.
+        for i in 0..32 {
+            client.ok(query, params(i)).await?;
+        }
+        let before = overhead_phases(client).await;
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = Instant::now();
+        let mut workers = Vec::new();
+        for _ in 0..concurrency {
+            let (client, params, next) =
+                (Arc::clone(client), Arc::clone(&params), Arc::clone(&next));
+            workers.push(tokio::spawn(async move {
+                let mut latencies = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= per_case {
+                        break;
+                    }
+                    let t = Instant::now();
+                    client.ok(query, params(i)).await?;
+                    latencies.push(t.elapsed().as_secs_f64() * 1e6);
+                }
+                Ok::<_, anyhow::Error>(latencies)
+            }));
+        }
+        let mut latencies = Vec::with_capacity(per_case);
+        for worker in workers {
+            latencies.extend(worker.await??);
+        }
+        let secs = started.elapsed().as_secs_f64();
+        latencies.sort_by(f64::total_cmp);
+        let after = overhead_phases(client).await;
+        let rate = latencies.len() as f64 / secs;
+        report.metrics.insert(format!("{name}_per_sec"), rate);
+        report
+            .metrics
+            .insert(format!("{name}_p50_us"), percentile(&latencies, 50.0));
+        report
+            .metrics
+            .insert(format!("{name}_p99_us"), percentile(&latencies, 99.0));
+        let mut phases = String::new();
+        for (phase, (sum, count)) in &after {
+            let (sum0, count0) = before.get(phase).copied().unwrap_or((0.0, 0.0));
+            if count - count0 > 0.0 {
+                let mean_us = (sum - sum0) / (count - count0) * 1e6;
+                report
+                    .metrics
+                    .insert(format!("{name}_phase_{phase}_us"), mean_us);
+                phases.push_str(&format!(" {phase}={mean_us:.1}"));
+            }
+        }
+        eprintln!(
+            "{name:<13} {rate:>9.0} st/s  p50 {:>7.1} us  p99 {:>7.1} us  (c={concurrency}){phases}",
+            percentile(&latencies, 50.0),
+            percentile(&latencies, 99.0),
+        );
+    }
+    Ok(())
 }
 
 async fn field_report(client: &Client, config: &LoadConfig, report: &mut LoadReport) -> Result<()> {

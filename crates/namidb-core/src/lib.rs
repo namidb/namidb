@@ -12,12 +12,14 @@
 pub mod error;
 pub mod id;
 pub mod profile;
+pub mod prop_map; // 3.8: moved from namidb-query (exec::node_props)
 pub mod quantize;
 pub mod schema;
 pub mod value;
 
 pub use error::{Error, Result};
 pub use id::{EdgeId, LabelId, NamespaceId, NodeId};
+pub use prop_map::{PropKey, PropMap};
 pub use quantize::{dequantize_i8, quantize_i8};
 pub use schema::{
     Constraint, ConstraintKind, DataType, EdgeTypeDef, LabelDef, LabelDictionary, PropertyDef,

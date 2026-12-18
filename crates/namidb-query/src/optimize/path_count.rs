@@ -54,7 +54,7 @@
 //!
 //! `NAMIDB_PATH_COUNT=0` turns the rewrite off.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::cost::cardinality::branch_factor;
 use crate::cost::{estimate, StatsCatalog};
@@ -158,9 +158,27 @@ fn parse_chain(plan: &LogicalPlan) -> Option<Chain> {
         return None;
     }
     expands.reverse();
+    // Two or more hops need typed hops with pairwise disjoint types (then
+    // relationship uniqueness never bites); checked first, so a long
+    // untyped chain is turned down before the per-hop checks below.
+    if expands.len() >= 2 {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for e in &expands {
+            let LogicalPlan::Expand { edge_type, .. } = e else {
+                return None;
+            };
+            for t in edge_type.as_ref()? {
+                if !seen.insert(t.as_str()) {
+                    return None;
+                }
+            }
+        }
+    }
     let mut nodes = vec![head];
+    let mut node_aliases: HashSet<String> = HashSet::from([nodes[0].alias.clone()]);
     let mut hops = Vec::new();
     let mut rel_aliases = Vec::new();
+    let mut rel_alias_set: HashSet<&str> = HashSet::new();
     for e in expands {
         let LogicalPlan::Expand {
             source,
@@ -178,7 +196,7 @@ fn parse_chain(plan: &LogicalPlan) -> Option<Chain> {
         if source != &nodes.last()?.alias {
             return None;
         }
-        if nodes.iter().any(|n| &n.alias == target_alias) {
+        if node_aliases.contains(target_alias) {
             return None;
         }
         if matches!(edge_type, Some(ts) if ts.is_empty()) {
@@ -186,32 +204,26 @@ fn parse_chain(plan: &LogicalPlan) -> Option<Chain> {
         }
         // Relationship uniqueness may only name relationships of this
         // chain; with disjoint hop types (checked below) it never fires.
-        if unique_rels.iter().any(|u| !rel_aliases.contains(u)) {
+        if unique_rels
+            .iter()
+            .any(|u| !rel_alias_set.contains(u.as_str()))
+        {
             return None;
         }
         if let Some(r) = rel_alias {
             rel_aliases.push(r.clone());
+            rel_alias_set.insert(r.as_str());
         }
         hops.push(PathCountHop {
             edge_type: edge_type.clone(),
             direction: *direction,
         });
+        node_aliases.insert(target_alias.clone());
         nodes.push(PathCountNode {
             alias: target_alias.clone(),
             labels: target_labels.clone(),
             predicates: Vec::new(),
         });
-    }
-    if hops.len() >= 2 {
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for hop in &hops {
-            let types = hop.edge_type.as_ref()?;
-            for t in types {
-                if !seen.insert(t.as_str()) {
-                    return None;
-                }
-            }
-        }
     }
     Some(Chain {
         nodes,

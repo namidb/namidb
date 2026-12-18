@@ -821,7 +821,9 @@ fn declines(error: &Error) -> bool {
 }
 
 fn project_view(mut view: NodeView, keep: &BTreeSet<String>) -> NodeView {
-    Arc::make_mut(&mut view.properties).retain(|name, _| keep.contains(name));
+    view.properties
+        .make_mut()
+        .retain(|name, _| keep.contains(name));
     view
 }
 

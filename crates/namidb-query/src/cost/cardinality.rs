@@ -1260,7 +1260,7 @@ mod tests {
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let c = estimate(&expand, &cat);
         // 1000 * 5.0 = 5000.
@@ -1289,7 +1289,7 @@ mod tests {
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let c = estimate(&expand, &cat);
         assert!(c.rows <= 1000.0 * MAX_VARLEN_BRANCH);

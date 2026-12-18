@@ -39,7 +39,6 @@ use crate::error::{Error, Result};
 use crate::manifest::{
     KindSpecificStats, LoadedManifest, Manifest, SstDescriptor, SstKind, SstLevel,
 };
-use crate::memtable::MemOp;
 use crate::memtable::MemtableSnapshot;
 use crate::paths::NamespacePaths;
 use crate::search_lsm::{
@@ -61,6 +60,15 @@ const SEARCH_LSM_FORCE_BASE_COMPACTION_ENV: &str = "NAMIDB_SEARCH_LSM_FORCE_BASE
 const SEARCH_LSM_VECTOR_BASE_DELTA_ROWS_ENV: &str = "NAMIDB_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS";
 const SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES_ENV: &str =
     "NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES";
+/// 3.8: flat delta rows, as a percent of the base's
+/// rows, that make a vector base rebuild due (`0` = only the fixed row bound,
+/// the 3.7 rule).
+const SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT_ENV: &str =
+    "NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT";
+/// 3.8: the absolute cap on the flat delta tail. At this many rows a
+/// rebuild is due whatever the base size or write pressure.
+const SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV: &str =
+    "NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS";
 /// Flush ceiling. Compaction is due long before it (see
 /// [`default_delta_trigger`]); the room between the two absorbs the flushes
 /// that land while a compaction runs, so a flush is not refused merely because
@@ -72,6 +80,27 @@ const DEFAULT_SEARCH_LSM_TIER_SEGMENTS: usize = 4;
 /// they are folded into its clustered base. Every query scans the deltas in
 /// full, so this bounds the per-query cost of the unclustered tail.
 const DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS: u64 = 32 * 1024;
+/// Geometric trigger (3.8): a rebuild is due once the flat tail reaches
+/// this percent of the base, within the flat-tail cap (see
+/// [`vector_flat_tail_cap`]). While the base holds at most cap * 100 / this
+/// percent rows each rebuild grows the base by a constant factor; above that
+/// a rebuild comes every cap rows, so over a load of N vectors the total
+/// rebuild work is O(N^2 / cap). By default the cap is what
+/// the resident tail caches hold at the index's dimension: 32,768 rows (the
+/// 3.7 rule, O(N^2 / 32k)) at 768 and 1024 dimensions, up to 131,072 at
+/// small ones. Removing the cap needs a clustered tier for the tail so
+/// queries do not scan it exactly, a storage format change 3.8 does not
+/// make. 3.7 rebuilt every 32k rows, whatever the base size: 0.58 ms per
+/// stored row on every rebuild in the three-node load test.
+const DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT: u64 = 25;
+/// The most rows the default flat-tail cap allows (every query scans the
+/// deltas exactly): 4x the 3.7 row bound, reached only where the resident
+/// tail caches hold that many rows (see [`default_vector_flat_tail_cap`]).
+/// `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS` sets the cap directly.
+const DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS: u64 = 128 * 1024;
+/// Share, in percent, of the rows the resident tail caches hold that the
+/// default flat-tail cap may use (see [`default_vector_flat_tail_cap`]).
+const VECTOR_FLAT_TAIL_CACHE_PERCENT: u64 = 75;
 /// A generation whose newest delta is at least this old has stopped taking
 /// writes: its remaining flat tail is folded into the base even below
 /// [`DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS`].
@@ -89,6 +118,36 @@ const MIN_SEARCH_LSM_SEGMENTS: usize = 2;
 /// fetch latency with build CPU, small enough that lookahead residency stays
 /// a constant, not a corpus fraction.
 const SEARCH_BASE_FETCH_LOOKAHEAD: usize = 2;
+/// Nodes bodies a base build fetches at once (3.8; 3.7 fetched them one
+/// at a time). `1` restores the serial fetch.
+pub const SEARCH_BASE_FETCH_CONCURRENCY_ENV: &str = "NAMIDB_SEARCH_BASE_FETCH_CONCURRENCY";
+const DEFAULT_SEARCH_BASE_FETCH_CONCURRENCY: usize = 8;
+/// Bytes of Nodes bodies a base build has in flight at most (one body is
+/// always allowed, whatever its size). The bodies are spooled to disk.
+const SEARCH_BASE_FETCH_INFLIGHT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// [`SEARCH_BASE_FETCH_CONCURRENCY_ENV`], clamped to 1..=64.
+fn base_fetch_concurrency() -> usize {
+    std::env::var(SEARCH_BASE_FETCH_CONCURRENCY_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_SEARCH_BASE_FETCH_CONCURRENCY)
+        .clamp(1, 64)
+}
+
+fn base_fetch_inflight_bytes() -> u64 {
+    SEARCH_BASE_FETCH_INFLIGHT_BYTES
+}
+
+/// A spawned fetch that is aborted when its handle is dropped unconsumed
+/// (the builder failed, or the pass was dropped).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 const EMPTY_BASE_CLASSIFIER_VERSION: u16 = 2;
 const EMPTY_DELTA_CLASSIFIER_VERSION: u16 = 3;
 
@@ -117,6 +176,24 @@ pub(super) struct SearchCompactionPolicy {
     /// may read: the generation's segments when it folds them, else the Nodes
     /// corpus, a large share of which a node scan holds in memory.
     pub(super) vector_base_max_input_bytes: u64,
+    /// 3.8: flat delta rows, in percent of the base rows, at which a
+    /// rebuild is due when that is above `vector_base_delta_rows` (`0` =
+    /// the fixed bound only).
+    pub(super) vector_base_growth_percent: u64,
+    /// 3.8: the flat tail's absolute cap: a rebuild is due at this many
+    /// delta rows (or `vector_base_delta_rows` when larger) whatever else
+    /// holds, write pressure included. `None` (no
+    /// `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`): derived per index
+    /// from what the resident tail caches hold at its dimension (see
+    /// [`default_vector_flat_tail_cap`]).
+    pub(super) vector_base_max_delta_rows: Option<u64>,
+    /// 3.8: writes are being held back by L0 debt.
+    /// Opportunistic vector rebuilds (row bound, idle rule, layout or RaBitQ
+    /// upgrades) wait, so the Nodes and edge merges that make room for the
+    /// writes are not queued behind a corpus-sized rebuild; and a generation
+    /// that took no delta for a while is not "idle" (the stall stopped its
+    /// flushes). Repairs, the segment cap and the flat-tail cap still fire.
+    pub(super) write_pressure: bool,
 }
 
 impl SearchCompactionPolicy {
@@ -145,6 +222,18 @@ impl SearchCompactionPolicy {
                 Some(_) => parse_positive_u64_env(SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES_ENV, 1)?,
                 None => default_vector_base_max_input_bytes(),
             };
+        let vector_base_growth_percent = parse_u64_env(
+            SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT_ENV,
+            DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT,
+        )?;
+        let vector_base_max_delta_rows =
+            match std::env::var_os(SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV) {
+                Some(_) => Some(parse_positive_u64_env(
+                    SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV,
+                    DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS,
+                )?),
+                None => None,
+            };
         Ok(Self {
             delta_trigger_segments,
             hard_segment_cap,
@@ -153,7 +242,19 @@ impl SearchCompactionPolicy {
             force_base,
             vector_base_delta_rows,
             vector_base_max_input_bytes,
+            vector_base_growth_percent,
+            vector_base_max_delta_rows,
+            write_pressure: false,
         })
+    }
+
+    /// This policy for a basis captured while writes are held back by L0
+    /// debt (see [`Self::write_pressure`]).
+    pub(super) fn under_write_pressure(self, write_pressure: bool) -> Self {
+        Self {
+            write_pressure,
+            ..self
+        }
     }
 
     /// Scheduling cannot surface configuration errors through its boolean
@@ -175,9 +276,61 @@ impl SearchCompactionPolicy {
                     force_base: false,
                     vector_base_delta_rows: DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS,
                     vector_base_max_input_bytes: default_vector_base_max_input_bytes(),
+                    vector_base_growth_percent: DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT,
+                    vector_base_max_delta_rows: None,
+                    write_pressure: false,
                 }
             }
         }
+    }
+}
+
+/// Every `NAMIDB_SEARCH_LSM_*` variable this engine reads.
+const KNOWN_SEARCH_LSM_ENV: [&str; 9] = [
+    SEARCH_LSM_MAX_SEGMENTS_ENV,
+    SEARCH_LSM_COMPACT_SEGMENTS_ENV,
+    SEARCH_LSM_BASE_COMPACT_BYTES_ENV,
+    SEARCH_LSM_BASE_STALE_PERCENT_ENV,
+    SEARCH_LSM_FORCE_BASE_COMPACTION_ENV,
+    SEARCH_LSM_VECTOR_BASE_DELTA_ROWS_ENV,
+    SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES_ENV,
+    SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT_ENV,
+    SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS_ENV,
+];
+
+/// 3.8: names of set `NAMIDB_SEARCH_LSM_*` variables the engine does not
+/// read (a typo in a name is otherwise silently ignored).
+pub(super) fn unknown_search_lsm_env() -> Vec<String> {
+    unknown_search_lsm_names(std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()))
+}
+
+fn unknown_search_lsm_names(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut unknown: Vec<String> = names
+        .filter(|name| {
+            name.starts_with("NAMIDB_SEARCH_LSM_") && !KNOWN_SEARCH_LSM_ENV.contains(&name.as_str())
+        })
+        .collect();
+    unknown.sort();
+    unknown
+}
+
+#[cfg(test)]
+mod env_validation_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_search_lsm_names_are_reported_known_ones_are_not() {
+        let names = [
+            "NAMIDB_SEARCH_LSM_MAX_SEGMENTS",
+            "NAMIDB_SEARCH_LSM_VECTOR_BASE_DELTA_ROW",
+            "NAMIDB_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS",
+            "NAMIDB_OTHER",
+        ]
+        .map(String::from);
+        assert_eq!(
+            unknown_search_lsm_names(names.into_iter()),
+            vec!["NAMIDB_SEARCH_LSM_VECTOR_BASE_DELTA_ROW".to_string()]
+        );
     }
 }
 
@@ -345,6 +498,7 @@ fn vector_base_rebuild_due(
     policy: SearchCompactionPolicy,
     now: chrono::DateTime<Utc>,
     input_bytes: u64,
+    dim: Option<u32>,
 ) -> Result<bool> {
     if state.kind != SearchLsmKind::Vector || input_bytes > policy.vector_base_max_input_bytes {
         return Ok(false);
@@ -363,6 +517,17 @@ fn vector_base_rebuild_due(
             SearchSegmentRole::Base => base_rows = segment.live_payload_count,
         }
     }
+    // 3.8: the flat tail's absolute cap holds whatever else does (every
+    // query scans the deltas exactly).
+    let tail_cap = vector_flat_tail_cap(policy, dim);
+    if newest_delta.is_some() && delta_rows >= tail_cap {
+        return Ok(true);
+    }
+    // 3.8: while writes wait for L0 room, every
+    // other rebuild is opportunistic and waits for the pressure to end.
+    if policy.write_pressure {
+        return Ok(false);
+    }
     // A base written before k-means splits is rebuilt once, from its own
     // segments when they fold, within the same input bound as any rebuild.
     if vector_base_layout_stale(state, descriptors) {
@@ -374,13 +539,72 @@ fn vector_base_rebuild_due(
     let Some(newest_delta) = newest_delta else {
         return Ok(false);
     };
-    if delta_rows >= policy.vector_base_delta_rows {
+    if delta_rows >= vector_base_due_rows(policy, base_rows, tail_cap) {
         return Ok(true);
     }
     let idle = now.signed_duration_since(newest_delta).num_seconds() >= VECTOR_BASE_IDLE_SECS;
     Ok(idle
         && delta_rows >= VECTOR_BASE_IDLE_MIN_ROWS
         && delta_rows >= base_rows / VECTOR_BASE_IDLE_BASE_FRACTION)
+}
+
+/// Flat delta rows at which a busy generation's base rebuild is due: the
+/// fixed row bound, or (3.8) the growth percent of the
+/// base when that is larger, never above the flat-tail cap `tail_cap`
+/// ([`vector_flat_tail_cap`]).
+fn vector_base_due_rows(policy: SearchCompactionPolicy, base_rows: u64, tail_cap: u64) -> u64 {
+    let geometric = u64::try_from(
+        u128::from(base_rows).saturating_mul(u128::from(policy.vector_base_growth_percent)) / 100,
+    )
+    .unwrap_or(u64::MAX);
+    policy.vector_base_delta_rows.max(geometric).min(tail_cap)
+}
+
+/// The flat tail's absolute cap for an index of `dim` dimensions: the
+/// configured cap, else [`default_vector_flat_tail_cap`]; never below the
+/// fixed row bound (an operator who raised that bound keeps it).
+fn vector_flat_tail_cap(policy: SearchCompactionPolicy, dim: Option<u32>) -> u64 {
+    policy
+        .vector_base_max_delta_rows
+        .unwrap_or_else(|| default_vector_flat_tail_cap(dim.and_then(resident_tail_rows)))
+        .max(policy.vector_base_delta_rows)
+        .max(1)
+}
+
+/// Flat-tail rows of `dim` dimensions the resident tail caches hold.
+#[cfg(feature = "vector-index")]
+fn resident_tail_rows(dim: u32) -> Option<u64> {
+    Some(crate::sst::vector::v6::resident_tail_rows(dim))
+}
+
+/// Without the vector index there are no resident tail caches.
+#[cfg(not(feature = "vector-index"))]
+fn resident_tail_rows(_dim: u32) -> Option<u64> {
+    None
+}
+
+/// The default flat-tail cap, given the rows the resident tail caches hold
+/// at the index's dimension (`None`: dimension unknown).
+///
+/// Every query scans the flat tail exactly, from resident codes and rows
+/// while they fit their budgets and from pages past them (a 768-dim
+/// 128Ki-row tail answered in 0.75 s p50 with the default budgets, 54 ms with
+/// every row resident). So the tail may grow past the 3.7 bound only while
+/// it stays resident with room to spare: [`VECTOR_FLAT_TAIL_CACHE_PERCENT`]
+/// of what the budgets hold, never below the 3.7 bound
+/// ([`DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS`]) and never above
+/// [`DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`].
+fn default_vector_flat_tail_cap(resident_rows: Option<u64>) -> u64 {
+    let room = resident_rows.map_or(0, |rows| {
+        u64::try_from(
+            u128::from(rows).saturating_mul(u128::from(VECTOR_FLAT_TAIL_CACHE_PERCENT)) / 100,
+        )
+        .unwrap_or(u64::MAX)
+    });
+    room.clamp(
+        DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS,
+        DEFAULT_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS,
+    )
 }
 
 fn parse_positive_u64_env(name: &str, default: u64) -> Result<u64> {
@@ -396,6 +620,21 @@ fn parse_positive_u64_env(name: &str, default: u64) -> Result<u64> {
             }
             Ok(parsed)
         }
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(Error::precondition(format!("{name} is not valid UTF-8")))
+        }
+    }
+}
+
+/// A `u64` setting that may be zero.
+fn parse_u64_env(name: &str, default: u64) -> Result<u64> {
+    match std::env::var(name) {
+        Ok(value) => value.trim().parse::<u64>().map_err(|error| {
+            Error::precondition(format!(
+                "{name} must be an exact non-negative integer: {error}"
+            ))
+        }),
         Err(std::env::VarError::NotPresent) => Ok(default),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err(Error::precondition(format!("{name} is not valid UTF-8")))
@@ -788,6 +1027,7 @@ pub(super) fn select_search_compactions(
                 policy,
                 now,
                 vector_rebuild_input_bytes,
+                vector_index_dim(manifest, state),
             )?
             || cap_requires_base;
         let (mode, selected_segment_start) = if rebuild_base {
@@ -1465,7 +1705,7 @@ pub(super) fn rebase_prepared_search_compaction_with(
             }
             // The events proved empty after the capture: on an append-only
             // list the suffix past the captured prefix, on a merged one
-            // (3.7 S7) the part at or above the captured frontier, which
+            // (3.7 the part at or above the captured frontier, which
             // `verify_search_segments_append_only` proved is all new.
             proven_empty.extend(crate::manifest_slim::events_from(
                 &current.proven_empty_event_ranges,
@@ -1756,6 +1996,19 @@ fn vector_segments_mergeable(state: &SearchLsmState, filters: &[String]) -> bool
 }
 
 /// The generation's native-filter properties, when its catalog entry exists.
+/// The dimension of the vector index `state` belongs to, when the catalog
+/// names exactly one.
+fn vector_index_dim(manifest: &Manifest, state: &SearchLsmState) -> Option<u32> {
+    let mut matches = manifest
+        .vector_indexes
+        .iter()
+        .filter(|descriptor| descriptor.name == state.index_name);
+    match (matches.next(), matches.next()) {
+        (Some(descriptor), None) => Some(descriptor.dim),
+        _ => None,
+    }
+}
+
 fn vector_generation_filters(manifest: &Manifest, state: &SearchLsmState) -> Option<Vec<String>> {
     let matches = manifest
         .vector_indexes
@@ -3049,7 +3302,7 @@ async fn prepare_search_compactions_with(
     let (base_selections, delta_selections): (Vec<_>, Vec<_>) = selections
         .into_iter()
         .partition(|selection| selection.mode == SearchCompactionMode::BasePrefix);
-    // C2 (3.6 gate 3): a checkpoint describes one builder, so on a large
+    // A checkpoint describes one builder, so on a large
     // corpus a pass scans for one base and leaves the others planned.
     #[cfg(any(feature = "vector-index", feature = "text-index"))]
     let base_selections = one_scanned_base_per_pass(
@@ -3104,6 +3357,10 @@ async fn prepare_search_compactions_with(
     } else {
         Some(BASE_REBUILD_GATE.lock().await)
     };
+    // 3.8: the gate wait is the build's first timed phase.
+    if let Some(progress) = &progress {
+        progress.gate_passed();
+    }
     // A full-text base over FT4 segments folds by merging postings and a
     // vector base over VG5/VG6 segments by merging their rows; only the rest
     // (legacy or shadow bases, Building generations) scan the node corpus.
@@ -3208,6 +3465,7 @@ async fn prepare_search_compactions_with(
         #[cfg(any(feature = "vector-index", feature = "text-index"))]
         let checkpoint = match checkpoint
             .filter(|_| base_selections.len() == 1)
+            .filter(|request| checkpoint_worthwhile(manifest, &base_selections[0], request))
             .and_then(|request| checkpoint_request_for(paths, &base_selections[0], request))
         {
             Some(request) => {
@@ -3273,16 +3531,55 @@ async fn prepare_search_compactions_with(
                 skip,
             )
         });
+        let fetch_progress = progress.clone();
+        // 3.8: up to `base_fetch_concurrency()` bodies are fetched at
+        // once (3.7: one after another, a store round trip plus a transfer
+        // per Nodes SST on the build's critical path), still delivered in
+        // activation order. Bodies are spooled to disk, and the bytes in
+        // flight are bounded too, so the scratch stays a constant.
         let producer_result: Result<()> = async {
-            for ordinal in fetch_order {
-                let body =
-                    super::get_sst_body(store.as_ref(), paths, &descriptors[ordinal]).await?;
+            let concurrency = base_fetch_concurrency();
+            let byte_cap = base_fetch_inflight_bytes();
+            let mut pending = fetch_order.into_iter().peekable();
+            // Spawned, so the fetches progress while the producer waits for
+            // the builder to take the next body; aborted when dropped early.
+            let mut in_flight = std::collections::VecDeque::new();
+            let mut in_flight_bytes = 0u64;
+            loop {
+                while let Some(&ordinal) = pending.peek() {
+                    let size = descriptors[ordinal].size_bytes;
+                    if !in_flight.is_empty()
+                        && (in_flight.len() >= concurrency
+                            || in_flight_bytes.saturating_add(size) > byte_cap)
+                    {
+                        break;
+                    }
+                    pending.next();
+                    in_flight_bytes = in_flight_bytes.saturating_add(size);
+                    let descriptor = descriptors[ordinal].clone();
+                    let (store, paths) = (store.clone(), paths.clone());
+                    in_flight.push_back(AbortOnDrop(tokio::spawn(async move {
+                        let fetching = Instant::now();
+                        let body = super::get_sst_body(store.as_ref(), &paths, &descriptor).await;
+                        (ordinal, body, fetching.elapsed())
+                    })));
+                }
+                let Some(mut next) = in_flight.pop_front() else {
+                    return Ok(());
+                };
+                let (ordinal, body, elapsed) = (&mut next.0).await.map_err(|error| {
+                    Error::invariant(format!("Search-LSM base fetch task failed: {error}"))
+                })?;
+                in_flight_bytes = in_flight_bytes.saturating_sub(descriptors[ordinal].size_bytes);
+                let body = body?;
+                if let Some(progress) = &fetch_progress {
+                    progress.add_time("fetch", elapsed);
+                }
                 if sender.send((ordinal, body)).await.is_err() {
                     // The builder hung up early; its own error surfaces below.
                     return Ok(());
                 }
             }
-            Ok(())
         }
         .await;
         drop(sender);
@@ -3339,6 +3636,7 @@ async fn prepare_search_compactions_with(
 
     let mut prepared = Vec::with_capacity(built.len());
     for built in built {
+        let mut upload_ms = 0u64;
         validate_built_compaction(manifest, &built.prepared)?;
         if let Some(file) = built.file {
             let output = built.prepared.output.as_ref().ok_or_else(|| {
@@ -3351,12 +3649,14 @@ async fn prepare_search_compactions_with(
                 ));
             }
             let absolute = descriptor_path(paths, &output.descriptor);
+            let uploading = Instant::now();
             crate::spooled_object::put_spooled_object(
                 store.clone(),
                 &absolute,
                 crate::spooled_object::SpooledObject::from_file(file, file_len),
             )
             .await?;
+            upload_ms = elapsed_millis(uploading);
         } else if built.prepared.output.is_some() {
             return Err(Error::invariant(
                 "Search-LSM compaction output is missing its immutable artifact",
@@ -3376,6 +3676,7 @@ async fn prepare_search_compactions_with(
             scratch_bytes = built.prepared.metrics.scratch_bytes,
             spill_bytes = built.prepared.metrics.spill_bytes,
             prepare_millis = built.prepared.metrics.prepare_millis,
+            upload_ms,
             empty = built.prepared.output.is_none(),
             "prepared and uploaded bounded Search-LSM compaction"
         );
@@ -4289,23 +4590,93 @@ fn carries_label(
     record: &crate::flush::NodeWriteRecord,
     bucket_scope: &str,
 ) -> bool {
+    carries_label_ids(label_id, label, &record.labels, bucket_scope)
+}
+
+/// [`carries_label`] on a row's raw `LabelId`s, before its record is decoded.
+fn carries_label_ids(
+    label_id: Option<u32>,
+    label: &str,
+    labels: &[u32],
+    bucket_scope: &str,
+) -> bool {
     match label_id {
         Some(label_id) => {
-            record.labels.contains(&label_id) || (record.labels.is_empty() && bucket_scope == label)
+            labels.contains(&label_id) || (labels.is_empty() && bucket_scope == label)
         }
-        None => record.labels.is_empty() && bucket_scope == label,
+        None => labels.is_empty() && bucket_scope == label,
     }
 }
 
-fn native_filter_payload(
-    properties: &BTreeMap<String, Value>,
+/// The 3.7 base scan, kept for the parity tests of the 3.8 one: decode and
+/// re-encode every winner, then tokenize each member three times.
+#[cfg(all(test, feature = "text-index"))]
+fn observe_winner_reference(
+    source: &mut SearchNodeCursor,
+    works: &mut [SearchBuildWork],
+) -> Result<()> {
+    let (row, record) = source.cursor.materialize_current(&source.label_def)?;
+    let record = if matches!(row.op, crate::memtable::MemOp::Tombstone) {
+        None
+    } else {
+        record.as_ref()
+    };
+    for work in works.iter_mut() {
+        match work {
+            SearchBuildWork::Text(text) => {
+                text.observe_reference(row.id, row.lsn, record, &source.scope)?
+            }
+            #[allow(unreachable_patterns)]
+            other => other.observe(row.id, row.lsn, record, &source.scope)?,
+        }
+    }
+    Ok(())
+}
+
+/// Observe the winning version of one node id in every base being built
+/// (3.8): a tombstone or a row no build indexes (another label) feeds
+/// only the winner digests, exactly as [`SearchBuildWork::observe`] would,
+/// without decoding its properties. Only member rows are decoded, and
+/// without the payload re-encode a merge output needs.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn observe_winner(
+    source: &SearchNodeCursor,
+    node_id: [u8; 16],
+    lsn: u64,
+    works: &mut [SearchBuildWork],
+) -> Result<()> {
+    if source.cursor.current_is_tombstone()? {
+        for work in works.iter_mut() {
+            work.observe(node_id, lsn, None, &source.scope)?;
+        }
+        return Ok(());
+    }
+    let labels = source.cursor.current_labels()?;
+    if !works
+        .iter()
+        .any(|work| work.is_member(&labels, &source.scope))
+    {
+        for work in works.iter_mut() {
+            work.observe_non_member(node_id, lsn);
+        }
+        return Ok(());
+    }
+    let record = source.cursor.current_record(&source.label_def)?;
+    for work in works.iter_mut() {
+        work.observe(node_id, lsn, record.as_ref(), &source.scope)?;
+    }
+    Ok(())
+}
+
+fn native_filter_payload<P: namidb_core::prop_map::PropLookup<Value> + ?Sized>(
+    properties: &P,
     filters: &[String],
 ) -> BTreeMap<String, SearchFilterValue> {
     filters
         .iter()
         .filter_map(|property| {
             properties
-                .get(property)
+                .lookup(property)
                 .and_then(SearchFilterValue::from_value)
                 .map(|value| (property.clone(), value))
         })
@@ -4336,6 +4707,33 @@ impl SearchBuildWork {
             #[cfg(feature = "text-index")]
             Self::Text(work) => work.observe(node_id, lsn, record, bucket_scope),
         }
+    }
+
+    /// Whether a live row with these raw labels is a member of this base's
+    /// label (the test [`Self::observe`] applies to the decoded record).
+    fn is_member(&self, labels: &[u32], bucket_scope: &str) -> bool {
+        match self {
+            #[cfg(feature = "vector-index")]
+            Self::Vector(work) => {
+                carries_label_ids(work.label_id, &work.descriptor.label, labels, bucket_scope)
+            }
+            #[cfg(feature = "text-index")]
+            Self::Text(work) => {
+                carries_label_ids(work.label_id, &work.descriptor.label, labels, bucket_scope)
+            }
+        }
+    }
+
+    /// [`Self::observe`] of a live row that is not a member: the winner
+    /// digest records a live id without a payload.
+    fn observe_non_member(&mut self, node_id: [u8; 16], lsn: u64) {
+        let digest = match self {
+            #[cfg(feature = "vector-index")]
+            Self::Vector(work) => &mut work.digest,
+            #[cfg(feature = "text-index")]
+            Self::Text(work) => &mut work.digest,
+        };
+        update_winner_digest(digest, node_id, lsn, true, None);
     }
 
     fn finish(self, input_bytes: u64, started: Instant) -> Result<Option<BuiltSearchCompaction>> {
@@ -4856,7 +5254,93 @@ fn checkpoint_request_for(
     }
 }
 
-/// C2 (3.6 gate 3): the base selections a pass keeps when its checkpoints
+/// Whether the base build of `selection` is large enough to checkpoint
+/// (3.8): a durable job to resume always is; otherwise its estimated
+/// member payload ([`estimated_member_bytes`]) must reach the request's
+/// `min_member_bytes`. A small build skips the lease, the run and document
+/// uploads and the ranged reads of its runs; a stop restarts it.
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn checkpoint_worthwhile(
+    manifest: &Manifest,
+    selection: &SearchCompactionSelection,
+    request: &BuildCheckpointRequest,
+) -> bool {
+    if request.resume.is_some() || request.config.min_member_bytes == 0 {
+        return true;
+    }
+    let estimate = estimated_member_bytes(manifest, selection);
+    let worthwhile = estimate >= request.config.min_member_bytes;
+    if !worthwhile {
+        tracing::info!(
+            index = %selection.captured_state.index_name,
+            estimated_member_bytes = estimate,
+            min_member_bytes = request.config.min_member_bytes,
+            "small search index base build: no durable checkpoints"
+        );
+    }
+    worthwhile
+}
+
+/// An estimate of the bytes of the Nodes rows of the index's label: per
+/// Nodes SST, the label's share of its rows (from the label-index counts)
+/// times the SST's bytes; a whole SST scoped to the label, or one without
+/// counts, counts in full (an over-estimate, which only keeps checkpoints).
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+fn estimated_member_bytes(manifest: &Manifest, selection: &SearchCompactionSelection) -> u64 {
+    let name = &selection.captured_state.index_name;
+    let label = match selection.captured_state.kind {
+        SearchLsmKind::Vector => manifest
+            .vector_indexes
+            .iter()
+            .find(|descriptor| &descriptor.name == name)
+            .map(|descriptor| descriptor.label.as_str()),
+        SearchLsmKind::Text => manifest
+            .text_indexes
+            .iter()
+            .find(|descriptor| &descriptor.name == name)
+            .map(|descriptor| descriptor.label.as_str()),
+    };
+    let Some(label) = label else {
+        return u64::MAX;
+    };
+    let label_id = manifest.label_dict.id(label).map(|id| id.get());
+    manifest
+        .ssts
+        .iter()
+        .filter(|descriptor| descriptor.kind == SstKind::Nodes)
+        .fold(0u64, |total, descriptor| {
+            let share = if !descriptor.scope.is_empty() {
+                if descriptor.scope == label {
+                    descriptor.size_bytes
+                } else {
+                    0
+                }
+            } else {
+                match &descriptor.label_index {
+                    Some(index)
+                        if !index.per_label_counts.is_empty() && descriptor.row_count > 0 =>
+                    {
+                        let rows = label_id
+                            .and_then(|id| {
+                                index
+                                    .per_label_counts
+                                    .iter()
+                                    .find(|(label, _)| *label == id)
+                                    .map(|(_, count)| *count)
+                            })
+                            .unwrap_or(0);
+                        let share = u128::from(descriptor.size_bytes) * u128::from(rows)
+                            / u128::from(descriptor.row_count);
+                        u64::try_from(share).unwrap_or(u64::MAX)
+                    }
+                    _ => descriptor.size_bytes,
+                }
+            };
+            total.saturating_add(share)
+        })
+}
+
+/// The base selections a pass keeps when its checkpoints
 /// are on and the corpus has at least
 /// [`crate::search_build_split::split_min_rows`] Nodes rows: every base
 /// folded from its segments, and of the bases that need a corpus scan only
@@ -5353,23 +5837,89 @@ impl TextBaseWork {
             text: parts.join(" "),
             filters: native_filter_payload(&record.properties, &self.filters),
         };
+        // 3.8: tokenize once. The fingerprint, the BM25 length and the
+        // builder's postings all come from the same token list (3.7 ran the
+        // analyzer three times per document); the artifact is unchanged.
+        let prepared = crate::sst::text::v4::TextV4PreparedPayload::new(
+            &payload,
+            self.descriptor.effective_analyzer(),
+        )?;
+        self.observe_prepared(node_id, lsn, prepared)
+    }
+
+    /// 3.7's [`Self::observe`] (three tokenizations), for parity tests.
+    #[cfg(test)]
+    fn observe_reference(
+        &mut self,
+        node_id: [u8; 16],
+        lsn: u64,
+        record: Option<&crate::flush::NodeWriteRecord>,
+        bucket_scope: &str,
+    ) -> Result<()> {
+        let Some(record) = record else {
+            update_winner_digest(&mut self.digest, node_id, lsn, false, None);
+            return Ok(());
+        };
+        if !carries_label(self.label_id, &self.descriptor.label, record, bucket_scope) {
+            update_winner_digest(&mut self.digest, node_id, lsn, true, None);
+            return Ok(());
+        }
+        let parts = self
+            .descriptor
+            .properties
+            .iter()
+            .filter_map(|property| match record.properties.get(property) {
+                Some(Value::Str(value)) => Some(value.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if parts.is_empty() {
+            update_winner_digest(&mut self.digest, node_id, lsn, true, None);
+            return Ok(());
+        }
+        let payload = crate::sst::text::v4::TextV4Payload {
+            text: parts.join(" "),
+            filters: native_filter_payload(&record.properties, &self.filters),
+        };
         let analyzer = self.descriptor.effective_analyzer();
         let fingerprint = crate::sst::text::v4::text_v4_payload_fingerprint(&payload, analyzer)?;
         update_winner_digest(&mut self.digest, node_id, lsn, true, Some(fingerprint));
-        self.live_rows = self
-            .live_rows
-            .checked_add(1)
-            .ok_or_else(|| Error::invariant("FT4 Search-LSM base row count overflows"))?;
-        self.live_total_len = self
-            .live_total_len
-            .checked_add(crate::text::visit_tokens_with(analyzer, &payload.text, |_| {}) as u64)
-            .ok_or_else(|| Error::invariant("FT4 Search-LSM base token count overflows"))?;
+        self.live_rows += 1;
+        self.live_total_len +=
+            crate::text::visit_tokens_with(analyzer, &payload.text, |_| {}) as u64;
         self.builder.push(crate::sst::text::v4::TextV4Mutation {
             node_id,
             lsn,
             before: None,
             after: Some(payload),
         })
+    }
+
+    /// The member half of [`Self::observe`] for a payload already tokenized
+    /// (by this thread or by the parallel tokenizer of the base scan).
+    fn observe_prepared(
+        &mut self,
+        node_id: [u8; 16],
+        lsn: u64,
+        prepared: crate::sst::text::v4::TextV4PreparedPayload,
+    ) -> Result<()> {
+        update_winner_digest(
+            &mut self.digest,
+            node_id,
+            lsn,
+            true,
+            Some(prepared.fingerprint),
+        );
+        self.live_rows = self
+            .live_rows
+            .checked_add(1)
+            .ok_or_else(|| Error::invariant("FT4 Search-LSM base row count overflows"))?;
+        self.live_total_len = self
+            .live_total_len
+            .checked_add(prepared.token_count() as u64)
+            .ok_or_else(|| Error::invariant("FT4 Search-LSM base token count overflows"))?;
+        self.builder
+            .push_prepared(node_id, lsn, None, Some(prepared))
     }
 
     /// Make everything observed so far durable (see
@@ -5628,6 +6178,7 @@ fn checkpoint_at_boundary(
     last_id: Option<[u8; 16]>,
     rows_scanned: u64,
     scan_complete: bool,
+    progress: &crate::search_progress::BuildGuard,
 ) -> Result<()> {
     let (Some(setup), Some(work)) = (checkpoint.as_mut(), works.first_mut()) else {
         return Ok(());
@@ -5635,15 +6186,22 @@ fn checkpoint_at_boundary(
     if last_id.is_some() && setup.session.stop_requested() {
         return Err(Error::Cancelled);
     }
+    // 3.8: durable checkpoints are timed as the build's `checkpoint` part.
     if scan_complete {
-        return work.checkpoint(&mut setup.session, last_id, rows_scanned, true);
+        let writing = Instant::now();
+        let result = work.checkpoint(&mut setup.session, last_id, rows_scanned, true);
+        progress.add_time("checkpoint", writing.elapsed());
+        return result;
     }
     if last_id.is_some()
         && setup
             .session
             .due(work.pending_checkpoint_bytes(&setup.session))
     {
-        work.checkpoint(&mut setup.session, last_id, rows_scanned, false)?;
+        let writing = Instant::now();
+        let result = work.checkpoint(&mut setup.session, last_id, rows_scanned, false);
+        progress.add_time("checkpoint", writing.elapsed());
+        result?;
     }
     setup.session.observed_id();
     Ok(())
@@ -5788,6 +6346,8 @@ fn build_search_compactions_blocking(
                         .as_ref()
                         .map(|setup| setup.session.state.sst_id)
                         .unwrap_or_else(Uuid::now_v7);
+                    #[cfg(test)]
+                    let sst_id = text_scan_tests::fixed_sst_id().unwrap_or(sst_id);
                     let mut config = crate::sst::text::v4::TextV4ExternalBuildConfig::from_env(
                         crate::sst::text::v4::TextV4BuildOptions::default(),
                     )?;
@@ -5958,7 +6518,14 @@ fn build_search_compactions_blocking(
         let consumed = resume_after.is_some_and(|after| entry.id <= after);
         if !consumed && last_id != Some(entry.id) {
             // Every version of `last_id` is consumed: a clean boundary.
-            checkpoint_at_boundary(&mut checkpoint, &mut works, last_id, rows_scanned, false)?;
+            checkpoint_at_boundary(
+                &mut checkpoint,
+                &mut works,
+                last_id,
+                rows_scanned,
+                false,
+                progress,
+            )?;
         }
         if !consumed {
             rows_scanned = rows_scanned.saturating_add(1);
@@ -5970,15 +6537,14 @@ fn build_search_compactions_blocking(
                 .ok_or_else(|| Error::invariant("Search-LSM merge popped an inactive source"))?;
             if !consumed && last_id != Some(entry.id) {
                 last_id = Some(entry.id);
-                let (row, record) = source.cursor.materialize_current(&source.label_def)?;
-                let record = if matches!(row.op, MemOp::Tombstone) {
-                    None
+                #[cfg(all(test, feature = "text-index"))]
+                if text_scan_tests::reference_scan() {
+                    observe_winner_reference(source, &mut works)?;
                 } else {
-                    record.as_ref()
-                };
-                for work in &mut works {
-                    work.observe(row.id, row.lsn, record, &source.scope)?;
+                    observe_winner(source, entry.id, entry.lsn, &mut works)?;
                 }
+                #[cfg(not(all(test, feature = "text-index")))]
+                observe_winner(source, entry.id, entry.lsn, &mut works)?;
             }
             source.cursor.advance()?;
             match source.cursor.peek() {
@@ -6012,6 +6578,7 @@ fn build_search_compactions_blocking(
             last_id.or(resume_after),
             rows_scanned,
             true,
+            progress,
         )?;
     }
     progress.scan_finished();
@@ -6352,7 +6919,25 @@ mod tests {
     /// Active vector generation of plain deltas: `(size_bytes, rows)` each,
     /// oldest first, every delta created `age_secs` ago.
     fn sized_delta_fixture(deltas: &[(u64, u64)], age_secs: i64) -> Manifest {
+        sized_delta_fixture_at(deltas, age_secs, 2)
+    }
+
+    /// [`sized_delta_fixture`] for an index of `dim` dimensions.
+    fn sized_delta_fixture_at(deltas: &[(u64, u64)], age_secs: i64, dim: u32) -> Manifest {
         let mut manifest = fixture();
+        manifest.schema = SchemaBuilder::new()
+            .label(LabelDef {
+                name: "Doc".into(),
+                properties: vec![PropertyDef::new(
+                    "embedding",
+                    DataType::FloatVector { dim },
+                    false,
+                )
+                .unwrap()],
+            })
+            .unwrap()
+            .build();
+        manifest.vector_indexes[0].dim = dim;
         manifest
             .ssts
             .retain(|descriptor| descriptor.kind != SstKind::VectorGraph);
@@ -6383,6 +6968,13 @@ mod tests {
                 event + 1,
                 *rows,
             );
+            if let KindSpecificStats::VectorGraph {
+                dim: descriptor_dim,
+                ..
+            } = &mut segment_descriptor.kind_specific
+            {
+                *descriptor_dim = dim;
+            }
             // Sizes are given in MiB, above the small-delta floor.
             segment_descriptor.size_bytes = *size_bytes * 1024 * 1024;
             segment_descriptor.created_at = created_at;
@@ -6557,6 +7149,268 @@ mod tests {
             .is_empty());
     }
 
+    /// 3.8: the rebuild row bound grows with the
+    /// base, within the flat-tail cap.
+    #[test]
+    fn the_vector_rebuild_bound_grows_with_the_base_up_to_the_flat_tail_cap() {
+        let policy = SearchCompactionPolicy {
+            vector_base_delta_rows: 32 * 1024,
+            vector_base_growth_percent: 25,
+            vector_base_max_delta_rows: Some(128 * 1024),
+            ..delta_policy(4, 24)
+        };
+        let due = |policy, base_rows| {
+            vector_base_due_rows(policy, base_rows, vector_flat_tail_cap(policy, Some(768)))
+        };
+        assert_eq!(due(policy, 0), 32 * 1024);
+        assert_eq!(due(policy, 100_000), 32 * 1024);
+        assert_eq!(due(policy, 400_000), 100_000);
+        assert_eq!(due(policy, 10_000_000), 128 * 1024);
+        // 0 % is the 3.7 fixed bound.
+        let fixed = SearchCompactionPolicy {
+            vector_base_growth_percent: 0,
+            ..policy
+        };
+        assert_eq!(due(fixed, 10_000_000), 32 * 1024);
+        // An operator's larger fixed bound is kept above the cap.
+        let raised = SearchCompactionPolicy {
+            vector_base_delta_rows: 1 << 20,
+            ..policy
+        };
+        assert_eq!(due(raised, 0), 1 << 20);
+        assert_eq!(vector_flat_tail_cap(raised, Some(768)), 1 << 20);
+    }
+
+    /// By default the flat tail grows past the 3.7 bound only while
+    /// the resident tail caches hold it with room to spare, at every
+    /// dimension and cache size; it never goes below the 3.7 bound or above
+    /// the 3.8 cap.
+    #[cfg(feature = "vector-index")]
+    #[test]
+    fn the_default_flat_tail_cap_stays_within_the_resident_tail_caches() {
+        use crate::sst::vector::v6::resident_tail_rows_within;
+        // The default budgets: 64 MiB of codes, 128 MiB of decoded rows.
+        let (codes, rows) = (64 << 20, 128 << 20);
+        let cap = |dim, codes, rows| {
+            default_vector_flat_tail_cap(Some(resident_tail_rows_within(dim, codes, rows)))
+        };
+        // 768 and 1024 dimensions keep the 3.7 bound (43,240 and 32,513
+        // resident rows); 384 grows to 3/4 of its 85,598; 128 reaches the cap.
+        assert_eq!(cap(1024, codes, rows), 32 * 1024);
+        assert_eq!(cap(768, codes, rows), 32 * 1024);
+        assert_eq!(cap(384, codes, rows), 64_198);
+        assert_eq!(cap(128, codes, rows), 128 * 1024);
+        // Larger budgets (NAMIDB_VECTOR_CODE_CACHE_BYTES,
+        // NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES) let a 768-dim tail grow.
+        assert_eq!(cap(768, 2 * codes, 2 * rows), 64_860);
+        assert_eq!(cap(768, 8 * codes, 8 * rows), 128 * 1024);
+        // No resident rows, or no known dimension: the 3.7 bound.
+        assert_eq!(cap(768, codes, 0), 32 * 1024);
+        assert_eq!(default_vector_flat_tail_cap(None), 32 * 1024);
+        for dim in [2, 8, 64, 128, 256, 384, 512, 768, 1024, 1536, 3072, 4096] {
+            for scale in [0, 1, 2, 4, 16] {
+                let resident = resident_tail_rows_within(dim, scale * codes, scale * rows);
+                let derived = default_vector_flat_tail_cap(Some(resident));
+                assert!(
+                    (32 * 1024..=128 * 1024).contains(&derived),
+                    "dim {dim} x{scale}: {derived}"
+                );
+                // Above the 3.7 bound only with room to spare in the caches.
+                assert!(
+                    derived == 32 * 1024
+                        || derived * 100 <= resident * VECTOR_FLAT_TAIL_CACHE_PERCENT,
+                    "dim {dim} x{scale}: cap {derived} of {resident} resident rows"
+                );
+            }
+        }
+    }
+
+    /// With the default caches a 768-dim index keeps the 3.7 flat
+    /// tail (43,240 rows fit the 128 MiB of decoded rows), so a busy tail of
+    /// 40k rows makes its rebuild due even while writes are held back; the
+    /// earlier 3.8 cap of 128Ki let it grow to 128Ki rows, past the caches,
+    /// where every query re-scored the tail from pages (0.75 s p50). A 128-dim
+    /// index still gets the larger tail that cap wanted, which its caches hold.
+    #[cfg(feature = "vector-index")]
+    #[test]
+    fn a_busy_flat_tail_never_outgrows_the_default_tail_caches() {
+        let defaults = SearchCompactionPolicy {
+            vector_base_delta_rows: DEFAULT_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS,
+            vector_base_growth_percent: DEFAULT_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT,
+            vector_base_max_delta_rows: None,
+            vector_base_max_input_bytes: u64::MAX,
+            ..delta_policy(4, 24)
+        }
+        .under_write_pressure(true);
+        let due = |dim, rows: u64| {
+            let tail = sized_delta_fixture_at(&[(100, rows / 2), (100, rows - rows / 2)], 0, dim);
+            select_search_compactions(&tail, defaults)
+                .unwrap()
+                .iter()
+                .any(|selection| selection.mode == SearchCompactionMode::BasePrefix)
+        };
+        assert!(!due(768, 30_000));
+        assert!(due(768, 40_000), "a 768-dim tail past the 3.7 bound");
+        assert!(due(1024, 33_000), "a 1024-dim tail past the 3.7 bound");
+        assert!(!due(128, 120_000), "a 128-dim tail the caches hold");
+        assert!(due(128, 132_000));
+    }
+
+    /// Without the vector index the flat tail keeps the 3.7 bound unless an
+    /// operator sets the cap.
+    #[cfg(not(feature = "vector-index"))]
+    #[test]
+    fn without_the_vector_index_the_flat_tail_keeps_the_3_7_bound() {
+        let derived = SearchCompactionPolicy {
+            vector_base_delta_rows: 32 * 1024,
+            vector_base_max_delta_rows: None,
+            ..delta_policy(4, 24)
+        };
+        for dim in [None, Some(8), Some(128), Some(768)] {
+            assert_eq!(vector_flat_tail_cap(derived, dim), 32 * 1024);
+            let set = SearchCompactionPolicy {
+                vector_base_max_delta_rows: Some(50_000),
+                ..derived
+            };
+            assert_eq!(vector_flat_tail_cap(set, dim), 50_000);
+        }
+    }
+
+    /// A manifest that no longer lists a vector segment (merged away
+    /// by a compaction) releases its resident codes and rows at once, so the
+    /// tail caches are not held by dead entries until they idle out.
+    #[cfg(feature = "vector-index")]
+    #[test]
+    fn merged_away_vector_segments_leave_the_tail_caches_at_install() {
+        use crate::sst::vector::v6::{has_resident_codes, install_resident_codes_for_tests};
+        let before = sized_delta_fixture(&[(1, 100), (1, 100), (1, 100)], 0);
+        let ids: Vec<Uuid> = before.search_lsm[0]
+            .segments
+            .iter()
+            .map(|segment| segment.sst_id)
+            .collect();
+        // The fixture's segment ids are not used by any reader test, so the
+        // process-wide cache holds them only for this test.
+        let mut after = before.clone();
+        after.search_lsm[0].segments.truncate(1);
+        for id in &ids {
+            install_resident_codes_for_tests(*id, 10, 20);
+        }
+        crate::ingest::forget_retired_vector_segments(&before, &after);
+        assert!(has_resident_codes(ids[0]), "a live segment keeps its codes");
+        assert!(!has_resident_codes(ids[1]));
+        assert!(!has_resident_codes(ids[2]));
+        // A query still reading the old manifest does not install them again.
+        install_resident_codes_for_tests(ids[1], 10, 20);
+        assert!(!has_resident_codes(ids[1]));
+        // A manifest change that retires nothing forgets nothing.
+        crate::ingest::forget_retired_vector_segments(&after, &after);
+        assert!(has_resident_codes(ids[0]));
+        crate::ingest::forget_retired_vector_segments(
+            &after,
+            &Manifest::empty(Epoch::ZERO, Uuid::nil()),
+        );
+        assert!(
+            !has_resident_codes(ids[0]),
+            "a dropped index forgets them all"
+        );
+    }
+
+    /// The derived cap follows the index's dimension; an explicit
+    /// `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS` wins over it at every
+    /// dimension (still never below the fixed row bound).
+    #[cfg(feature = "vector-index")]
+    #[test]
+    fn an_explicit_flat_tail_cap_wins_over_the_derived_one() {
+        let derived = SearchCompactionPolicy {
+            vector_base_delta_rows: 32 * 1024,
+            vector_base_growth_percent: 25,
+            vector_base_max_delta_rows: None,
+            ..delta_policy(4, 24)
+        };
+        let resident = |dim| default_vector_flat_tail_cap(resident_tail_rows(dim));
+        for dim in [8, 128, 768, 1024] {
+            assert_eq!(vector_flat_tail_cap(derived, Some(dim)), resident(dim));
+        }
+        assert_eq!(vector_flat_tail_cap(derived, None), 32 * 1024);
+        for explicit in [50_000, 128 * 1024, 1 << 20] {
+            let set = SearchCompactionPolicy {
+                vector_base_max_delta_rows: Some(explicit),
+                ..derived
+            };
+            for dim in [None, Some(8), Some(128), Some(768), Some(1024)] {
+                assert_eq!(vector_flat_tail_cap(set, dim), explicit);
+            }
+        }
+        let below = SearchCompactionPolicy {
+            vector_base_max_delta_rows: Some(1_000),
+            ..derived
+        };
+        assert_eq!(vector_flat_tail_cap(below, Some(8)), 32 * 1024);
+
+        // Through planning, under write pressure (only the cap fires there):
+        // the fixture's 2-dim index derives the 128Ki cap, so a 120k-row
+        // tail waits; an explicit 100k cap makes the rebuild due.
+        let pressed = SearchCompactionPolicy {
+            vector_base_max_input_bytes: u64::MAX,
+            ..derived
+        }
+        .under_write_pressure(true);
+        let tail = sized_delta_fixture(&[(100, 60_000), (100, 60_000)], 0);
+        assert_eq!(vector_index_dim(&tail, &tail.search_lsm[0]), Some(2));
+        let base_selected = |policy| {
+            select_search_compactions(&tail, policy)
+                .unwrap()
+                .iter()
+                .any(|selection| selection.mode == SearchCompactionMode::BasePrefix)
+        };
+        assert!(!base_selected(pressed));
+        assert!(base_selected(SearchCompactionPolicy {
+            vector_base_max_delta_rows: Some(100_000),
+            ..pressed
+        }));
+    }
+
+    /// 3.8: under write pressure the row bound and
+    /// the idle rule wait; the flat-tail cap does not.
+    #[test]
+    fn write_pressure_defers_opportunistic_vector_rebuilds_but_not_the_cap() {
+        let policy = SearchCompactionPolicy {
+            vector_base_delta_rows: 500,
+            vector_base_max_delta_rows: Some(1_000),
+            vector_base_max_input_bytes: u64::MAX,
+            ..delta_policy(4, 24)
+        };
+        let pressed = policy.under_write_pressure(true);
+        let base_selected = |manifest: &Manifest, policy| {
+            select_search_compactions(manifest, policy)
+                .unwrap()
+                .iter()
+                .any(|selection| selection.mode == SearchCompactionMode::BasePrefix)
+        };
+        // Past the row bound, below the cap: due, but not under pressure.
+        let busy = sized_delta_fixture(&[(100, 300), (100, 300)], 0);
+        assert!(base_selected(&busy, policy));
+        assert!(!base_selected(&busy, pressed));
+        // At the cap: due under pressure too.
+        let capped = sized_delta_fixture(&[(100, 600), (100, 600)], 0);
+        assert!(base_selected(&capped, pressed));
+        // An idle tail is not idle while writes are held back.
+        let relaxed = SearchCompactionPolicy {
+            vector_base_delta_rows: u64::MAX,
+            ..policy
+        };
+        let idle = sized_delta_fixture(
+            &[
+                (100, VECTOR_BASE_IDLE_MIN_ROWS / 2),
+                (100, VECTOR_BASE_IDLE_MIN_ROWS / 2),
+            ],
+            VECTOR_BASE_IDLE_SECS + 5,
+        );
+        assert!(base_selected(&idle, relaxed));
+        assert!(!base_selected(&idle, relaxed.under_write_pressure(true)));
+    }
+
     #[test]
     #[cfg(feature = "vector-index")]
     fn a_base_built_before_kmeans_splits_is_rebuilt_once() {
@@ -6705,6 +7559,9 @@ mod tests {
             force_base: false,
             vector_base_delta_rows: u64::MAX,
             vector_base_max_input_bytes: u64::MAX,
+            vector_base_growth_percent: 0,
+            vector_base_max_delta_rows: Some(u64::MAX),
+            write_pressure: false,
         }
     }
 
@@ -6998,6 +7855,9 @@ mod tests {
             force_base: false,
             vector_base_delta_rows: u64::MAX,
             vector_base_max_input_bytes: u64::MAX,
+            vector_base_growth_percent: 0,
+            vector_base_max_delta_rows: Some(u64::MAX),
+            write_pressure: false,
         };
         let selection = select_search_compactions(&manifest, policy)
             .unwrap()
@@ -7424,3 +8284,7 @@ mod tests {
 #[cfg(all(test, feature = "vector-index"))]
 #[path = "search_lsm_compact_vector_merge_tests.rs"]
 mod vector_merge_tests;
+
+#[cfg(all(test, feature = "text-index"))]
+#[path = "search_lsm_compact_text_scan_tests.rs"]
+mod text_scan_tests;

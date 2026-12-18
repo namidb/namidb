@@ -1,4 +1,4 @@
-//! 3.6 c-write (SRV-8): a primary whose writer claim is still pending
+//! 3.6: a primary whose writer claim is still pending
 //! honours a client's minimum version.
 //!
 //! With the deferred claim, a freshly opened namespace serves reads from the

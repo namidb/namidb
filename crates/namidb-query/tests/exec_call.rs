@@ -2246,4 +2246,21 @@ async fn show_indexes_lists_constraint_backed_entries() {
         email_row.get("type"),
         Some(RuntimeValue::String(t)) if t == "RANGE"
     ));
+    // 3.8: every row carries the analyzer columns; they are null for a
+    // RANGE index, whose `options` name its provider.
+    assert_eq!(
+        namidb_query::show_indexes_columns()[8..],
+        ["analyzer", "analyzerState", "options"]
+    );
+    for row in &rows {
+        assert_eq!(row.get("analyzer"), Some(&RuntimeValue::Null));
+        assert_eq!(row.get("analyzerState"), Some(&RuntimeValue::Null));
+        let Some(RuntimeValue::Map(options)) = row.get("options") else {
+            panic!("options must be a map: {row:?}");
+        };
+        assert_eq!(
+            options.get("indexProvider"),
+            Some(&RuntimeValue::String("range-1.0".into()))
+        );
+    }
 }

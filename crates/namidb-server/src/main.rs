@@ -511,6 +511,20 @@ struct Cli {
     )]
     multi_tenant: bool,
 
+    /// Run the rollback preparation instead of the server, then exit: after
+    /// a 3.8 server ran with `NAMIDB_COMMIT_ACK=body`, claim every namespace
+    /// of `--store` stamped storage format 5 (exactly 5/5/5, on the current
+    /// manifest or on a body above the current pointer) with a pointer-mode
+    /// writer, which lowers the stamp so 3.7 can open it again, and print one
+    /// line per namespace. With `--multi-tenant` it walks every
+    /// namespace of the store, opened by a request or not; otherwise the
+    /// URI's `ns`. Stop every server on the store first. Exit code 0 when
+    /// every namespace can be opened by 3.7, 2 when one cannot, 3 when no
+    /// namespace was found (wrong store URI or `ns`, empty store; see
+    /// docs/commit-ack.md).
+    #[arg(long, default_value_t = false)]
+    prepare_rollback: bool,
+
     /// Default namespace for backward compatibility. When `multi_tenant` is
     /// `false`, this namespace is opened at boot and all requests go to it.
     /// When `multi_tenant` is `true`, this is the fallback when no namespace
@@ -588,8 +602,13 @@ struct Cli {
 /// per-thread heaps (no shared arena lock on the hot path) and returns freed
 /// pages to the OS on a short delay. Kernel time does not vanish: what
 /// remains is mostly copying range-cache misses out of the page cache.
+///
+/// 3.8: wrapped in a counter of live bytes ([`namidb_server::alloc_count`]),
+/// which the memory guard compares with `NAMIDB_MEMORY_MAX_BYTES` instead of
+/// the resident set (`NAMIDB_MEMORY_GUARD_BASIS`).
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: namidb_server::alloc_count::CountingAlloc<mimalloc::MiMalloc> =
+    namidb_server::alloc_count::CountingAlloc::new(mimalloc::MiMalloc);
 
 /// Memory-governor reclaim hook for mimalloc: return free memory now
 /// instead of after the purge delay. `mi_collect` runs on the calling
@@ -640,7 +659,14 @@ fn mimalloc_pressure(prompt: bool) {
 
 /// Apply [`DEFAULT_PURGE_DELAY_MS`] unless the operator set
 /// `MIMALLOC_PURGE_DELAY` (mimalloc reads that itself; `1000` restores the
-/// allocator's own default).
+/// allocator's own default). The same on every plan, as in 3.7.0: a small
+/// plan (a ceiling under 8 GiB) returns freed memory at once only while
+/// much of its ceiling is in use or resident
+/// ([`namidb_server::memory::PROMPT_IN_USE_ENV`], the prompt-return mode
+/// set by [`mimalloc_pressure`]). The 3.8 release candidates purged at
+/// once at a ceiling of 1 GiB or less and after 1 s under 8 GiB whatever
+/// was in use, and reads that reuse their working memory paid page faults
+/// for it on every statement.
 fn tune_allocator() {
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
         // SAFETY: `mi_option_get` only reads the option (mimalloc parses the
@@ -649,11 +675,45 @@ fn tune_allocator() {
         NORMAL_PURGE_DELAY_MS.store(delay as isize, std::sync::atomic::Ordering::Relaxed);
         return;
     }
+    let delay = DEFAULT_PURGE_DELAY_MS;
+    NORMAL_PURGE_DELAY_MS.store(delay as isize, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: `mi_option_set` only stores the option's value; it is read on
     // the next purge decision.
     unsafe {
-        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, DEFAULT_PURGE_DELAY_MS);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, delay);
     }
+}
+
+/// Turn transparent huge pages off for this process on a small plan
+/// ([`namidb_server::memory::transparent_huge_pages_off`]); an operator's
+/// `MIMALLOC_ALLOW_THP` decides instead (mimalloc reads it itself, and `0`
+/// does the same as this). The kernel applies the flag to every mapping of
+/// the process from here on, including the allocator's arenas reserved
+/// before `main`. Returns whether it is now off.
+fn limit_transparent_huge_pages(memory_max_bytes: usize) -> bool {
+    let allow_thp_set = std::env::var_os("MIMALLOC_ALLOW_THP").is_some();
+    if !namidb_server::memory::transparent_huge_pages_off(memory_max_bytes, allow_thp_set) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: PR_SET_THP_DISABLE only sets a flag on this process's
+        // memory map; it takes no pointers.
+        let rc = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+        if rc == 0 {
+            tracing::info!(
+                memory_max_bytes,
+                "transparent huge pages off for this process (a ceiling under 8 GiB; \
+                 MIMALLOC_ALLOW_THP=1 keeps them)"
+            );
+            return true;
+        }
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "could not turn transparent huge pages off for this process"
+        );
+    }
+    false
 }
 
 /// Raise the soft open-file limit to the hard limit, as the hard limit
@@ -698,7 +758,18 @@ fn raise_open_file_limit() {
 }
 
 fn main() -> anyhow::Result<()> {
-    tune_allocator();
+    // 3.8: this binary's global allocator counts live bytes; the guard
+    // may use them unless told to compare the resident set.
+    namidb_server::alloc_count::mark_installed();
+    let guard_basis = namidb_server::memory::parse_guard_basis(
+        std::env::var(namidb_server::memory::GUARD_BASIS_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    if guard_basis == namidb_server::memory::GuardBasis::Rss {
+        namidb_server::alloc_count::disable();
+    }
     namidb_server::memory::set_allocator_reclaim(mimalloc_reclaim);
     namidb_server::memory::set_allocator_pressure_hook(mimalloc_pressure);
     tracing_subscriber::fmt()
@@ -713,9 +784,22 @@ fn main() -> anyhow::Result<()> {
     raise_open_file_limit();
     // 3.7: each cached plan is analysed once, not per execution
     // (`NAMIDB_ROUTING_CACHE=0` analyses every execution).
-    namidb_query::exec::routing_cache::enable_from_env();
+    // 3.8: through the statement cache, which forgets the analyses of the
+    // plans it gave up.
+    namidb_server::statement_cache::enable_routing_cache_from_env();
 
     let cli = Cli::parse();
+    if cli.prepare_rollback {
+        // A one-shot step, not a server.
+        let code = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(namidb_server::prepare_rollback::run_cli(
+                &cli.store,
+                cli.multi_tenant,
+            ))?;
+        std::process::exit(code);
+    }
     namidb_server::configure_sweep_guards(namidb_server::SweepGuards {
         max_clock_skew: cli.sweep_max_clock_skew,
         every_ticks: cli.sweep_every_ticks,
@@ -808,6 +892,8 @@ fn main() -> anyhow::Result<()> {
 
     let memory_max_bytes = namidb_server::memory::resolve_memory_max_bytes(&cli.memory_max_bytes)
         .map_err(anyhow::Error::msg)?;
+    tune_allocator();
+    limit_transparent_huge_pages(memory_max_bytes);
     // 3.7: an unset NAMIDB_CACHE_MAX_BYTES is derived from the ceiling.
     namidb_storage::set_memory_ceiling_bytes(memory_max_bytes);
     let query_memory_max_bytes = namidb_server::memory::resolve_query_memory_max_bytes(
@@ -815,6 +901,8 @@ fn main() -> anyhow::Result<()> {
         memory_max_bytes,
     )
     .map_err(anyhow::Error::msg)?;
+    let workers = namidb_server::available_cpus();
+    namidb_server::memory::set_runtime_workers(workers);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         // Statements are parsed on the runtime workers and reads execute on
@@ -822,29 +910,52 @@ fn main() -> anyhow::Result<()> {
         // left-deep expression (`1 + 1 + ...`, a generated `OR` list)
         // recurses once per operand, and tokio's 2 MiB default stack
         // overflowed — aborting the whole server — at about a thousand.
-        .thread_stack_size(16 * 1024 * 1024)
+        // 3.8: a long chain of clauses recurses once per plan level, up to
+        // the parser's statement depth limit; 16 MiB overflowed below it.
+        .thread_stack_size(namidb_query::STATEMENT_THREAD_STACK_BYTES)
         // One async worker per CPU this process may actually use (std reads
         // the cgroup CPU quota, so a `--cpus 2` container gets two, not the
         // host's core count).
-        .worker_threads(namidb_server::available_cpus())
+        .worker_threads(workers)
         // Reads run on blocking-pool threads and the local store reads files
         // there too. The default ten-second keep-alive let a bursty workload
         // tear threads down and respawn them, and tokio spawns a thread while
         // holding the pool's queue lock; keep idle threads around longer.
-        .thread_keep_alive(std::time::Duration::from_secs(60))
+        // 3.8: 10 s on a small plan, where an idle thread's heap is a
+        // large share of the ceiling.
+        .thread_keep_alive(namidb_server::memory::runtime_thread_keep_alive(
+            memory_max_bytes,
+        ))
+        // 3.8: runtime threads collect their free pages once per
+        // process-wide purge (workers when they park), and flush their
+        // live-byte count and give their heap back when they stop.
+        .on_thread_start(namidb_server::memory::on_runtime_thread_start)
+        .on_thread_stop(|| {
+            namidb_server::alloc_count::flush_thread();
+            namidb_server::memory::on_runtime_thread_stop();
+        })
+        .on_thread_park(namidb_server::memory::on_runtime_thread_park)
+        // 3.8: reads hold a blocking thread each; size the pool above
+        // the most reads admission can run at once.
+        .max_blocking_threads(namidb_server::max_blocking_threads())
         .build()?;
+    // 3.8: what is resident outside the counted heap once the runtime's
+    // threads exist (stacks, static data) is part of the memory in use.
+    namidb_server::memory::init_in_use_baseline();
     let served = rt.block_on(namidb_server::run_with_memory_limits(
         config,
         memory_max_bytes,
         query_memory_max_bytes,
     ));
     // The drains have run by now. Dropping the runtime instead waits without
-    // bound for its threads, and one can never finish: a read still running
-    // when shutdown starts asks the object-range cache for a miss, the cache
-    // spawns the fetch while it holds that shard's lock, the closed runtime
-    // drops the new task on the spot, and the drop takes the same lock. The
-    // process then left only when the supervisor's grace ran out and SIGKILL
-    // came. Bound the wait; work still running is abandoned exactly as a
+    // bound for its threads, and up to 3.8.0 one could never finish: a read
+    // still running when shutdown started asked the object-range cache for a
+    // miss, the cache spawned the fetch while it held that shard's lock, the
+    // closed runtime dropped the new task on the spot, and the drop took the
+    // same lock. The process then left only when the supervisor's grace ran
+    // out and SIGKILL came. The vendored cache (crates/vendor/foyer-memory)
+    // now releases the lock before it spawns; the bound stays for any other
+    // task that does not end. Work still running is abandoned exactly as a
     // crash would leave it, which recovery already handles.
     let stopping = std::time::Instant::now();
     rt.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
@@ -888,6 +999,8 @@ mod tests {
         // SAFETY: as above.
         let after = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
         assert_eq!(after, DEFAULT_PURGE_DELAY_MS);
+        // A small plan keeps the same delay (3.7.0's); it purges at once
+        // only in prompt-return mode (below).
         // 3.7: near the ceiling the delay is zero, then back to normal.
         mimalloc_pressure(true);
         // SAFETY: as above.
@@ -897,6 +1010,43 @@ mod tests {
         // SAFETY: as above.
         let normal = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
         assert_eq!(normal, DEFAULT_PURGE_DELAY_MS);
+    }
+
+    /// A small plan keeps 3.7.0's purge delay: a read on a 921 MiB engine
+    /// that reuses its working memory took 2.1x 3.7.0's time when the
+    /// allocator returned freed memory at once whatever was in use. Freed
+    /// memory goes back at once only in prompt-return mode.
+    #[test]
+    fn a_small_plan_keeps_the_purge_delay_of_3_7_0() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+            return;
+        }
+        // Whatever the ceiling (a 921 MiB engine here): the ceiling only
+        // decides when prompt-return mode starts.
+        tune_allocator();
+        // SAFETY: reading an option has no preconditions.
+        let delay = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        assert_eq!(delay, DEFAULT_PURGE_DELAY_MS);
+    }
+
+    /// A small plan turns transparent huge pages off for the process; no
+    /// ceiling leaves the kernel's setting alone.
+    #[test]
+    fn a_small_plan_turns_transparent_huge_pages_off() {
+        if std::env::var_os("MIMALLOC_ALLOW_THP").is_some()
+            || !namidb_server::memory::small_plan(1 << 30)
+        {
+            return;
+        }
+        assert!(!limit_transparent_huge_pages(0), "no ceiling: unchanged");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(limit_transparent_huge_pages(858_993_459));
+            // SAFETY: PR_GET_THP_DISABLE takes no pointers.
+            let off = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+            assert_eq!(off, 1, "the process flag is set");
+        }
     }
 
     /// The three boolean flags accept `1/0/yes/no/on/off` on the CLI and —

@@ -594,6 +594,103 @@ BM25 corpus statistics are always unfiltered. Native filter bitmaps restrict
 candidates before scoring/WAND, but do not change `N`, `avgdl`, or `df`,
 matching the existing flat scorer.
 
+### Queries with many terms (3.8)
+
+An FT4 segment is scored by one of two exact scorers; both give the same hits
+and the same scores bit for bit:
+
+- **MaxScore** orders terms by their largest block bound. Once the top-k
+  threshold exceeds the summed bounds of the lowest-bound terms, those terms
+  become non-essential: their lists (the long lists of common words) are no
+  longer walked, and a candidate an essential term finds is completed from the
+  non-essential blocks that cover it, fetched for a batch of candidates in one
+  store round. A queued candidate records the partition *generation* it was
+  queued in; the terms it knows are the essential terms of that generation.
+  3.7 kept that set as a 64-bit mask, so a query with 65 distinct terms fell to
+  the window scorer. 3.8 takes up to `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` (default
+  256). Its memory is bounded per query: the pending candidates' frequency list
+  holds at most 2^19 entries (8 MiB) and a fetch round at most 32 MiB (the
+  first round 16 MiB). Up to 64 terms the rounds keep these 3.7 sizes, so
+  queries 3.7 served make no more store rounds; beyond 64 terms, on a search
+  workspace smaller than 512 MiB, the rounds shrink in proportion to the term
+  count down to 1/16 (1/32 for the first round) of the workspace, so a
+  256-term search on a 256 MiB workspace reserves less than a quarter of it.
+- **The block-max window scorer** walks every list in document order and
+  skips a window of blocks only when the sum of the bounds overlapping it is
+  below the threshold. It scores phrase queries, queries over the MaxScore
+  limit, and everything when `NAMIDB_TEXT_MAXSCORE=0`. Its cursors read ahead
+  in windows that share 8 MiB in proportion to each list's bytes (3.7: 8 MiB /
+  terms each), and a store round that one cursor needs also tops up every other
+  cursor below half its window (3.7: one dependent round trip per cursor and
+  window), unless pruning skipped blocks in the last four loads. When all of a
+  query's lists fit `NAMIDB_TEXT_QUERY_PREFETCH_BYTES` (64 MiB, at most an
+  eighth of the search workspace), they are read in the first round.
+  For a phrase query (3.8) every cursor also jumps past the documents that
+  lack a phrase term: a document can match only at or after the largest next
+  document of the phrase terms' cursors, so the walk visits, and decodes the
+  positions of, only the blocks that can hold such a document. Hits and score
+  bits are those of the walk over every candidate.
+
+#### Bulk MaxScore and decoded posting columns (3.8)
+
+MaxScore walks its essential terms **window by window** (Lucene's
+`MaxScoreBulkScorer` shape) instead of merging their cursors document by
+document through a heap. A window starts at the smallest document an essential
+cursor can produce and spans at most 4,096 ordinals, cut at the end of the
+block every participating essential cursor stands in, so each essential term
+meets the window with exactly one block. When the top k is full and the
+window's bound (those blocks' bounds plus, per non-essential term, the largest
+bound of its blocks overlapping the window) cannot reach the threshold, the
+essential cursors skip the window without reading its blocks: block-max
+pruning on the essential lists, which the 3.7 loop did not do. Otherwise the
+due cursors load their blocks in one store round, their postings in the window
+are bucketed by document (a counting sort for dense windows, a comparison sort
+of the few entries of a sparse one), and each document takes exactly the 3.7
+path: ranked at once while no term is non-essential, else bounded and queued
+for the batch that completes it from the non-essential lists; a document whose
+known score plus the window's non-essential bound cannot reach the threshold is
+dropped before the per-term bound. Documents are visited in increasing order
+and scored from the same term frequencies in lexical term order, so hits and
+scores are identical, bit for bit, to the 3.7 loop's; the essential set is
+revised between windows. Because a window loads its essential blocks before
+it scores them, a term that leaves the essential set as the threshold rises
+inside the window may have had one block loaded that the 3.7 loop, which
+loads lazily, would not read. Skipped windows load nothing, so in total the
+window scorer reads fewer blocks; a per-`k` test bounds the per-query excess.
+`NAMIDB_TEXT_BULK_SCORER=0` restores the
+document-at-a-time loop. `namidb_text_postings_scored_total` counts the
+postings the block-max scorers walk and `namidb_text_bulk_windows_total
+{outcome="scored"|"skipped"}` the windows.
+
+A decoded posting block (what cursors hold and the decoded-block cache keeps)
+is a set of columns: document ordinals as `u32` offsets from the block's first
+ordinal (`u64` when a block spans more than `u32::MAX` ordinals), term
+frequencies as `u16` (`u32` when the block's largest does not fit), document
+lengths as `u32`, and positions only for the terms a phrase reads, as one flat
+array. That is 10 bytes per posting instead of 3.7's 40 (a `Vec` header per
+posting for positions scoring never reads), so the `text_blocks` tier holds
+about four times as many blocks in the same budget; the search workspace models
+16 bytes per decoded posting (the widest layout). The column widths are chosen
+from the block's directory entry and a posting that does not fit them cannot
+agree with it, so such a block fails closed exactly as before. Nothing on disk
+changed. A block a phrase term read, decoded with its positions, is kept too
+(3.8), as a separate entry under the same budget: a read finds only the form it
+asked for, so a phrase read no longer decompresses its phrase terms' blocks
+again on every statement.
+
+Two opt-in limits, off by default (`0`) as 3.7 had none: before any
+posting is read, a search fails with `SearchQueryTooExpensive` when it has
+more distinct analysed terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS` (each prefix
+`foo*` counts once, as typed), or when the window scorer would have to walk
+more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` of one segment's postings in a
+multi-term query. The error is deterministic; the statement must change, not
+be retried. A query whose terms do not fit the coordinator's term statistics
+(192 bytes per term in the search workspace) goes to the exact flat scan of
+the whole label, as in 3.7. Every store round of either scorer first checks the
+statement's deadline and cancel flag, and the scoring loops check them every
+1,024 documents, so a search stops at its deadline with only the reads already
+in flight left to finish.
+
 ### Explicitly rejected BM25 shortcut
 
 Summing per-segment `doc_freq` while ignoring updated/deleted older documents,
@@ -770,6 +867,56 @@ scan, so uncertainty cannot become a false negative or stale result.
 
 No in-place object rewrite is required. Rollback is selecting an older
 manifest version.
+
+## Changing a full-text index's analyzer (re-analysis, 3.5.2 and 3.8)
+
+A full-text descriptor's `analyzer` is absent for an index created before
+3.5.2 (it was built lowercase-only and serves `exact`). Such a *legacy* index
+is rebuilt with the folded analyzer in the background, and since 3.8 the same
+machinery serves `ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: ...,
+stopwords: ...}`. The re-analysis target of a descriptor is its
+`pending_analyzer` (written by an ALTER), else `folded` for a legacy one, else
+none (`TextIndexDescriptor::reanalysis_target`).
+
+1. **ALTER** (`WriterSession::alter_text_index_analyzer`, metadata only):
+   the serving analyzer again cancels a pending change, or records `exact`
+   as chosen on a legacy index (which stops its migration); an index with an
+   Active generation with segments gets `pending_analyzer = target`; an index
+   that does not serve natively yet switches at once (descriptor changed,
+   its generation, build state and `.ft` SSTs dropped in the same commit, as
+   `DROP` + `CREATE` would).
+2. **Prepare**, off-lock (`CompactionBasis::prepare_text_reanalysis`): a copy
+   of the basis manifest in which the descriptor uses the target and the
+   generation carries the matching catalog signature; a complete base is
+   built against it (durable checkpoints, the index-build memory budget, one
+   re-analysis per process). The live index keeps serving its old analyzer.
+3. **Catch up**: deltas flushed meanwhile (old analyzer) are replaced by one
+   delta of the new analyzer, reading only the documents they touch.
+4. **Install**: base + catch-up commit together, provided the descriptor
+   (including `pending_analyzer`), the generation and its basis prefix are
+   unchanged. The commit sets `analyzer = target` and clears
+   `pending_analyzer`. Anything else is refused with `Precondition`; the
+   server counts a refusal whose descriptor no longer asks for that target
+   (a later ALTER) as superseded, not failed.
+
+The catalog signature hashes the *effective* analyzer only, so writing or
+clearing `pending_analyzer`, or recording `exact` on a legacy index, never
+re-signs a generation. The language-analyzer storage format (3) is derived
+from the effective analyzer, so it rises at the install (or the immediate
+switch), never while a change is pending. Releases before 3.8 ignore
+`pending_analyzer` and drop it on their next manifest rewrite; that cancels
+the pending change and nothing else.
+
+The server runs the rebuild beside compaction
+(`maintenance::maybe_start_text_reanalysis`, also started right after an
+ALTER), stops trying an index after five failures until a restart or an
+ALTER, and exports `namidb_text_reanalysis_total{outcome}`. `SHOW INDEXES`
+shows the state in `analyzerState`: `CHOSEN`, `LEGACY`, `PENDING` from the
+manifest, overlaid by the server with `MIGRATING`, `MIGRATION_FAILED` and
+`MIGRATION_OFF` (`NAMIDB_TEXT_REANALYSIS=0`, under which an ALTER that
+changes the analyzer is refused). The embedded Python client runs no
+background maintenance, so its ALTER rebuilds before the call returns
+(`WriterSession::reanalyze_text_index_now`).
 
 ## Minimum safe implementation path
 

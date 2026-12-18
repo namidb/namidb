@@ -916,7 +916,7 @@ mod tests {
         let a = NodeValue {
             heap: Default::default(),
             id: NodeId::from_uuid(Uuid::from_u128(1)),
-            labels: ["Articulo".to_string()]
+            labels: ["Section".to_string()]
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>()
                 .into(),

@@ -143,6 +143,10 @@ impl WriterSession {
             // flush releases meanwhile stay counted (`retire_memtable_rows`).
             memtable_pin: self.memtable_pin(),
             pending_types: PendingTypes::default(),
+            // Unchecked: the writer checks the fork's rows as it stages them.
+            node_keys: Default::default(),
+            stored_value_report: None,
+            replay_scan: None,
             label_dict: self.label_dict.clone(),
             // 3.6 fedge: the writer's staged parallel types (its overlay reads
             // must see those rows as parallel).
@@ -384,7 +388,7 @@ impl WriterSession {
         if reads.len() > read_cap {
             return Ok(ForkOutcome::Unsupported("read set over its cap".into()));
         }
-        // 3.6 c-write: the written keys joined the read set.
+        // 3.6: the written keys joined the read set.
         read_charge.set(reads.len());
         // Only the fork's own parallel types: the writer's were cloned in.
         let parallel_types = self
@@ -454,7 +458,7 @@ impl WriterSession {
         for op in &set.ops {
             match op {
                 StagedOp::Node { id, labels, record } => {
-                    self.upsert_node_with_labels(labels.iter().cloned(), *id, record)?;
+                    self.upsert_fork_checked_node(labels, *id, record)?;
                 }
                 StagedOp::NodeTombstone { id } => {
                     self.tombstone_node("", *id)?;
@@ -466,7 +470,7 @@ impl WriterSession {
                     record,
                 } => {
                     self.upsert_edge(edge_type.clone(), *src, *dst, record)?;
-                    // 3.6 review: the fork's rewritten parallel rows count
+                    // 3.6: the fork's rewritten parallel rows count
                     // against this batch's staged-bytes cap too.
                     if crate::parallel_edges::is_parallel_properties(&record.properties) {
                         if let Some((_, _, MemOp::Upsert(payload))) = self.pending_payloads.last() {
@@ -489,7 +493,7 @@ impl WriterSession {
             self.concurrent_log.record(&set.extra_footprint);
         }
         crate::concurrent::note_applied(set.ops.len());
-        // 3.6 c-write (FMW-7): the attempt's route counters count now that
+        // 3.6: the attempt's route counters count now that
         // its work is applied.
         if let Some(counters) = &set.counters {
             counters.publish();

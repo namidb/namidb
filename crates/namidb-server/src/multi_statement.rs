@@ -92,6 +92,10 @@ pub(crate) struct CypherEnvelope {
     /// of every statement that does not carry its own.
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// 3.8: ask for the statement's CPU and waits in a response header
+    /// (single statements; ignored in a list).
+    #[serde(default)]
+    stats: bool,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +139,7 @@ impl CypherEnvelope {
                 query,
                 params: defaults,
                 timeout_ms: self.timeout_ms,
+                stats: self.stats,
             })),
             (None, Some(list)) => {
                 if !enabled() {
@@ -167,6 +172,7 @@ impl CypherEnvelope {
                                 query,
                                 params: Arc::clone(&defaults),
                                 timeout_ms: self.timeout_ms,
+                                stats: false,
                             },
                             StatementItem::Full {
                                 query,
@@ -176,6 +182,7 @@ impl CypherEnvelope {
                                 query,
                                 params: params.map_or_else(|| Arc::clone(&defaults), Arc::new),
                                 timeout_ms: timeout_ms.or(self.timeout_ms),
+                                stats: false,
                             },
                         })
                         .collect(),
@@ -206,13 +213,27 @@ pub(crate) async fn with_json_fields(
         .unwrap_or_default();
     let mut object = json_object(&bytes);
     edit(&mut object);
+    // 3.8: an edit that made the answer not retryable takes its
+    // Retry-After away too.
+    if object.get("retryable") == Some(&serde_json::Value::Bool(false)) {
+        object.remove("retry_after_ms");
+        parts.headers.remove(header::RETRY_AFTER);
+    }
+    // An error answer is completed here with what the edit decided,
+    // and the response layer leaves it alone.
+    let error = parts.status.as_u16() >= 400;
+    crate::refusal::normalize_decided(&mut object, &mut parts.headers, parts.status);
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
     let body = serde_json::to_vec(&serde_json::Value::Object(object)).unwrap_or_default();
-    Response::from_parts(parts, Body::from(body))
+    let mut response = Response::from_parts(parts, Body::from(body));
+    if error {
+        crate::refusal::mark_normalized(&mut response);
+    }
+    response
 }
 
 fn json_object(bytes: &[u8]) -> serde_json::Map<String, serde_json::Value> {
@@ -236,7 +257,7 @@ fn json_object(bytes: &[u8]) -> serde_json::Map<String, serde_json::Value> {
 
 /// `object` with a `"results"` array of the raw JSON `results` (each one
 /// a complete JSON value) appended, as a response body. The
-/// per-statement bodies are spliced as bytes, never re-parsed (3.6 review:
+/// per-statement bodies are spliced as bytes, never re-parsed (3.6:
 /// a re-parsed `serde_json` tree is tens of times its wire size and no
 /// budget counted it).
 fn body_with_results(
@@ -270,15 +291,26 @@ fn body_with_results(
 
 fn json_response(
     status: StatusCode,
-    object: serde_json::Map<String, serde_json::Value>,
+    mut object: serde_json::Map<String, serde_json::Value>,
     results: Vec<Bytes>,
 ) -> Response {
+    let mut headers = axum::http::HeaderMap::new();
+    let error = status.as_u16() >= 400;
+    if error {
+        // Complete the error object here, so the response layer
+        // never has to buffer (and could never drop) the results after it.
+        crate::refusal::normalize_decided(&mut object, &mut headers, status);
+    }
     let mut response = Response::new(body_with_results(object, results));
     *response.status_mut() = status;
+    *response.headers_mut() = headers;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
+    if error {
+        crate::refusal::mark_normalized(&mut response);
+    }
     response
 }
 
@@ -316,6 +348,11 @@ where
         let mut object = serde_json::Map::new();
         object.insert("error".into(), serde_json::Value::String(msg));
         object.insert("failed_statement".into(), serde_json::json!(index));
+        // 3.8: once a statement ran, the list as a whole is not safe to
+        // send again (the refusal contract's `retryable`).
+        if index > 0 {
+            object.insert("retryable".into(), serde_json::Value::Bool(false));
+        }
         json_response(status, object, results)
     };
     for (index, request) in requests.into_iter().enumerate() {
@@ -345,7 +382,13 @@ where
             }
         }
         STATEMENTS.fetch_add(1, Ordering::Relaxed);
-        let response = run_one(request).await;
+        // A later statement's intake starts here, not at the
+        // request's arrival (which would count every statement before it).
+        let response = if index == 0 {
+            run_one(request).await
+        } else {
+            crate::statement_overhead::with_intake_from(Instant::now(), run_one(request)).await
+        };
         let status = response.status();
         if !status.is_success() {
             FAILED.fetch_add(1, Ordering::Relaxed);
@@ -355,12 +398,23 @@ where
                 .unwrap_or_default();
             let mut object = json_object(&bytes);
             object.insert("failed_statement".into(), serde_json::json!(index));
+            // 3.8: the statements before this one ran, so the list is not
+            // safe to send again, whatever this statement's own refusal said.
+            if index > 0 {
+                object.insert("retryable".into(), serde_json::Value::Bool(false));
+                object.remove("retry_after_ms");
+                parts.headers.remove(header::RETRY_AFTER);
+            }
+            // Decided here, results and all; the layer leaves it.
+            crate::refusal::normalize_decided(&mut object, &mut parts.headers, status);
             parts.headers.remove(header::CONTENT_LENGTH);
             parts.headers.insert(
                 header::CONTENT_TYPE,
                 header::HeaderValue::from_static("application/json"),
             );
-            return Response::from_parts(parts, body_with_results(object, results));
+            let mut response = Response::from_parts(parts, body_with_results(object, results));
+            crate::refusal::mark_normalized(&mut response);
+            return response;
         }
         if let Some(v) = response.headers().get(crate::version_token::VERSION_HEADER) {
             last_version = Some(v.clone());
@@ -401,6 +455,7 @@ mod tests {
             query: format!("RETURN {id}"),
             params: Arc::new(crate::json_params::ParamMap::default()),
             timeout_ms: None,
+            stats: false,
         }
     }
 
@@ -411,7 +466,46 @@ mod tests {
         serde_json::from_slice(&bytes).expect("combined body is JSON")
     }
 
-    /// SRV-1: the top-level params are parsed once and shared by every
+    /// The first statement's intake counts from the request's
+    /// arrival, every later one's from where the list hands it over.
+    #[tokio::test]
+    async fn later_statements_count_their_intake_from_the_hand_over() {
+        let arrived = Instant::now() - Duration::from_secs(60);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let response = run(
+            vec![request_with(0), request_with(1), request_with(2)],
+            |_req| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let from = crate::statement_overhead::intake_from(arrived);
+                    seen.lock().unwrap().push((from, Instant::now()));
+                    // Each statement takes a while, as a real one would.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Json(serde_json::json!({"columns": [], "rows": []})).into_response()
+                }
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(
+            seen[0].0, arrived,
+            "the first statement: the request's arrival"
+        );
+        for i in 1..3 {
+            let (from, started) = seen[i];
+            // The statement before it took at least 20 ms: none of that is
+            // this statement's intake.
+            assert!(
+                from >= seen[i - 1].1 + Duration::from_millis(20),
+                "statement {i} counts from after the one before"
+            );
+            assert!(started >= from);
+        }
+    }
+
+    /// The top-level params are parsed once and shared by every
     /// statement that uses them, never deep-copied per statement.
     #[test]
     fn statement_list_shares_top_level_params() {
@@ -463,7 +557,7 @@ mod tests {
         assert_eq!(requests[1].params.get_json("x").unwrap(), 2);
     }
 
-    /// SRV-2: the bodies are spliced as raw bytes into one valid JSON
+    /// The bodies are spliced as raw bytes into one valid JSON
     /// response, in order, and a body that is not JSON is wrapped.
     #[tokio::test]
     async fn results_are_spliced_in_order() {
@@ -522,6 +616,8 @@ mod tests {
                 "error": "boom",
                 "failed_statement": 1,
                 "results": [ { "rows": [1] } ],
+                // 3.8: statement 0 ran, so the list is not resent.
+                "retryable": false,
             })
         );
     }

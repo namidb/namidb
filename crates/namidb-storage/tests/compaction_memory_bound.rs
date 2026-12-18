@@ -197,6 +197,9 @@ fn versioned(key: u64, version: u64) -> NodeWriteRecord {
 async fn capped_l0_merges_converge_and_keep_last_writer_wins() {
     let _serial = SERIAL.lock().await;
     std::env::set_var("NAMIDB_COMPACTION_MAX_L0_INPUTS", "4");
+    // 3.8: the opt-in drain of tiered outputs, under the same checks.
+    std::env::set_var("NAMIDB_COMPACTION_TIERED_DRAIN", "1");
+    let drains_before = namidb_storage::compact::tiered_l0_drains();
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(LocalFileObjectStore::new(dir.path()).unwrap());
     let paths = NamespacePaths::new("tenants", NamespaceId::new("capped-l0").unwrap());
@@ -272,6 +275,7 @@ async fn capped_l0_merges_converge_and_keep_last_writer_wins() {
         l0 = after;
     }
     std::env::remove_var("NAMIDB_COMPACTION_MAX_L0_INPUTS");
+    std::env::remove_var("NAMIDB_COMPACTION_TIERED_DRAIN");
     assert!(
         passes >= 3,
         "19 inputs under a cap of 4 need several passes, ran {passes}"
@@ -279,6 +283,13 @@ async fn capped_l0_merges_converge_and_keep_last_writer_wins() {
     assert!(l0 <= 1, "the backlog drained, {l0} L0 left");
     let (tiered, _) = namidb_storage::compact::compaction_bound_stats();
     assert!(tiered >= 2, "tiered merges counted: {tiered}");
+    // 3.8: once the oldest L0 is a tiered output,
+    // the next capped pass merges the oldest run into the levels, and every
+    // read above stayed last-writer-wins while it did.
+    assert!(
+        namidb_storage::compact::tiered_l0_drains() > drains_before,
+        "a tiered output at the head of L0 was drained into the levels"
+    );
 }
 
 /// Write `files` L0 flushes over the same 40 ids (rewrites and deletes),
@@ -326,9 +337,15 @@ async fn batch_lookup_over_many_overlapping_ssts_folds_in_waves() {
     let mut writer = WriterSession::open(store, paths).await.unwrap();
     let (ids, model) = overlapping_backlog(&mut writer, 30).await;
     assert_eq!(l0_nodes(&writer), 30);
-    let waves_before = namidb_storage::read::batch_lookup_probe_waves();
     let snapshot = writer.snapshot();
-    let views = snapshot.batch_lookup_nodes("Chunk", &ids).await.unwrap();
+    // 3.8: a lookup of more than 64 ids probes 8 SSTs per wave (a
+    // smaller one up to `NAMIDB_BATCH_LOOKUP_SMALL_FAN_OUT`, default 32), so
+    // pad the 40 ids with 40 absent ones.
+    let mut padded = ids.clone();
+    padded.extend((0..40).map(|_| NodeId::new()));
+    let waves_before = namidb_storage::read::batch_lookup_probe_waves();
+    let views = snapshot.batch_lookup_nodes("Chunk", &padded).await.unwrap();
+    let waves = namidb_storage::read::batch_lookup_probe_waves() - waves_before;
     for (key, view) in views.iter().enumerate() {
         assert_eq!(
             version_of(view),
@@ -336,7 +353,6 @@ async fn batch_lookup_over_many_overlapping_ssts_folds_in_waves() {
             "key {key}"
         );
     }
-    let waves = namidb_storage::read::batch_lookup_probe_waves() - waves_before;
     if !matches!(
         std::env::var("NAMIDB_BATCH_LOOKUP_WAVES").as_deref(),
         Ok("0")
@@ -344,6 +360,9 @@ async fn batch_lookup_over_many_overlapping_ssts_folds_in_waves() {
         // 30 overlapping SSTs, 8 per wave.
         assert!(waves >= 4, "waves {waves}");
     }
+    // The 40 ids alone, folded in fewer waves, give the same versions.
+    let small = snapshot.batch_lookup_nodes("Chunk", &ids).await.unwrap();
+    assert_eq!(small, views[..ids.len()].to_vec());
 }
 
 /// Right after an open, with overlapping SSTs and unflushed writes (no

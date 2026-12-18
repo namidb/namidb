@@ -1,5 +1,5 @@
-//! 3.6 c-write: concurrent-write forks over integer unique keys (stress-4 /
-//! FMW-6) and route counters that only count applied attempts (FMW-7).
+//! 3.6: concurrent-write forks over integer unique keys and route counters
+//! that only count applied attempts.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -105,7 +105,7 @@ async fn counts(writer: &WriterSession) -> BTreeMap<i64, i64> {
     out
 }
 
-/// stress-4: MERGE and CREATE over an integer unique key run on a fork
+/// MERGE and CREATE over an integer unique key run on a fork
 /// (no population scan is refused), a race on the same key conflicts, and
 /// the result equals the serial one.
 #[tokio::test]
@@ -167,7 +167,7 @@ async fn integer_unique_keys_run_on_forks_and_conflict_exactly() {
     assert_eq!(got, expected);
 }
 
-/// FMW-7: a discarded fork attempt does not move the route counters; the
+/// A discarded fork attempt does not move the route counters; the
 /// applied one moves them once.
 #[tokio::test]
 async fn discarded_fork_attempts_do_not_count() {

@@ -251,6 +251,19 @@ enum Cmd {
 }
 
 fn main() -> anyhow::Result<()> {
+    // 3.8: a statement may build a plan up to the parser's depth limit, and
+    // every pass over it recurses once per level; the 8 MiB main thread
+    // overflowed (aborting the CLI) well below it. Run on the server's
+    // statement stack instead.
+    std::thread::Builder::new()
+        .name("namidb".into())
+        .stack_size(namidb_query::STATEMENT_THREAD_STACK_BYTES)
+        .spawn(cli_main)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn cli_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -415,6 +428,18 @@ fn print_format(inspection: &FormatInspection) {
          layout this process writes (NAMIDB_NODE_KEY_COLUMNS): {}",
         inspection.rewrite_node_ssts().count()
     );
+    let refused = inspection
+        .node_ssts
+        .iter()
+        .filter(|sst| sst.property_pages_refused)
+        .count();
+    if refused > 0 {
+        println!(
+            "node SSTs kept without property pages because a row holds a value an earlier \
+             release acknowledged that the pages cannot store: {refused} (current layout; \
+             rewrite or delete those rows to get the pages back)"
+        );
+    }
 }
 
 async fn migrate_cmd(uri: &str, dry_run: bool) -> anyhow::Result<()> {

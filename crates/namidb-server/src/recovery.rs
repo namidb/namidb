@@ -87,9 +87,32 @@ pub struct WriterHealth {
     /// The namespace is served by a read replica: there is no writer, and
     /// every write intake answers "not the primary".
     read_replica: std::sync::atomic::AtomicBool,
+    /// 3.8: the last flush failures (none since the last flush that
+    /// landed), reported by `/v0/health` (`flush`).
+    flush_failure: std::sync::Mutex<Option<FlushFailure>>,
+    /// 3.8: what the open found among the replayed rows that the current
+    /// write checks would refuse, reported by `/v0/health`
+    /// (`stored_values`). Set once when the namespace opens.
+    stored_values: std::sync::Mutex<Option<String>>,
+    /// Set when the registry evicts the namespace incarnation this writer
+    /// belongs to. A retired writer is never reopened: a task of the old
+    /// incarnation that outlived the eviction would otherwise claim the
+    /// namespace again and fence the live incarnation.
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl WriterHealth {
+    /// Close this writer to recovery for good (see `retired`).
+    pub(crate) fn mark_retired(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the incarnation this writer belongs to was evicted.
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     // 3.6 c-replica
     pub(crate) fn mark_read_replica(&self) {
         self.read_replica
@@ -128,6 +151,48 @@ impl WriterHealth {
     /// mutex; reads never consult it.
     pub fn persistence_degraded_reason(&self) -> Option<String> {
         self.persistence
+            .lock()
+            .expect("writer health poisoned")
+            .clone()
+    }
+
+    /// A flush of the namespace failed (a periodic or an admin one).
+    pub(crate) fn note_flush_failed(&self, error: &dyn std::fmt::Display) {
+        let mut slot = self.flush_failure.lock().expect("writer health poisoned");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let failure = slot.get_or_insert(FlushFailure {
+            consecutive_failures: 0,
+            failing_since_unix_ms: now_ms,
+            error: String::new(),
+        });
+        failure.consecutive_failures += 1;
+        failure.error = error.to_string();
+    }
+
+    /// A flush of the namespace landed: no failure to report any more.
+    pub(crate) fn note_flush_succeeded(&self) {
+        *self.flush_failure.lock().expect("writer health poisoned") = None;
+    }
+
+    /// The flush failures since the last flush that landed, if any.
+    pub fn flush_failure(&self) -> Option<FlushFailure> {
+        self.flush_failure
+            .lock()
+            .expect("writer health poisoned")
+            .clone()
+    }
+
+    /// Record what the open found among the replayed rows (see
+    /// [`namidb_storage::StoredValueReport`]).
+    pub(crate) fn set_stored_values(&self, report: Option<String>) {
+        *self.stored_values.lock().expect("writer health poisoned") = report;
+    }
+
+    /// What the open found among the replayed rows, if anything.
+    pub fn stored_values(&self) -> Option<String> {
+        self.stored_values
             .lock()
             .expect("writer health poisoned")
             .clone()
@@ -187,6 +252,19 @@ impl WriterHealth {
             *slot = None;
         }
     }
+}
+
+/// Flush failures of a namespace since its last flush that landed, as
+/// `/v0/health` reports them (`flush`). The rows stay in the memtable and its
+/// WAL segments; the next flush retries them.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct FlushFailure {
+    /// Flushes that failed in a row.
+    pub consecutive_failures: u64,
+    /// When the first of them failed.
+    pub failing_since_unix_ms: u64,
+    /// The last failure.
+    pub error: String,
 }
 
 /// Reason prefix for degradation set by the read-fence probe, so epoch
@@ -289,6 +367,16 @@ pub(crate) async fn recover_writer_if_needed(
     err: &namidb_storage::Error,
 ) {
     if !(err.requires_writer_reopen() || writer.is_poisoned()) {
+        return;
+    }
+    // An evicted incarnation's writer stays as it is: reopening it would
+    // claim the namespace over the live incarnation.
+    if health.is_retired() {
+        warn!(
+            namespace,
+            error = %err,
+            "writer of an evicted namespace incarnation failed; not reopening it"
+        );
         return;
     }
     let yielding = health.fence_policy == FencePolicy::Yield;
@@ -399,6 +487,59 @@ mod tests {
         health.mark_degraded("commit failed: fenced".to_string());
         health.observe_peer_epoch(2, 2);
         assert!(health.is_degraded(), "probe must not clear recovery state");
+    }
+
+    /// Defence in depth: the writer of an evicted
+    /// incarnation is never reopened, so a task of the old incarnation cannot
+    /// claim the namespace over the live one. The same failure on a live
+    /// writer still reopens it.
+    #[tokio::test]
+    async fn a_retired_writer_is_not_reopened() {
+        use namidb_core::NamespaceId;
+        use namidb_storage::{NamespacePaths, WriterSession};
+        use std::sync::Arc as StdArc;
+
+        let store: StdArc<dyn object_store::ObjectStore> =
+            StdArc::new(object_store::memory::InMemory::new());
+        let paths = NamespacePaths::new("tenants", NamespaceId::new("retired").unwrap());
+        let mut old = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let cell = SnapshotCell::new(old.owned_snapshot());
+        // The replacement incarnation claims the namespace.
+        let live = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        let live_epoch = live.snapshot().manifest().manifest.epoch;
+        let fenced = namidb_storage::Error::Fenced {
+            mine: old.snapshot().manifest().manifest.epoch.as_u64(),
+            current: live_epoch.as_u64(),
+        };
+
+        let health = WriterHealth::with_fence_policy(FencePolicy::Steal);
+        health.mark_retired();
+        recover_writer_if_needed(&mut old, &cell, &health, "retired", &fenced).await;
+        let head = namidb_storage::ManifestStore::new(store.clone(), paths.clone())
+            .load_current()
+            .await
+            .unwrap();
+        assert_eq!(
+            head.manifest.epoch.as_u64(),
+            live_epoch.as_u64(),
+            "a retired writer reopened and claimed the namespace over the live one"
+        );
+
+        // A live (not retired) writer under Steal still reopens.
+        let health = WriterHealth::with_fence_policy(FencePolicy::Steal);
+        recover_writer_if_needed(&mut old, &cell, &health, "retired", &fenced).await;
+        let head = namidb_storage::ManifestStore::new(store, paths)
+            .load_current()
+            .await
+            .unwrap();
+        assert!(
+            head.manifest.epoch.as_u64() > live_epoch.as_u64(),
+            "a live writer recovers"
+        );
     }
 
     #[tokio::test]

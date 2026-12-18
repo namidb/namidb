@@ -130,7 +130,379 @@ pub struct NodeWriteRecord {
 // older payloads, which are always JSON, still decode.
 const NODE_PAYLOAD_BINARY: u8 = 0;
 
+/// The deepest nesting of lists and maps a stored property value may have:
+/// a value at the property's root is at depth 0, each list or map level adds
+/// one. The node property pages of an SST keep at most this many levels
+/// ([`crate::sst::nodes::property_pages::DEFAULT_NODE_PROPERTY_MAX_VALUE_DEPTH`],
+/// which 3.7.0 reads too), so a write past it is refused before it is staged
+/// ([`check_property_depth`]).
+pub const MAX_PROPERTY_VALUE_DEPTH: usize =
+    crate::sst::nodes::property_pages::DEFAULT_NODE_PROPERTY_MAX_VALUE_DEPTH as usize;
+
+/// Refuse a property map holding a value nested deeper than `limit` levels
+/// ([`Error::ValueTooDeep`]): as the property pages count it, the property's
+/// value is at depth 0 and every element or entry of a list or map one level
+/// below its container, and no value may sit below depth `limit`. Iterative
+/// and stops at the first value past the limit, so a value built millions
+/// of levels deep costs no stack.
+pub fn check_property_depth(properties: &BTreeMap<String, Value>, limit: usize) -> Result<()> {
+    for (name, value) in properties {
+        check_value_depth(name, value, limit)?;
+    }
+    Ok(())
+}
+
+/// [`check_property_depth`] for one property `name` holding `value`.
+///
+/// A [`Value::Stored`] passes: it only comes from a stored record (a value an
+/// earlier release acknowledged, carried unchanged by an update of the
+/// node's other properties or labels), never from a statement.
+pub fn check_value_depth(name: &str, value: &Value, limit: usize) -> Result<()> {
+    if !matches!(value, Value::List(_) | Value::Map(_)) {
+        return Ok(());
+    }
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
+    while let Some((value, depth)) = stack.pop() {
+        let empty = match value {
+            Value::List(items) => items.is_empty(),
+            Value::Map(entries) => entries.is_empty(),
+            _ => true,
+        };
+        if empty {
+            continue;
+        }
+        if depth + 1 > limit {
+            return Err(Error::ValueTooDeep {
+                property: name.to_string(),
+                limit,
+            });
+        }
+        let nested = |child: &&Value| matches!(child, Value::List(_) | Value::Map(_));
+        match value {
+            Value::List(items) => {
+                stack.extend(items.iter().filter(nested).map(|child| (child, depth + 1)))
+            }
+            Value::Map(entries) => stack.extend(
+                entries
+                    .values()
+                    .filter(nested)
+                    .map(|child| (child, depth + 1)),
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The deepest JSON nesting a relationship row may have: serde_json's default
+/// recursion limit (128) admits a document nested at most this deep, and 3.7.0
+/// decodes relationship rows with that limit on every read, flush and
+/// compaction.
+pub const EDGE_RECORD_MAX_JSON_NESTING: usize = 127;
+
+/// JSON levels the relationship record wraps around each property value:
+/// `{"properties": {"<name>": <value>}, ...}`.
+const EDGE_RECORD_JSON_WRAP: usize = 2;
+
+/// JSON levels the parallel-row property wraps around a further
+/// relationship's value: `{"$map": {"edges": {"$list": [{"$map":
+/// {"properties": {"$map": {"<name>": <value>}}}}]}}}`.
+const PARALLEL_ENTRY_JSON_WRAP: usize = 8;
+
+/// The deepest nesting of lists and maps a relationship property value may
+/// have, every list or map counting as a level (an empty one too): what 3.7.0
+/// wrote, flushed, compacted, read back and reopened (each level is two JSON
+/// levels of the stored row, [`EDGE_RECORD_MAX_JSON_NESTING`]). A value whose
+/// innermost element is a byte string or an int8 vector has one level less.
+pub const MAX_RELATIONSHIP_VALUE_DEPTH: usize =
+    (EDGE_RECORD_MAX_JSON_NESTING - EDGE_RECORD_JSON_WRAP) / 2;
+
+/// [`MAX_RELATIONSHIP_VALUE_DEPTH`] for the second and later relationships of
+/// one type between the same two nodes, which ride four Value levels down in
+/// the pair's row (what 3.7.0 stored for them).
+pub const MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH: usize =
+    (EDGE_RECORD_MAX_JSON_NESTING - EDGE_RECORD_JSON_WRAP - PARALLEL_ENTRY_JSON_WRAP) / 2;
+
+/// JSON nesting (arrays and objects) of `value` as [`Value`]'s serde form
+/// writes it, counted without recursion and stopped once past `cap`.
+pub fn value_json_nesting(value: &Value, cap: usize) -> usize {
+    fn own(value: &Value) -> usize {
+        match value {
+            Value::Null | Value::Bool(_) | Value::I64(_) | Value::F64(_) | Value::Str(_) => 0,
+            // `[f32, ...]`
+            Value::Vec(_) => 1,
+            // `{"$date": n}`, `{"$datetime": n}`
+            Value::Date(_) | Value::DateTime(_) => 1,
+            // `{"$bytes": [..]}`
+            Value::Bytes(_) => 2,
+            // `{"$i8vec": [scale, [codes]]}`
+            Value::VecI8 { .. } => 3,
+            // `{"$list": [..]}`, `{"$map": {..}}`: the elements add theirs.
+            Value::List(_) | Value::Map(_) => 2,
+            // A value an earlier release acknowledged, carried unchanged
+            // (see `check_value_depth`): not counted against new writes.
+            Value::Stored(_) => 0,
+        }
+    }
+    let mut deepest = 0usize;
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
+    while let Some((value, above)) = stack.pop() {
+        let here = above + own(value);
+        deepest = deepest.max(here);
+        if deepest > cap {
+            return deepest;
+        }
+        match value {
+            Value::List(items) => stack.extend(items.iter().map(|item| (item, here))),
+            Value::Map(entries) => stack.extend(entries.values().map(|item| (item, here))),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// Refuse a relationship row that 3.7.0 could not decode
+/// ([`Error::ValueTooDeep`], naming the property): any value whose stored
+/// JSON would nest past [`EDGE_RECORD_MAX_JSON_NESTING`]. That is up to
+/// [`MAX_RELATIONSHIP_VALUE_DEPTH`] levels of lists and maps for a
+/// relationship's own values and [`MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH`]
+/// for those of a further relationship between the same nodes, exactly what
+/// 3.7.0 stored and read back; past it 3.7.0 acknowledged the write and then
+/// failed every flush and every read of the namespace.
+pub fn check_edge_record_nesting(properties: &BTreeMap<String, Value>) -> Result<()> {
+    let budget = EDGE_RECORD_MAX_JSON_NESTING - EDGE_RECORD_JSON_WRAP;
+    for (name, value) in properties {
+        if value_json_nesting(value, budget) <= budget {
+            continue;
+        }
+        if name == crate::parallel_edges::PARALLEL_PROPERTY {
+            // Name the further relationship's property that is too deep.
+            let inner = budget - PARALLEL_ENTRY_JSON_WRAP;
+            let entries = match value {
+                Value::Map(row) => match row.get("edges") {
+                    Some(Value::List(entries)) => entries.as_slice(),
+                    _ => &[],
+                },
+                _ => &[],
+            };
+            for entry in entries {
+                if let Value::Map(entry) = entry {
+                    if let Some(Value::Map(own)) = entry.get("properties") {
+                        for (property, value) in own {
+                            if value_json_nesting(value, inner) > inner {
+                                return Err(Error::ValueTooDeep {
+                                    property: property.clone(),
+                                    limit: MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(Error::ValueTooDeep {
+                property: name.clone(),
+                limit: MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH,
+            });
+        }
+        return Err(Error::ValueTooDeep {
+            property: name.clone(),
+            limit: MAX_RELATIONSHIP_VALUE_DEPTH,
+        });
+    }
+    Ok(())
+}
+
+/// Whether the write checks would refuse `value` as property `name` of a
+/// node ([`check_property_depth`],
+/// [`crate::sst::nodes::property_pages::check_node_property_values`]) or of a
+/// relationship ([`check_edge_record_nesting`]).
+///
+/// A value read from storage that holds a [`Value::Stored`] below its top
+/// (a stored record nested past the decode cut) counts as refused, so it is
+/// carried whole.
+pub fn write_checks_refuse(name: &str, value: &Value, relationship: bool) -> bool {
+    if matches!(value, Value::Stored(_)) {
+        return false;
+    }
+    if holds_stored(value) {
+        return true;
+    }
+    if relationship {
+        // Measured against the budget of a further relationship between the
+        // same two nodes, the stricter one: whether the row is such a
+        // relationship is not known here, and a value carried as its stored
+        // text is written back byte for byte in either position.
+        let budget =
+            EDGE_RECORD_MAX_JSON_NESTING - EDGE_RECORD_JSON_WRAP - PARALLEL_ENTRY_JSON_WRAP;
+        return value_json_nesting(value, budget) > budget;
+    }
+    if check_value_depth(name, value, MAX_PROPERTY_VALUE_DEPTH).is_err() {
+        return true;
+    }
+    if !matches!(
+        value,
+        Value::List(_)
+            | Value::Map(_)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::Vec(_)
+            | Value::VecI8 { .. }
+    ) {
+        return false;
+    }
+    crate::sst::nodes::property_pages::check_node_property_value(name, value).is_err()
+}
+
+/// Whether `value` is or holds a [`Value::Stored`]: a value decoded from a
+/// stored record nested past the decode cut. Iterative.
+pub fn holds_stored(value: &Value) -> bool {
+    // Only a list or a map holds anything: answer the rest without the
+    // walk's stack allocation (this runs for every string property a write
+    // stages).
+    if !matches!(value, Value::List(_) | Value::Map(_)) {
+        return matches!(value, Value::Stored(_));
+    }
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Stored(_) => return true,
+            Value::List(items) => stack.extend(items),
+            Value::Map(entries) => stack.extend(entries.values()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `value` (an existing property an update rewrites unchanged) as a
+/// [`Value::Stored`] of its stored JSON text when the write checks would
+/// refuse it ([`write_checks_refuse`]): a value an earlier release
+/// acknowledged rides along with an update of the record's other properties
+/// or labels, as 3.7.0 accepted, while a new value is still refused.
+pub fn carry_acknowledged_value(name: &str, value: &mut Value, relationship: bool) -> Result<()> {
+    if !write_checks_refuse(name, value, relationship) {
+        return Ok(());
+    }
+    let text = serde_json::to_string(&*value)?;
+    *value = Value::Stored(namidb_core::value::StoredJson::from_text(text)?);
+    Ok(())
+}
+
+/// Deepest JSON nesting (arrays and objects) of `bytes`, outside strings.
+pub(crate) fn json_nesting(bytes: &[u8]) -> usize {
+    namidb_core::value::json_nesting(bytes)
+}
+
+/// Lists and maps of a stored record decoded into a [`Value`] tree when the
+/// record nests past serde_json's default recursion limit: anything below is
+/// kept as [`Value::Stored`], its exact stored text. A value this deep is
+/// already refused by the node property pages
+/// ([`MAX_PROPERTY_VALUE_DEPTH`]), and the cut tree (at most this many
+/// levels, about 70 JSON levels with the record around it) decodes within
+/// serde_json's default recursion limit.
+pub const STORED_VALUE_CUT_LEVELS: usize = MAX_PROPERTY_VALUE_DEPTH;
+
+/// Decode a JSON record; a record nested past serde_json's default
+/// recursion limit of 128 (a property value about 62 levels deep, which
+/// 3.7.0 and earlier 3.8 builds acknowledged) keeps its deep values as their
+/// stored text ([`parse_json_deep`]).
+fn decode_json_record<T>(bytes: &[u8]) -> Result<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+{
+    // The common case is `serde_json::from_slice` itself, as in 3.7.0:
+    // decoding through the generic closure of [`parse_json_deep`] cost
+    // about 12 % more instructions per record (serde_json's map and key
+    // access no longer inlined), on every staged and committed node of a
+    // bulk write. The same parse, the same errors; only a record past the
+    // recursion limit takes the cut.
+    match serde_json::from_slice(bytes) {
+        Ok(value) => Ok(value),
+        Err(error) if is_recursion_limit(&error) => {
+            namidb_core::value::with_stored_cut(STORED_VALUE_CUT_LEVELS, || {
+                serde_json::from_slice(bytes)
+            })
+            .map_err(Error::Json)
+        }
+        Err(error) => Err(Error::Json(error)),
+    }
+}
+
+/// Whether serde_json stopped at its recursion limit.
+fn is_recursion_limit(error: &serde_json::Error) -> bool {
+    error.to_string().starts_with("recursion limit exceeded")
+}
+
+/// [`parse_json_deep`] of one JSON text into `T`.
+pub(crate) fn json_from_str_deep<T>(json: &str) -> Result<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+{
+    parse_json_deep(json.as_bytes(), |de| T::deserialize(de))
+}
+
+/// Run `parse` over the JSON document `json` (it need not consume it; the
+/// rest must be whitespace). A document nested past serde_json's default
+/// recursion limit of 128 (a stored property value more than about 62 levels
+/// deep, which releases before 3.8 acknowledged, up to about 45,000 levels)
+/// is parsed again with every [`Value`] cut at [`STORED_VALUE_CUT_LEVELS`]:
+/// the lists and maps below are kept as [`Value::Stored`], their exact stored
+/// text, which serde_json skips without recursion and writes back unchanged.
+/// No stack size decides whether such a record decodes, and nothing that
+/// later walks the decoded tree (drop, clone, compare, encode) recurses past
+/// the cut. Every stored JSON form of a node or relationship goes through
+/// here (the WAL record, the exact record, the SST overflow and declared
+/// columns, the edge point and parallel rows), so such a row reads back
+/// identically wherever it is.
+pub(crate) fn parse_json_deep<T, F>(json: &[u8], parse: F) -> Result<T>
+where
+    T: Send,
+    F: Fn(&mut serde_json::Deserializer<serde_json::de::SliceRead<'_>>) -> serde_json::Result<T>
+        + Sync,
+{
+    let once = || -> serde_json::Result<T> {
+        let mut de = serde_json::Deserializer::from_slice(json);
+        let value = parse(&mut de)?;
+        de.end()?;
+        Ok(value)
+    };
+    match once() {
+        Ok(value) => Ok(value),
+        Err(error) if is_recursion_limit(&error) => {
+            namidb_core::value::with_stored_cut(STORED_VALUE_CUT_LEVELS, once).map_err(Error::Json)
+        }
+        Err(error) => Err(Error::Json(error)),
+    }
+}
+
+/// [`NodeWriteRecord`]'s JSON form over borrowed fields: the same field
+/// names in the same order, so it serializes to the same bytes.
+#[derive(Serialize)]
+struct NodeWriteRecordRef<'a> {
+    properties: &'a BTreeMap<String, Value>,
+    schema_version: u64,
+    labels: &'a [u32],
+}
+
 impl NodeWriteRecord {
+    /// The payload [`Self::encode`] makes of `record` with its labels
+    /// replaced by `labels`, without copying the properties when the record
+    /// stays JSON (staging a node encoded a whole clone of the record only
+    /// to set its labels).
+    pub fn encode_with_labels(record: &NodeWriteRecord, labels: &[u32]) -> Result<Bytes> {
+        if record.properties.values().any(is_binary_property_value) {
+            let mut record = record.clone();
+            record.labels = labels.to_vec();
+            return record.encode();
+        }
+        let bytes = serde_json::to_vec(&NodeWriteRecordRef {
+            properties: &record.properties,
+            schema_version: record.schema_version,
+            labels,
+        })?;
+        Ok(Bytes::from(bytes))
+    }
+
     pub fn encode(&self) -> Result<Bytes> {
         if self.properties.values().any(is_binary_property_value) {
             // Past the binary ceilings the record stays JSON.
@@ -151,8 +523,7 @@ impl NodeWriteRecord {
         if let Some((&NODE_PAYLOAD_BINARY, body)) = bytes.split_first() {
             return decode_binary_node_record(body);
         }
-        let v = serde_json::from_slice(bytes)?;
-        Ok(v)
+        decode_json_record(bytes)
     }
 }
 
@@ -193,6 +564,18 @@ fn encode_binary_node_record(record: &NodeWriteRecord) -> Result<Vec<u8>> {
     }
     out.extend_from_slice(&properties);
     Ok(out)
+}
+
+/// The property cell of a binary node payload (behind its
+/// [`NODE_PAYLOAD_BINARY`] byte, schema version and labels), or `None` for a
+/// JSON payload or a truncated header. Nothing is decoded.
+pub(crate) fn binary_node_payload_properties(payload: &[u8]) -> Option<&[u8]> {
+    let (&NODE_PAYLOAD_BINARY, body) = payload.split_first()? else {
+        return None;
+    };
+    let count = u32::from_le_bytes(body.get(8..12)?.try_into().ok()?);
+    let labels_end = (count as usize).checked_mul(4)?.checked_add(12)?;
+    body.get(labels_end..)
 }
 
 fn decode_binary_node_record(bytes: &[u8]) -> Result<NodeWriteRecord> {
@@ -373,8 +756,7 @@ impl EdgeWriteRecord {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let v = serde_json::from_slice(bytes)?;
-        Ok(v)
+        decode_json_record(bytes)
     }
 }
 
@@ -474,7 +856,7 @@ impl UploadedFlush {
     /// `next`. The caller decides which WAL segments the flush retires.
     pub(crate) fn apply(self, next: &mut Manifest) {
         next.schema = self.schema;
-        // 3.6 c-write (stress-5): the new level-0 node SSTs take over the
+        // 3.6: the new level-0 node SSTs take over the
         // older level-0 sketches, so the per-commit body stops carrying them.
         let new_l0_nodes: Vec<Uuid> = self
             .new_ssts
@@ -537,7 +919,7 @@ pub(crate) async fn build_and_upload(
     let build_label_dict = base.manifest.label_dict.clone();
     let build_rel_indexes = base.manifest.relationship_indexes.clone();
     let build_par_backfill = crate::parallel_meta::backfill_types(&base.manifest);
-    // 3.7 S2: the pieces build on a bounded pool; one thread is the 3.6
+    // 3.7: the pieces build on a bounded pool; one thread is the 3.6
     // serial code path.
     let threads = crate::flush_pool::flush_build_threads();
     let (pendings, node_rows) = run_flush_build(move || {
@@ -917,7 +1299,7 @@ fn build_pending_ssts(
     Ok(pendings)
 }
 
-/// [`build_pending_ssts`] on `threads` threads (3.7 S2). One thread runs the
+/// [`build_pending_ssts`] on `threads` threads (3.7. One thread runs the
 /// 3.6 serial code unchanged.
 #[allow(clippy::too_many_arguments)]
 fn build_pending_ssts_with(
@@ -954,7 +1336,7 @@ fn build_pending_ssts_with(
     )
 }
 
-/// The parallel flush build (3.7 S2). The node SST (its body chunks and each
+/// The parallel flush build (3.7. The node SST (its body chunks and each
 /// of its sidecars) and every edge type (both directions) are independent
 /// pieces of work; they run on `pool` and are assembled in the order the
 /// serial build produces them. Every piece reads only the frozen rows and
@@ -1142,7 +1524,7 @@ fn build_node_sst_pooled(
 /// One independent piece of the node SST.
 enum NodePart {
     Body(NodeSstFinish),
-    Pages(crate::sst::nodes::property_pages::NodePropertyPageUpload),
+    Pages(crate::sst::nodes::property_pages::NodePropertyPagesBuild),
     Locator(
         (
             crate::manifest::NodeLocatorDescriptor,
@@ -1195,9 +1577,9 @@ fn prepare_node_pending_parallel(
                     };
                     let empty = BTreeMap::new();
                     let properties = record.as_ref().map_or(&empty, |record| &record.properties);
-                    builder.push_sorted(row.id, ordinal, properties)?;
+                    builder.push_sorted_or_refuse(row.id, ordinal, properties)?;
                 }
-                NodePart::Pages(builder.finish()?)
+                NodePart::Pages(builder.finish_or_refuse()?)
             }
             2 => {
                 let mut locator_records = crate::sst::paged_index::NodeLocatorRecordBuilder::new();
@@ -1296,16 +1678,16 @@ fn prepare_node_pending_parallel(
     }
     let stats = finish.stats;
     index_sidecars.push(locator_sidecar);
-    let property_stats = property_upload.stats();
-    if property_upload.sst_id() != id || property_stats.node_count != stats.row_count {
-        return Err(Error::invariant(
-            "node property pages are not bound to their Nodes SST",
-        ));
-    }
-    let (property_pages, property_sidecar) =
-        prepare_node_property_pages_upload_sidecar(paths, lvl, &id, &id, property_upload)?;
-    node_locator.property_pages = Some(property_pages);
-    index_sidecars.push(property_sidecar);
+    attach_node_property_pages(
+        paths,
+        lvl,
+        &id,
+        &id,
+        stats.row_count,
+        property_upload,
+        &mut node_locator,
+        &mut index_sidecars,
+    )?;
     let descriptor = SstDescriptor {
         id,
         kind: SstKind::Nodes,
@@ -1426,7 +1808,7 @@ pub(crate) fn union_indexed_props(schema: &Schema) -> LabelDef {
     }
 }
 
-/// 3.6 gate r3 (stress-r2-2): property names whose shared synthetic
+/// 3.6: property names whose shared synthetic
 /// definition ([`union_indexed_props`]) is a String/Bool declaration while
 /// another label declares the same name numeric. The node SST's equality
 /// sidecar for such a name also harvests the numeric values, so it can
@@ -1882,27 +2264,21 @@ fn prepare_node_pending(
         locator_records.push(&row.id, &encode_exact_node_record(row, record.as_ref())?)?;
         let empty = BTreeMap::new();
         let properties = record.as_ref().map_or(&empty, |record| &record.properties);
-        property_builder.push_sorted(row.id, ordinal, properties)?;
+        property_builder.push_sorted_or_refuse(row.id, ordinal, properties)?;
     }
     let (mut node_locator, locator_sidecar) =
         prepare_node_locator_sidecar(paths, level.as_u32(), &id, locator_records)?;
     index_sidecars.push(locator_sidecar);
-    let property_upload = property_builder.finish()?;
-    let property_stats = property_upload.stats();
-    if property_upload.sst_id() != id || property_stats.node_count != stats.row_count {
-        return Err(Error::invariant(
-            "node property pages are not bound to their Nodes SST",
-        ));
-    }
-    let (property_pages, property_sidecar) = prepare_node_property_pages_upload_sidecar(
+    attach_node_property_pages(
         paths,
         level.as_u32(),
         &id,
         &id,
-        property_upload,
+        stats.row_count,
+        property_builder.finish_or_refuse()?,
+        &mut node_locator,
+        &mut index_sidecars,
     )?;
-    node_locator.property_pages = Some(property_pages);
-    index_sidecars.push(property_sidecar);
 
     let (per_label_property_stats, property_keys) =
         compute_per_label_property_stats_and_keys(rows, schema, label_dict)?;
@@ -1990,6 +2366,7 @@ pub(crate) fn prepare_node_locator_upload_sidecar(
         size_bytes: upload.size_bytes(),
         entry_count: upload.entry_count(),
         property_pages: None,
+        property_pages_refused: None,
     };
     Ok((
         descriptor,
@@ -2035,6 +2412,73 @@ pub(crate) fn prepare_node_property_pages_upload_sidecar(
         descriptor,
         (object_path, SidecarPayload::NodePropertyPages(upload)),
     ))
+}
+
+/// Attach the outcome of a node property page build to the locator of the
+/// Nodes SST `parent_sst_id` (of `row_count` rows): the pages and their
+/// sidecar upload, or, when a row held a property the pages cannot store
+/// ([`NodePropertyPagesBuild::Refused`]), no pages and the reason, so the
+/// flush or compaction still writes every row. Readers then take the SST's
+/// properties from its Parquet body, which holds them exactly.
+///
+/// [`NodePropertyPagesBuild::Refused`]: crate::sst::nodes::property_pages::NodePropertyPagesBuild::Refused
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attach_node_property_pages(
+    paths: &NamespacePaths,
+    level: u32,
+    parent_sst_id: &Uuid,
+    object_path_id: &Uuid,
+    row_count: u64,
+    built: crate::sst::nodes::property_pages::NodePropertyPagesBuild,
+    node_locator: &mut crate::manifest::NodeLocatorDescriptor,
+    sidecars: &mut Vec<(Path, SidecarPayload)>,
+) -> Result<()> {
+    match built {
+        crate::sst::nodes::property_pages::NodePropertyPagesBuild::Pages(upload) => {
+            if upload.sst_id() != *parent_sst_id || upload.stats().node_count != row_count {
+                return Err(Error::invariant(
+                    "node property pages are not bound to their Nodes SST",
+                ));
+            }
+            let (pages, sidecar) = prepare_node_property_pages_upload_sidecar(
+                paths,
+                level,
+                parent_sst_id,
+                object_path_id,
+                upload,
+            )?;
+            node_locator.property_pages = Some(pages);
+            node_locator.property_pages_refused = None;
+            sidecars.push(sidecar);
+        }
+        crate::sst::nodes::property_pages::NodePropertyPagesBuild::Refused(reason) => {
+            note_property_pages_refused();
+            tracing::warn!(
+                sst = %parent_sst_id,
+                rows = row_count,
+                %reason,
+                "a stored node holds a property the property pages cannot store; this node SST \
+                 is written without property pages and its properties are read from the SST \
+                 body (find the node by the reason and rewrite or delete it to get the pages \
+                 back at the next compaction)"
+            );
+            node_locator.property_pages = None;
+            node_locator.property_pages_refused = Some(reason);
+        }
+    }
+    Ok(())
+}
+
+static PROPERTY_PAGES_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_property_pages_refused() {
+    PROPERTY_PAGES_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Node SSTs this process wrote without property pages because a row held a
+/// property the pages cannot store ([`attach_node_property_pages`]).
+pub fn node_property_pages_refused_total() -> u64 {
+    PROPERTY_PAGES_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Build the per-SST label membership sidecar. Observations are externally
@@ -2334,7 +2778,7 @@ impl PerLabelStatsCollector {
             }
         }
 
-        // 3.7 S7: string and binary bounds keep a 64-byte prefix that is
+        // 3.7: string and binary bounds keep a 64-byte prefix that is
         // still a valid bound (see `manifest_slim`). The NDV sketch above
         // saw every whole value; only the stored bounds are cut.
         let cap = crate::manifest_slim::stat_string_cap();
@@ -2377,7 +2821,12 @@ fn value_to_stat_scalar(v: &Value) -> Option<StatScalar> {
         Value::Bytes(b) => Some(StatScalar::Binary(b.clone())),
         Value::Date(d) => Some(StatScalar::Date32(*d)),
         Value::DateTime(m) => Some(StatScalar::TimestampMicrosUtc(*m)),
-        Value::Null | Value::Vec(_) | Value::VecI8 { .. } | Value::List(_) | Value::Map(_) => None,
+        Value::Null
+        | Value::Vec(_)
+        | Value::VecI8 { .. }
+        | Value::List(_)
+        | Value::Map(_)
+        | Value::Stored(_) => None,
     }
 }
 
@@ -2845,7 +3294,7 @@ impl EqualitySidecarCollector {
         })
     }
 
-    /// 3.6 gate r3 (stress-r2-2): also harvest numeric values (and so
+    /// 3.6: also harvest numeric values (and so
     /// advertise `numeric_complete`) for `names`; see
     /// [`shadowed_numeric_names`].
     pub(crate) fn harvest_numeric_for(
@@ -4289,6 +4738,80 @@ pub mod builder {
 
 #[cfg(test)]
 mod tests {
+    /// A staged node's payload, encoded from the borrowed record and its new
+    /// labels, is byte for byte the payload of a labelled copy, for JSON and
+    /// binary records alike; scalars, strings and an empty list hold no
+    /// stored value without a walk.
+    #[test]
+    fn encode_with_labels_matches_the_encoded_labelled_copy() {
+        use super::*;
+        let mut json = NodeWriteRecord {
+            properties: BTreeMap::from([
+                ("s".to_string(), Value::Str("x\"1\u{e9}".into())),
+                ("v".to_string(), Value::I64(-7)),
+                ("f".to_string(), Value::F64(1.5)),
+                (
+                    "l".to_string(),
+                    Value::List(vec![Value::I64(1), Value::Null]),
+                ),
+                ("d".to_string(), Value::Date(3)),
+            ]),
+            schema_version: 1,
+            labels: vec![9],
+        };
+        let mut binary = json.clone();
+        binary
+            .properties
+            .insert("e".to_string(), Value::Vec(vec![0.5, -1.0, 2.0]));
+        for record in [&mut json, &mut binary] {
+            for labels in [vec![], vec![3], vec![1, 2, 40_000]] {
+                let mut copy = record.clone();
+                copy.labels = labels.clone();
+                let expected = copy.encode().unwrap();
+                let got = NodeWriteRecord::encode_with_labels(record, &labels).unwrap();
+                assert_eq!(got, expected);
+                assert_eq!(NodeWriteRecord::decode(&got).unwrap(), copy);
+            }
+        }
+        assert!(!holds_stored(&Value::Str("x".into())));
+        assert!(!holds_stored(&Value::List(vec![])));
+        assert!(!holds_stored(&Value::I64(1)));
+    }
+
+    /// An update of a further relationship between the same two nodes
+    /// carries a value 3.7.0 acknowledged there (59 to 62 levels: within a
+    /// relationship's own budget, past a further relationship's) instead of
+    /// refusing it; shallower values are left as they are.
+    #[test]
+    fn a_relationship_value_past_the_parallel_budget_is_carried() {
+        use super::*;
+        fn nested(levels: usize) -> Value {
+            let mut value = Value::Str("x".into());
+            for _ in 0..levels {
+                value = Value::List(vec![value]);
+            }
+            value
+        }
+        for levels in [
+            MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH + 1,
+            MAX_RELATIONSHIP_VALUE_DEPTH,
+            MAX_RELATIONSHIP_VALUE_DEPTH + 1,
+        ] {
+            let mut value = nested(levels);
+            assert!(write_checks_refuse("v", &value, true), "{levels}");
+            let text = serde_json::to_string(&value).unwrap();
+            carry_acknowledged_value("v", &mut value, true).unwrap();
+            assert!(matches!(value, Value::Stored(_)), "{levels}");
+            assert_eq!(serde_json::to_string(&value).unwrap(), text);
+            let row = std::collections::BTreeMap::from([("v".to_string(), value)]);
+            check_edge_record_nesting(&row).unwrap();
+        }
+        let mut value = nested(MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH);
+        assert!(!write_checks_refuse("v", &value, true));
+        carry_acknowledged_value("v", &mut value, true).unwrap();
+        assert!(matches!(value, Value::List(_)));
+    }
+
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
@@ -4299,7 +4822,7 @@ mod tests {
         // `code` is numeric on one label and text on another. The union must
         // resolve to the TEXT declaration, so no tagged numeric key is ever
         // filed into a sidecar that the ordered-string iterator may walk for
-        // `ORDER BY code LIMIT k` on the text label. (3.6 gate r3: numbers ARE
+        // `ORDER BY code LIMIT k` on the text label. (3.6: numbers ARE
         // filed now, see `shadowed_numeric_names`; that iterator hydrates and
         // String-confirms every key that may be tagged, so they are only
         // extra candidates there.)
@@ -4356,7 +4879,7 @@ mod tests {
                 .unwrap()
                 .data_type
         ));
-        // 3.6 gate r3 (stress-r2-2): the text winner still harvests the
+        // 3.6: the text winner still harvests the
         // numbers of the numeric label, so its sidecar is numeric-complete.
         assert!(super::shadowed_numeric_names(&schema).contains("code"));
         assert!(super::shadowed_numeric_names(&numeric_only).is_empty());
@@ -4784,7 +5307,7 @@ mod tests {
         assert_eq!(per_row, 7);
     }
 
-    /// 3.7 S2: chunk ranges follow the serial writer's chunking, and the
+    /// 3.7: chunk ranges follow the serial writer's chunking, and the
     /// pooled node body is byte for byte the serial body.
     #[test]
     fn pooled_node_body_is_the_serial_body() {
@@ -4875,7 +5398,7 @@ mod tests {
         assert_eq!(build_node_sst(&label, &rows).unwrap().body, pooled.body);
     }
 
-    /// 3.7 S2: the whole pooled build produces the serial build's SST set
+    /// 3.7: the whole pooled build produces the serial build's SST set
     /// (kinds, scopes, row counts, sidecar count) on a mixed memtable.
     #[test]
     fn pooled_build_has_the_serial_shape() {
@@ -4977,7 +5500,7 @@ mod tests {
     fn exact_node_record_round_trips_vector_and_tombstone() {
         let record = NodeWriteRecord {
             properties: BTreeMap::from([
-                ("key".into(), Value::Str("articulo-1".into())),
+                ("key".into(), Value::Str("section-1".into())),
                 (
                     "embedding".into(),
                     Value::Vec((0..1024).map(|i| (i % 17) as f32 / 17.0).collect()),
@@ -5507,5 +6030,187 @@ mod tests {
     /// Helper: extract the trailing filename from a relative SST path.
     fn file_basename(path: &str) -> &str {
         path.rsplit('/').next().unwrap_or(path)
+    }
+}
+
+#[cfg(test)]
+mod deep_record_tests {
+    use super::*;
+
+    fn nested(depth: usize) -> Value {
+        let mut value = Value::List(Vec::new());
+        for _ in 0..depth {
+            value = Value::List(vec![value]);
+        }
+        value
+    }
+
+    /// A record holding a value past serde_json's default recursion limit
+    /// (written by 3.7.0, which did not refuse it) decodes again, so the
+    /// namespace stays readable and the node deletable: a value within the
+    /// limit decodes into the same tree as before, a deeper one into a tree
+    /// cut at [`STORED_VALUE_CUT_LEVELS`] whose rest is its stored text, and
+    /// either encodes back to exactly the stored bytes.
+    #[test]
+    fn records_nested_past_the_json_recursion_limit_decode() {
+        for depth in [61usize, 62, 64, 200, 20_000] {
+            // Built and dropped on a large stack: the test makes a full tree.
+            let (bytes, edge_bytes, plain) = std::thread::Builder::new()
+                .stack_size(256 * 1024 * 1024)
+                .spawn(move || {
+                    let node = NodeWriteRecord {
+                        properties: BTreeMap::from([("p".to_string(), nested(depth))]),
+                        schema_version: 1,
+                        labels: vec![3],
+                    };
+                    let edge = EdgeWriteRecord {
+                        properties: node.properties.clone(),
+                        schema_version: 1,
+                    };
+                    let bytes = node.encode().unwrap().to_vec();
+                    let edge_bytes = edge.encode().unwrap().to_vec();
+                    let plain = (depth <= 61).then_some((node, edge));
+                    (bytes, edge_bytes, plain)
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            let node = NodeWriteRecord::decode(&bytes).unwrap();
+            let edge = EdgeWriteRecord::decode(&edge_bytes).unwrap();
+            assert_eq!(node.encode().unwrap().as_ref(), &bytes[..], "depth {depth}");
+            assert_eq!(
+                edge.encode().unwrap().as_ref(),
+                &edge_bytes[..],
+                "depth {depth}"
+            );
+            assert_eq!(node.labels, vec![3]);
+            match plain {
+                Some((plain_node, plain_edge)) => {
+                    assert_eq!(node, plain_node, "depth {depth}");
+                    assert_eq!(edge.properties, plain_edge.properties, "depth {depth}");
+                }
+                None => {
+                    let cut = value_json_nesting(&node.properties["p"], usize::MAX);
+                    assert!(cut <= 2 * STORED_VALUE_CUT_LEVELS, "depth {depth}: {cut}");
+                }
+            }
+        }
+        // Not JSON at all still fails as before.
+        assert!(NodeWriteRecord::decode(b"{\"properties\": [").is_err());
+    }
+
+    /// The relationship check admits exactly the rows a default serde_json
+    /// decoder (3.7.0's, on every read, flush and compaction) reads back:
+    /// 62 levels of lists or maps, one less around a byte string or an int8
+    /// vector, 58 inside a parallel row.
+    #[test]
+    fn the_relationship_check_matches_what_a_default_decoder_reads() {
+        let leaves = [
+            Value::Str("x".into()),
+            Value::I64(7),
+            Value::Date(3),
+            Value::DateTime(5),
+            Value::Vec(vec![1.0, 2.0]),
+            Value::Bytes(vec![1, 2]),
+            Value::VecI8 {
+                codes: vec![1, -1],
+                scale: 0.5,
+            },
+            Value::List(Vec::new()),
+            Value::Map(BTreeMap::new()),
+        ];
+        for leaf in leaves {
+            for levels in 55usize..=64 {
+                for maps in [false, true] {
+                    let mut value = leaf.clone();
+                    for _ in 0..levels {
+                        value = if maps {
+                            Value::Map(BTreeMap::from([("a".to_string(), value)]))
+                        } else {
+                            Value::List(vec![value])
+                        };
+                    }
+                    let record = EdgeWriteRecord {
+                        properties: BTreeMap::from([("p".to_string(), value.clone())]),
+                        schema_version: 1,
+                    };
+                    let bytes = record.encode().unwrap();
+                    assert_eq!(
+                        json_nesting(&bytes),
+                        2 + value_json_nesting(&value, usize::MAX)
+                    );
+                    let decodes = serde_json::from_slice::<EdgeWriteRecord>(&bytes).is_ok();
+                    let admitted = check_edge_record_nesting(&record.properties).is_ok();
+                    assert_eq!(admitted, decodes, "{leaf:?} x{levels} maps={maps}");
+                    if matches!(leaf, Value::Str(_)) {
+                        assert_eq!(admitted, levels <= MAX_RELATIONSHIP_VALUE_DEPTH);
+                    }
+                    // The same value as a further relationship of a pair.
+                    let mut row = crate::parallel_edges::ParallelRow::single(BTreeMap::new());
+                    row.push(BTreeMap::from([("p".to_string(), value)]))
+                        .unwrap();
+                    let record = EdgeWriteRecord {
+                        properties: row.into_properties().unwrap(),
+                        schema_version: 1,
+                    };
+                    let bytes = record.encode().unwrap();
+                    let decodes = serde_json::from_slice::<EdgeWriteRecord>(&bytes).is_ok();
+                    match check_edge_record_nesting(&record.properties) {
+                        Ok(()) => assert!(decodes, "{leaf:?} x{levels} parallel"),
+                        Err(Error::ValueTooDeep { property, limit }) => {
+                            assert!(!decodes, "{leaf:?} x{levels} parallel");
+                            assert_eq!(property, "p");
+                            assert_eq!(limit, MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH);
+                        }
+                        Err(other) => panic!("{other}"),
+                    }
+                    if matches!(leaf, Value::Str(_)) {
+                        assert_eq!(decodes, levels <= MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH);
+                    }
+                }
+            }
+        }
+        assert_eq!(MAX_RELATIONSHIP_VALUE_DEPTH, 62);
+        assert_eq!(MAX_PARALLEL_RELATIONSHIP_VALUE_DEPTH, 58);
+    }
+
+    #[test]
+    fn the_depth_check_matches_the_property_pages() {
+        let limit = MAX_PROPERTY_VALUE_DEPTH;
+        assert_eq!(limit, 32);
+        let ok = |value: Value| check_value_depth("p", &value, limit).is_ok();
+        assert!(ok(nested(32)));
+        assert!(!ok(nested(33)));
+        assert!(ok(Value::I64(1)));
+        // A scalar one level below the limit counts as a level.
+        let mut leaf = Value::List(vec![Value::I64(1)]);
+        for _ in 0..31 {
+            leaf = Value::List(vec![leaf]);
+        }
+        assert!(ok(leaf.clone()));
+        assert!(!ok(Value::List(vec![leaf])));
+        let mut map = Value::Map(BTreeMap::new());
+        for _ in 0..33 {
+            map = Value::Map(BTreeMap::from([("a".to_string(), map)]));
+        }
+        assert!(!ok(map));
+        // Against the property pages' own measure, at and past the limit.
+        for depth in [31usize, 32, 33, 40] {
+            let value = nested(depth);
+            let pages = crate::sst::nodes::property_pages::encode_canonical_value(&value).is_ok();
+            assert_eq!(ok(value), pages, "depth {depth}");
+        }
+        // A value 100,000 levels deep is refused without recursion.
+        let mut deep = Value::List(Vec::new());
+        for _ in 0..100_000 {
+            deep = Value::List(vec![deep]);
+        }
+        assert!(check_value_depth("p", &deep, limit).is_err());
+        std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(move || drop(deep))
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

@@ -94,7 +94,7 @@ mod pipeline;
 // 3.6 fmw: concurrent write statements (forks, write sets, validated apply).
 mod concurrent_fork;
 pub use concurrent_fork::ForkOutcome;
-// 3.6 c-write: unique point seeds for every indexable key type.
+// 3.6: unique point seeds for every indexable key type.
 mod unique_seed;
 pub use pipeline::{
     set_staging_during_commit_cap_for_tests, staged_during_commit_bytes, staging_backlog_refusals,
@@ -105,7 +105,7 @@ pub use unique_seed::{
     unique_scan_max_rows, unique_scan_projection_enabled, unique_staged_tracking_enabled,
     unique_staged_tracking_stats,
 };
-// 3.6 cf-writes
+// 3.6
 pub use pipeline::{set_staging_during_commit_total_cap_for_tests, staging_request_exemptions};
 // 3.6 c-edges: batched, deferred relationship-row read-modify-write.
 mod edge_rows;
@@ -444,6 +444,16 @@ pub struct WriterSession {
     /// First value type written for each DDL placeholder
     /// ([`PropertyDef::type_pending`]); the next flush commits them.
     pending_types: PendingTypes,
+    /// 3.8: distinct node property names, checked before a node is staged
+    /// ([`crate::node_key_budget`]).
+    node_keys: crate::node_key_budget::NodeKeyBudget,
+    /// 3.8: what the open found among the rows replayed from the WAL that
+    /// the current write checks would refuse (an earlier release
+    /// acknowledged them). `None` when nothing.
+    stored_value_report: Option<StoredValueReport>,
+    /// 3.8: the walk over the rows replayed at open, while it runs on a
+    /// thread of its own (see [`Self::settle_replay_scan`]).
+    replay_scan: Option<std::thread::JoinHandle<ReplayedRowsScan>>,
     /// Namespace label dictionary. Seeded from the manifest at `open` and
     /// extended as `upsert_node*` interns new label names; stamped onto every
     /// committed manifest so a node's on-row `LabelId`s always resolve to names.
@@ -502,7 +512,7 @@ struct OpenParts {
     claim: ClaimState,
 }
 
-/// 3.6 gatefix2: whether a deferred-claim open probes for a manifest body
+/// 3.6: whether a deferred-claim open probes for a manifest body
 /// past the loaded pointer and claims inline when one is there
 /// (`NAMIDB_PREPARED_ORPHAN_PROBE`, default on).
 fn prepared_orphan_probe_enabled() -> bool {
@@ -518,7 +528,7 @@ fn next_wal_seq_after(listed: &[crate::wal::WalSegmentRef]) -> u64 {
     listed.last().map(|r| r.seq.saturating_add(1)).unwrap_or(1)
 }
 
-/// 3.6 gatefix2 (stress-r2-1): the lowest WAL seq a claim's listing must
+/// 3.6: the lowest WAL seq a claim's listing must
 /// look above: the highest segment `manifest` references (every segment at
 /// or below it is either referenced or older, and only the highest one
 /// matters). `None` (list the whole family, the 3.5 claim) when the manifest
@@ -1026,7 +1036,7 @@ impl WriterSession {
         // an inline claim would.
         crate::format::check_upgrade(&store, &paths, &loaded.manifest, upgrade).await?;
         let recover_started = std::time::Instant::now();
-        // 3.6 gatefix2 (C1/F3): a manifest body one version past the loaded
+        // 3.6: a manifest body one version past the loaded
         // pointer is an interrupted commit (or one in flight). The claim may
         // adopt it, so reads served before the claim would show its writes
         // absent and then present: a client that read "absent" and retried
@@ -1221,6 +1231,9 @@ impl WriterSession {
             rebuilt.dropped_batches = dropped_batches;
             *self = rebuilt;
         }
+        // Boxed: keeps the open future's type shallow (its layout nests
+        // every awaited future).
+        Box::pin(self.seed_node_property_keys()).await;
         report.total = started.elapsed();
         self.open_report = report;
         self.open_report.log_opened(
@@ -1290,7 +1303,10 @@ impl WriterSession {
     }
 
     /// Staging needs the WAL sequence the claim picks; refuse it before.
-    fn ensure_claimed_for_staging(&self) -> Result<()> {
+    fn ensure_claimed_for_staging(&mut self) -> Result<()> {
+        // Nothing is staged before the open's walk over the replayed rows
+        // is merged (names counted, stored values reported).
+        self.settle_replay_scan();
         if self.is_claimed() {
             Ok(())
         } else {
@@ -1435,7 +1451,7 @@ impl WriterSession {
         // A reopen therefore cannot collide in the process-wide NodeView cache
         // with an older session that started its counter at zero.
         let property_index_generation = current.manifest.version;
-        Self::assemble(OpenParts {
+        let mut session = Self::assemble(OpenParts {
             store,
             manifest_store,
             wal_store,
@@ -1447,8 +1463,9 @@ impl WriterSession {
             property_index_generation,
             report,
             claim: ClaimState::Claimed,
-        })
-        .map(Some)
+        })?;
+        Box::pin(session.seed_node_property_keys()).await;
+        Ok(Some(session))
     }
 
     /// Build a session from an open's parts: LSN and WAL-sequence counters,
@@ -1529,6 +1546,9 @@ impl WriterSession {
             staged_unique_overlay_rows_scanned: AtomicU64::new(0),
             memtable_pin: Arc::default(),
             pending_types: PendingTypes::default(),
+            node_keys: crate::node_key_budget::NodeKeyBudget::from_env()?,
+            stored_value_report: None,
+            replay_scan: None,
             open_report: report,
             claim,
             fw1: Default::default(),
@@ -1544,6 +1564,7 @@ impl WriterSession {
         session.prune_sst_cache();
         writer_local_cache_registry()
             .register(&session.property_index_cache, &session.unique_index);
+        session.start_replay_scan();
         session.start_indexed_count_seed();
         Ok(session)
     }
@@ -1692,7 +1713,7 @@ impl WriterSession {
                 }
             }
         }
-        // 3.6 c-write (stress-4): any other indexable key or tuple. 3.7
+        // 3.6: any other indexable key or tuple. 3.7
         // o-uniq: also a String key the String seed declined (a busy
         // writer's staged-size cap, a batch's seed cap on a large label).
         if (!single_string || (!seeded && unique_staged_tracking_enabled()))
@@ -2312,7 +2333,7 @@ impl WriterSession {
         self.abandon_unfinished_edge_rows();
         self.unique_index.begin_request();
         self.reset_request_parallel_bytes();
-        self.note_staged_request_begin(); // 3.6 cf-writes
+        self.note_staged_request_begin(); // 3.6
         StageMark {
             records: self.pending.records.len(),
             payloads: self.pending_payloads.len(),
@@ -2327,7 +2348,7 @@ impl WriterSession {
     pub fn commit_staged_request(&mut self) {
         self.unique_index.merge_request();
         self.reset_request_parallel_bytes();
-        self.note_staged_request_end(false); // 3.6 cf-writes
+        self.note_staged_request_end(false); // 3.6
     }
 
     /// Roll back everything staged since `mark`, leaving earlier requests'
@@ -2360,11 +2381,12 @@ impl WriterSession {
         self.staged_memtable = rebuilt;
         self.unique_index.rollback_request();
         self.pending_types.rollback_to(mark.records);
-        // 3.6 review: the rolled-back rows' parallel types must not reach
+        self.node_keys.rollback_to(mark.records);
+        // 3.6: the rolled-back rows' parallel types must not reach
         // the next commit's manifest (format stamp, fast-path reroute).
         self.recount_parallel_staging(true);
         self.reset_request_parallel_bytes();
-        // 3.6 cf-writes (WP-2): its bytes are no longer staged.
+        // 3.6: its bytes are no longer staged.
         self.note_staged_request_end(true);
     }
 
@@ -2637,6 +2659,7 @@ impl WriterSession {
         // next MERGE pay a full corpus scan (amplified by any L0 backlog).
         self.unique_index.rollback_staged();
         self.pending_types.rollback_to(0);
+        self.node_keys.rollback_to(0);
         self.reset_point_seeds();
         discarded
     }
@@ -2719,6 +2742,8 @@ impl WriterSession {
     /// when this held its last reference, its destructor would otherwise run
     /// under the writer lock.
     fn install_current(&mut self, next: LoadedManifest) {
+        #[cfg(feature = "vector-index")]
+        forget_retired_vector_segments(&self.current.manifest, &next.manifest);
         let replaced = std::mem::replace(&mut self.current, next);
         crate::deferred_drop::defer(replaced);
     }
@@ -2901,6 +2926,69 @@ impl WriterSession {
     where
         I: IntoIterator<Item = String>,
     {
+        // Refused before anything is staged: a value the property pages
+        // cannot hold is kept by a flush (the SST is written without property
+        // pages), but loses the pages' fast reads, and 3.7.0 cannot flush it.
+        crate::flush::check_property_depth(
+            &record.properties,
+            crate::flush::MAX_PROPERTY_VALUE_DEPTH,
+        )?;
+        // Likewise a name the property page catalog cannot hold (every name
+        // a durable row holds counted first).
+        self.settle_replay_scan();
+        self.node_keys.check(&record.properties)?;
+        // Likewise a value the property pages cannot hold (a Map key past
+        // the name limit, too many elements, too many encoded bytes).
+        crate::sst::nodes::property_pages::check_node_property_values(&record.properties)?;
+        self.stage_node_upsert(labels, id, record)
+    }
+
+    /// Stage a node record a concurrent-write fork staged (and so value
+    /// checked, in [`Self::upsert_node_with_labels`]) at statement time.
+    /// The fork hands its rows over as their encoded payloads, and the decoded
+    /// copy no longer marks a value an earlier release acknowledged
+    /// ([`Value::Stored`]) that the statement carried unchanged next to the
+    /// properties it wrote: checking the values again would refuse the update
+    /// of a node holding a value past the page limits (a 1 GiB string, a list
+    /// of 50,000,000 elements, a Map key of 10,000,000 bytes) that 3.7.0
+    /// accepted. The names are counted against this writer's own budget.
+    pub(crate) fn upsert_fork_checked_node(
+        &mut self,
+        labels: &[String],
+        id: NodeId,
+        record: &NodeWriteRecord,
+    ) -> Result<u64> {
+        self.settle_replay_scan();
+        self.node_keys.check(&record.properties)?;
+        self.stage_node_upsert(labels.iter().cloned(), id, record)
+    }
+
+    /// [`Self::upsert_node_with_labels`] without the value checks: stages a
+    /// record as a release before 3.8 acknowledged it (a value nested past
+    /// 32 levels, a Map key past 1,024 bytes, more than 1,000,000 elements
+    /// or 64 MiB), so tests can reproduce a store such a release wrote.
+    #[doc(hidden)]
+    pub fn upsert_node_unchecked_for_tests<I>(
+        &mut self,
+        labels: I,
+        id: NodeId,
+        record: &NodeWriteRecord,
+    ) -> Result<u64>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        self.stage_node_upsert(labels, id, record)
+    }
+
+    fn stage_node_upsert<I>(
+        &mut self,
+        labels: I,
+        id: NodeId,
+        record: &NodeWriteRecord,
+    ) -> Result<u64>
+    where
+        I: IntoIterator<Item = String>,
+    {
         self.ensure_claimed_for_staging()?;
         let lsn = self.alloc_lsn();
         let mut label_ids: Vec<u32> = labels
@@ -2910,10 +2998,10 @@ impl WriterSession {
         label_ids.sort_unstable();
         label_ids.dedup();
 
-        let mut record = record.clone();
-        record.labels = label_ids;
         let key = MemKey::Node { id };
-        let payload = record.encode()?;
+        // The record as staged carries `label_ids`; encoded without a copy
+        // of its properties.
+        let payload = NodeWriteRecord::encode_with_labels(record, &label_ids)?;
         let entry = WalEntry {
             key: key.clone(),
             op: WalOp::Upsert(payload.to_vec()),
@@ -2923,8 +3011,7 @@ impl WriterSession {
         // Keep the transactional unique-value index in step with the staged
         // batch: the upsert is a full-record replacement, so the record's
         // label set + property map fully determine the node's tuples.
-        let names: Vec<&str> = record
-            .labels
+        let names: Vec<&str> = label_ids
             .iter()
             .filter_map(|&lid| self.label_dict.name(namidb_core::LabelId::new(lid)))
             .collect();
@@ -2942,6 +3029,8 @@ impl WriterSession {
             &names,
             &record.properties,
         );
+        self.node_keys
+            .observe(self.pending.records.len() - 1, &record.properties);
         Ok(lsn)
     }
 
@@ -2975,6 +3064,7 @@ impl WriterSession {
         dst: NodeId,
         record: &EdgeWriteRecord,
     ) -> Result<u64> {
+        crate::flush::check_edge_record_nesting(&record.properties)?;
         let payload = record.encode()?;
         self.stage_edge_payload(edge_type, src, dst, payload)
     }
@@ -3065,9 +3155,10 @@ impl WriterSession {
                 if !parallel {
                     return self.upsert_edge(edge_type.to_string(), src, dst, &record);
                 }
-                // 3.6 review: the whole row is rewritten and the batch keeps
+                // 3.6: the whole row is rewritten and the batch keeps
                 // every version, so bound both the row and the batch's
                 // rewritten bytes before staging anything.
+                crate::flush::check_edge_record_nesting(&record.properties)?;
                 let payload = record.encode()?;
                 let row_cap = crate::parallel_edges::max_row_bytes();
                 if creates && payload.len() > row_cap {
@@ -3157,11 +3248,33 @@ impl WriterSession {
     /// this method as "drop the session and reopen". No data is lost: the
     /// memtable is untouched until the pointer CAS lands, so a failed
     /// commit never ACKs records it did not make durable and referenced.
+    pub async fn commit_batch(&mut self) -> Result<CommitOutcome> {
+        // 3.8: a statement's own commit is its `commit_wait` phase.
+        crate::op_timing::timed_phase(
+            crate::op_timing::WritePhase::CommitWait,
+            self.commit_batch_untimed(),
+        )
+        .await
+    }
+
+    /// 3.8: wait until the pointer of the last body-acknowledged commit
+    /// (`NAMIDB_COMMIT_ACK=body`, see [`crate::commit_ack`]) has landed, so
+    /// other processes see every acknowledged commit. A no-op when none is
+    /// owed. A pointer that could not be published poisons the session (the
+    /// commit is durable; the next claim publishes it).
+    pub async fn settle_owed_pointer(&mut self) -> Result<()> {
+        let settled = self.manifest_store.settle_owed_pointer().await;
+        if settled.is_err() {
+            self.poisoned = true;
+        }
+        settled
+    }
+
     #[instrument(skip(self), fields(
  manifest_version = self.current.manifest.version,
  pending = self.pending.records.len(),
  ))]
-    pub async fn commit_batch(&mut self) -> Result<CommitOutcome> {
+    async fn commit_batch_untimed(&mut self) -> Result<CommitOutcome> {
         self.ensure_claimed().await?;
         // A batch a group committer sealed is installed first (3.6 fw1): the
         // next manifest must build on it.
@@ -3183,7 +3296,7 @@ impl WriterSession {
         if self.pending.is_empty() {
             return Ok(CommitOutcome::Empty);
         }
-        // Determinate abort point (item 59): nothing has been sent yet, so a
+        // Determinate abort point: nothing has been sent yet, so a
         // write deadline that expired during staging (or an operator cancel)
         // fails the commit HERE with the pending batch preserved — instead of
         // starting an unbounded durability tail. Never probe between the WAL
@@ -3276,6 +3389,7 @@ impl WriterSession {
             fence: self.fence,
             base: self.current.clone(),
             protected_search: Default::default(),
+            write_pressure: false,
         }
     }
 
@@ -3302,6 +3416,7 @@ impl WriterSession {
         self.install_current(outcome.committed.clone());
         // Reclaim cache side-map entries for SSTs this compaction merged away.
         self.prune_sst_cache();
+        self.recount_node_property_keys().await;
         Ok(outcome)
     }
 
@@ -3409,6 +3524,7 @@ impl WriterSession {
  ))]
     pub async fn flush(&mut self, schema: Schema) -> Result<FlushOutcome> {
         self.ensure_claimed().await?;
+        self.settle_replay_scan();
         match self
             .flush_once(schema.clone(), SearchSegmentLimit::Configured)
             .await
@@ -3557,6 +3673,7 @@ impl WriterSession {
         // generation boundary so incremental MERGE memory is bounded by the
         // rows touched between flushes, not by the lifetime of the writer.
         self.unique_index.drop_partial_maps();
+        self.recount_node_property_keys().await;
         Ok(outcome)
     }
 
@@ -3622,6 +3739,7 @@ impl WriterSession {
     /// flush, and the orphaned objects are swept by the janitor.
     pub async fn begin_background_flush(&mut self) -> Result<Option<BackgroundFlush>> {
         self.ensure_claimed().await?;
+        self.settle_replay_scan();
         self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
         let _ = self.commit_batch().await?;
         if let Err(error) = self.manifest_store.publish_pending_advisory().await {
@@ -3728,11 +3846,29 @@ impl WriterSession {
         self.install_current(committed.clone());
         let live_before = self.memtable.bytes_estimate();
         let released = self.memtable.release_flushed(&frozen);
-        self.retire_memtable_rows(live_before.saturating_sub(self.memtable.bytes_estimate()));
+        let released_bytes = live_before.saturating_sub(self.memtable.bytes_estimate());
+        self.retire_memtable_rows(released_bytes);
         self.prune_sst_cache();
         self.refresh_published();
-        // Same physical-tier resets as a synchronous flush (see `flush`).
-        self.property_index_cache.reset_memtable_claimants();
+        // Same physical-tier resets as a synchronous flush (see `flush`),
+        // except that the newest full-text analyses stay while the memtable
+        // still holds more rows than one read merges: rows written during
+        // the flush stay unflushed, and the next read carries an analysis
+        // over the released and new rows instead of analysing every
+        // remaining document again (3.8).
+        #[cfg(feature = "text-index")]
+        let keep_fresh_text = {
+            let limit = crate::search_freshness::fresh_text_max_docs();
+            limit > 0 && self.memtable.len() > limit / 2
+        };
+        #[cfg(not(feature = "text-index"))]
+        let keep_fresh_text = false;
+        if keep_fresh_text {
+            self.property_index_cache
+                .reset_memtable_claimants_keeping_fresh_text(released_bytes);
+        } else {
+            self.property_index_cache.reset_memtable_claimants();
+        }
         self.unique_index.drop_partial_maps();
         tracing::debug!(
             released,
@@ -3740,6 +3876,7 @@ impl WriterSession {
             version = committed.manifest.version,
             "installed background flush"
         );
+        self.recount_node_property_keys().await;
         Ok(BackgroundFlushInstall::Installed(Box::new(FlushOutcome {
             committed,
             ssts_written,
@@ -3988,11 +4125,14 @@ impl WriterSession {
         let mut next = self.current.manifest.next_version(self.fence.writer_id);
         next.search_index_builds
             .retain(|state| state.kind != SstKind::VectorGraph || state.name != desc.name);
+        let name = desc.name.clone();
         next.vector_indexes.push(desc);
         let committed = self
             .manifest_store
             .commit(&self.fence, &self.current, next)
             .await?;
+        // 3.8: the wait until its first base build is measured.
+        crate::search_progress::note_index_created(&name);
         let version = committed.manifest.version;
         self.install_current(committed);
         self.refresh_published();
@@ -4053,6 +4193,7 @@ impl WriterSession {
         let mut next = self.current.manifest.next_version(self.fence.writer_id);
         next.search_index_builds
             .retain(|state| state.kind != SstKind::TextIndex || state.name != desc.name);
+        let name = desc.name.clone();
         next.text_indexes.push(desc);
         // A language analyzer needs a 3.6 reader: raise the stamp in the same
         // commit that makes the index visible.
@@ -4061,6 +4202,8 @@ impl WriterSession {
             .manifest_store
             .commit(&self.fence, &self.current, next)
             .await?;
+        // 3.8: the wait until its first base build is measured.
+        crate::search_progress::note_index_created(&name);
         let version = committed.manifest.version;
         self.install_current(committed);
         self.refresh_published();
@@ -4197,6 +4340,151 @@ impl WriterSession {
         // 3.6 fmw: logical state changed outside the staging chokepoints.
         self.concurrent_log.bump_epoch();
         Ok(version)
+    }
+
+    /// `ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: …}` (3.8): switch a
+    /// full-text index to `target` without dropping it.
+    ///
+    /// - `target` already serves and nothing is pending: no commit
+    ///   ([`TextAnalyzerChange::Unchanged`]).
+    /// - `target` already serves but the index is legacy (no analyzer was
+    ///   ever chosen; it serves `exact`) or has another change pending: a
+    ///   metadata-only commit records `target` as chosen and cancels the
+    ///   pending change, which also stops the background migration of a
+    ///   legacy index ([`TextAnalyzerChange::Recorded`]).
+    /// - The index serves natively (an Active generation with segments): the
+    ///   descriptor records `target` as its `pending_analyzer`, and a
+    ///   background re-analysis ([`crate::PreparedTextReanalysis`]) rebuilds
+    ///   it and switches it in one commit; it keeps serving with the old
+    ///   analyzer until then ([`TextAnalyzerChange::Pending`]).
+    /// - The index does not serve natively yet (still building, or empty):
+    ///   it switches at once and its build starts over with `target`, which
+    ///   is what a `DROP` + `CREATE` would do ([`TextAnalyzerChange::Switched`]).
+    ///
+    /// A language analyzer raises the namespace's storage format when the
+    /// index starts using it (the switch or the re-analysis install), never
+    /// while it is only pending. A missing name is the error `DROP INDEX`
+    /// gives. Returns the manifest version and what happened.
+    #[cfg(feature = "text-index")]
+    pub async fn alter_text_index_analyzer(
+        &mut self,
+        name: &str,
+        target: crate::text::TextAnalyzer,
+    ) -> Result<(u64, TextAnalyzerChange)> {
+        self.ensure_claimed().await?;
+        self.settle_in_flight().await?; // 3.6 fw1: no manifest change mid-commit
+        self.fence.assert_alive(self.current.manifest.epoch)?;
+        let Some(current) = self
+            .current
+            .manifest
+            .text_indexes
+            .iter()
+            .find(|d| d.name == name)
+            .cloned()
+        else {
+            return Err(Error::precondition(format!(
+                "no text index named `{name}` exists"
+            )));
+        };
+        if target.is_language() && !crate::text::language_analyzers_enabled() {
+            return Err(Error::precondition(format!(
+                "the `{}` full-text analyzer is disabled on this server \
+                 (NAMIDB_TEXT_LANGUAGE_ANALYZERS=0); use 'folded' or 'exact'",
+                target.as_str()
+            )));
+        }
+        let version = self.current.manifest.version;
+        let serving = current.effective_analyzer();
+        let serves_natively = self.current.manifest.search_lsm.iter().any(|state| {
+            state.kind == crate::search_lsm::SearchLsmKind::Text
+                && state.index_name == name
+                && state.status == crate::search_lsm::SearchLsmStatus::Active
+                && !state.segments.is_empty()
+        });
+        let mut altered = current.clone();
+        let change = if target == serving {
+            altered.analyzer = Some(target);
+            altered.pending_analyzer = None;
+            if altered == current {
+                return Ok((version, TextAnalyzerChange::Unchanged));
+            }
+            TextAnalyzerChange::Recorded
+        } else if current.pending_analyzer == Some(target) {
+            return Ok((version, TextAnalyzerChange::Pending));
+        } else if serves_natively {
+            altered.pending_analyzer = Some(target);
+            TextAnalyzerChange::Pending
+        } else {
+            altered.analyzer = Some(target);
+            altered.pending_analyzer = None;
+            TextAnalyzerChange::Switched
+        };
+
+        let mut next = self.current.manifest.next_version(self.fence.writer_id);
+        for descriptor in &mut next.text_indexes {
+            if descriptor.name == name {
+                *descriptor = altered.clone();
+            }
+        }
+        if change == TextAnalyzerChange::Switched {
+            // The index never served natively: restart its build with the
+            // new analyzer, exactly as DROP + CREATE would.
+            next.search_index_builds
+                .retain(|state| state.kind != SstKind::TextIndex || state.name != name);
+            next.search_lsm.retain(|state| {
+                state.kind != crate::search_lsm::SearchLsmKind::Text || state.index_name != name
+            });
+            next.ssts
+                .retain(|d| !(d.kind == SstKind::TextIndex && d.scope == name));
+            if serving.is_language() && !target.is_language() {
+                crate::format::relax_after_language_index_drop(&mut next);
+            }
+        }
+        crate::format::stamp_feature_formats(&mut next);
+        let committed = self
+            .manifest_store
+            .commit(&self.fence, &self.current, next)
+            .await?;
+        let version = committed.manifest.version;
+        self.install_current(committed);
+        if change == TextAnalyzerChange::Switched {
+            self.prune_sst_cache();
+        }
+        self.refresh_published();
+        self.property_index_cache.reset_preserving_node_counts();
+        // 3.6 fmw: logical state changed outside the staging chokepoints.
+        self.concurrent_log.bump_epoch();
+        Ok((version, change))
+    }
+
+    /// Run the re-analysis of text index `name` now, in the caller, holding
+    /// this session: prepare, install. For an embedded session that runs no
+    /// background maintenance (the server runs it beside compaction
+    /// instead). `Ok(false)` when the index has no re-analysis due or cannot
+    /// have one yet (no Active generation).
+    #[cfg(feature = "text-index")]
+    pub async fn reanalyze_text_index_now(&mut self, name: &str) -> Result<bool> {
+        self.ensure_claimed().await?;
+        let basis = self.compaction_basis();
+        let Some(prepared) = basis.prepare_text_reanalysis(name).await? else {
+            return Ok(false);
+        };
+        drop(basis);
+        let build_job = prepared.build_job();
+        // Nothing can land between the prepare and the install: this
+        // session is the only writer and `&mut self` holds it.
+        match self.install_text_reanalysis(prepared).await {
+            Ok(_) => {
+                self.refresh_published();
+                Ok(true)
+            }
+            Err(error) => {
+                if let Some(job) = build_job {
+                    job.discard().await;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// `CREATE CONSTRAINT … IS UNIQUE`: declare `(label, property)` unique so the
@@ -4622,6 +4910,195 @@ impl WriterSession {
         Ok(schema)
     }
 
+    /// Seed [`Self::node_keys`] with every node property name a durable row
+    /// holds: the node SSTs' catalogs, added to the names of the memtable
+    /// replayed at open ([`Self::scan_replayed_rows`]). A failed read leaves
+    /// the names counted so far, with a warning. A count past the catalog
+    /// is noted in [`Self::stored_value_report`].
+    async fn seed_node_property_keys(&mut self) {
+        match self.snapshot().flushed_node_property_names().await {
+            Ok(flushed) => self.node_keys.extend_known(&flushed),
+            Err(error) => {
+                tracing::warn!(%error, "could not read the flushed node property names at open")
+            }
+        }
+        // With the replayed rows' walk still running, their names are not
+        // counted yet: the check follows when it is merged.
+        if self.replay_scan.is_none() {
+            self.check_node_property_name_count();
+        }
+    }
+
+    /// Note a count of node property names past the property page catalog
+    /// (warning and [`Self::stored_value_report`]).
+    fn check_node_property_name_count(&mut self) {
+        let names = self.node_keys.len();
+        if let Some(limit) = self.node_keys.max_properties() {
+            if names > limit {
+                tracing::warn!(
+                    namespace = %self.manifest_store.paths().namespace_prefix(),
+                    names,
+                    limit,
+                    "the nodes hold more distinct property names than the property page \
+                     catalog: node SSTs are written without property pages and new names are \
+                     refused until the extra properties are removed"
+                );
+                self.stored_value_report
+                    .get_or_insert_with(StoredValueReport::default)
+                    .node_property_names = Some((names, limit));
+            }
+        }
+    }
+
+    /// Start the walk over the rows replayed from the WAL
+    /// ([`scan_replayed_rows`]) on a thread of its own, so the open does not
+    /// wait for it: it reads the rows the session was assembled from (the
+    /// published memtable, an O(1) clone) and changes nothing.
+    /// [`Self::settle_replay_scan`] merges what it found before the first
+    /// row is staged, the first flush, or when the caller asks. An empty
+    /// memtable has nothing to walk. With `NAMIDB_OPEN_SCAN_INLINE=1` (or
+    /// when no thread can be started) the walk runs here, as before 3.8.0.
+    fn start_replay_scan(&mut self) {
+        self.replay_scan = None;
+        if self.published_memtable.is_empty() {
+            self.apply_replay_scan(ReplayedRowsScan::default());
+            return;
+        }
+        if !std::env::var("NAMIDB_OPEN_SCAN_INLINE").is_ok_and(|value| value == "1") {
+            let rows = Arc::clone(&self.published_memtable);
+            match std::thread::Builder::new()
+                .name("namidb-open-scan".to_string())
+                .spawn(move || scan_replayed_rows(&rows))
+            {
+                Ok(handle) => {
+                    self.replay_scan = Some(handle);
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not start the replayed-rows walk on a thread; walking now");
+                }
+            }
+        }
+        let scan = scan_replayed_rows(&self.published_memtable);
+        self.apply_replay_scan(scan);
+    }
+
+    /// Whether the walk over the replayed rows started at open is still to
+    /// be merged ([`Self::settle_replay_scan`]).
+    pub fn replay_scan_pending(&self) -> bool {
+        self.replay_scan.is_some()
+    }
+
+    /// Whether [`Self::settle_replay_scan`] would return without waiting.
+    pub fn replay_scan_finished(&self) -> bool {
+        self.replay_scan
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
+    /// Merge the walk over the replayed rows started at open: its property
+    /// names join the counted ones, the rows the current write checks would
+    /// refuse are reported (with a warning), and the name count is checked
+    /// against the catalog. Waits for the walk if it is still running (it
+    /// started when the session was assembled, so at most what is left of
+    /// it). A no-op once merged. Called before anything is staged and at
+    /// the start of a flush, so every write check sees every durable name.
+    pub fn settle_replay_scan(&mut self) {
+        let Some(handle) = self.replay_scan.take() else {
+            return;
+        };
+        let waited = std::time::Instant::now();
+        let scan = match handle.join() {
+            Ok(scan) => scan,
+            // The walk only reads; a panic there is a bug the inline walk
+            // had too. Re-raise it here rather than check writes against
+            // a partial count.
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        tracing::info!(
+            namespace = %self.manifest_store.paths().namespace_prefix(),
+            rows = scan.rows,
+            names = scan.names.len(),
+            walk_ms = scan.elapsed.as_millis() as u64,
+            waited_ms = waited.elapsed().as_millis() as u64,
+            "counted the property names of the rows replayed at open"
+        );
+        self.apply_replay_scan(scan);
+        self.check_node_property_name_count();
+    }
+
+    /// Record what a walk over the replayed rows found (see
+    /// [`Self::settle_replay_scan`]); the name count check follows.
+    fn apply_replay_scan(&mut self, scan: ReplayedRowsScan) {
+        let ReplayedRowsScan { names, report, .. } = scan;
+        self.node_keys.extend_known(&names);
+        if report.is_empty() {
+            self.stored_value_report = None;
+        } else {
+            tracing::warn!(
+                namespace = %self.manifest_store.paths().namespace_prefix(),
+                report = %report,
+                "rows written before this release hold values the current write checks refuse; \
+                 they are kept and read back as stored: the flush writes the node SST holding \
+                 them without property pages, and a relationship row nested that deep cannot be \
+                 read by 3.7.0 (rewrite or delete these rows to get the pages back)"
+            );
+            self.stored_value_report = Some(report);
+        }
+    }
+
+    /// What the open found among the rows replayed from the WAL that the
+    /// current write checks would refuse (see [`StoredValueReport`]). Not
+    /// known until the open's walk over those rows is merged
+    /// ([`Self::settle_replay_scan`]; [`Self::replay_scan_pending`]).
+    pub fn stored_value_report(&self) -> Option<&StoredValueReport> {
+        self.stored_value_report.as_ref()
+    }
+
+    /// Count the node property names again from what the stored rows hold
+    /// now (the node SSTs of the current manifest and the memtable), after a
+    /// flush or a compaction, so a name whose values were all removed stops
+    /// counting against the property page catalog without a reopen. Only
+    /// when the count is at least half a ceiling
+    /// ([`crate::node_key_budget::NodeKeyBudget::near_limit`]); a failed read
+    /// keeps the count as it was.
+    async fn recount_node_property_keys(&mut self) {
+        self.settle_replay_scan();
+        if !self.node_keys.near_limit() {
+            return;
+        }
+        let flushed = match self.snapshot().flushed_node_property_names().await {
+            Ok(flushed) => flushed,
+            Err(error) => {
+                tracing::warn!(%error, "could not recount the flushed node property names");
+                return;
+            }
+        };
+        let mut names: std::collections::HashSet<String> = flushed.into_iter().collect();
+        for (key, entry) in self.memtable.iter() {
+            let (MemKey::Node { .. }, MemOp::Upsert(payload)) = (key, &entry.op) else {
+                continue;
+            };
+            match NodeWriteRecord::decode(payload) {
+                Ok(record) => names.extend(record.properties.into_keys()),
+                Err(error) => {
+                    tracing::warn!(%error, "could not recount a node's property names");
+                    return;
+                }
+            }
+        }
+        let before = self.node_keys.len();
+        self.node_keys.replace_known(names);
+        let after = self.node_keys.len();
+        if after < before {
+            tracing::info!(
+                before,
+                after,
+                "node property names no stored row holds any more were freed"
+            );
+        }
+    }
+
     /// Seed [`Self::pending_types`] from the memtable replayed at open: rows
     /// written before a restart never passed the staging chokepoint in this
     /// session. Decodes nothing unless some declaration is pending.
@@ -5008,9 +5485,9 @@ impl WriterSession {
 
     fn append_pending(&mut self, entry: WalEntry, op: MemOp, lsn: u64, key: MemKey) -> Result<()> {
         let payload = entry.encode()?;
-        // 3.6 c-write: a fork charges its staged rows to the statement's
-        // budget as they grow (SRV-6); the writer bounds what it stages
-        // while a sealed commit is in flight (CP-6).
+        // 3.6: a fork charges its staged rows to the statement's
+        // budget as they grow; the writer bounds what it stages
+        // while a sealed commit is in flight.
         let op_bytes = match &op {
             MemOp::Upsert(bytes) => bytes.len(),
             MemOp::Tombstone => 0,
@@ -5095,7 +5572,7 @@ fn flush_basis_unchanged(base: &Manifest, current: &Manifest) -> Result<bool> {
     Ok(unchanged)
 }
 
-/// 3.6 cf-writes (WP-3): `NAMIDB_FLUSH_TOLERATES_PARALLEL_SEQ` (default
+/// 3.6: `NAMIDB_FLUSH_TOLERATES_PARALLEL_SEQ` (default
 /// on): an off-lock flush (and its rebase onto a compaction) ignores a
 /// change of `parallel_edge_meta` that only moved a type's `last_seq`, which
 /// every commit writing a parallel relationship of a maintained type does.
@@ -5112,7 +5589,7 @@ fn flush_tolerates_parallel_seq() -> bool {
 /// Off-lock flush installs whose basis differed only in `last_seq`.
 static FLUSH_PARALLEL_SEQ_TOLERATED: AtomicU64 = AtomicU64::new(0);
 
-/// 3.6 cf-writes: background-flush basis checks that passed although a
+/// 3.6: background-flush basis checks that passed although a
 /// commit moved a parallel relationship type's `last_seq` meanwhile.
 pub fn flush_parallel_seq_tolerated() -> u64 {
     FLUSH_PARALLEL_SEQ_TOLERATED.load(Ordering::Relaxed)
@@ -5157,7 +5634,7 @@ fn only_compaction_changed(base: &Manifest, current: &Manifest) -> Result<bool> 
             ] {
                 object.remove(volatile);
             }
-            strip_parallel_seq(object); // 3.6 cf-writes (WP-3)
+            strip_parallel_seq(object); // 3.6
         }
         Ok(value)
     }
@@ -5320,7 +5797,12 @@ fn value_datatype(v: &Value) -> Option<DataType> {
         Value::Bytes(_) => Some(DataType::Binary),
         Value::Date(_) => Some(DataType::Date32),
         Value::DateTime(_) => Some(DataType::TimestampMicrosUtc),
-        Value::Null | Value::Vec(_) | Value::VecI8 { .. } | Value::List(_) | Value::Map(_) => None,
+        Value::Null
+        | Value::Vec(_)
+        | Value::VecI8 { .. }
+        | Value::List(_)
+        | Value::Map(_)
+        | Value::Stored(_) => None,
     }
 }
 
@@ -5371,6 +5853,9 @@ pub fn clear_shared_caches() {
     crate::fresh_objects::clear(); // 3.6 r4-uniq
     #[cfg(feature = "vector-index")]
     crate::sst::vector::v6::clear_resident_codes();
+    // 3.8: decoded RaBitQ scan pages.
+    #[cfg(feature = "vector-index")]
+    crate::sst::vector::v5::clear_scan_page_cache();
     writer_local_cache_registry().clear();
     // 3.6 cf-replica (REP-7): followers drop theirs at their next refresh.
     crate::follower::request_cache_shed();
@@ -5602,6 +6087,37 @@ impl PropertyTypeHint {
     }
 }
 
+/// What [`WriterSession::alter_text_index_analyzer`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAnalyzerChange {
+    /// The index already uses the analyzer and nothing was pending: no
+    /// commit.
+    Unchanged,
+    /// Metadata only: the serving analyzer is now recorded as chosen (a
+    /// legacy index asked to stay `exact`), and any pending change is
+    /// cancelled.
+    Recorded,
+    /// The index was not serving natively yet: it uses the new analyzer at
+    /// once and its build starts over.
+    Switched,
+    /// A background re-analysis will rebuild the index with the new
+    /// analyzer; it serves with the old one until that installs.
+    Pending,
+}
+
+impl TextAnalyzerChange {
+    /// Stable lower-case name (`unchanged`, `recorded`, `switched`,
+    /// `pending`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TextAnalyzerChange::Unchanged => "unchanged",
+            TextAnalyzerChange::Recorded => "recorded",
+            TextAnalyzerChange::Switched => "switched",
+            TextAnalyzerChange::Pending => "pending",
+        }
+    }
+}
+
 /// Outcome of [`WriterSession::create_property_index_hinted`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HintedDdlOutcome {
@@ -5727,8 +6243,483 @@ fn upsert_property_flags(
 /// 3.7 o-uniq: a population scan charges its kept keys in steps this large.
 const POPULATION_CHARGE_STEP: usize = 1 << 20;
 
+/// Forget the resident vector codes of the Search-LSM vector segments that
+/// `before` lists and `after` no longer does (merged away by a compaction),
+/// so the tail caches hold the live tail (see
+/// [`crate::sst::vector::v6::forget_resident_codes`]).
+#[cfg(feature = "vector-index")]
+pub(crate) fn forget_retired_vector_segments(before: &Manifest, after: &Manifest) {
+    use crate::search_lsm::SearchLsmKind;
+    let live = |manifest: &Manifest| {
+        manifest
+            .search_lsm
+            .iter()
+            .filter(|state| state.kind == SearchLsmKind::Vector)
+            .flat_map(|state| state.segments.iter().map(|segment| segment.sst_id))
+            .collect::<HashSet<Uuid>>()
+    };
+    let before = live(before);
+    if before.is_empty() {
+        return;
+    }
+    let after = live(after);
+    crate::sst::vector::v6::forget_resident_codes(
+        before.into_iter().filter(|id| !after.contains(id)),
+    );
+}
+
+/// Rows replayed at open that the current write checks would refuse
+/// because an earlier release acknowledged them: node values the property
+/// pages cannot store, relationship rows nested past what 3.7.0 decodes, a
+/// node property name count past the catalog. Logged at open and reported by
+/// `/v0/health`; the rows themselves are kept and flushed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoredValueReport {
+    /// Nodes whose values the property pages cannot store.
+    pub nodes: u64,
+    /// Up to [`StoredValueReport::SAMPLE`] of them, with the reason.
+    pub node_sample: Vec<(NodeId, String)>,
+    /// Relationship rows nested past
+    /// [`crate::flush::EDGE_RECORD_MAX_JSON_NESTING`].
+    pub relationships: u64,
+    /// Up to [`StoredValueReport::SAMPLE`] of them: type, source, target and
+    /// the row's JSON nesting.
+    pub relationship_sample: Vec<(String, NodeId, NodeId, usize)>,
+    /// Distinct node property names counted at open, and the catalog limit,
+    /// when past it.
+    pub node_property_names: Option<(usize, usize)>,
+}
+
+/// What a walk over the rows replayed at open found: the distinct node
+/// property names they hold, and the rows the current write checks would
+/// refuse (an earlier release acknowledged them).
+#[derive(Debug, Default)]
+pub(crate) struct ReplayedRowsScan {
+    names: HashSet<String>,
+    report: StoredValueReport,
+    /// Rows walked, and how long the walk took.
+    rows: usize,
+    elapsed: std::time::Duration,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows [`scan_replayed_rows`] walked on this thread (tests).
+    static REPLAYED_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count the property names of the node rows of `rows` (a memtable replayed
+/// from the WAL), and note the rows the current write checks would refuse.
+/// Reads only; runs on a thread of its own at open
+/// ([`WriterSession::settle_replay_scan`] merges the result).
+pub(crate) fn scan_replayed_rows(rows: &MemtableSnapshot) -> ReplayedRowsScan {
+    let started = std::time::Instant::now();
+    let mut names: HashSet<String> = HashSet::new();
+    let mut known = |name: &str| {
+        if !names.contains(name) {
+            names.insert(name.to_string());
+        }
+    };
+    let mut report = StoredValueReport::default();
+    // The names of the previous binary row, by position: replayed rows
+    // mostly repeat one layout, so a name equal to the one at its position
+    // there is already counted and skips the name set.
+    let mut previous: Vec<&str> = Vec::new();
+    for (key, entry) in rows.iter() {
+        #[cfg(test)]
+        REPLAYED_ROWS_WALKED.with(|n| n.set(n.get() + 1));
+        let MemOp::Upsert(payload) = &entry.op else {
+            continue;
+        };
+        match key {
+            // A binary row (what 3.7.0 and this release write): its names
+            // from a walk over the bytes, decoding no value, when the walk
+            // also shows every value within the page limits (most rows).
+            MemKey::Node { .. }
+                if crate::flush::binary_node_payload_properties(payload).is_some_and(|cell| {
+                    crate::sst::nodes::property_pages::canonical_map_names_storable(
+                        cell,
+                        |index, name| {
+                            if previous.get(index) != Some(&name) {
+                                known(name);
+                                match previous.get_mut(index) {
+                                    Some(slot) => *slot = name,
+                                    None => previous.push(name),
+                                }
+                            }
+                        },
+                    )
+                }) => {}
+            // The names alone, without decoding the values, for a JSON row
+            // that cannot hold a value the pages refuse (most of them).
+            MemKey::Node { .. }
+                if !may_hold_unstorable_value(payload)
+                    && json_node_property_names(payload, &mut known).is_ok() => {}
+            MemKey::Node { id, .. } => match NodeWriteRecord::decode(payload) {
+                Ok(record) => {
+                    for name in record.properties.keys() {
+                        known(name);
+                    }
+                    if may_hold_unstorable_value(payload) {
+                        if let Some(reason) =
+                            crate::sst::nodes::property_pages::node_properties_unstorable(
+                                &record.properties,
+                            )
+                        {
+                            report.note_node(*id, reason);
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not count a replayed node's property names");
+                }
+            },
+            MemKey::Edge {
+                edge_type,
+                src,
+                dst,
+            } => {
+                // Only a row that 3.7.0 could not decode: a byte scan, of a
+                // row long enough to nest that deep.
+                let nesting = if payload.len() > 2 * crate::flush::EDGE_RECORD_MAX_JSON_NESTING {
+                    crate::flush::json_nesting(payload)
+                } else {
+                    0
+                };
+                if nesting > crate::flush::EDGE_RECORD_MAX_JSON_NESTING {
+                    report.note_relationship(edge_type, *src, *dst, nesting);
+                }
+            }
+        }
+    }
+    ReplayedRowsScan {
+        names,
+        report,
+        rows: rows.len(),
+        elapsed: started.elapsed(),
+    }
+}
+
+/// Call `name` with each property name of the JSON node payload `payload`
+/// (a [`NodeWriteRecord`]), without decoding the values: serde_json skips
+/// them without recursion or allocation. A binary payload is an error, as is
+/// anything that is not such a record (the caller then decodes it whole).
+fn json_node_property_names(payload: &[u8], name: impl FnMut(&str)) -> Result<()> {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+    if payload.first() == Some(&0) {
+        return Err(Error::invariant("binary node payload"));
+    }
+    struct Key<'n, F>(&'n mut F);
+    impl<'de, F: FnMut(&str)> DeserializeSeed<'de> for Key<'_, F> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<(), D::Error> {
+            de.deserialize_str(self)
+        }
+    }
+    impl<'de, F: FnMut(&str)> Visitor<'de> for Key<'_, F> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a property name")
+        }
+        fn visit_str<E>(self, v: &str) -> std::result::Result<(), E> {
+            (self.0)(v);
+            Ok(())
+        }
+    }
+    struct Names<'n, F>(&'n mut F);
+    impl<'de, F: FnMut(&str)> Visitor<'de> for Names<'_, F> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a property map")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            while map.next_key_seed(Key(&mut *self.0))?.is_some() {
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+    impl<'de, F: FnMut(&str)> DeserializeSeed<'de> for Names<'_, F> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, de: D) -> std::result::Result<(), D::Error> {
+            de.deserialize_map(self)
+        }
+    }
+    struct Record<F>(F);
+    impl<'de, F: FnMut(&str)> Visitor<'de> for Record<F> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a node record")
+        }
+        fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> std::result::Result<(), A::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == "properties" {
+                    map.next_value_seed(Names(&mut self.0))?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(payload);
+    de.deserialize_map(Record(name))?;
+    de.end()?;
+    Ok(())
+}
+
+/// Whether a node payload replayed from the WAL can hold a value the
+/// property pages refuse, by its length and nesting alone: a value nested
+/// past [`crate::flush::MAX_PROPERTY_VALUE_DEPTH`] levels takes more than
+/// ten bytes a level (`{"$list":[`) and nests the record past twice that,
+/// and a Map key, an element count or a byte size past the page limits
+/// takes more than 1,024 bytes. The open checks the rest without decoding
+/// their values again (the scan cost 16 % of a large replay's open).
+fn may_hold_unstorable_value(payload: &[u8]) -> bool {
+    // The byte bounds below hold for the default page limits; a limit set
+    // lower through the environment can refuse a shorter row.
+    if !crate::sst::nodes::property_pages::unstorable_limits_at_least_default() {
+        return true;
+    }
+    let depth_bytes = 10 * crate::flush::MAX_PROPERTY_VALUE_DEPTH;
+    if payload.len() <= depth_bytes {
+        return false;
+    }
+    if payload.len() > 1024 || payload.first() == Some(&0) {
+        return true;
+    }
+    crate::flush::json_nesting(payload) > 2 + 2 * crate::flush::MAX_PROPERTY_VALUE_DEPTH
+}
+
+impl StoredValueReport {
+    /// Rows of each kind named in the report.
+    pub const SAMPLE: usize = 8;
+
+    fn note_node(&mut self, id: NodeId, reason: String) {
+        self.nodes += 1;
+        if self.node_sample.len() < Self::SAMPLE {
+            self.node_sample.push((id, reason));
+        }
+    }
+
+    fn note_relationship(&mut self, edge_type: &str, src: NodeId, dst: NodeId, nesting: usize) {
+        self.relationships += 1;
+        if self.relationship_sample.len() < Self::SAMPLE {
+            self.relationship_sample
+                .push((edge_type.to_string(), src, dst, nesting));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes == 0 && self.relationships == 0 && self.node_property_names.is_none()
+    }
+}
+
+impl std::fmt::Display for StoredValueReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        if self.nodes > 0 {
+            let sample: Vec<String> = self
+                .node_sample
+                .iter()
+                .map(|(id, reason)| format!("node {id}: {reason}"))
+                .collect();
+            parts.push(format!(
+                "{} node(s) hold a property value the property pages cannot store ({})",
+                self.nodes,
+                sample.join("; ")
+            ));
+        }
+        if self.relationships > 0 {
+            let sample: Vec<String> = self
+                .relationship_sample
+                .iter()
+                .map(|(edge_type, src, dst, nesting)| {
+                    format!("({src})-[:{edge_type}]->({dst}) nested {nesting} JSON levels")
+                })
+                .collect();
+            parts.push(format!(
+                "{} relationship row(s) nest deeper than 3.7.0 reads ({})",
+                self.relationships,
+                sample.join("; ")
+            ));
+        }
+        if let Some((names, limit)) = self.node_property_names {
+            parts.push(format!(
+                "the nodes hold {names} distinct property names, past the property page \
+                 catalog's {limit}"
+            ));
+        }
+        f.write_str(&parts.join("; "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// The open counts replayed property names without decoding values:
+    /// the same names as a full decode, escaped names too, at any depth.
+    /// Rows replayed at open whose payloads are binary (a list of numbers
+    /// makes one, as in 3.7.0) count their property names without decoding
+    /// a single record: decoding every replayed row doubled the time from
+    /// opening a large unflushed WAL to listening.
+    #[tokio::test]
+    async fn replayed_binary_rows_count_names_without_decoding() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let paths = crate::paths::NamespacePaths::new(
+            "tenants",
+            namidb_core::NamespaceId::new("binary-replay").unwrap(),
+        );
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        for i in 0..200i64 {
+            let mut properties = BTreeMap::from([
+                (
+                    "l".to_string(),
+                    Value::List(vec![Value::I64(i), Value::I64(i + 1)]),
+                ),
+                ("a".to_string(), Value::I64(i)),
+                ("s".to_string(), Value::Str(format!("name-{i}"))),
+            ]);
+            if i % 50 == 0 {
+                properties.insert(format!("extra{i}"), Value::I64(1));
+            }
+            let record = NodeWriteRecord {
+                properties,
+                schema_version: 1,
+                labels: Vec::new(),
+            };
+            assert_eq!(record.encode().unwrap().first(), Some(&0), "binary payload");
+            writer
+                .upsert_node_with_labels(["W".to_string()], NodeId::new(), &record)
+                .unwrap();
+        }
+        writer.commit_batch().await.unwrap();
+        drop(writer);
+
+        let mut writer = WriterSession::open(store, paths).await.unwrap();
+        // The walk itself, on this thread (the open runs it on its own).
+        let before = crate::flush::NODE_RECORD_DECODES.with(|n| n.get());
+        let scan = scan_replayed_rows(&writer.published_memtable);
+        let decodes = crate::flush::NODE_RECORD_DECODES.with(|n| n.get()) - before;
+        assert_eq!(decodes, 0, "replayed rows decoded by the walk");
+        // l, a, s and extra0 / extra50 / extra100 / extra150.
+        assert_eq!(scan.names.len(), 7);
+        assert!(scan.report.is_empty());
+        writer.settle_replay_scan();
+        assert_eq!(writer.node_keys.len(), 7);
+        assert!(writer.stored_value_report().is_none());
+    }
+
+    /// The open does not walk the replayed rows before it returns (that
+    /// walk made opening a WAL of 2,000,000 unflushed nodes about 0.26 s
+    /// slower to listen than 3.7.0): it runs on a thread of its own, and the
+    /// first staged row, of any kind, merges it before any check, so a
+    /// write never sees a partial name count.
+    #[tokio::test]
+    async fn open_returns_before_walking_the_replayed_rows() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let paths = crate::paths::NamespacePaths::new(
+            "tenants",
+            namidb_core::NamespaceId::new("replay-walk-off-open").unwrap(),
+        );
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        for i in 0..300i64 {
+            let record = NodeWriteRecord {
+                properties: BTreeMap::from([
+                    ("a".to_string(), Value::I64(i)),
+                    (format!("only{}", i % 3), Value::I64(i)),
+                ]),
+                schema_version: 1,
+                labels: Vec::new(),
+            };
+            writer
+                .upsert_node_with_labels(["W".to_string()], NodeId::new(), &record)
+                .unwrap();
+        }
+        writer.commit_batch().await.unwrap();
+        drop(writer);
+
+        for staged_first in ["node", "relationship"] {
+            let before = REPLAYED_ROWS_WALKED.with(|n| n.get());
+            let mut writer = WriterSession::open(store.clone(), paths.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                REPLAYED_ROWS_WALKED.with(|n| n.get()) - before,
+                0,
+                "the open walked the replayed rows before returning"
+            );
+            assert!(writer.replay_scan_pending());
+            match staged_first {
+                "node" => {
+                    let record = NodeWriteRecord {
+                        properties: BTreeMap::from([("fresh".to_string(), Value::I64(1))]),
+                        schema_version: 1,
+                        labels: Vec::new(),
+                    };
+                    writer
+                        .upsert_node_with_labels(["W".to_string()], NodeId::new(), &record)
+                        .unwrap();
+                    assert!(!writer.replay_scan_pending());
+                    // a, only0..only2 from the replayed rows, fresh staged.
+                    assert_eq!(writer.node_keys.len(), 5);
+                }
+                _ => {
+                    writer
+                        .upsert_edge(
+                            "R",
+                            NodeId::new(),
+                            NodeId::new(),
+                            &EdgeWriteRecord::default(),
+                        )
+                        .unwrap();
+                    assert!(!writer.replay_scan_pending());
+                    assert_eq!(writer.node_keys.len(), 4);
+                }
+            }
+            assert!(writer.stored_value_report().is_none());
+            writer.discard_batch();
+        }
+    }
+
+    #[test]
+    fn replayed_property_names_without_decoding_values() {
+        let record = NodeWriteRecord {
+            properties: BTreeMap::from([
+                ("plain".to_string(), Value::I64(1)),
+                ("with \"quote\"".to_string(), Value::Str("x".into())),
+                (
+                    "nested".to_string(),
+                    Value::Map(BTreeMap::from([("inner".to_string(), Value::Null)])),
+                ),
+            ]),
+            schema_version: 1,
+            labels: vec![2],
+        };
+        let payload = record.encode().unwrap();
+        let mut names = Vec::new();
+        super::json_node_property_names(&payload, |name| names.push(name.to_string())).unwrap();
+        names.sort();
+        let mut want: Vec<String> = record.properties.keys().cloned().collect();
+        want.sort();
+        assert_eq!(names, want);
+        let deep = format!(
+            r#"{{"properties":{{"v":{}1{},"w":2}},"schema_version":1}}"#,
+            r#"{"$list":["#.repeat(50_000),
+            "]}".repeat(50_000)
+        );
+        let mut names = Vec::new();
+        super::json_node_property_names(deep.as_bytes(), |name| names.push(name.to_string()))
+            .unwrap();
+        assert_eq!(names, ["v", "w"]);
+        assert!(super::json_node_property_names(&[0, 1, 2], |_| {}).is_err());
+        assert!(!super::may_hold_unstorable_value(&payload));
+        assert!(super::may_hold_unstorable_value(deep.as_bytes()));
+    }
+
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -5739,6 +6730,14 @@ mod tests {
     use object_store::ObjectStoreExt;
 
     use super::*;
+
+    /// A test that runs the process-wide memory-pressure pass
+    /// ([`crate::clear_shared_caches`]) holds this for writing: the pass
+    /// resets every live writer's property index (a generation bump), so a
+    /// test that asserts exact generations holds it for reading and never
+    /// runs beside such a pass when the tests share one process
+    /// (`cargo test`; nextest gives each test its own).
+    static PROCESS_PRESSURE_PASS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
     /// A type hint whose property definition changed after its snapshot is
     /// refused without committing; the caller infers again.
@@ -5843,6 +6842,57 @@ mod tests {
             "memtable-only id present"
         );
         assert_eq!(fast.len(), 6);
+    }
+
+    /// A relationship value nested deeper than 3.7.0 could read back (64
+    /// levels and more), which 3.7.0 acknowledged without any depth check,
+    /// is kept by a 3.8 flush and reads back identically afterwards, as the
+    /// 3.8.0 notes say ("readable, deletable and flushed again"). The row is
+    /// staged as 3.7.0 staged it (no depth check). Depths 63..=66 and 100.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deep_relationship_value_an_earlier_release_acknowledged_flushes() {
+        for levels in [63usize, 64, 66, 100] {
+            let store = make_store();
+            let paths = make_paths(&format!("deep-relationship-ack-{levels}"));
+            let mut writer = WriterSession::open(store, paths).await.unwrap();
+            let (a, b) = (sorted_node_id(1), sorted_node_id(2));
+            writer.upsert_node("A", a, &node_record("a", None)).unwrap();
+            writer.upsert_node("A", b, &node_record("b", None)).unwrap();
+            let mut value = Value::Str("x".into());
+            for _ in 0..levels {
+                value = Value::List(vec![value]);
+            }
+            let record = crate::flush::EdgeWriteRecord {
+                properties: BTreeMap::from([("v".to_string(), value.clone())]),
+                schema_version: 1,
+            };
+            assert!(crate::flush::check_edge_record_nesting(&record.properties).is_err());
+            writer
+                .stage_edge_payload("R", a, b, record.encode().unwrap())
+                .unwrap();
+            writer.commit_batch().await.unwrap();
+            let before = writer.snapshot().out_edges("R", a).await.unwrap();
+            assert_eq!(before.edges.len(), 1, "{levels}: read before the flush");
+            // The storage layer keeps a value past the decode cut as its stored text below
+            // 32 levels (reads expand it): compare the JSON text, which must be identical.
+            let text = serde_json::to_string(&value).unwrap();
+            let got = |v: Option<&Value>| v.map(|v| serde_json::to_string(v).unwrap());
+            assert_eq!(
+                got(before.edges[0].properties.get("v")),
+                Some(text.clone()),
+                "{levels}"
+            );
+            writer
+                .flush(Schema::empty())
+                .await
+                .unwrap_or_else(|e| panic!("{levels} levels: the flush failed: {e}"));
+            let after = writer.snapshot().out_edges("R", a).await.unwrap();
+            assert_eq!(after.edges.len(), 1, "{levels}: read after the flush");
+            assert!(
+                got(after.edges[0].properties.get("v")) == Some(text.clone()),
+                "{levels}: value differs after the flush"
+            );
+        }
     }
 
     fn make_store() -> Arc<dyn ObjectStore> {
@@ -6003,6 +7053,8 @@ mod tests {
 
     #[tokio::test]
     async fn open_bootstraps_fresh_namespace() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let store = make_store();
         let paths = make_paths("ingest-bootstrap");
         let session = WriterSession::open(store, paths).await.unwrap();
@@ -6026,6 +7078,8 @@ mod tests {
 
     #[tokio::test]
     async fn open_seeds_exact_counts_from_disjoint_sst_metadata() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let store = make_store();
         let paths = make_paths("ingest-open-counts-disjoint");
         let mut session = WriterSession::open(store.clone(), paths.clone())
@@ -6072,6 +7126,8 @@ mod tests {
 
     #[tokio::test]
     async fn open_does_not_seed_counts_from_overlapping_ssts() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let store = make_store();
         let paths = make_paths("ingest-open-counts-overlap");
         let mut session = WriterSession::open(store.clone(), paths.clone())
@@ -6141,6 +7197,8 @@ mod tests {
 
     #[tokio::test]
     async fn open_does_not_seed_counts_when_wal_recovery_populates_memtable() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let store = make_store();
         let paths = make_paths("ingest-open-counts-recovery");
         let mut session = WriterSession::open(store.clone(), paths.clone())
@@ -6168,6 +7226,8 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_count_seed_survives_ddl_and_tracks_first_writes() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let mut session = WriterSession::open(make_store(), make_paths("ingest-counts-ddl"))
             .await
             .unwrap();
@@ -8493,6 +9553,7 @@ mod tests {
     /// buffered row, answers exactly, and a later commit still patches it.
     #[tokio::test]
     async fn a_memory_pressure_pass_keeps_the_claimant_map_of_the_buffered_rows() {
+        let _pass = PROCESS_PRESSURE_PASS.write().await;
         let mut session = WriterSession::open_with_caches(
             make_store(),
             make_paths("ingest-claimant-keep-under-pressure"),
@@ -8902,6 +9963,8 @@ mod tests {
 
     #[tokio::test]
     async fn node_cache_generation_survives_edge_commit_and_flush_but_not_node_change_or_reopen() {
+        // Exact generations: no process-wide pressure pass may run meanwhile.
+        let _no_pass = PROCESS_PRESSURE_PASS.read().await;
         let store = make_store();
         let paths = make_paths("ingest-logical-node-cache-generation");
         let node_cache = Arc::new(NodeViewCache::new(8 * 1024 * 1024));
@@ -9623,7 +10686,7 @@ mod tests {
         // Attempt 0: the pipelined WAL PUT fails while the body PUT lands.
         // A WAL error can hide a segment that landed with its answer lost,
         // and a peer's stall repair adopts body + segment: the outcome is
-        // unknown (3.6 S1), never a plain retryable failure, and the session
+        // unknown (3.6, never a plain retryable failure, and the session
         // is poisoned. (3.6.0, and `NAMIDB_COMMIT_OUTCOME_CHECK=0`, kept the
         // session and let the retry adopt its own body.)
         let fault = Arc::new(FaultStore::new(Arc::new(InMemory::new())));

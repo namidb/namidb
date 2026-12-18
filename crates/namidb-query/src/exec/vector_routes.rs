@@ -52,10 +52,16 @@ pub enum Switch {
     /// filter's members exactly instead of scanning the label
     /// (`NAMIDB_TEXT_FILTER_MEMBER_SCORE`).
     TextMemberScore = 6,
+    /// 3.8: a filter the index decides natively (every conjunct a String/
+    /// Bool equality group it holds postings for) is answered without
+    /// building its exact member set first; native hits are re-checked on
+    /// the rows they hydrate, as for any filter without a set
+    /// (`NAMIDB_VECTOR_NATIVE_SKIP_MEMBERSHIP`).
+    NativeSkipMembership = 7,
 }
 
 impl Switch {
-    pub const ALL: [Switch; 7] = [
+    pub const ALL: [Switch; 8] = [
         Switch::NativeCheck,
         Switch::BlindSizing,
         Switch::ExactSet,
@@ -63,6 +69,7 @@ impl Switch {
         Switch::HydratePipeline,
         Switch::SkipExactRescore,
         Switch::TextMemberScore,
+        Switch::NativeSkipMembership,
     ];
 
     fn env_name(self) -> &'static str {
@@ -74,6 +81,7 @@ impl Switch {
             Switch::HydratePipeline => "NAMIDB_VECTOR_HYDRATE_PIPELINE",
             Switch::SkipExactRescore => "NAMIDB_VECTOR_SKIP_EXACT_RESCORE",
             Switch::TextMemberScore => "NAMIDB_TEXT_FILTER_MEMBER_SCORE",
+            Switch::NativeSkipMembership => "NAMIDB_VECTOR_NATIVE_SKIP_MEMBERSHIP",
         }
     }
 
@@ -135,7 +143,7 @@ pub fn enabled(switch: Switch) -> bool {
 }
 
 /// Mask with every switch on.
-pub const ALL_ON: u32 = 0x7f;
+pub const ALL_ON: u32 = 0xff;
 /// Mask with every switch off: the 3.5.5 paths.
 pub const ALL_OFF: u32 = 0;
 
@@ -164,6 +172,48 @@ pub fn set_process_switches_for_tests(mask: Option<u32>) {
 /// `NAMIDB_VECTOR_FILTER_LEGACY=1`).
 pub fn text_member_score_enabled() -> bool {
     enabled(Switch::TextMemberScore)
+}
+
+/// Default of [`native_delta_hydrate_max`].
+pub const DEFAULT_NATIVE_DELTA_HYDRATE_MAX: usize = 4096;
+
+/// Most unflushed vector rows a natively decided filter re-checks by
+/// hydrating them when it skips the member set
+/// (`NAMIDB_VECTOR_NATIVE_DELTA_HYDRATE_MAX`, default 4096). With more, the
+/// member set is built as before, so a large memtable does not cost one
+/// lookup per row on every search.
+pub fn native_delta_hydrate_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("NAMIDB_VECTOR_NATIVE_DELTA_HYDRATE_MAX")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_NATIVE_DELTA_HYDRATE_MAX)
+    })
+}
+
+static MEMBERSHIP_SKIPPED_NATIVE: AtomicU64 = AtomicU64::new(0);
+static MEMBERSHIP_SKIPPED_LATE: AtomicU64 = AtomicU64::new(0);
+
+/// A filtered search skipped its member set because the index decides the
+/// filter natively (`late`: an under-filled round then needed the set after
+/// all and built it). Only the `vector-index` search calls it.
+#[cfg_attr(not(feature = "vector-index"), allow(dead_code))]
+pub(crate) fn record_membership_skipped(late: bool) {
+    if late {
+        MEMBERSHIP_SKIPPED_LATE.fetch_add(1, Ordering::Relaxed);
+    } else {
+        MEMBERSHIP_SKIPPED_NATIVE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `(skipped because the index decides the filter, then built late by an
+/// under-filled round)`, process-wide.
+pub fn membership_skipped_totals() -> (u64, u64) {
+    (
+        MEMBERSHIP_SKIPPED_NATIVE.load(Ordering::Relaxed),
+        MEMBERSHIP_SKIPPED_LATE.load(Ordering::Relaxed),
+    )
 }
 
 /// Default of [`exact_set_cap`]: the flat route reads whole nodes, so the
@@ -211,7 +261,7 @@ pub fn member_probe_max_selectivity() -> f64 {
     })
 }
 
-/// 3.6 r3 (ab2-03): whether an eligible member probe runs as the first
+/// 3.6: whether an eligible member probe runs as the first
 /// round (`NAMIDB_VECTOR_MEMBER_PROBE_FIRST=1`, 3.6.0-rc3). By default the
 /// 3.5.5 first round runs first and the 3.5.5 member scan follows an
 /// under-filled one (see [`member_probe_deferred`]).
@@ -227,7 +277,7 @@ pub fn member_probe_first() -> bool {
     })
 }
 
-/// 3.6 r3 (ab2-03, second pass): whether an eligible member probe takes the
+/// 3.6: whether an eligible member probe takes the
 /// member scan's place after an under-filled first round
 /// (`NAMIDB_VECTOR_MEMBER_PROBE_DEFERRED=1`). Off by default: the 3.5.5
 /// member scan answers there. On a large test store (~386k rows, filters of

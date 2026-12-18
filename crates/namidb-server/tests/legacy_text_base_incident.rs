@@ -302,9 +302,14 @@ async fn show_fulltext(base: &str) -> BTreeMap<String, (String, f64, Option<f64>
     assert_eq!(status, 200, "{body}");
     let columns = body["columns"].as_array().unwrap();
     assert_eq!(
-        columns.iter().rev().take(3).collect::<Vec<_>>(),
-        ["migrationPercent", "populationPercent", "state"],
+        columns[5..8].iter().collect::<Vec<_>>(),
+        ["state", "populationPercent", "migrationPercent"],
         "existing columns keep their order; the indicator trails them"
+    );
+    // 3.8 appends the analyzer columns after them.
+    assert_eq!(
+        columns.iter().rev().take(3).collect::<Vec<_>>(),
+        ["options", "analyzerState", "analyzer"]
     );
     body["rows"]
         .as_array()

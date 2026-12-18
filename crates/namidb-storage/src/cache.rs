@@ -205,7 +205,8 @@ pub fn encode_equality_property_value(value: &Value) -> Option<String> {
         | Value::Vec(_)
         | Value::VecI8 { .. }
         | Value::List(_)
-        | Value::Map(_) => return None,
+        | Value::Map(_)
+        | Value::Stored(_) => return None,
     }
     Some(out)
 }
@@ -250,7 +251,8 @@ pub fn encode_equality_tuple_key(values: &[&Value]) -> Option<Vec<u8>> {
             | Value::Vec(_)
             | Value::VecI8 { .. }
             | Value::List(_)
-            | Value::Map(_) => return None,
+            | Value::Map(_)
+            | Value::Stored(_) => return None,
         };
         out.push(tag);
         out.extend_from_slice(&(u32::try_from(bytes.len()).ok()?).to_le_bytes());
@@ -568,6 +570,40 @@ fn cache_key_weight(key: &str) -> usize {
 
 fn fits_capacity(capacity_bytes: usize, weight: usize) -> bool {
     capacity_bytes > 0 && weight <= capacity_bytes
+}
+
+/// `SstCache` tiers in the order of [`sst_oversize_rejections`] (3.8).
+pub const SST_TIER_BODIES: usize = 0;
+pub const SST_TIER_NODE_ROW_GROUPS: usize = 1;
+pub const SST_TIER_PROPERTY_SIDECARS: usize = 2;
+pub const SST_TIER_METADATA: usize = 3;
+pub const SST_TIER_EDGE_STREAMS: usize = 4;
+pub const SST_TIER_EDGE_READERS: usize = 5;
+pub const SST_TIER_BLOOM_FILTERS: usize = 6;
+pub const SST_TIER_SEARCH_INDEXES: usize = 7;
+
+/// Entries each `SstCache` tier refused because one entry weighs more than
+/// the whole tier (3.8). Process-wide: every `SstCache` adds to them.
+static OVERSIZE_REJECTIONS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Entries the `SstCache` tier `tier` (an `SST_TIER_*` index) refused
+/// since process start because a single entry weighs more than the whole
+/// tier: each one is decoded again from its bytes on every read, so a
+/// count that grows says the tier is too small for its entries.
+pub fn sst_oversize_rejections(tier: usize) -> u64 {
+    OVERSIZE_REJECTIONS
+        .get(tier)
+        .map_or(0, |count| count.load(Ordering::Relaxed))
+}
+
+/// [`fits_capacity`] for an admission filter, counting an entry an enabled
+/// tier refuses (see [`sst_oversize_rejections`]).
+fn admits_weight(tier: usize, capacity_bytes: usize, weight: usize) -> bool {
+    let fits = fits_capacity(capacity_bytes, weight);
+    if !fits && capacity_bytes > 0 {
+        OVERSIZE_REJECTIONS[tier].fetch_add(1, Ordering::Relaxed);
+    }
+    fits
 }
 
 #[cfg(feature = "text-index")]
@@ -1455,7 +1491,7 @@ impl SstCache {
             .with_shards(1)
             .with_weighter(|key: &String, value: &Bytes| raw_body_weight(key, value))
             .with_filter(move |key: &String, value: &Bytes| {
-                fits_capacity(inner_capacity, raw_body_weight(key, value))
+                admits_weight(SST_TIER_BODIES, inner_capacity, raw_body_weight(key, value))
             })
             .with_event_listener(Arc::new(CacheRegistryListener {
                 registry: Arc::downgrade(&tracked_paths),
@@ -1467,7 +1503,11 @@ impl SstCache {
             .with_shards(1)
             .with_weighter(decoded_node_row_group_weight)
             .with_filter(move |key: &NodeRowGroupKey, value: &DecodedNodeRowGroup| {
-                fits_capacity(node_rg_capacity, decoded_node_row_group_weight(key, value))
+                admits_weight(
+                    SST_TIER_NODE_ROW_GROUPS,
+                    node_rg_capacity,
+                    decoded_node_row_group_weight(key, value),
+                )
             })
             .with_event_listener(Arc::new(CacheRegistryListener {
                 registry: Arc::downgrade(&tracked_paths),
@@ -1483,7 +1523,8 @@ impl SstCache {
                 decoded_property_sidecar_weight(key, value)
             })
             .with_filter(move |key: &String, value: &DecodedPropertySidecar| {
-                fits_capacity(
+                admits_weight(
+                    SST_TIER_PROPERTY_SIDECARS,
                     property_sidecar_capacity,
                     decoded_property_sidecar_weight(key, value),
                 )
@@ -1500,7 +1541,11 @@ impl SstCache {
             .with_shards(1)
             .with_weighter(|key: &String, value: &Arc<ParquetMetaData>| metadata_weight(key, value))
             .with_filter(move |key: &String, value: &Arc<ParquetMetaData>| {
-                fits_capacity(metadata_capacity, metadata_weight(key, value))
+                admits_weight(
+                    SST_TIER_METADATA,
+                    metadata_capacity,
+                    metadata_weight(key, value),
+                )
             })
             .with_event_listener(Arc::new(CacheRegistryListener {
                 registry: Arc::downgrade(&tracked_paths),
@@ -1516,7 +1561,11 @@ impl SstCache {
                 edge_stream_bundle_weight(key, value)
             })
             .with_filter(move |key: &String, value: &Arc<EdgeStreamBundle>| {
-                fits_capacity(edge_stream_capacity, edge_stream_bundle_weight(key, value))
+                admits_weight(
+                    SST_TIER_EDGE_STREAMS,
+                    edge_stream_capacity,
+                    edge_stream_bundle_weight(key, value),
+                )
             })
             .with_event_listener(Arc::new(CacheRegistryListener {
                 registry: Arc::downgrade(&tracked_paths),
@@ -1535,7 +1584,11 @@ impl SstCache {
             )
             .with_filter(
                 move |key: &String, value: &Arc<crate::sst::edges::EdgeSstReader>| {
-                    fits_capacity(edge_reader_capacity, edge_reader_weight(key, value))
+                    admits_weight(
+                        SST_TIER_EDGE_READERS,
+                        edge_reader_capacity,
+                        edge_reader_weight(key, value),
+                    )
                 },
             )
             .with_event_listener(Arc::new(CacheRegistryListener {
@@ -1550,7 +1603,11 @@ impl SstCache {
             .with_shards(1)
             .with_weighter(|key: &String, value: &Arc<BloomFilter>| bloom_filter_weight(key, value))
             .with_filter(move |key: &String, value: &Arc<BloomFilter>| {
-                fits_capacity(bloom_capacity, bloom_filter_weight(key, value))
+                admits_weight(
+                    SST_TIER_BLOOM_FILTERS,
+                    bloom_capacity,
+                    bloom_filter_weight(key, value),
+                )
             })
             .with_event_listener(Arc::new(CacheRegistryListener {
                 registry: Arc::downgrade(&tracked_paths),
@@ -1568,7 +1625,8 @@ impl SstCache {
                 cached_search_index_weight(key, value)
             })
             .with_filter(move |key: &String, value: &CachedSearchIndex| {
-                fits_capacity(
+                admits_weight(
+                    SST_TIER_SEARCH_INDEXES,
                     search_index_capacity,
                     cached_search_index_weight(key, value),
                 )
@@ -2232,19 +2290,22 @@ impl SstCache {
         }
     }
 
-    /// Store a parsed bloom filter.
-    pub fn insert_bloom_filter(&self, key: String, filter: Arc<BloomFilter>) {
+    /// Store a parsed bloom filter. Returns whether the cache holds it now:
+    /// `false` when it does not fit, or when the path is no longer admitted
+    /// (an object the current manifest dropped; see `retain_paths`).
+    pub fn insert_bloom_filter(&self, key: String, filter: Arc<BloomFilter>) -> bool {
         self.stats.bloom_inserts.fetch_add(1, Ordering::Relaxed);
         if !fits_capacity(
             self.budgets.decoded.bloom_bytes,
             bloom_filter_weight(&key, &filter),
         ) {
-            return;
+            return false;
         }
         let tracked = TrackedCacheEntry::Bloom(key.clone());
-        self.insert_tracked(tracked, || {
+        self.insert_tracked(tracked.clone(), || {
             self.bloom_filters.insert(key, filter);
         });
+        self.tracked_entry_present(&tracked)
     }
 
     pub fn bloom_hits(&self) -> u64 {

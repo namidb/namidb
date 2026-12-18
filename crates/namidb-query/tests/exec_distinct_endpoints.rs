@@ -312,7 +312,7 @@ async fn distinct_order_by_returns_value_order() {
     assert_eq!(got, vec![20, 10, 2, 1]);
 }
 
-/// A shape the BFS must NOT take (the projection reads the seed) over a
+/// A shape the BFS must NOT take (the projection reads the relationship list) over a
 /// dense graph must hit the deadline / row cap INSIDE the traversal —
 /// before these in-loop guards, one seed enumerated millions of walks with
 /// no budget probe and the query hung past its 30 s budget.
@@ -340,6 +340,21 @@ async fn ineligible_dense_expand_hits_budget_instead_of_hanging() {
     let plan = optimize(
         lower(
             &parse(
+                "MATCH (a:Person {name: 'n0'})-[r:KNOWS*1..6]->(b) \
+                 RETURN DISTINCT a.name AS seed, b.name AS name, size(r) AS hops",
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+        &StatsCatalog::default(),
+    );
+
+    // 3.8: a DISTINCT that reads the seed walks each endpoint once per
+    // seed too, so only a projection of the relationship list keeps this
+    // shape on the path enumeration; the seed-reading form answers.
+    let walked = optimize(
+        lower(
+            &parse(
                 "MATCH (a:Person {name: 'n0'})-[:KNOWS*1..6]->(b) \
                  RETURN DISTINCT a.name AS seed, b.name AS name",
             )
@@ -348,6 +363,10 @@ async fn ineligible_dense_expand_hits_budget_instead_of_hanging() {
         .unwrap(),
         &StatsCatalog::default(),
     );
+    let rows = execute_with_limits(&walked, &snap, &Params::new(), None, Some(10_000))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 16, "every node, the seed included: {rows:?}");
 
     // Row cap: must fire mid-seed, typed.
     let err = execute_with_limits(&plan, &snap, &Params::new(), None, Some(10_000))

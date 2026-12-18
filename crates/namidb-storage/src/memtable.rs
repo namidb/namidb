@@ -107,6 +107,11 @@ pub struct Memtable {
     /// shared with each published snapshot like `inner` (O(1) clone).
     in_edges: OrdSet<InEdgeKey>,
     bytes: usize,
+    /// How many keys of `inner` are node rows (`MemKey::Node`, live or
+    /// deleted): exactly `iter_nodes().count()`, kept in step with `inner`
+    /// by every mutation so that sizing estimates read it in O(1) instead of
+    /// walking every buffered node row.
+    node_rows: usize,
 }
 
 /// A memtable relationship key ordered by `(edge_type, dst, src)`: the
@@ -219,6 +224,8 @@ impl Memtable {
         if prev.is_none() {
             if let Some(in_key) = in_edge_key(&key) {
                 self.in_edges.insert(in_key);
+            } else {
+                self.node_rows += 1;
             }
         }
         let old_bytes = prev
@@ -298,6 +305,7 @@ impl Memtable {
         let inner = std::mem::take(&mut self.inner);
         let bytes = std::mem::take(&mut self.bytes);
         self.in_edges = OrdSet::new();
+        self.node_rows = 0;
         FrozenMemtable { inner, bytes }
     }
 
@@ -329,7 +337,7 @@ impl Memtable {
                 .is_some_and(|live| live.lsn == entry.lsn);
             if same_version {
                 if let Some(removed) = self.inner.remove(key) {
-                    self.forget_in_edge(key);
+                    self.forget_removed_key(key);
                     let bytes = key.approx_bytes() + removed.op.approx_bytes() + 24;
                     self.bytes = self.bytes.saturating_sub(bytes);
                     released += 1;
@@ -362,7 +370,7 @@ impl Memtable {
             .collect();
         for key in &doomed {
             if let Some(removed) = self.inner.remove(key) {
-                self.forget_in_edge(key);
+                self.forget_removed_key(key);
                 let bytes = key.approx_bytes() + removed.op.approx_bytes() + 24;
                 self.bytes = self.bytes.saturating_sub(bytes);
             }
@@ -412,16 +420,28 @@ impl Memtable {
         MemtableSnapshot {
             inner: self.inner.clone(),
             in_edges: self.in_edges.clone(),
+            node_rows: self.node_rows,
         }
     }
 
-    fn forget_in_edge(&mut self, key: &MemKey) {
+    /// Keep the secondary structures in step after `key` was removed from
+    /// `inner`.
+    fn forget_removed_key(&mut self, key: &MemKey) {
         if let Some(in_key) = in_edge_key(key) {
             self.in_edges.remove(&in_key);
+        } else {
+            self.node_rows = self.node_rows.saturating_sub(1);
         }
         if self.inner.is_empty() {
             self.in_edges = OrdSet::new();
+            self.node_rows = 0;
         }
+    }
+
+    /// Node rows buffered (live or deleted, any label): exactly
+    /// `iter_nodes().count()`, in O(1).
+    pub fn node_row_count(&self) -> usize {
+        self.node_rows
     }
 
     /// Whether any relationship of `edge_type` is buffered (live or deleted).
@@ -461,6 +481,8 @@ impl Memtable {
 pub struct MemtableSnapshot {
     inner: OrdMap<MemKey, MemEntry>,
     in_edges: OrdSet<InEdgeKey>,
+    /// [`Memtable::node_row_count`] when the view was taken.
+    node_rows: usize,
 }
 
 impl MemtableSnapshot {
@@ -468,6 +490,13 @@ impl MemtableSnapshot {
     /// before any commit has happened.
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    /// Whether `other` is this very snapshot (or a clone of it): the same
+    /// rows, by identity, not by comparison.
+    #[cfg(feature = "text-index")]
+    pub(crate) fn same_rows(&self, other: &Self) -> bool {
+        self.inner.ptr_eq(&other.inner)
     }
 
     pub fn len(&self) -> usize {
@@ -485,6 +514,12 @@ impl MemtableSnapshot {
         self.inner.iter()
     }
 
+    /// Node rows of this view (live or deleted, any label): exactly
+    /// `iter_nodes().count()`, in O(1).
+    pub fn node_row_count(&self) -> usize {
+        self.node_rows
+    }
+
     /// Iterate every node entry (all `MemKey::Node`) in id order. The read
     /// path decodes each value's label set to filter by label.
     pub fn iter_nodes(&self) -> impl Iterator<Item = (&MemKey, &MemEntry)> {
@@ -496,6 +531,14 @@ impl MemtableSnapshot {
         };
         self.inner
             .range((Bound::Included(start), Bound::Included(end)))
+    }
+
+    /// Whether `other` holds the very same node rows (same ids, same
+    /// versions): true across commits that wrote only relationships. Shared
+    /// subtrees are skipped, so this costs about the rows that differ.
+    #[cfg(feature = "text-index")]
+    pub(crate) fn same_node_rows(&self, other: &Self) -> bool {
+        self.node_changes_to(other).next().is_none()
     }
 
     /// Every node row that differs between `self` and `newer`, as
@@ -993,6 +1036,116 @@ mod tests {
                 assert!(p < k);
             }
             prev = Some(k);
+        }
+    }
+
+    /// The O(1) node-row count equals a walk of the node rows through every
+    /// mutation path: inserts, updates (a label change rewrites the row's
+    /// value under the same key), deletions, checkpoint releases, follower
+    /// releases, freeze and restore, on the live memtable and on every
+    /// published snapshot.
+    mod node_row_count {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone)]
+        enum Op {
+            UpsertNode(u8, u8),
+            DeleteNode(u8),
+            UpsertEdge(u8, u8),
+            DeleteEdge(u8, u8),
+            Checkpoint,
+            ReleaseCheckpoint,
+            ReleaseThroughLsn(u8),
+            FreezeThenRestore(bool),
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                6 => (0u8..24, any::<u8>()).prop_map(|(n, v)| Op::UpsertNode(n, v)),
+                3 => (0u8..24).prop_map(Op::DeleteNode),
+                3 => (0u8..12, 0u8..12).prop_map(|(a, b)| Op::UpsertEdge(a, b)),
+                1 => (0u8..12, 0u8..12).prop_map(|(a, b)| Op::DeleteEdge(a, b)),
+                1 => Just(Op::Checkpoint),
+                1 => Just(Op::ReleaseCheckpoint),
+                1 => any::<u8>().prop_map(Op::ReleaseThroughLsn),
+                1 => any::<bool>().prop_map(Op::FreezeThenRestore),
+            ]
+        }
+
+        fn id(byte: u8) -> NodeId {
+            NodeId::from_uuid(uuid::Uuid::from_bytes([byte; 16]))
+        }
+
+        fn check(mt: &Memtable, snaps: &[(MemtableSnapshot, usize)]) {
+            let walked = mt.iter_nodes().count();
+            assert_eq!(mt.node_row_count(), walked);
+            let snap = mt.snapshot_view();
+            assert_eq!(snap.node_row_count(), walked);
+            assert_eq!(snap.iter_nodes().count(), walked);
+            // Earlier snapshots keep the count of their own moment.
+            for (old, count) in snaps {
+                assert_eq!(old.node_row_count(), *count);
+                assert_eq!(old.iter_nodes().count(), *count);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+            #[test]
+            fn equals_a_walk_of_the_node_rows(ops in proptest::collection::vec(op(), 1..160)) {
+                let mut mt = Memtable::new();
+                let mut lsn = 0u64;
+                let mut checkpoint: Option<FrozenMemtable> = None;
+                let mut snaps: Vec<(MemtableSnapshot, usize)> = Vec::new();
+                for op in ops {
+                    lsn += 1;
+                    match op {
+                        Op::UpsertNode(n, v) => {
+                            mt.apply(MemKey::Node { id: id(n) }, lsn, MemOp::Upsert(Bytes::from(vec![v; 3])));
+                        }
+                        Op::DeleteNode(n) => {
+                            mt.apply(MemKey::Node { id: id(n) }, lsn, MemOp::Tombstone);
+                        }
+                        Op::UpsertEdge(a, b) => {
+                            mt.apply(
+                                MemKey::Edge { edge_type: "E".into(), src: id(a), dst: id(b) },
+                                lsn,
+                                MemOp::Upsert(Bytes::from_static(b"e")),
+                            );
+                        }
+                        Op::DeleteEdge(a, b) => {
+                            mt.apply(
+                                MemKey::Edge { edge_type: "E".into(), src: id(a), dst: id(b) },
+                                lsn,
+                                MemOp::Tombstone,
+                            );
+                        }
+                        Op::Checkpoint => checkpoint = Some(mt.checkpoint()),
+                        Op::ReleaseCheckpoint => {
+                            if let Some(flushed) = checkpoint.take() {
+                                mt.release_flushed(&flushed);
+                            }
+                        }
+                        Op::ReleaseThroughLsn(back) => {
+                            mt.release_through_lsn(lsn.saturating_sub(u64::from(back) % 32));
+                        }
+                        Op::FreezeThenRestore(write_between) => {
+                            let frozen = mt.freeze();
+                            assert_eq!(mt.node_row_count(), 0);
+                            if write_between {
+                                lsn += 1;
+                                mt.apply(MemKey::Node { id: id(200) }, lsn, MemOp::Tombstone);
+                            }
+                            mt.restore(frozen);
+                        }
+                    }
+                    check(&mt, &snaps);
+                    if snaps.len() < 8 {
+                        snaps.push((mt.snapshot_view(), mt.iter_nodes().count()));
+                    }
+                }
+            }
         }
     }
 }

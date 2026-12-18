@@ -1,4 +1,4 @@
-//! 3.6 c-write (stress-4 / FMW-6): point seeds for unique keys of every
+//! 3.6: point seeds for unique keys of every
 //! indexable type.
 //!
 //! A unique check the writer's index cannot answer used to be seeded from

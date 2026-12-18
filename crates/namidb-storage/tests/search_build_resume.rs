@@ -84,6 +84,7 @@ fn checkpoints(every_ids: u64, stop_after: Option<u32>) -> BuildCheckpointConfig
         ttl: Duration::from_secs(3600),
         max_resumes: 3,
         remote_runs: true,
+        min_member_bytes: 0,
         every_ids: Some(every_ids),
         stop_after,
     }
@@ -346,6 +347,91 @@ async fn a_stopped_reanalysis_resumes_after_a_reopen_and_matches_a_fresh_one() {
     resumed_ns.wait_no_jobs().await;
     let report = resumed_ns.sweep(&writer).await;
     assert_eq!(report.build_objects, 0, "{report:?}");
+    resumed_ns.checkpoint(None);
+}
+
+/// 3.8: the rebuild an `ALTER FULLTEXT INDEX` asks for checkpoints and
+/// resumes like the legacy migration: the requested analyzer is in the
+/// manifest (`pending_analyzer`), so a new process continues the job toward
+/// it, and the result answers like an uninterrupted rebuild.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_alter_rebuild_resumes_after_a_reopen_and_matches_a_fresh_one() {
+    const DOCS: u64 = 600;
+    let english = TextAnalyzer::English;
+    let resumed_ns = Namespace::new("t2-alter-resumed");
+    let fresh_ns = Namespace::new("t2-alter-fresh");
+    fresh_ns.checkpoint(None);
+    let before = search_build::counters(BuildKind::TextReanalysis);
+
+    // Uninterrupted reference.
+    let mut fresh = corpus(&fresh_ns, DOCS, false).await;
+    fresh
+        .alter_text_index_analyzer("body_ft", english)
+        .await
+        .unwrap();
+    let mut prepared = fresh
+        .compaction_basis()
+        .prepare_text_reanalysis("body_ft")
+        .await
+        .unwrap()
+        .expect("a pending ALTER is a candidate");
+    writes_during_the_stop(&mut fresh, DOCS).await;
+    fresh
+        .compaction_basis()
+        .catch_up_text_reanalysis(&mut prepared)
+        .await
+        .unwrap();
+    fresh.install_text_reanalysis(prepared).await.unwrap();
+    let expected = hits(&fresh, "body_ft", english).await;
+    assert!(!expected.is_empty());
+
+    // Stopped after its second checkpoint.
+    let mut writer = corpus(&resumed_ns, DOCS, false).await;
+    writer
+        .alter_text_index_analyzer("body_ft", english)
+        .await
+        .unwrap();
+    resumed_ns.checkpoint(Some(checkpoints(60, Some(2))));
+    let stopped = writer
+        .compaction_basis()
+        .prepare_text_reanalysis("body_ft")
+        .await;
+    assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+    let jobs = resumed_ns.jobs().await;
+    assert_eq!(jobs.len(), 1, "one durable job");
+    writes_during_the_stop(&mut writer, DOCS).await;
+
+    // The process goes away; a new writer finds the pending analyzer in the
+    // manifest and resumes the job toward it.
+    drop(writer);
+    let mut writer = resumed_ns.open().await;
+    let pending = writer
+        .current_manifest()
+        .text_indexes
+        .iter()
+        .find(|descriptor| descriptor.name == "body_ft")
+        .unwrap()
+        .pending_analyzer;
+    assert_eq!(pending, Some(english));
+    resumed_ns.checkpoint(Some(checkpoints(60, None)));
+    let mut prepared = writer
+        .compaction_basis()
+        .prepare_text_reanalysis("body_ft")
+        .await
+        .unwrap()
+        .expect("still a candidate");
+    assert!(prepared.resumed(), "the rebuild continued its checkpoint");
+    assert_eq!(prepared.target(), english);
+    writer
+        .compaction_basis()
+        .catch_up_text_reanalysis(&mut prepared)
+        .await
+        .unwrap();
+    writer.install_text_reanalysis(prepared).await.unwrap();
+    assert_eq!(hits(&writer, "body_ft", english).await, expected);
+    let after = search_build::counters(BuildKind::TextReanalysis);
+    assert!(after.resumed > before.resumed);
+    resumed_ns.wait_no_jobs().await;
     resumed_ns.checkpoint(None);
 }
 

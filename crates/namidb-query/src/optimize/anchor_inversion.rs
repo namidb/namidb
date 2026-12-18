@@ -296,7 +296,7 @@ struct Hop<'p> {
     rel_alias: &'p Option<String>,
     target_alias: &'p String,
     target_labels: &'p Vec<String>,
-    unique_rels: &'p Vec<String>,
+    unique_rels: &'p crate::plan::UniqueRels,
     length: &'p Option<crate::parser::RelationshipLength>,
 }
 
@@ -498,7 +498,18 @@ fn try_invert(
         },
     };
     let mut inverted = anchor;
-    for (i, hop) in hops.iter().enumerate() {
+    // Relationship uniqueness: the hops that now run before each one.
+    let unique = crate::plan::unique_rels::reorder(
+        &hops
+            .iter()
+            .map(|hop| crate::plan::unique_rels::ReorderHop {
+                rel_alias: hop.rel_alias.as_ref(),
+                unique_rels: hop.unique_rels,
+            })
+            .collect::<Vec<_>>(),
+        |_| false,
+    );
+    for (i, (hop, unique_rels)) in hops.iter().zip(unique).enumerate() {
         // The hop now reaches the node the hop below it reached, or the scan
         // at the bottom.
         let reached_labels = match hops.get(i + 1) {
@@ -511,19 +522,6 @@ fn try_invert(
                 None => source_label.iter().cloned().collect(),
             },
         };
-        // Relationship uniqueness: the hops that now run before this one.
-        let unique_rels = hops[..i]
-            .iter()
-            .filter_map(|earlier| {
-                let name = earlier.rel_alias.as_ref()?;
-                let paired = hop.unique_rels.contains(name)
-                    || hop
-                        .rel_alias
-                        .as_ref()
-                        .is_some_and(|mine| earlier.unique_rels.contains(mine));
-                paired.then(|| name.clone())
-            })
-            .collect();
         inverted = LogicalPlan::Expand {
             input: Box::new(inverted),
             source: hop.target_alias.clone(),

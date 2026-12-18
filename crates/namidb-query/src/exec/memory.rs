@@ -55,7 +55,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::hash::BuildHasherDefault;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -82,6 +82,70 @@ const PROBE_INTERVAL_BYTES: usize = 16 * 1024 * 1024;
 /// Those checks run every few thousand rows whatever the query charges, so
 /// they also catch growth the estimates do not see.
 const PROBE_INTERVAL_NANOS: u64 = 10_000_000;
+
+/// 3.8: the checks run once per row or edge in the hot loops (LDBC
+/// ic11 made about 10,000 of them per statement), and a read of the precise
+/// clock each time was 3% of the statement. [`QueryMemoryBudget::probe_now`]
+/// therefore reads the coarse monotonic clock (one kernel tick of
+/// resolution, about a quarter of the precise read's cost) on every check,
+/// so a due probe still runs at the first check after the interval whatever
+/// the number of checks (counting checks instead left a statement
+/// with fewer than 65 checks never probed), and the precise clock on every
+/// `PROBE_CLOCK_EVERY`th check, so a coarse clock that stopped ticking cannot
+/// keep the probe from ever running.
+const PROBE_CLOCK_EVERY: u32 = 64;
+
+/// The clocks of [`QueryMemoryBudget::probe_now`]: nanoseconds of
+/// `CLOCK_MONOTONIC` (the clock `Instant` reads on Linux), precise or from
+/// `CLOCK_MONOTONIC_COARSE`, which is the same timeline, never ahead of it
+/// and at most one tick behind. `None` where unavailable (then the budget
+/// reads `Instant`, as before).
+mod probe_clock {
+    #[cfg(target_os = "linux")]
+    fn read(clock: libc::clockid_t) -> Option<u64> {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid, writable timespec.
+        if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+            return None;
+        }
+        let sec = u64::try_from(ts.tv_sec).ok()?;
+        let nsec = u64::try_from(ts.tv_nsec).ok()?;
+        sec.checked_mul(1_000_000_000)?.checked_add(nsec)
+    }
+
+    /// Whether the coarse clock ticks at least every 5 ms (a slower tick
+    /// would delay a due probe by more than half its interval).
+    #[cfg(target_os = "linux")]
+    fn coarse_usable() -> bool {
+        static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *USABLE.get_or_init(|| {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid, writable timespec.
+            let rc = unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
+            rc == 0 && ts.tv_sec == 0 && ts.tv_nsec > 0 && ts.tv_nsec <= 5_000_000
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn now_ns(precise: bool) -> Option<u64> {
+        if precise || !coarse_usable() {
+            read(libc::CLOCK_MONOTONIC)
+        } else {
+            read(libc::CLOCK_MONOTONIC_COARSE)
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn now_ns(_precise: bool) -> Option<u64> {
+        None
+    }
+}
 
 /// Which limit a query ran into. See the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,8 +361,18 @@ pub struct QueryMemoryBudget {
     /// query.
     tripped: AtomicBool,
     created: Instant,
+    /// `created` on [`probe_clock`]'s timeline; `0` when that clock is
+    /// unavailable.
+    created_ns: u64,
     /// Nanoseconds since `created` of the last time-based probe.
     last_timed_probe: AtomicU64,
+    /// Cooperative checks so far; the precise clock is read on every
+    /// [`PROBE_CLOCK_EVERY`]th one.
+    probe_calls: AtomicU32,
+    /// 3.8: the node values this statement built, each charged once
+    /// and credited when it is dropped ([`NodeLedger`]). Counted on top of
+    /// `used` by every check.
+    nodes: NodeLedger,
 }
 
 impl fmt::Debug for QueryMemoryBudget {
@@ -307,6 +381,7 @@ impl fmt::Debug for QueryMemoryBudget {
             .field("limit", &self.limit)
             .field("used", &self.used_bytes())
             .field("peak", &self.peak_bytes())
+            .field("nodes", &self.node_bytes())
             .field("pool", &self.pool.as_ref().map(|p| p.capacity_bytes()))
             .field("probe", &self.probe.is_some())
             .finish()
@@ -330,7 +405,10 @@ impl QueryMemoryBudget {
             exceeded: Mutex::new(None),
             tripped: AtomicBool::new(false),
             created: Instant::now(),
+            created_ns: probe_clock::now_ns(true).unwrap_or(0),
             last_timed_probe: AtomicU64::new(0),
+            probe_calls: AtomicU32::new(0),
+            nodes: NodeLedger::default(),
         }
     }
 
@@ -370,7 +448,7 @@ impl QueryMemoryBudget {
         self.limit
     }
 
-    /// 3.6 c-write (SRV-6): whether the shared pool this budget draws from
+    /// 3.6: whether the shared pool this budget draws from
     /// can take another statement: an eighth of this budget's limit (never
     /// more than an eighth of the pool) must be unreserved, the same rule
     /// the server's admission applies. `true` without a pool.
@@ -382,9 +460,23 @@ impl QueryMemoryBudget {
         pool.reserved_bytes().saturating_add(floor) <= pool.capacity_bytes()
     }
 
-    /// Bytes currently charged.
+    /// Bytes currently charged for rows and operator state (the level an
+    /// operator boundary sets and [`restore`] returns to). The node values
+    /// the statement holds are charged on top: [`Self::node_bytes`].
     pub fn used_bytes(&self) -> usize {
         self.used.load(Ordering::Acquire)
+    }
+
+    /// 3.8: bytes of the node values this statement built and still
+    /// holds, each charged once whatever number of rows hold it.
+    pub fn node_bytes(&self) -> usize {
+        self.nodes.bytes()
+    }
+
+    /// Everything charged now: [`Self::used_bytes`] plus
+    /// [`Self::node_bytes`].
+    pub fn charged_bytes(&self) -> usize {
+        self.used_bytes().saturating_add(self.node_bytes())
     }
 
     /// The largest working set this query was charged for.
@@ -405,13 +497,29 @@ impl QueryMemoryBudget {
         exceeded
     }
 
+    /// Forget the refusal this budget recorded, so a route that
+    /// stopped on it can hand the statement to a cheaper route: a refusal
+    /// is sticky (every later probe stops the query), so without this the
+    /// cheaper route stopped at its first probe. A process-pressure refusal
+    /// is kept (`false`): the host is short of memory whatever route runs.
+    /// A refusal the cheaper route meets itself still stops the query.
+    pub(crate) fn forget_refusal(&self) -> bool {
+        let mut slot = self.exceeded.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some_and(|e| e.scope == QueryMemoryScope::Process) {
+            return false;
+        }
+        *slot = None;
+        self.tripped.store(false, Ordering::Release);
+        true
+    }
+
     /// The refusal to report for a stop that came through storage or a
     /// cooperative probe. Always `Some` after a refusal; the fallback only
     /// covers a hook that was dropped mid-query.
     pub(crate) fn exceeded_or_limit(&self) -> QueryMemoryExceeded {
         self.exceeded().unwrap_or(QueryMemoryExceeded {
             scope: QueryMemoryScope::Query,
-            required_bytes: self.used_bytes().saturating_add(1),
+            required_bytes: self.charged_bytes().saturating_add(1),
             limit_bytes: self.limit,
             operator: None,
             rows: None,
@@ -454,7 +562,14 @@ impl QueryMemoryBudget {
         let Some(probe) = &self.probe else {
             return true;
         };
-        let now = u64::try_from(self.created.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let precise = self
+            .probe_calls
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(PROBE_CLOCK_EVERY);
+        let now = match probe_clock::now_ns(precise) {
+            Some(ns) if self.created_ns != 0 => ns.saturating_sub(self.created_ns),
+            _ => u64::try_from(self.created.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        };
         let last = self.last_timed_probe.load(Ordering::Acquire);
         if now.saturating_sub(last) < PROBE_INTERVAL_NANOS
             || self
@@ -490,12 +605,15 @@ impl QueryMemoryBudget {
 
     /// Check that the query may hold `projected` bytes in total right now,
     /// growing its pool reservation to cover it. Does not change the charged
-    /// total.
+    /// total. `projected` is the rows' and state's part (a level of `used`):
+    /// the node values the statement holds ([`Self::node_bytes`]) are added
+    /// here.
     fn ensure(&self, projected: usize) -> Result<(), QueryMemoryExceeded> {
         self.ensure_inner(projected).map_err(|e| self.record(e))
     }
 
     fn ensure_inner(&self, projected: usize) -> Result<(), QueryMemoryExceeded> {
+        let projected = projected.saturating_add(self.node_bytes());
         if projected > self.limit {
             return Err(QueryMemoryExceeded {
                 scope: QueryMemoryScope::Query,
@@ -556,7 +674,7 @@ impl QueryMemoryBudget {
     fn set_used(&self, value: usize) {
         self.used.store(value, Ordering::Release);
         if let Some(pool) = &self.pool {
-            let keep = round_up(value, POOL_CHUNK_BYTES);
+            let keep = round_up(value.saturating_add(self.node_bytes()), POOL_CHUNK_BYTES);
             let held = self.pool_held.load(Ordering::Acquire);
             if held > keep.saturating_add(2 * POOL_CHUNK_BYTES) {
                 let surplus = held - keep;
@@ -566,7 +684,9 @@ impl QueryMemoryBudget {
         }
         // Re-arm the probe relative to the new level, so a query that
         // shrinks and grows again is still sampled every interval.
-        let next = value.saturating_add(PROBE_INTERVAL_BYTES);
+        let next = value
+            .saturating_add(self.node_bytes())
+            .saturating_add(PROBE_INTERVAL_BYTES);
         if next < self.next_probe_at.load(Ordering::Acquire) {
             self.next_probe_at.store(next, Ordering::Release);
         }
@@ -640,7 +760,7 @@ impl namidb_storage::cancel::MemoryHook for StorageHook {
         self.0.release_storage(bytes);
     }
 
-    // 3.6 c-write: a concurrent-write fork's staged rows and read set stay
+    // 3.6: a concurrent-write fork's staged rows and read set stay
     // charged until the statement ends.
     fn hold(&self, bytes: usize) -> bool {
         self.0.charge(bytes).is_ok()
@@ -674,6 +794,26 @@ pub async fn with_query_memory<F: Future>(
 /// task (task-locals do not cross `tokio::spawn`).
 pub fn current_query_memory() -> Option<Arc<QueryMemoryBudget>> {
     BUDGET.try_with(Arc::clone).ok()
+}
+
+/// Before a route that failed with `err` hands the statement to a
+/// cheaper route, return the charged total to `mark` (a [`frame_base`]
+/// taken before the failed route ran) and, for a memory refusal, forget it
+/// (see [`QueryMemoryBudget::forget_refusal`]). `false`: the error must
+/// stand (a process-pressure refusal, or a timeout or cancellation).
+pub(crate) fn recover_for_fallback(err: &ExecError, mark: Option<usize>) -> bool {
+    match err {
+        ExecError::Timeout | ExecError::Cancelled => return false,
+        ExecError::MemoryLimit(exceeded) if exceeded.scope == QueryMemoryScope::Process => {
+            return false;
+        }
+        _ => {}
+    }
+    restore(mark);
+    match err {
+        ExecError::MemoryLimit(_) => with_budget(QueryMemoryBudget::forget_refusal).unwrap_or(true),
+        _ => true,
+    }
 }
 
 /// The [`ExecError::MemoryLimit`] for a stop reported by storage or a
@@ -713,7 +853,7 @@ pub(crate) fn storage_retained_bytes() -> usize {
 /// (`None` without a budget). Other queries can still exhaust the shared
 /// pool first.
 pub(crate) fn budget_headroom() -> Option<usize> {
-    with_budget(|budget| budget.limit.saturating_sub(budget.used_bytes()))
+    with_budget(|budget| budget.limit.saturating_sub(budget.charged_bytes()))
 }
 
 /// The rows storage reported since `mark` ([`storage_retained_bytes`]) were
@@ -1057,7 +1197,7 @@ thread_local! {
 }
 
 /// Whether a consuming projection credits its dropped input rows only after
-/// each check, as 3.6 rc3 did (`NAMIDB_PROJECT_CREDIT=legacy`; FIELD2-6).
+/// each check, as 3.6 rc3 did (`NAMIDB_PROJECT_CREDIT=legacy`).
 pub(crate) fn project_credit_legacy() -> bool {
     if let Some(forced) = PROJECT_CREDIT_LEGACY.with(std::cell::Cell::get) {
         return forced;
@@ -1198,7 +1338,7 @@ impl GrowthMeter {
     }
 
     /// [`Self::observe`] for a producer that consumes its input as it goes
-    /// (3.6 gate 3, FIELD2-6): `credit` holds the bytes of input rows it has
+    /// (3.6): `credit` holds the bytes of input rows it has
     /// already dropped, which are still charged on the budget. They offset
     /// the new rows before the check, so a row moved from the input to the
     /// output (a `collect()` list carried by `WITH`) is not counted twice;
@@ -1485,6 +1625,519 @@ fn trim_allocator_rate_limited() -> bool {
     }
 }
 
+// ─────────────────── node values charged once (3.8) ───────────────────
+
+/// The node values one statement built, each charged once (3.8).
+///
+/// Before 3.8 a node value shared by many rows (an expansion's input node
+/// is held by each of its output rows, a `collect()` list holds the same
+/// node many times) was charged in full to every holder, so 10,000 rows
+/// holding one node with a 1 MiB property were estimated at 10 GiB. Now a
+/// node built while a budget is in scope carries the budget's ledger
+/// ([`crate::exec::value::NodeHeapMemo`]): the first time the accounting
+/// sizes the node it charges the node's heap to the ledger, and dropping
+/// the node (its last reference) credits it. Every row, list and operator
+/// state that holds the node counts only its reference. Charge and credit
+/// are the same number by construction, wherever the node travels, so
+/// operators that charge rows one at a time and credit them later stay
+/// balanced.
+///
+/// The budget adds the ledger to every check ([`QueryMemoryBudget::
+/// node_bytes`]). Node values outside any statement, and every node with
+/// `NAMIDB_NODE_CHARGE=holder`, have no ledger and are charged to every
+/// holder, as in 3.7. The HTTP response still charges every holder
+/// ([`estimate_row_vec_bytes_per_holder`]): the JSON body copies the node
+/// once per row.
+///
+/// # Cost per node
+///
+/// A node keeps an 8-byte [`NodeLedgerTicket`] (no reference count), and
+/// its charge and its credit go to a delta kept by the calling thread for
+/// the last ledger it touched. The thread adds that delta to the ledger's
+/// shared counter only when it reaches [`NODE_LEDGER_FLUSH_BYTES`] either
+/// way, when the thread moves on to another statement's ledger, and when
+/// the thread exits. A node therefore costs a thread-local add for its
+/// charge and one for its credit, and a plain load and store of its own
+/// `charged` word the first time it is sized (no read-modify-write; see
+/// [`charge_node`] for the one race that may charge a shared node twice).
+/// The first 3.8 version kept an
+/// `Arc` of the ledger in every node and added every charge and credit to
+/// the shared counter: four atomic read-modify-writes on one shared cache
+/// line per node, which kept node-heavy reads (LDBC SF1 IC12) about 2%
+/// slower than 3.7.0.
+///
+/// # Accuracy
+///
+/// [`Self::bytes`] adds the calling thread's own unflushed delta, so it is
+/// exact for everything that thread charged and credited. Every other
+/// thread that charged or credited the ledger holds less than
+/// [`NODE_LEDGER_FLUSH_BYTES`] unflushed, so the answer is within
+/// `(threads - 1) x NODE_LEDGER_FLUSH_BYTES` of the true sum. One statement
+/// runs on few threads (its task's worker, and the threads of its parallel
+/// legs, which flush when they exit), and the growth meters already let an
+/// operator overshoot by [`METER_FLUSH_BYTES`] before they check.
+pub struct NodeLedger {
+    /// `None` only when the process ran out of ledger slots (more than
+    /// [`LEDGER_MAX_SLOTS`] statements at once): the statement's nodes are
+    /// then charged to every holder, the 3.7 rule.
+    ticket: Option<NodeLedgerTicket>,
+}
+
+/// A thread keeps up to this many bytes of node charges and credits (either
+/// way, strictly less) before it adds them to the ledger's shared counter.
+pub const NODE_LEDGER_FLUSH_BYTES: usize = 64 * 1024;
+
+impl Default for NodeLedger {
+    fn default() -> Self {
+        NodeLedger {
+            ticket: acquire_ledger_slot(),
+        }
+    }
+}
+
+impl fmt::Debug for NodeLedger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeLedger")
+            .field("bytes", &self.bytes())
+            .finish()
+    }
+}
+
+impl NodeLedger {
+    /// Bytes charged and not yet credited: what reached the shared counter
+    /// plus the calling thread's own unflushed delta (see the type's
+    /// accuracy note). Read as at least zero.
+    pub fn bytes(&self) -> usize {
+        let Some(ticket) = self.ticket else {
+            return 0;
+        };
+        let Some(slot) = ledger_slot(ticket.index()) else {
+            return 0;
+        };
+        let word = slot.0.load(Ordering::Relaxed);
+        if word_generation(word) != ticket.generation() {
+            return 0;
+        }
+        let own = PENDING_NODE_CHARGE
+            .try_with(|pending| match pending.0.get() {
+                (held, delta) if held == ticket.0.get() => delta,
+                _ => 0,
+            })
+            .unwrap_or(0);
+        let total = word_bytes(word).saturating_add(own as i64);
+        usize::try_from(total).unwrap_or(0)
+    }
+
+    /// The ticket node values built under this ledger carry.
+    #[inline]
+    pub(crate) fn ticket(&self) -> Option<NodeLedgerTicket> {
+        self.ticket
+    }
+}
+
+impl Drop for NodeLedger {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket else {
+            return;
+        };
+        // This thread's delta for the ledger is moot now.
+        let _ = PENDING_NODE_CHARGE.try_with(|pending| {
+            if pending.0.get().0 == ticket.0.get() {
+                pending.0.set((0, 0));
+            }
+        });
+        release_ledger_slot(ticket);
+    }
+}
+
+/// Which ledger a node value charges: a slot of the process-wide ledger
+/// table and the generation of the statement that held the slot when the
+/// node was built. A charge or credit for a statement that has ended is
+/// dropped (the slot's generation moved on), never added to the slot's
+/// next statement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NodeLedgerTicket(std::num::NonZeroU64);
+
+impl NodeLedgerTicket {
+    fn new(index: u32, generation: u32) -> Self {
+        let raw = ((u64::from(index) + 1) << 32) | u64::from(generation & LEDGER_GENERATION_MASK);
+        NodeLedgerTicket(std::num::NonZeroU64::new(raw).expect("index + 1 is never 0"))
+    }
+
+    fn index(self) -> u32 {
+        ((self.0.get() >> 32) - 1) as u32
+    }
+
+    fn generation(self) -> u32 {
+        self.0.get() as u32
+    }
+}
+
+impl fmt::Debug for NodeLedgerTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "NodeLedgerTicket({}#{})",
+            self.index(),
+            self.generation()
+        )
+    }
+}
+
+/// One ledger's shared counter: the slot's generation in the high
+/// [`LEDGER_GENERATION_BITS`] and the bytes, offset by
+/// [`LEDGER_BYTES_BIAS`], in the low [`LEDGER_BYTES_BITS`], in one word, so
+/// a flush checks the generation and adds its delta in one
+/// compare-and-swap. On its own cache line: two statements' ledgers never
+/// share one.
+#[repr(align(128))]
+struct LedgerSlot(AtomicU64);
+
+/// Bytes field: +-512 GiB, far above any per-statement budget.
+const LEDGER_BYTES_BITS: u32 = 40;
+const LEDGER_GENERATION_BITS: u32 = 64 - LEDGER_BYTES_BITS;
+const LEDGER_BYTES_MASK: u64 = (1 << LEDGER_BYTES_BITS) - 1;
+const LEDGER_BYTES_BIAS: i64 = 1 << (LEDGER_BYTES_BITS - 1);
+const LEDGER_GENERATION_MASK: u32 = (1 << LEDGER_GENERATION_BITS) - 1;
+/// Slots per lazily allocated chunk of the table (32 KiB each).
+const LEDGER_CHUNK_SLOTS: usize = 256;
+const LEDGER_MAX_CHUNKS: usize = 4096;
+/// Statements that can hold a ledger at once (about a million).
+const LEDGER_MAX_SLOTS: usize = LEDGER_CHUNK_SLOTS * LEDGER_MAX_CHUNKS;
+
+fn ledger_word(generation: u32, bytes: i64) -> u64 {
+    let biased = bytes.clamp(-LEDGER_BYTES_BIAS, LEDGER_BYTES_BIAS - 1) + LEDGER_BYTES_BIAS;
+    (u64::from(generation & LEDGER_GENERATION_MASK) << LEDGER_BYTES_BITS) | biased as u64
+}
+
+fn word_generation(word: u64) -> u32 {
+    (word >> LEDGER_BYTES_BITS) as u32
+}
+
+fn word_bytes(word: u64) -> i64 {
+    (word & LEDGER_BYTES_MASK) as i64 - LEDGER_BYTES_BIAS
+}
+
+/// The table's chunks, allocated on first use and never freed, so a ticket
+/// can always reach its slot without holding a reference to it.
+static LEDGER_CHUNKS: [std::sync::atomic::AtomicPtr<LedgerSlot>; LEDGER_MAX_CHUNKS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; LEDGER_MAX_CHUNKS];
+/// Slots handed out so far (the next fresh slot).
+static LEDGER_NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// Slots released by ended statements, oldest first: a slot is reused only
+/// after every other free slot, which spreads the generations.
+static LEDGER_FREE: Mutex<std::collections::VecDeque<u32>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+fn ledger_slot(index: u32) -> Option<&'static LedgerSlot> {
+    let index = index as usize;
+    let chunk = LEDGER_CHUNKS
+        .get(index / LEDGER_CHUNK_SLOTS)?
+        .load(Ordering::Acquire);
+    if chunk.is_null() {
+        return None;
+    }
+    // SAFETY: a published chunk is a leaked allocation of
+    // `LEDGER_CHUNK_SLOTS` initialised slots that is never freed, and the
+    // offset is below that count.
+    Some(unsafe { &*chunk.add(index % LEDGER_CHUNK_SLOTS) })
+}
+
+/// A free slot of the ledger table and its current generation, or `None`
+/// when [`LEDGER_MAX_SLOTS`] statements hold one.
+fn acquire_ledger_slot() -> Option<NodeLedgerTicket> {
+    let reused = LEDGER_FREE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop_front();
+    let index = match reused {
+        Some(index) => index,
+        None => {
+            // Past the table's end the counter only keeps growing (a
+            // usize does not wrap at a million statements at once).
+            let index = LEDGER_NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+            if index >= LEDGER_MAX_SLOTS {
+                return None;
+            }
+            let chunk = &LEDGER_CHUNKS[index / LEDGER_CHUNK_SLOTS];
+            if chunk.load(Ordering::Acquire).is_null() {
+                let fresh: Box<[LedgerSlot]> = (0..LEDGER_CHUNK_SLOTS)
+                    .map(|_| LedgerSlot(AtomicU64::new(ledger_word(0, 0))))
+                    .collect();
+                let fresh = Box::into_raw(fresh).cast::<LedgerSlot>();
+                if chunk
+                    .compare_exchange(
+                        std::ptr::null_mut(),
+                        fresh,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    // Another thread published this chunk first.
+                    // SAFETY: `fresh` came from `Box::into_raw` of a boxed
+                    // slice of this length and was never published.
+                    drop(unsafe {
+                        Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                            fresh,
+                            LEDGER_CHUNK_SLOTS,
+                        ))
+                    });
+                }
+            }
+            u32::try_from(index).ok()?
+        }
+    };
+    let slot = ledger_slot(index)?;
+    let generation = word_generation(slot.0.load(Ordering::Acquire));
+    Some(NodeLedgerTicket::new(index, generation))
+}
+
+/// End the ledger of `ticket`: move its slot to the next generation (so
+/// late charges and credits for it are dropped) at zero bytes, and free it,
+/// unless that generation wraps to 0: the slot is then retired for good.
+fn release_ledger_slot(ticket: NodeLedgerTicket) {
+    let Some(slot) = ledger_slot(ticket.index()) else {
+        return;
+    };
+    let next = ticket.generation().wrapping_add(1) & LEDGER_GENERATION_MASK;
+    slot.0.store(ledger_word(next, 0), Ordering::Release);
+    if next == 0 {
+        // The generation would wrap: a ticket of an ended statement could
+        // then be the ticket of the slot's next one, and its late charges
+        // and credits would land there. Retire the slot (one in 2^24
+        // releases; the table holds about a million).
+        return;
+    }
+    LEDGER_FREE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push_back(ticket.index());
+}
+
+/// Add `delta` to the shared counter of `ticket`'s ledger unless that
+/// statement has ended. `true` when a charge took the ledger past a
+/// multiple of [`METER_FLUSH_BYTES`] (the caller then checks the budget, as
+/// a growth meter would: once per [`METER_FLUSH_BYTES`] of growth, however
+/// the charges are split).
+#[inline(never)]
+fn flush_node_ledger(ticket: NodeLedgerTicket, delta: isize) -> bool {
+    #[cfg(test)]
+    let _ = tests::NODE_LEDGER_FLUSHES.try_with(|count| count.set(count.get() + 1));
+    let Some(slot) = ledger_slot(ticket.index()) else {
+        return false;
+    };
+    let delta = delta as i64;
+    let mut word = slot.0.load(Ordering::Relaxed);
+    loop {
+        if word_generation(word) != ticket.generation() {
+            return false;
+        }
+        let before = word_bytes(word);
+        let after = before.saturating_add(delta);
+        match slot.0.compare_exchange_weak(
+            word,
+            ledger_word(ticket.generation(), after),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                let step = METER_FLUSH_BYTES as i64;
+                return delta > 0 && before.div_euclid(step) != after.div_euclid(step);
+            }
+            Err(actual) => word = actual,
+        }
+    }
+}
+
+/// The calling thread's unflushed node charges: `(ticket, delta)` of the
+/// last ledger it touched (`0` for none). Flushed when the thread exits.
+struct PendingNodeCharge(std::cell::Cell<(u64, isize)>);
+
+impl Drop for PendingNodeCharge {
+    fn drop(&mut self) {
+        let (held, delta) = self.0.replace((0, 0));
+        if let Some(held) = std::num::NonZeroU64::new(held) {
+            if delta != 0 {
+                flush_node_ledger(NodeLedgerTicket(held), delta);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static PENDING_NODE_CHARGE: PendingNodeCharge =
+        const { PendingNodeCharge(std::cell::Cell::new((0, 0))) };
+}
+
+/// Charge (`delta > 0`) or credit `ticket`'s ledger through the calling
+/// thread's delta. `true` when the caller must check the budget (see
+/// [`flush_node_ledger`]).
+#[inline]
+fn adjust_node_ledger(ticket: NodeLedgerTicket, delta: isize) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    let key = ticket.0.get();
+    let flush = PENDING_NODE_CHARGE.try_with(|pending| {
+        let (held, sum) = pending.0.get();
+        if held == key {
+            let next = sum.saturating_add(delta);
+            if next.unsigned_abs() < NODE_LEDGER_FLUSH_BYTES {
+                pending.0.set((key, next));
+                return None;
+            }
+            pending.0.set((key, 0));
+            return Some(next);
+        }
+        // Another statement's ledger: hand its delta over and start this
+        // one's.
+        pending.0.set((key, 0));
+        if let Some(held) = std::num::NonZeroU64::new(held) {
+            if sum != 0 {
+                flush_node_ledger(NodeLedgerTicket(held), sum);
+            }
+        }
+        if delta.unsigned_abs() < NODE_LEDGER_FLUSH_BYTES {
+            pending.0.set((key, delta));
+            None
+        } else {
+            Some(delta)
+        }
+    });
+    match flush {
+        Ok(None) => false,
+        Ok(Some(delta)) => flush_node_ledger(ticket, delta),
+        // The thread is exiting and its delta is gone: count directly.
+        Err(_) => flush_node_ledger(ticket, delta),
+    }
+}
+
+/// Add the calling thread's unflushed node charges to their ledger now.
+/// Threads do so on their own when they exit or move to another ledger;
+/// tests that compare a ledger read on one thread with work done on
+/// another call this on the working thread first.
+#[doc(hidden)]
+pub fn flush_thread_node_charges() {
+    let pending = PENDING_NODE_CHARGE
+        .try_with(|pending| pending.0.replace((0, 0)))
+        .unwrap_or((0, 0));
+    if let (Some(held), delta) = (std::num::NonZeroU64::new(pending.0), pending.1) {
+        if delta != 0 {
+            flush_node_ledger(NodeLedgerTicket(held), delta);
+        }
+    }
+}
+
+thread_local! {
+    static NODE_CHARGE_FORCED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether node values are charged once to their statement's ledger
+/// ([`NodeLedger`], the default) or in full to every holder
+/// (`NAMIDB_NODE_CHARGE=holder`, the 3.7 rule).
+pub fn node_charge_once() -> bool {
+    if let Some(forced) = NODE_CHARGE_FORCED.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| {
+        !std::env::var("NAMIDB_NODE_CHARGE")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("holder"))
+    })
+}
+
+/// Force [`node_charge_once`] for node values built on the calling thread
+/// (`None` restores the process setting); differential tests.
+#[doc(hidden)]
+pub fn set_node_charge_once_for_tests(once: Option<bool>) {
+    NODE_CHARGE_FORCED.with(|cell| cell.set(once));
+}
+
+/// The ledger a node value built now charges: the budget in scope's, or
+/// none (outside a statement, or with `NAMIDB_NODE_CHARGE=holder`).
+#[inline]
+pub(crate) fn ambient_node_ledger() -> Option<NodeLedgerTicket> {
+    if !node_charge_once() {
+        return None;
+    }
+    BUDGET
+        .try_with(|budget| budget.nodes.ticket())
+        .ok()
+        .flatten()
+}
+
+/// The ledger of a copy of a node that charges `original`: the budget in
+/// scope's, else the original's (a copy made where no budget is scoped,
+/// for the same statement).
+#[inline]
+pub(crate) fn copy_node_ledger(original: Option<NodeLedgerTicket>) -> Option<NodeLedgerTicket> {
+    if !node_charge_once() {
+        return None;
+    }
+    match BUDGET.try_with(|budget| budget.nodes.ticket()) {
+        Ok(scoped) => scoped,
+        Err(_) => original,
+    }
+}
+
+/// Bring a node's charge (`charged`, kept in the node) on `ticket`'s ledger
+/// to `bytes`. Past every [`METER_FLUSH_BYTES`] of growth the budget in
+/// scope is checked; a refusal is recorded there, and the statement stops
+/// at its next check or cooperative probe, as for rows storage reports.
+#[inline]
+pub(crate) fn charge_node(ticket: NodeLedgerTicket, charged: &AtomicUsize, bytes: usize) {
+    // A node sized again unchanged costs this load only. The first sizing
+    // (every node built) is a plain load and store, not a read-modify-write:
+    // a compare-and-swap there cost about 5 ns per node (1% of a node-heavy
+    // read), which kept the default rule slower than
+    // `NAMIDB_NODE_CHARGE=holder`. Its only loss: two threads sizing the
+    // same new shared node at the same moment may both charge it. That
+    // over-counts the statement's ledger by the node's bytes until the
+    // statement ends (the node credits its charge once when it drops), and
+    // stays below the per-holder rule, which charges every holder the whole
+    // node. A node sized again after an in-place change (rare) takes the
+    // compare-and-swap below, so a shrink is credited once, not once per
+    // racing thread.
+    let old = charged.load(Ordering::Relaxed);
+    if old == bytes {
+        return;
+    }
+    let old = if old == 0 {
+        // The first sizing (every node built, the hot path): a plain store.
+        charged.store(bytes, Ordering::Relaxed);
+        0
+    } else {
+        // A node sized again after an in-place change (rare): racing callers
+        // read the same old charge, and a plain store would let each of them
+        // credit a shrink, under-counting the ledger. The exchange hands
+        // the change to one caller.
+        let mut old = old;
+        loop {
+            match charged.compare_exchange_weak(old, bytes, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break old,
+                Err(actual) if actual == bytes => return,
+                Err(actual) => old = actual,
+            }
+        }
+    };
+    let delta = isize::try_from(bytes)
+        .unwrap_or(isize::MAX)
+        .saturating_sub(isize::try_from(old).unwrap_or(isize::MAX));
+    if adjust_node_ledger(ticket, delta) {
+        let _ = with_budget(|budget| budget.ensure(budget.used_bytes()));
+    }
+}
+
+/// A node that charged `charged` bytes to `ticket`'s ledger was dropped.
+#[inline]
+pub(crate) fn credit_node(ticket: NodeLedgerTicket, charged: usize) {
+    if charged > 0 {
+        adjust_node_ledger(ticket, -isize::try_from(charged).unwrap_or(isize::MAX));
+    }
+}
+
 // ───────────────────────────── estimators ─────────────────────────────
 //
 // The numbers model a 64-bit target with glibc malloc: every heap block
@@ -1576,34 +2229,65 @@ fn map_heap_in(
         )
 }
 
-/// The [`node_heap`] of the nodes one estimate meets more than once (3.7).
+/// How one estimate counts the node values it meets.
 ///
-/// A node value is shared by every row that holds it (an expansion's input
-/// node is held by each of its output rows), and each holder is still
-/// charged the whole node, as when every row owned a copy. Within one
-/// estimate over borrowed rows nothing can change or free a node, so a node
-/// met again (same allocation) has the size computed the first time: the
-/// estimate is the same number, computed once per shared node instead of
-/// once per holder. A node with a single holder is never looked up. Lives
+/// 3.8: a node that charges its statement's ledger ([`NodeLedger`])
+/// counts 0 in the rows and values that hold it; sizing it charges the
+/// ledger the first time. A node without a ledger is counted in full for
+/// every holder, as in 3.7. `per_holder` counts every node in full whatever
+/// it charges (the HTTP response's copies, the statement memo's admission).
+///
+/// 3.7: with the row memo off, the size of a node met again in one
+/// estimate (same allocation) is the size computed the first time. Lives
 /// for one estimate call only, so an address can never be reused under it.
 #[derive(Default)]
 struct SharedNodeHeaps {
     seen: HashMap<usize, usize, BuildHasherDefault<AddressHasher>>,
+    per_holder: bool,
+    /// Set when [`Self::node`] counted a charged-once node as a reference
+    /// (0), so the estimate differs from the per-holder one.
+    met_charged_node: bool,
 }
 
 impl SharedNodeHeaps {
+    fn per_holder() -> Self {
+        SharedNodeHeaps {
+            per_holder: true,
+            ..SharedNodeHeaps::default()
+        }
+    }
+
+    /// What `node` counts in the value that holds it.
     fn node(&mut self, node: &Arc<NodeValue>) -> usize {
+        let bytes = self.node_size(node);
+        if self.per_holder || !node.heap.charged_once() {
+            bytes
+        } else {
+            self.met_charged_node = true;
+            0
+        }
+    }
+
+    /// The node's [`node_heap`], its ledger charge brought up to date.
+    fn node_size(&mut self, node: &Arc<NodeValue>) -> usize {
         if row_heap_memo_enabled() {
             return node_heap_remembered(node);
         }
         if Arc::strong_count(node) == 1 || !shared_heap_memo_enabled() {
-            return node_heap(node);
+            return node_heap_charged(node);
         }
         *self
             .seen
             .entry(Arc::as_ptr(node) as usize)
-            .or_insert_with(|| node_heap(node))
+            .or_insert_with(|| node_heap_charged(node))
     }
+}
+
+/// [`node_heap`], with the node's ledger charge brought up to it.
+fn node_heap_charged(node: &NodeValue) -> usize {
+    let bytes = node_heap(node);
+    node.heap.charge(bytes);
+    bytes
 }
 
 /// Multiplicative hash of an allocation address (the low bits are
@@ -1650,6 +2334,12 @@ pub(crate) fn row_heap_memo_enabled() -> bool {
     *ON.get_or_init(|| !namidb_storage::background::env_flag_off("NAMIDB_ROW_HEAP_MEMO"))
 }
 
+// Test counter: rows a per-holder estimate walked on this thread.
+#[cfg(test)]
+thread_local! {
+    static PER_HOLDER_ROW_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Force [`row_heap_memo_enabled`] for the calling thread (`None` restores
 /// the process setting); differential tests.
 #[doc(hidden)]
@@ -1661,6 +2351,9 @@ pub fn set_row_heap_memo_for_tests(on: Option<bool>) {
 /// only through code that forgets the memo (`NodeValue::properties_mut`,
 /// `NodeHeapMemo::forget`), and a copy starts without one; debug builds
 /// check every remembered size against a fresh walk.
+///
+/// 3.8: computing it charges the node's ledger (see [`NodeLedger`]); a
+/// remembered size was charged when it was computed.
 pub(crate) fn node_heap_remembered(node: &NodeValue) -> usize {
     if let Some(bytes) = node.heap.get() {
         debug_assert_eq!(bytes, node_heap(node), "a node's remembered heap is stale");
@@ -1668,6 +2361,7 @@ pub(crate) fn node_heap_remembered(node: &NodeValue) -> usize {
     }
     let bytes = node_heap(node);
     node.heap.set(bytes);
+    node.heap.charge(bytes);
     bytes
 }
 
@@ -1750,6 +2444,20 @@ fn bindings_heap_in(bindings: &super::row::Bindings, memo: &mut SharedNodeHeaps)
     if !row_heap_memo_enabled() {
         return tree.saturating_add(walk(memo));
     }
+    if memo.per_holder {
+        // The remembered sizes count charged-once nodes as references, so
+        // an estimate per holder walks a row that holds one. A row
+        // remembered without one (most rows: lists, maps, scalars) has the
+        // same size per holder, and is not walked again (3.8: the HTTP
+        // response sizes every row it returns this way).
+        if let Some(own) = bindings.cached_heap_without_charged_nodes() {
+            debug_assert_eq!(own, walk(memo), "a row's remembered heap is stale");
+            return tree.saturating_add(own);
+        }
+        #[cfg(test)]
+        PER_HOLDER_ROW_WALKS.with(|walks| walks.set(walks.get() + 1));
+        return tree.saturating_add(walk(memo));
+    }
     let entries = match bindings.cached_heap() {
         Some((own, copy)) => {
             debug_assert_eq!(own, walk(memo), "a row's remembered heap is stale");
@@ -1765,6 +2473,7 @@ fn bindings_heap_in(bindings: &super::row::Bindings, memo: &mut SharedNodeHeaps)
             own
         }
         None => {
+            let met_before = std::mem::replace(&mut memo.met_charged_node, false);
             let (own, copy) = bindings
                 .iter()
                 .map(|(k, v)| {
@@ -1777,7 +2486,9 @@ fn bindings_heap_in(bindings: &super::row::Bindings, memo: &mut SharedNodeHeaps)
                 .fold((0usize, 0usize), |(a, b), (x, y)| {
                     (a.saturating_add(x), b.saturating_add(y))
                 });
-            bindings.remember_heap((own, copy));
+            let holds_charged_node = memo.met_charged_node;
+            memo.met_charged_node |= met_before;
+            bindings.remember_heap((own, copy), holds_charged_node);
             own
         }
     };
@@ -1881,6 +2592,67 @@ pub(crate) fn estimate_rows_heap(rows: &[Row]) -> usize {
 pub fn estimate_row_vec_bytes(rows: &Vec<Row>) -> usize {
     alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>()))
         .saturating_add(estimate_rows_heap(rows))
+}
+
+/// The estimate of the rows a cross product of `left` and `right` builds,
+/// before it builds them (3.8): every output row is a copy of one left
+/// row merged with copies of one right row's entries, so it holds one binding map as
+/// wide as both sides, each left row's entries `|right|` times and each
+/// right row's entries `|left|` times, in a buffer of `|left| x |right|`
+/// rows. Before 3.8 the check counted a whole left row (map included) plus
+/// a whole right row per output row: two maps where the row holds one,
+/// about twice the rows' own estimate for narrow rows.
+pub(crate) fn estimate_cross_product_bytes(left: &[Row], right: &[Row]) -> usize {
+    let side = |rows: &[Row]| {
+        let mut memo = SharedNodeHeaps::default();
+        rows.iter().fold((0usize, 0usize), |(entries, width), row| {
+            // What a copy of the row's entries holds (`Clone`: exact sizes).
+            let copy = row
+                .bindings
+                .iter()
+                .map(|(k, v)| {
+                    string_heap(k, k.len()).saturating_add(value_copy_heap_in(v, &mut memo))
+                })
+                .fold(0usize, usize::saturating_add);
+            (entries.saturating_add(copy), width.max(row.bindings.len()))
+        })
+    };
+    let (left_entries, left_width) = side(left);
+    let (right_entries, right_width) = side(right);
+    let rows = left.len().saturating_mul(right.len());
+    let tree = btree_nodes(
+        left_width.saturating_add(right_width),
+        STRING_SIZE + VALUE_SIZE,
+    );
+    left_entries
+        .saturating_mul(right.len())
+        .saturating_add(right_entries.saturating_mul(left.len()))
+        .saturating_add(rows.saturating_mul(tree))
+        .saturating_add(alloc(rows.saturating_mul(std::mem::size_of::<Row>())))
+}
+
+/// [`estimate_row_vec_bytes`] with every node value counted in full for
+/// every row that holds it, whatever it charged once (3.8): the size of
+/// a copy that duplicates each holder's node, such as the HTTP response's
+/// JSON tree. The 3.7 estimate of the rows.
+pub fn estimate_row_vec_bytes_per_holder(rows: &Vec<Row>) -> usize {
+    let mut memo = SharedNodeHeaps::per_holder();
+    rows.iter()
+        .map(|row| bindings_heap_in(&row.bindings, &mut memo))
+        .fold(
+            alloc(rows.capacity().saturating_mul(std::mem::size_of::<Row>())),
+            usize::saturating_add,
+        )
+}
+
+/// [`estimate_value_bytes`] with every node value counted in full (3.8).
+pub fn estimate_value_bytes_per_holder(value: &RuntimeValue) -> usize {
+    value_heap_in(value, &mut SharedNodeHeaps::per_holder())
+}
+
+/// [`estimate_values_bytes`] with every node value counted in full (3.8).
+pub fn estimate_values_bytes_per_holder(values: &Vec<RuntimeValue>) -> usize {
+    list_heap_in(values, &mut SharedNodeHeaps::per_holder())
 }
 
 /// Heap bytes of a shared binding name. Factor nodes usually share one
@@ -2417,6 +3189,143 @@ mod tests {
         assert!(err.to_string().starts_with("process memory pressure"));
     }
 
+    #[test]
+    fn cooperative_probe_reads_the_clock_every_few_checks() {
+        // A probe that is due trips at the next check (before, it
+        // could wait up to PROBE_CLOCK_EVERY checks).
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let budget = QueryMemoryBudget::new(usize::MAX).with_probe(Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Some((900, 800))
+        }));
+        // Inside the first interval nothing is probed.
+        for _ in 0..PROBE_CLOCK_EVERY * 4 {
+            assert!(budget.probe_now());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        std::thread::sleep(std::time::Duration::from_nanos(2 * PROBE_INTERVAL_NANOS));
+        let mut checks = 0;
+        while budget.probe_now() {
+            checks += 1;
+            assert!(
+                checks < PROBE_CLOCK_EVERY,
+                "a due probe waited {checks} checks"
+            );
+        }
+        assert_eq!(checks, 0, "a due probe trips at the next check");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // The refusal is sticky.
+        assert!(!budget.probe_now());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    // One early check, then
+    // checks 50 ms apart; the first check after the interval must probe.
+    #[test]
+    fn due_process_probe_trips_on_the_next_check_after_the_interval() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        // The process is over its ceiling for the whole statement.
+        let budget = QueryMemoryBudget::new(usize::MAX).with_probe(Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Some((900, 800))
+        }));
+        // The statement's first cooperative check, right after it starts.
+        assert!(budget.probe_now());
+        // 50 ms of work (5 probe intervals) between checks, 40 checks: like a
+        // scan that checks every 4096 rows and allocates in between.
+        let mut stopped_at = None;
+        for check in 1..=40 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if !budget.probe_now() {
+                stopped_at = Some(check);
+                break;
+            }
+        }
+        assert_eq!(
+            stopped_at,
+            Some(1),
+            "a due process probe must stop the statement at the first check after the interval \
+             (probe calls: {}); it ran {} checks / ~2 s past the ceiling",
+            calls.load(Ordering::Relaxed),
+            40
+        );
+    }
+
+    // A statement with very few checks in all (fewer than
+    // PROBE_CLOCK_EVERY) is still probed once the interval has passed, and
+    // a probe that is not yet due is not run.
+    #[test]
+    fn a_statement_with_few_checks_is_still_probed() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let budget = QueryMemoryBudget::new(usize::MAX).with_probe(Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            None
+        }));
+        for _ in 0..3 {
+            assert!(budget.probe_now());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "not due yet");
+        for round in 1..=5usize {
+            std::thread::sleep(std::time::Duration::from_nanos(2 * PROBE_INTERVAL_NANOS));
+            assert!(budget.probe_now());
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                round,
+                "one probe per interval"
+            );
+            // Within the same interval: no second probe.
+            assert!(budget.probe_now());
+            assert_eq!(calls.load(Ordering::Relaxed), round);
+        }
+    }
+
+    // Parallel workers checking together probe once per interval.
+    #[test]
+    fn concurrent_checks_probe_once_per_interval() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let budget = Arc::new(
+            QueryMemoryBudget::new(usize::MAX).with_probe(Arc::new(move || {
+                seen.fetch_add(1, Ordering::Relaxed);
+                None
+            })),
+        );
+        std::thread::sleep(std::time::Duration::from_nanos(2 * PROBE_INTERVAL_NANOS));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let started = std::time::Instant::now();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let budget = Arc::clone(&budget);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..100 {
+                        assert!(budget.probe_now());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        // At most one probe per interval among all the threads: the 800
+        // checks usually take far less than one interval (one probe; allow a
+        // second for a boundary and a coarse clock). On a loaded machine the
+        // threads can be descheduled for several intervals; each interval
+        // they span may then probe once, but never once per thread or check
+        // (8 or 800 without the shared timestamp).
+        let n = calls.load(Ordering::Relaxed);
+        let allowed = took / PROBE_INTERVAL_NANOS + 2;
+        assert!(
+            n >= 1 && n as u64 <= allowed,
+            "{n} probes in {took} ns (at most {allowed})"
+        );
+    }
+
     #[tokio::test]
     async fn settle_keeps_only_the_output_charged() {
         let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
@@ -2470,6 +3379,659 @@ mod tests {
         }
     }
 
+    // ─── 3.8: node values charged once ───
+
+    fn big_node(text_len: usize) -> Arc<NodeValue> {
+        Arc::new(NodeValue::new(
+            namidb_core::id::NodeId::new(),
+            ["Doc".to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
+            [
+                (
+                    "text".to_string(),
+                    RuntimeValue::String("x".repeat(text_len)),
+                ),
+                ("n".to_string(), RuntimeValue::Integer(1)),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    }
+
+    fn holder_rows(node: &Arc<NodeValue>, n: i64) -> Vec<Row> {
+        (0..n)
+            .map(|i| {
+                Row::new()
+                    .with("h", RuntimeValue::Node(Arc::clone(node)))
+                    .with("i", RuntimeValue::Integer(i))
+            })
+            .collect()
+    }
+
+    /// The HTTP response's per-holder estimate reuses a row's remembered
+    /// size when the estimate met no charged-once node, and walks a row
+    /// that holds one (or may, after an insert), so it still counts that
+    /// node for every row.
+    #[tokio::test]
+    async fn per_holder_estimate_reuses_rows_without_charged_nodes() {
+        set_row_heap_memo_for_tests(Some(true));
+        let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+        with_query_memory(Some(Arc::clone(&budget)), async {
+            let walks = || PER_HOLDER_ROW_WALKS.with(|w| w.replace(0));
+            // The reference: the estimate without remembered sizes.
+            let walked = |rows: &Vec<Row>| {
+                set_row_heap_memo_for_tests(Some(false));
+                let bytes = estimate_row_vec_bytes_per_holder(rows);
+                set_row_heap_memo_for_tests(Some(true));
+                bytes
+            };
+            let plain: Vec<Row> = (0..100)
+                .map(|i| {
+                    Row::new()
+                        .with("l", RuntimeValue::List(vec![RuntimeValue::Integer(i); 50]))
+                        .with("s", RuntimeValue::String("x".repeat(40)))
+                })
+                .collect();
+            let expected = walked(&plain);
+            walks();
+            assert_eq!(estimate_row_vec_bytes_per_holder(&plain), expected);
+            assert_eq!(walks(), 100, "nothing remembered yet");
+            estimate_row_vec_bytes(&plain);
+            assert_eq!(estimate_row_vec_bytes_per_holder(&plain), expected);
+            assert_eq!(walks(), 0, "remembered rows without nodes are not walked");
+
+            // Removing a binding keeps the row free of charged nodes.
+            let mut trimmed = plain[0].clone();
+            trimmed.bindings.remove("s");
+            let trimmed = vec![trimmed];
+            let expected = walked(&trimmed);
+            walks();
+            assert_eq!(estimate_row_vec_bytes_per_holder(&trimmed), expected);
+            assert_eq!(walks(), 0);
+
+            // Rows holding a charged-once node count it per holder.
+            let node = big_node(1 << 16);
+            assert!(node.heap.charged_once());
+            let node_bytes = node_heap(&node);
+            let held = holder_rows(&node, 10);
+            estimate_row_vec_bytes(&held);
+            walks();
+            assert!(estimate_row_vec_bytes_per_holder(&held) >= 10 * node_bytes);
+            assert_eq!(walks(), 10);
+            // A copy remembers that its rows hold one.
+            let copies = held.clone();
+            assert!(estimate_row_vec_bytes_per_holder(&copies) >= 10 * node_bytes);
+            assert_eq!(walks(), 10);
+
+            // A row holding one keeps counting it after another binding
+            // is removed.
+            let mut trimmed = held[0].clone();
+            trimmed.bindings.remove("i");
+            assert!(trimmed.bindings.cached_heap().is_some(), "kept current");
+            assert!(estimate_row_vec_bytes_per_holder(&vec![trimmed]) >= node_bytes);
+            assert_eq!(walks(), 1);
+
+            // A node bound into a remembered plain row is counted too.
+            let mut row = plain[1].clone();
+            row.bindings
+                .insert("h", RuntimeValue::Node(Arc::clone(&node)));
+            assert!(row.bindings.cached_heap().is_some(), "kept current");
+            assert!(estimate_row_vec_bytes_per_holder(&vec![row]) >= node_bytes);
+            assert_eq!(walks(), 1);
+        })
+        .await;
+        set_row_heap_memo_for_tests(None);
+    }
+
+    /// (a) n rows sharing one node are charged the node once plus each
+    /// row's own bytes; the per-holder estimate (the HTTP body's) still
+    /// counts the node for every row.
+    #[tokio::test]
+    async fn rows_sharing_a_node_charge_it_once() {
+        let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+        with_query_memory(Some(Arc::clone(&budget)), async {
+            let node = big_node(1 << 20);
+            assert!(node.heap.charged_once());
+            let rows = holder_rows(&node, 10_000);
+            let per_row = {
+                // The same rows with an integer in place of the node.
+                let plain: Vec<Row> = (0..10_000)
+                    .map(|i| {
+                        Row::new()
+                            .with("h", RuntimeValue::Integer(0))
+                            .with("i", RuntimeValue::Integer(i))
+                    })
+                    .collect();
+                estimate_row_vec_bytes(&plain)
+            };
+            let rows_bytes = estimate_row_vec_bytes(&rows);
+            assert_eq!(rows_bytes, per_row, "a charged node counts as a reference");
+            let node_bytes = node_heap(&node);
+            assert!(node_bytes > 1 << 20);
+            assert_eq!(budget.node_bytes(), node_bytes, "charged once");
+            let total = rows_bytes + budget.node_bytes();
+            let expected = node_bytes + per_row;
+            assert!(
+                total.abs_diff(expected) * 20 <= expected,
+                "{total} vs {expected}"
+            );
+            assert!(
+                total < 20 << 20,
+                "10,000 holders of a 1 MiB node: {total} B"
+            );
+            // The HTTP body copies the node for every row.
+            let json = estimate_row_vec_bytes_per_holder(&rows);
+            assert!(json >= 10_000 * node_bytes, "{json}");
+            assert_eq!(
+                budget.node_bytes(),
+                node_bytes,
+                "sizing again charges nothing"
+            );
+            // Dropping the last holder credits the node.
+            drop(rows);
+            assert_eq!(budget.node_bytes(), node_bytes, "`node` still holds it");
+            drop(node);
+            assert_eq!(budget.node_bytes(), 0);
+        })
+        .await;
+    }
+
+    /// (b) rows of distinct nodes are charged what 3.7 charged them: the
+    /// rows' part plus the ledger equals the per-holder estimate, and equals
+    /// the estimate with `NAMIDB_NODE_CHARGE=holder`.
+    #[tokio::test]
+    async fn distinct_nodes_cost_what_they_cost_per_holder() {
+        let once = Arc::new(QueryMemoryBudget::new(usize::MAX));
+        let (charged, per_holder) = with_query_memory(Some(Arc::clone(&once)), async {
+            let rows = sample_rows();
+            let bytes = estimate_row_vec_bytes(&rows);
+            (bytes, estimate_row_vec_bytes_per_holder(&rows))
+        })
+        .await;
+        set_node_charge_once_for_tests(Some(false));
+        let holder = Arc::new(QueryMemoryBudget::new(usize::MAX));
+        let legacy = with_query_memory(Some(Arc::clone(&holder)), async {
+            let rows = sample_rows();
+            assert!(rows
+                .iter()
+                .all(|row| row.bindings.iter().all(|(_, v)| match v {
+                    RuntimeValue::Node(n) => !n.heap.charged_once(),
+                    _ => true,
+                })));
+            let bytes = estimate_row_vec_bytes(&rows);
+            assert_eq!(holder.node_bytes(), 0);
+            assert_eq!(bytes, estimate_row_vec_bytes_per_holder(&rows));
+            bytes
+        })
+        .await;
+        set_node_charge_once_for_tests(None);
+        assert_eq!(legacy, per_holder, "the per-holder estimate is the 3.7 one");
+        // sample_rows shares one node across its 40 rows: the once rule
+        // charges it once, the 39 other holders count a reference.
+        assert!(charged < per_holder);
+        assert_eq!(once.node_bytes(), 0, "the rows were dropped");
+    }
+
+    /// (c) a growth meter observing in strides charges a shared node once,
+    /// and its tally equals the boundary's estimate of the same rows.
+    #[tokio::test]
+    async fn meter_strides_charge_a_shared_node_once() {
+        let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+        with_query_memory(Some(Arc::clone(&budget)), async {
+            let node = big_node(4096);
+            let mut rows = Vec::new();
+            let mut meter = GrowthMeter::new();
+            for i in 0..1000 {
+                rows.push(
+                    Row::new()
+                        .with("h", RuntimeValue::Node(Arc::clone(&node)))
+                        .with("i", RuntimeValue::Integer(i)),
+                );
+                if rows.len() % 64 == 0 {
+                    meter.observe(&rows).unwrap();
+                }
+            }
+            meter.finish(&rows).unwrap();
+            assert_eq!(budget.node_bytes(), node_heap(&node));
+            let tally = meter.tally(&rows).unwrap();
+            assert_eq!(tally.vec_bytes(), estimate_row_vec_bytes(&rows));
+            assert!(meter.bytes() < 1000 * node_heap(&node));
+        })
+        .await;
+    }
+
+    /// Copies are new allocations: a copy is charged again, an in-place
+    /// change is charged or credited by the difference, and every drop
+    /// credits what the node charged, so the ledger returns to zero.
+    #[tokio::test]
+    async fn copies_and_changes_keep_the_ledger_balanced() {
+        let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+        with_query_memory(Some(Arc::clone(&budget)), async {
+            let node = big_node(1000);
+            let value = RuntimeValue::Node(Arc::clone(&node));
+            assert_eq!(estimate_value_bytes(&value), 0);
+            let one = budget.node_bytes();
+            assert_eq!(one, node_heap(&node));
+            // A deep copy (`Arc::new((**n).clone())`).
+            let copy = RuntimeValue::Node(Arc::new((*node).clone()));
+            assert_eq!(estimate_value_bytes(&copy), 0);
+            assert_eq!(budget.node_bytes(), 2 * one);
+            // Copy on write of a shared node, then a change in place.
+            let mut shared = Arc::clone(&node);
+            Arc::make_mut(&mut shared)
+                .properties_mut()
+                .insert("bio".into(), RuntimeValue::String("b".repeat(5000)));
+            let grown = RuntimeValue::Node(Arc::clone(&shared));
+            assert_eq!(estimate_value_bytes(&grown), 0);
+            assert_eq!(budget.node_bytes(), 2 * one + node_heap(&shared));
+            let mut changed = shared;
+            drop(grown);
+            Arc::get_mut(&mut changed)
+                .expect("sole holder")
+                .properties_mut()
+                .insert("more".into(), RuntimeValue::String("m".repeat(3000)));
+            let after_change = node_heap(&changed);
+            let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&changed)));
+            assert_eq!(
+                budget.node_bytes(),
+                2 * one + after_change,
+                "an in-place change charges the difference"
+            );
+            drop((value, copy, node, changed));
+            assert_eq!(budget.node_bytes(), 0);
+        })
+        .await;
+    }
+
+    /// Threads sizing one shared node at the same moment never under-count
+    /// it: the ledger holds at least the node's bytes while it lives, at
+    /// most one charge per thread (the race of the plain load and store in
+    /// `charge_node`), and never goes negative after the node drops.
+    #[test]
+    fn a_shared_node_sized_by_threads_at_once_is_never_under_counted() {
+        const THREADS: usize = 8;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+        let node = runtime.block_on(with_query_memory(Some(Arc::clone(&budget)), async {
+            big_node(2_000)
+        }));
+        let bytes = node_heap(&node);
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (node, barrier) = (Arc::clone(&node), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let _ = estimate_value_bytes(&RuntimeValue::Node(node));
+                    // The thread's delta reaches the ledger when it exits.
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let held = budget.node_bytes();
+        assert!(held >= bytes, "under-counted: {held} < {bytes}");
+        assert!(
+            held <= THREADS * bytes,
+            "more than one charge per thread: {held}"
+        );
+        assert_eq!(node.heap.charged_bytes(), bytes);
+        drop(node);
+        let left = budget.node_bytes();
+        assert_eq!(left, held - bytes, "the node credits its one charge");
+    }
+
+    /// A node changed in place to a smaller value and then sized by threads
+    /// at once is never under-counted either: once the threads are done the
+    /// ledger holds at least the node's new size (each racing thread that
+    /// read the old charge would otherwise credit the shrink again).
+    #[test]
+    fn a_shrunk_shared_node_sized_by_threads_at_once_is_never_under_counted() {
+        const THREADS: usize = 8;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut under = Vec::new();
+        for round in 0..3000 {
+            let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+            let mut node = runtime.block_on(with_query_memory(Some(Arc::clone(&budget)), async {
+                big_node(200_000)
+            }));
+            let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&node)));
+            flush_thread_node_charges();
+            // Changed in place through its only reference, to a small value.
+            *Arc::get_mut(&mut node)
+                .expect("the only reference")
+                .properties_mut()
+                .get_mut("text")
+                .expect("a text property") = RuntimeValue::String("x".to_string());
+            let bytes = node_heap(&node);
+            let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let (node, barrier) = (Arc::clone(&node), Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let _ = estimate_value_bytes(&RuntimeValue::Node(node));
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            let held = budget.node_bytes();
+            if held < bytes {
+                under.push((round, held, bytes));
+            }
+            drop(node);
+        }
+        assert!(
+            under.is_empty(),
+            "under-counted (round, ledger, node bytes): {under:?}"
+        );
+    }
+
+    /// The ledger counts on every check: a statement's node values alone can
+    /// exceed its budget, and a node built outside any statement is charged
+    /// to every holder (no ledger).
+    #[tokio::test]
+    async fn the_ledger_counts_against_the_budget() {
+        let budget = Arc::new(QueryMemoryBudget::new(4 << 20));
+        let err = with_query_memory(Some(Arc::clone(&budget)), async {
+            let nodes: Vec<_> = (0..8).map(|_| big_node(1 << 20)).collect();
+            let rows: Vec<Row> = nodes.iter().flat_map(|n| holder_rows(n, 2)).collect();
+            let mut meter = GrowthMeter::new();
+            let result = meter.finish(&rows);
+            assert!(budget.node_bytes() > 4 << 20);
+            result
+        })
+        .await
+        .unwrap_err();
+        match err {
+            ExecError::MemoryLimit(e) => {
+                assert_eq!(e.scope, QueryMemoryScope::Query);
+                assert!(e.required_bytes > 4 << 20);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(budget.node_bytes(), 0);
+        assert!(budget.exceeded().is_some(), "the refusal is recorded");
+        let outside = big_node(100);
+        assert!(!outside.heap.charged_once());
+        let rows = holder_rows(&outside, 3);
+        assert_eq!(
+            estimate_row_vec_bytes(&rows),
+            estimate_row_vec_bytes_per_holder(&rows)
+        );
+    }
+
+    thread_local! {
+        /// Shared-counter updates of node ledgers made by this thread
+        /// ([`flush_node_ledger`] calls).
+        pub(super) static NODE_LEDGER_FLUSHES: std::cell::Cell<u64> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    fn node_ledger_flushes() -> u64 {
+        NODE_LEDGER_FLUSHES.with(std::cell::Cell::get)
+    }
+
+    /// A small node, like an LDBC person: a label and a few short
+    /// properties.
+    fn small_node(i: i64) -> Arc<NodeValue> {
+        Arc::new(NodeValue::new(
+            namidb_core::id::NodeId::new(),
+            ["Person".to_string()]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into(),
+            [
+                ("firstName".to_string(), RuntimeValue::String("Jan".into())),
+                (
+                    "lastName".to_string(),
+                    RuntimeValue::String("Zakrzewski".into()),
+                ),
+                ("id".to_string(), RuntimeValue::Integer(i)),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    }
+
+    /// The cost per node of the charge-once rule is gone: building, sizing
+    /// and dropping 100,000 nodes under a budget touches the ledger's
+    /// shared counter about once per `NODE_LEDGER_FLUSH_BYTES` of charges
+    /// and of credits, not twice per node (the first 3.8 ledger made
+    /// 200,000 shared adds here, plus 200,000 reference-count updates of
+    /// the ledger's `Arc`, which a node no longer holds). The read on the
+    /// working thread stays exact.
+    #[tokio::test(flavor = "current_thread")]
+    async fn node_charges_reach_the_shared_counter_once_per_threshold() {
+        // A ticket in place of an `Arc`: a node is no bigger than before.
+        assert_eq!(
+            std::mem::size_of::<Option<NodeLedgerTicket>>(),
+            std::mem::size_of::<u64>()
+        );
+        let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+        let (flushes, charged) = with_query_memory(Some(Arc::clone(&budget)), async {
+            let before = node_ledger_flushes();
+            let mut charged = 0usize;
+            let mut nodes = Vec::with_capacity(100_000);
+            for i in 0..100_000 {
+                let node = small_node(i);
+                assert!(node.heap.charged_once());
+                // Sizing it charges it once (a reference in the row).
+                let value = RuntimeValue::Node(Arc::clone(&node));
+                let _ = estimate_value_bytes(&value);
+                charged += node_heap(&node);
+                nodes.push(node);
+            }
+            assert_eq!(budget.node_bytes(), charged, "exact on this thread");
+            drop(nodes);
+            assert_eq!(budget.node_bytes(), 0, "every credit landed");
+            (node_ledger_flushes() - before, charged)
+        })
+        .await;
+        let threshold = NODE_LEDGER_FLUSH_BYTES as u64;
+        let bound = 2 * (charged as u64 / threshold + 2);
+        assert!(
+            flushes <= bound,
+            "{flushes} shared updates for 100,000 nodes ({charged} B): at most {bound}"
+        );
+        assert!(
+            charged > 100_000 * 100,
+            "the nodes are not empty: {charged}"
+        );
+    }
+
+    /// The accuracy bound: a ledger read on one thread misses at most
+    /// `NODE_LEDGER_FLUSH_BYTES` (strictly less) per other thread that
+    /// charged it, whatever the charges' sizes; once the threads flush (as
+    /// every thread does when it exits) the read is exact again, and when
+    /// they credit everything it is zero.
+    #[test]
+    fn a_ledger_read_misses_less_than_one_threshold_per_other_thread() {
+        const THREADS: usize = 8;
+        let ledger = Arc::new(NodeLedger::default());
+        let ticket = ledger.ticket().expect("a slot");
+        let charged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let charged_barrier = Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let read_barrier = Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (charged, charged_barrier, read_barrier) = (
+                    Arc::clone(&charged),
+                    Arc::clone(&charged_barrier),
+                    Arc::clone(&read_barrier),
+                );
+                std::thread::spawn(move || {
+                    // Sizes from 1 B to 70 KiB (some above the threshold).
+                    let sizes: Vec<isize> = (0..5_000)
+                        .map(|i| ((i * 7_919 + t * 104_729) % 71_680 + 1) as isize)
+                        .collect();
+                    for &size in &sizes {
+                        adjust_node_ledger(ticket, size);
+                    }
+                    charged.fetch_add(
+                        sizes.iter().map(|s| *s as usize).sum::<usize>(),
+                        Ordering::SeqCst,
+                    );
+                    charged_barrier.wait();
+                    read_barrier.wait();
+                    for &size in &sizes {
+                        adjust_node_ledger(ticket, -size);
+                    }
+                    if t % 2 == 0 {
+                        flush_thread_node_charges();
+                    }
+                    // Odd threads leave it to their exit.
+                })
+            })
+            .collect();
+        charged_barrier.wait();
+        let truth = charged.load(Ordering::SeqCst);
+        let read = ledger.bytes();
+        assert!(read <= truth, "unflushed charges are missing, never extra");
+        assert!(
+            truth - read < THREADS * NODE_LEDGER_FLUSH_BYTES,
+            "read {read} of {truth}: off by {} with {THREADS} threads",
+            truth - read
+        );
+        read_barrier.wait();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(ledger.bytes(), 0, "every thread flushed its credits");
+    }
+
+    /// A charge or credit that arrives after its statement ended (a node
+    /// that outlived its budget) is dropped: it never reaches the next
+    /// statement that holds the same slot.
+    #[test]
+    fn a_late_credit_never_reaches_the_slots_next_statement() {
+        let ledger = NodeLedger::default();
+        let ticket = ledger.ticket().expect("a slot");
+        assert!(!adjust_node_ledger(ticket, 5_000));
+        assert_eq!(ledger.bytes(), 5_000);
+        drop(ledger);
+        // The slot's next statement (free slots are reused oldest first;
+        // other tests may hold it for a while).
+        let mut others = Vec::new();
+        let next = loop {
+            let candidate = NodeLedger::default();
+            match candidate.ticket() {
+                Some(t) if t.index() == ticket.index() => break candidate,
+                _ => others.push(candidate),
+            }
+            assert!(others.len() < 100_000, "the slot came back");
+        };
+        drop(others);
+        let next_ticket = next.ticket().expect("a slot");
+        assert_ne!(next_ticket.generation(), ticket.generation());
+        assert_eq!(next.bytes(), 0, "a reused slot starts at zero");
+        // Late credits and charges for the ended statement, through this
+        // thread's delta and directly.
+        adjust_node_ledger(ticket, -5_000);
+        adjust_node_ledger(ticket, 1 << 20);
+        flush_thread_node_charges();
+        assert!(!flush_node_ledger(ticket, -(1 << 20)));
+        assert!(!flush_node_ledger(ticket, 1 << 20));
+        assert_eq!(next.bytes(), 0, "nothing of the ended statement arrived");
+        adjust_node_ledger(next_ticket, 300);
+        assert_eq!(next.bytes(), 300);
+        adjust_node_ledger(next_ticket, 1 << 20);
+        assert_eq!(next.bytes(), (1 << 20) + 300);
+    }
+
+    /// Small nodes still trip the budget: 4,000 nodes of about 4 KiB under
+    /// a 4 MiB budget are refused once their charges pass the limit, within
+    /// one flush threshold.
+    #[tokio::test(flavor = "current_thread")]
+    async fn small_node_charges_still_trip_the_budget() {
+        const LIMIT: usize = 4 << 20;
+        let budget = Arc::new(QueryMemoryBudget::new(LIMIT));
+        with_query_memory(Some(Arc::clone(&budget)), async {
+            let mut nodes = Vec::new();
+            for _ in 0..4_000 {
+                let node = big_node(4_000);
+                let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&node)));
+                nodes.push(node);
+                if budget.exceeded().is_some() {
+                    break;
+                }
+            }
+            let exceeded = budget.exceeded().expect("refused");
+            assert_eq!(exceeded.scope, QueryMemoryScope::Query);
+            let held: usize = nodes.iter().map(|n| node_heap(n)).sum();
+            assert!(held > LIMIT, "refused only past the limit: {held}");
+            assert!(
+                held <= LIMIT + METER_FLUSH_BYTES + NODE_LEDGER_FLUSH_BYTES,
+                "refused within one check step past the limit: {held}"
+            );
+        })
+        .await;
+        assert_eq!(budget.node_bytes(), 0);
+    }
+
+    /// Not a speed claim: the time per node of building, sizing and dropping
+    /// a node under a budget, charged once and per holder, printed for a
+    /// quiet machine (`cargo test -p namidb-query --lib --release
+    /// node_ledger_cost_per_node -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "timing report for a quiet machine"]
+    fn node_ledger_cost_per_node() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for once in [true, false, true, false] {
+            set_node_charge_once_for_tests(Some(once));
+            let budget = Arc::new(QueryMemoryBudget::new(usize::MAX));
+            let started = Instant::now();
+            runtime.block_on(with_query_memory(Some(Arc::clone(&budget)), async {
+                for round in 0..20 {
+                    let nodes: Vec<_> = (0..50_000).map(|i| small_node(i + round)).collect();
+                    for node in &nodes {
+                        let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(node)));
+                    }
+                }
+            }));
+            let per_node = started.elapsed().as_nanos() as f64 / 1_000_000.0;
+            println!(
+                "node charge {}: {per_node:.1} ns per node (build, size, drop)",
+                if once { "once" } else { "holder" }
+            );
+        }
+        set_node_charge_once_for_tests(None);
+    }
+
+    /// The cross product's up-front check is the estimate of the rows it
+    /// builds (one map per output row), not twice that.
+    #[test]
+    fn the_cross_product_check_matches_the_rows_it_builds() {
+        let left = sample_rows();
+        let right: Vec<Row> = (0..30).map(int_row).collect();
+        let checked = estimate_cross_product_bytes(&left, &right);
+        let out = crate::exec::walker::cross_product(left.clone(), right.clone()).unwrap();
+        let built =
+            estimate_rows_heap(&out).saturating_add(alloc(out.len() * std::mem::size_of::<Row>()));
+        assert!(
+            checked >= built,
+            "checked {checked} below the rows' {built}"
+        );
+        assert!(
+            checked <= built + built / 10,
+            "checked {checked} far above the rows' {built}"
+        );
+        let old = estimate_row_vec_bytes(&left) * right.len()
+            + estimate_row_vec_bytes(&right) * left.len();
+        assert!(checked < old);
+    }
+
     #[test]
     fn without_a_budget_everything_is_free() {
         assert!(!memory_scoped());
@@ -2479,5 +4041,396 @@ mod tests {
         meter.add(usize::MAX).unwrap();
         settle(0, &vec![int_row(1)], OutputKind::Additive).unwrap();
         restore(Some(0));
+    }
+
+    // ─── node ledger under threads, cancellation and panics ───
+
+    type LedgerStatement = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Returns `Pending` once (and asks to be polled again), so the
+    /// statement's next step runs on whichever thread picks it up next.
+    struct YieldOnce(bool);
+
+    impl Future for YieldOnce {
+        type Output = ();
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            if self.0 {
+                std::task::Poll::Ready(())
+            } else {
+                self.0 = true;
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        }
+    }
+
+    /// What happens to a statement on the small executor below.
+    #[derive(Clone, Copy)]
+    enum Ending {
+        /// Runs to its end.
+        Completes,
+        /// Dropped half-way, between two polls (a cancelled request, a
+        /// stream its client stopped pulling).
+        DroppedAfter(usize),
+        /// Panics in a poll; the executor catches it and drops the
+        /// statement.
+        Panics,
+    }
+
+    /// A tiny work-stealing executor: `threads` OS threads take statements
+    /// from one queue and poll each once before putting it back, so every
+    /// statement moves between threads at every step (as a tokio task can
+    /// at every await). `between` runs on a worker between two polls,
+    /// outside any statement. Returns when every statement ended and every
+    /// worker thread has exited (their thread-local deltas flushed).
+    fn run_ledger_statements(
+        threads: usize,
+        statements: Vec<(Ending, LedgerStatement)>,
+        between: Arc<dyn Fn(usize) + Send + Sync>,
+        ended: Arc<AtomicUsize>,
+    ) -> (usize, usize, usize) {
+        let total = statements.len();
+        let queue = Arc::new(Mutex::new(
+            statements
+                .into_iter()
+                .map(|(ending, statement)| (ending, 0usize, statement))
+                .collect::<std::collections::VecDeque<_>>(),
+        ));
+        let tally = Arc::new(Mutex::new((0usize, 0usize, 0usize)));
+        let workers: Vec<_> = (0..threads)
+            .map(|t| {
+                let (queue, tally, between, ended) = (
+                    Arc::clone(&queue),
+                    Arc::clone(&tally),
+                    Arc::clone(&between),
+                    Arc::clone(&ended),
+                );
+                std::thread::spawn(move || {
+                    let mut turn = 0usize;
+                    loop {
+                        let next = queue.lock().unwrap().pop_front();
+                        let Some((ending, polls, mut statement)) = next else {
+                            if ended.load(Ordering::SeqCst) >= total {
+                                break;
+                            }
+                            // Another thread is polling the last ones.
+                            std::thread::yield_now();
+                            continue;
+                        };
+                        turn += 1;
+                        between(t * 1_000_003 + turn);
+                        if let Ending::DroppedAfter(n) = ending {
+                            if polls >= n {
+                                drop(statement);
+                                tally.lock().unwrap().1 += 1;
+                                ended.fetch_add(1, Ordering::SeqCst);
+                                continue;
+                            }
+                        }
+                        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            statement.as_mut().poll(&mut cx)
+                        }));
+                        match polled {
+                            Ok(std::task::Poll::Ready(())) => {
+                                drop(statement);
+                                tally.lock().unwrap().0 += 1;
+                                ended.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Ok(std::task::Poll::Pending) => {
+                                queue
+                                    .lock()
+                                    .unwrap()
+                                    .push_back((ending, polls + 1, statement))
+                            }
+                            Err(_) => {
+                                drop(statement);
+                                tally.lock().unwrap().2 += 1;
+                                ended.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let tally = *tally.lock().unwrap();
+        tally
+    }
+
+    /// A node of `i`'s size class: mostly small, every 97th above the
+    /// flush threshold (it reaches the shared counter on its own).
+    fn ledger_test_node(i: usize) -> Arc<NodeValue> {
+        if i.is_multiple_of(97) {
+            big_node(NODE_LEDGER_FLUSH_BYTES + 6_000)
+        } else if i.is_multiple_of(7) {
+            big_node(3_000 + i % 1_000)
+        } else {
+            small_node(i as i64)
+        }
+    }
+
+    /// The ledger of a statement that runs beside thousands of others stays
+    /// exact: 2,400 statements move between 8 threads at every step, a
+    /// third complete, a third are dropped half-way, a third panic, their
+    /// slots are reused, and nodes of theirs outlive them (dropped later,
+    /// from other threads, some after being copied outside any statement).
+    /// Four long statements keep their ledgers through all of it: once the
+    /// threads have exited, each reads exactly what its live nodes charged,
+    /// and zero once those are dropped; the shared pool is whole again.
+    #[test]
+    fn long_statements_keep_exact_ledgers_beside_cancelled_and_panicking_ones() {
+        const THREADS: usize = 8;
+        const OTHERS: usize = 2_400;
+        let pool = Arc::new(QueryMemoryPool::new(64 << 30));
+        let graveyard: Arc<Mutex<Vec<Arc<NodeValue>>>> = Arc::new(Mutex::new(Vec::new()));
+        let ended = Arc::new(AtomicUsize::new(0));
+        let mut statements: Vec<(Ending, LedgerStatement)> = Vec::new();
+        let mut long = Vec::new();
+        for l in 0..4usize {
+            let budget = Arc::new(QueryMemoryBudget::new(usize::MAX).with_pool(Arc::clone(&pool)));
+            let held: Arc<Mutex<Vec<Arc<NodeValue>>>> = Arc::new(Mutex::new(Vec::new()));
+            long.push((Arc::clone(&budget), Arc::clone(&held)));
+            let (graveyard, ended) = (Arc::clone(&graveyard), Arc::clone(&ended));
+            statements.push((
+                Ending::Completes,
+                Box::pin(with_query_memory(Some(budget), async move {
+                    let mut step = l;
+                    while ended.load(Ordering::SeqCst) < OTHERS {
+                        step += 1;
+                        let node = ledger_test_node(step);
+                        let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&node)));
+                        if step.is_multiple_of(5) {
+                            graveyard.lock().unwrap().push(Arc::clone(&node));
+                        }
+                        if step.is_multiple_of(11) {
+                            // A copy made in the statement charges it too.
+                            let copy = Arc::new((*node).clone());
+                            let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&copy)));
+                            held.lock().unwrap().push(copy);
+                        }
+                        let gone = {
+                            let mut held = held.lock().unwrap();
+                            held.push(node);
+                            step.is_multiple_of(3).then(|| {
+                                let at = step % held.len();
+                                held.swap_remove(at)
+                            })
+                        };
+                        drop(gone);
+                        YieldOnce(false).await;
+                    }
+                })),
+            ));
+        }
+        for s in 0..OTHERS {
+            let ending = match s % 3 {
+                0 => Ending::Completes,
+                1 => Ending::DroppedAfter(5 + s % 23),
+                _ => Ending::Panics,
+            };
+            let budget = Arc::new(QueryMemoryBudget::new(usize::MAX).with_pool(Arc::clone(&pool)));
+            let graveyard = Arc::clone(&graveyard);
+            statements.push((
+                ending,
+                Box::pin(with_query_memory(Some(budget), async move {
+                    let mut held = Vec::new();
+                    for step in 0..(10 + s % 31) {
+                        let node = ledger_test_node(s * 131 + step);
+                        let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&node)));
+                        if step.is_multiple_of(4) {
+                            graveyard.lock().unwrap().push(Arc::clone(&node));
+                        }
+                        held.push(node);
+                        if step.is_multiple_of(3) {
+                            held.swap_remove(0);
+                        }
+                        if matches!(ending, Ending::Panics) && step == 3 + s % 7 {
+                            panic!("planned panic in statement {s}");
+                        }
+                        YieldOnce(false).await;
+                    }
+                })),
+            ));
+        }
+        // Interleave the long statements with the others.
+        statements.swap(1, 40);
+        statements.swap(2, 80);
+        statements.swap(3, 120);
+        let between: Arc<dyn Fn(usize) + Send + Sync> = {
+            let graveyard = Arc::clone(&graveyard);
+            Arc::new(move |turn: usize| {
+                if !turn.is_multiple_of(13) {
+                    return;
+                }
+                let dead: Vec<_> = std::mem::take(&mut *graveyard.lock().unwrap());
+                for (i, node) in dead.into_iter().enumerate() {
+                    if i.is_multiple_of(9) {
+                        // A copy made outside any statement charges the
+                        // original's ledger, and dropping it credits it.
+                        let copy = Arc::new((*node).clone());
+                        let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&copy)));
+                    }
+                }
+            })
+        };
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let (completed, dropped, panicked) = run_ledger_statements(
+            THREADS,
+            statements,
+            Arc::clone(&between),
+            Arc::clone(&ended),
+        );
+        std::panic::set_hook(previous_hook);
+        assert_eq!(panicked, OTHERS / 3);
+        assert!(dropped > OTHERS / 6, "{dropped} dropped half-way");
+        assert_eq!(completed + dropped, 4 + 2 * OTHERS / 3);
+        // What is left in the graveyard goes now, on this thread.
+        graveyard.lock().unwrap().clear();
+        flush_thread_node_charges();
+        let mut reserved_by_long = 0;
+        for (budget, held) in &long {
+            let held = held.lock().unwrap();
+            let truth: usize = held.iter().map(|node| node.heap.charged_bytes()).sum();
+            let recomputed: usize = held.iter().map(|node| node_heap(node)).sum();
+            assert_eq!(truth, recomputed, "every live node charged its size");
+            assert!(truth > 0);
+            assert_eq!(
+                budget.node_bytes(),
+                truth,
+                "a long statement's ledger is what its live nodes charged"
+            );
+            reserved_by_long += budget.pool_held.load(Ordering::SeqCst);
+        }
+        assert_eq!(
+            pool.reserved_bytes(),
+            reserved_by_long,
+            "every ended statement returned its reservation"
+        );
+        for (budget, held) in &long {
+            held.lock().unwrap().clear();
+            flush_thread_node_charges();
+            assert_eq!(budget.node_bytes(), 0, "every credit landed once");
+        }
+        drop(long);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    /// The budget still stops a statement whose small nodes are charged on
+    /// many threads: what the other threads have not flushed yet is bounded
+    /// by one flush threshold each.
+    #[test]
+    fn node_charges_spread_over_threads_still_trip_the_budget() {
+        const THREADS: usize = 8;
+        const LIMIT: usize = 4 << 20;
+        let budget = Arc::new(QueryMemoryBudget::new(LIMIT));
+        let held: Arc<Mutex<Vec<Arc<NodeValue>>>> = Arc::new(Mutex::new(Vec::new()));
+        let statement: LedgerStatement = {
+            let (budget, held) = (Arc::clone(&budget), Arc::clone(&held));
+            Box::pin(with_query_memory(Some(Arc::clone(&budget)), async move {
+                for _ in 0..20_000 {
+                    let node = big_node(4_000);
+                    let _ = estimate_value_bytes(&RuntimeValue::Node(Arc::clone(&node)));
+                    held.lock().unwrap().push(node);
+                    if budget.exceeded().is_some() {
+                        return;
+                    }
+                    YieldOnce(false).await;
+                }
+            }))
+        };
+        // The one statement visits the threads in turn: a single-entry
+        // queue keeps it moving from thread to thread.
+        let (completed, _, _) = run_ledger_statements(
+            THREADS,
+            vec![(Ending::Completes, statement)],
+            Arc::new(|_| std::thread::yield_now()),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        assert_eq!(completed, 1);
+        let exceeded = budget.exceeded().expect("refused");
+        assert_eq!(exceeded.scope, QueryMemoryScope::Query);
+        let held_bytes: usize = held.lock().unwrap().iter().map(|n| node_heap(n)).sum();
+        assert!(
+            held_bytes > LIMIT,
+            "refused only past the limit: {held_bytes}"
+        );
+        assert!(
+            held_bytes <= LIMIT + METER_FLUSH_BYTES + THREADS * NODE_LEDGER_FLUSH_BYTES,
+            "refused within one check step and one threshold per thread: {held_bytes}"
+        );
+        held.lock().unwrap().clear();
+        flush_thread_node_charges();
+        assert_eq!(budget.node_bytes(), 0);
+    }
+
+    /// The 24-bit generation of a ledger slot would wrap after 2^24
+    /// statements on one slot (with one statement at a time, 2^24
+    /// statements): a ticket of the first one would then be the ticket of
+    /// the live one again, and a credit of a node that outlived its
+    /// statement (or an idle thread's old delta) would land on an unrelated
+    /// statement. A slot is retired instead when its generation would wrap,
+    /// so no live statement ever holds an older statement's ticket.
+    #[test]
+    fn a_credit_older_than_the_generation_space_is_still_dropped() {
+        let ledger = NodeLedger::default();
+        let stale = ledger.ticket().expect("a slot");
+        drop(ledger);
+        // One statement at a time, a full generation space and then some.
+        let total = (1u64 << LEDGER_GENERATION_BITS) + 2;
+        let mut moved_on = false;
+        for uses in 1..=total {
+            let candidate = NodeLedger::default();
+            let ticket = candidate.ticket().expect("a slot");
+            assert!(
+                ticket != stale,
+                "slot {} back at generation {} after {uses} statements",
+                stale.index(),
+                stale.generation()
+            );
+            moved_on |= ticket.index() != stale.index();
+        }
+        assert!(moved_on, "the slot was never retired");
+        // That a late credit of the first statement reaches no live ledger
+        // is carried by the `ticket != stale` check above (the slot was
+        // retired, so a late credit lands on the retired slot only) and by
+        // a_late_credit_never_reaches_the_slots_next_statement.
+    }
+
+    /// The same limit without the 2^24 statements: a slot one release away
+    /// from wrapping is retired (kept off the free list), never handed to a
+    /// later statement at the generation an ended statement of it held. The
+    /// slot stays this test's own from acquire to release, so tests running
+    /// beside it in one process (plain `cargo test`) can neither take it nor
+    /// move its generation.
+    #[test]
+    fn a_slot_at_the_last_generation_is_retired() {
+        let index = acquire_ledger_slot().expect("a slot").index();
+        let slot = ledger_slot(index).expect("a published slot");
+        // The slot as 2^24 - 1 releases leave it, held by a statement.
+        slot.0
+            .store(ledger_word(LEDGER_GENERATION_MASK, 0), Ordering::Release);
+        let last = NodeLedgerTicket::new(index, LEDGER_GENERATION_MASK);
+        flush_node_ledger(last, 4_096);
+        assert_eq!(word_bytes(slot.0.load(Ordering::Acquire)), 4_096);
+        release_ledger_slot(last);
+        assert!(
+            !LEDGER_FREE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&index),
+            "a slot whose generation wrapped went back on the free list"
+        );
+        let word = slot.0.load(Ordering::Acquire);
+        assert_eq!((word_generation(word), word_bytes(word)), (0, 0));
+        // A late charge of the ended statement is dropped.
+        flush_node_ledger(last, 1 << 20);
+        assert_eq!(word_bytes(slot.0.load(Ordering::Acquire)), 0);
     }
 }

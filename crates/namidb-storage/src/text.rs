@@ -503,6 +503,98 @@ impl TextQuery {
     }
 }
 
+/// `NAMIDB_SEARCH_TEXT_MAX_TERMS`: an opt-in limit on the distinct analysed
+/// terms one full-text search may name: plain terms, phrase words, and each
+/// distinct prefix pattern (`foo*`) once, as typed, not its expansions (each
+/// prefix expands to at most [`PREFIX_EXPANSION_LIMIT`] terms). Off by
+/// default (`0`): 3.7 answered every such query, and the search is bounded
+/// by cost instead (the statement deadline and cancel flag on every posting
+/// round, the search workspace, and the exact scan when the query's term
+/// statistics do not fit the workspace). When set, a search above it fails
+/// with [`crate::Error::SearchQueryTooExpensive`] before any posting is read,
+/// on every route (exact scan or index), so a statement either answers or
+/// fails the same way whether the full-text index is active or not.
+pub const SEARCH_TEXT_MAX_TERMS_ENV: &str = "NAMIDB_SEARCH_TEXT_MAX_TERMS";
+/// Default of [`SEARCH_TEXT_MAX_TERMS_ENV`]: `0`, no limit.
+pub const SEARCH_TEXT_MAX_TERMS_DEFAULT: u64 = 0;
+/// `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES`: an opt-in limit on the compressed
+/// posting bytes of one index segment that a search scored by the
+/// block-max window scorer (a phrase query, more terms than MaxScore takes,
+/// or `NAMIDB_TEXT_MAXSCORE=0`) may walk. Off by default (`0`): 3.7 walked
+/// such lists to the end, and the walk reads them window by window under the
+/// statement deadline. MaxScore searches are not bounded by it: they skip
+/// the lists of common terms.
+pub const SEARCH_TEXT_MAX_WALK_BYTES_ENV: &str = "NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES";
+/// Default of [`SEARCH_TEXT_MAX_WALK_BYTES_ENV`]: `0`, no limit.
+pub const SEARCH_TEXT_MAX_WALK_BYTES_DEFAULT: u64 = 0;
+
+/// A non-negative integer setting: `None` for `0` (no limit), the default
+/// when unset or not a number.
+fn search_cost_limit(name: &str, default: u64) -> Option<u64> {
+    let value = match std::env::var(name) {
+        Ok(raw) => raw
+            .trim()
+            .replace('_', "")
+            .parse::<u64>()
+            .unwrap_or_else(|_| {
+                // Read per search: warn once per process, not per query.
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        setting = name,
+                        value = %raw,
+                        default,
+                        "ignoring an invalid search cost limit; using the default"
+                    );
+                });
+                default
+            }),
+        Err(_) => default,
+    };
+    (value > 0).then_some(value)
+}
+
+/// The term limit of a full-text search (`None`: no limit).
+pub fn search_text_max_terms() -> Option<u64> {
+    search_cost_limit(SEARCH_TEXT_MAX_TERMS_ENV, SEARCH_TEXT_MAX_TERMS_DEFAULT)
+}
+
+/// The window scorer's per-segment posting-byte limit (`None`: no limit).
+pub fn search_text_max_walk_bytes() -> Option<u64> {
+    search_cost_limit(
+        SEARCH_TEXT_MAX_WALK_BYTES_ENV,
+        SEARCH_TEXT_MAX_WALK_BYTES_DEFAULT,
+    )
+}
+
+/// Fail with [`crate::Error::SearchQueryTooExpensive`] when a full-text
+/// search would score more than [`search_text_max_terms`] distinct terms.
+pub fn check_text_query_term_count(terms: usize) -> crate::Result<()> {
+    let Some(limit) = search_text_max_terms() else {
+        return Ok(());
+    };
+    let terms = u64::try_from(terms).unwrap_or(u64::MAX);
+    if terms <= limit {
+        return Ok(());
+    }
+    Err(crate::Error::SearchQueryTooExpensive {
+        index_kind: "full-text",
+        measure: "terms",
+        value: terms,
+        limit,
+        setting: SEARCH_TEXT_MAX_TERMS_ENV,
+        detail: format!("the query has {terms} distinct terms after analysis"),
+    })
+}
+
+/// [`check_text_query_term_count`] of a parsed query's distinct terms,
+/// phrase words and prefix patterns (each prefix once, however many terms it
+/// expands to): the one counting rule of [`SEARCH_TEXT_MAX_TERMS_ENV`].
+pub fn check_text_query_cost(query: &TextQuery) -> crate::Result<()> {
+    let prefixes = query.prefixes.iter().collect::<BTreeSet<_>>().len();
+    check_text_query_term_count(query.base_terms().len().saturating_add(prefixes))
+}
+
 /// Parse a raw query string into [`TextQuery`] syntax:
 ///
 /// - `"..."` — a quoted span is a **phrase**: its tokens (via [`tokenize`],

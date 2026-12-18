@@ -107,6 +107,12 @@ async fn run(
 #[tokio::test]
 async fn collect_is_charged_once() {
     let writer = corpus("fpl-collect-peak").await;
+    // 3.8: the routes are compared with node values charged to every
+    // holder, the rule they were built against (this runtime is
+    // single-threaded, so the override covers every node the statements
+    // build). Charged once, the legacy route stops counting the expanded
+    // nodes twice as well, and the two routes come close.
+    namidb_query::exec::memory::set_node_charge_once_for_tests(Some(false));
     let new_budget = Arc::new(QueryMemoryBudget::new(256 * MIB));
     let old_budget = Arc::new(QueryMemoryBudget::new(256 * MIB));
     let new_rows = run(&writer, Arc::clone(&new_budget), true).await.unwrap();
@@ -131,6 +137,20 @@ async fn collect_is_charged_once() {
         run(&writer, Arc::new(QueryMemoryBudget::new(between)), false).await,
         Err(ExecError::MemoryLimit(_))
     ));
+    namidb_query::exec::memory::set_node_charge_once_for_tests(Some(true));
+    for accounting in [true, false] {
+        let once = Arc::new(QueryMemoryBudget::new(256 * MIB));
+        let rows = run(&writer, Arc::clone(&once), accounting).await.unwrap();
+        assert_eq!(rows, new_rows);
+        let peak = once.peak_bytes();
+        assert!(peak > 2 * MIB, "peak {peak}");
+        assert!(
+            (peak as f64) < 1.2 * new_peak as f64 && (peak as f64) < 0.7 * old_peak as f64,
+            "charged once ({accounting}): peak {peak} against {new_peak} and {old_peak}"
+        );
+        assert_eq!(once.node_bytes(), 0, "every node was dropped");
+    }
+    namidb_query::exec::memory::set_node_charge_once_for_tests(None);
 }
 
 #[tokio::test]

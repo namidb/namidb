@@ -534,6 +534,42 @@ form):
   overlapping node SSTs as after compacting the label into one. A projected
   merge that compares row keys and versions without materialising views,
   or the in-segment columns below, would remove most of it.
+- **Filtered cold start (3.8).** After a restart the first search for each
+  filter value built that value's member set from the filter's column over
+  the whole label (about 1 s per value at 20 ms store latency on a 450k-node
+  label; tens of seconds on the three-node load test's larger labels, where it outlasted
+  the 30 s statement timeout and the read was thrown away). Three changes:
+  1. *Native filters skip the set.* When the vector index applies the
+     filter natively (`vector_filter_groups_native == Some(true)`: every
+     conjunct a String/Bool equality or `IN` on a property the index keeps
+     postings for), the set only re-checked native hits, so it is not built.
+     Hydrated rows are still checked against the filter. If a native round
+     under-fills and the member scan is needed, the set is built then
+     (`reason="native_late"`). Unflushed rows above
+     `NAMIDB_VECTOR_NATIVE_DELTA_HYDRATE_MAX` keep the set.
+  2. *One background build per set.* Otherwise the set over the flushed
+     corpus is built on a task of its own, single-flight per (node-data
+     lineage, filter or partition, watermark), at most
+     `NAMIDB_FILTER_MEMBERSHIP_BUILDS_MAX` at a time, with its own memory
+     account and a `NAMIDB_FILTER_MEMBERSHIP_BUILD_TIMEOUT` deadline. A
+     statement waits for the build only until its own deadline. Timing out
+     does not cancel the build; closing the namespace does. A kept set whose
+     carry runs past the carry wait (`Deferred`) is answered by whichever
+     finishes first, the carry or a build of the new corpus. The seek keeps
+     running first (as in 3.7). Only when the seek declines does a single
+     String/Bool equality or `IN` filter read its column as a *partition*:
+     one pass collects every value's members (up to
+     `NAMIDB_FILTER_PARTITION_MAX_VALUES` values and
+     `NAMIDB_FILTER_CACHE_MAX_BYTES`), so every later value of that property
+     costs no read. After a flush, a value's set taken from an older
+     partition is kept and carried forward like any kept set.
+  3. *Seeded at open.* After the existing warm-up, under the background
+     scope, the partition of every vector index's native filter properties is
+     built (`NAMIDB_WARM_FILTER_SETS`, labels up to
+     `NAMIDB_WARM_FILTER_SETS_MAX_ROWS`).
+  `NAMIDB_VECTOR_NATIVE_SKIP_MEMBERSHIP=0` and
+  `NAMIDB_FILTER_MEMBERSHIP_BACKGROUND=0` restore 3.7. The column read
+  itself (row merge, `NAMIDB_PROJECTION_SCAN_FANOUT`) is unchanged.
 
 ##### Proposed for 3.6: in-segment low-cardinality filter columns
 

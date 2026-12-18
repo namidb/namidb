@@ -15,6 +15,3510 @@ crates.io release will establish and document that API explicitly.
 
 ## [Unreleased]
 
+## [3.8.0] - 2026-12-18
+
+3.8.0 is a minor release. It closes the findings of a three-node load test
+of 3.7.0 and a set of search defects. Writes say where
+their time goes, and sustained ingest no longer stalls: a new full-text or
+vector index starts building at once and its first base is built faster,
+the L0 merge keeps going under write pressure, vector base builds run on
+several threads, the periodic orphan sweep also runs during a long load,
+and the relationship endpoints of a batch are resolved with fewer object
+reads. Every refusal now answers in one error contract (code, retryable,
+`Retry-After` only when retrying helps), read admission can refuse early
+instead of queueing past its deadline (opt-in), the memory guard compares
+the memory in use instead of the resident set, `/v0/health?ready=warm`
+reports when a namespace answers at normal latency, and a one-round-trip
+commit is available as an opt-in. Search is faster: RaBitQ probes scan
+pages with byte lookup tables, full-text MaxScore scores whole windows over
+decoded posting columns and serves queries of up to 256 terms, a search no
+longer waits for its read-ahead, filtered vector searches build their
+member sets once in the background, and the cache tiers lend unused room to
+a tier that is full and missing. Cypher gains `OPTIONAL CALL`, `CALL (*)`
+and subqueries in more positions; correlated subqueries, relationship
+predicates, `DISTINCT` endpoints, list comprehensions, top-k and grouping
+reads do less work; node views take a third less memory; and the fixed
+cost of a short HTTP statement is lower. Several answers that were wrong in
+3.7.0 are fixed (see **Fixed**).
+
+Every changed default and released surface is listed under **Breaking and
+behaviour changes**, with the switch that restores 3.7 where there is one.
+They change status codes and error classes of the HTTP and Bolt surfaces,
+which the semver rule above would make a major release; 3.8.0 keeps the
+minor number, as 3.6.0 did: a client that reads `code` and retries on
+`retryable` needs no change, and the storage stays readable by 3.7.0 (see
+**Upgrade and rollback**).
+
+### Breaking and behaviour changes
+
+These are the changes a 3.7.0 client or operator can observe without
+changing anything on its side. Each one names its switch, if it has one;
+the entries under Added, Changed and Fixed have the detail.
+
+**Error answers (HTTP and Bolt; `docs/error-contract.md`)**
+
+- Every JSON error body carries `retryable` (and `retry_after_ms` when it is
+  retryable); refusals carry a `details` object. `Retry-After` is sent if
+  and only if the answer is retryable. Codes are added to answers that had
+  none: `writer_busy`, `writer_unavailable` (the text `writer_not_claimed`
+  is kept), `namespace_unavailable`, `storage_degraded` (507),
+  `storage_error`, `internal_error`, `unavailable` (any other uncoded 503),
+  `request_timeout` (408, now with a JSON body) and `timeout` (an uncoded
+  504). A statement list or `CALL ... IN TRANSACTIONS` that stops after
+  something ran answers `retryable: false` without `Retry-After`, and its
+  failure body carries `code`, `neo4j_code`, `gql_status` and `retryable`
+  at the top level. The error layer never drops or truncates a body. No
+  switch.
+- Status changes: `search_workspace_capacity` 503 -> 413 (not retryable);
+  `search_index_cache_capacity` 503 -> 500 (not retryable); a deadline
+  passed while waiting for search workspace 504 -> 503 `overloaded`
+  (`deadline_in_queue`, gate `search_workspace`); a deadline passed on a
+  running count seed 504 -> 503 `warming`; with
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1`, a read whose queue wait left less than
+  20 ms 504 -> 503 `overloaded` (by default it runs with what is left, as
+  in 3.7). New
+  `query_too_expensive` (422, GQL 54000, Bolt `ResourceLimitExceeded`).
+  `replica_behind` advises 1 s (was 2 s); `overloaded` and
+  `memory_pressure` advise a wait computed from the queue's drain rate
+  (1-30 s). No switch.
+- Bolt: refusal messages start with `[code] `, retryable ones end with
+  `; retry after N ms`; storage degraded, corruption, invariant failures and
+  `search_index_cache_capacity` are no longer `TransientError`;
+  `search_workspace_capacity` is `ResourceLimitExceeded`; a deadline in a
+  queue is `TransientError` `[overloaded]` instead of
+  `TransactionTimedOut`. No switch.
+
+**Admission and memory**
+
+- Load shedding is opt-in; by default reads and HTTP requests wait as in
+  3.7 (a 30 s admission window, `NAMIDB_QUERY_ADMISSION_WAIT_MS`). With
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` a read is refused at once with 503
+  `overloaded` (`expected_wait`, gate `read_slots`) when the queue's
+  measured drain rate says it cannot be admitted within its window (3.8.0
+  release candidates had this on and a 10 s window by default, and refused
+  queued reads that 3.7.0 waited for and answered); `NAMIDB_READ_QUEUE_MAX` is an optional hard bound (0, none, by
+  default) and `NAMIDB_READ_QUEUE_COLD_MAX` defaults to 0 (no bound before
+  the first drain sample). The same switch bounds the scan permit's wait
+  by the admission window (503 `overloaded`, gate `scan`) and lets the
+  long-read class (gate `long`) and the live-memory bound
+  (`memory_pressure`, `live_memory`) refuse at the end of the window; by
+  default a read waits for its scan permit as in 3.7 (bounded by its time
+  limit and the HTTP request ceiling), and a read that waited out its
+  window for a long-read permit or for live memory is admitted (3.8.0
+  release candidates refused all three by default). The same switch also
+  caps the admission window at half the statement's own limit (a smaller
+  `timeout_ms`); by default the window is sized from the server's limit,
+  as in 3.7 (release candidates applied the cut by default and refused
+  small-`timeout_ms` reads that 3.7.0 admitted and answered).
+- Read slots are adaptive when `NAMIDB_MAX_CONCURRENT_QUERIES` is unset
+  (they grow while reads queue with CPUs idle, up to
+  `NAMIDB_ADAPTIVE_READ_SLOTS_MAX`); a set value stays fixed, as in 3.7.
+  Long statements can get their own slot class (`NAMIDB_LONG_READ_SLOTS`;
+  off by default, as in 3.7, and when slots are set; one per CPU with
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1`). The scan permit is taken before the
+  read slot.
+- When resident memory outside the caches reaches
+  `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of what the process may use (`0`
+  turns it off), new reads wait (at most their admission window) while
+  other reads run; with `NAMIDB_ADMISSION_EARLY_REFUSE=1` they are then
+  refused with 503 `memory_pressure` (`reason: live_memory`). A read that
+  waited for its slot checks memory again before it runs.
+- With `NAMIDB_HTTP_SHED=1` a request over `NAMIDB_HTTP_MAX_CONCURRENCY`
+  (1024) waits at most the admission window, then gets 503 `overloaded`
+  (gate `http`, `queue_full`); by default it waits without a bound, as in
+  3.7. The
+  health, readiness, version and metrics probes are outside that cap, and
+  `/v0/admin/*` has its own cap, `NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY` (64).
+- The memory guard compares `NAMIDB_MEMORY_MAX_BYTES` with the memory in
+  use (live heap plus shared pages plus the start-up baseline), with RSS as
+  a backstop at 105 % (`NAMIDB_MEMORY_GUARD_BASIS=rss` restores the 3.7
+  comparison; any other value refuses to start). At the ceiling only the
+  largest running query budget is stopped first. The automatic per-query
+  budget stays 50 % of the ceiling, as in 3.7.
+- Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0` turns this off): the
+  allocator keeps freed memory for its usual 10 s, as in 3.7.0, but returns
+  it at once while 30 % of the ceiling or more is in use
+  (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`; it also does so from 80 % of
+  the ceiling resident, at every ceiling, as in 3.7.0; see **Fixed**), caches
+  are reclaimed at 85 % (was
+  90 %), idle runtime threads leave after 10 s (was 60 s;
+  `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`), a statement's
+  guaranteed share of the query pool is smaller, and transparent huge pages
+  are off for the process (`MIMALLOC_ALLOW_THP=1` keeps them; see
+  **Fixed**). At every ceiling a
+  concurrent write's fork reserves at most 1/16 of the ceiling, and, while
+  the allocator returns memory at once, the watchdog also returns retained
+  memory (`NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`);
+  under an 8 GiB ceiling it also does so once per idle period, after 2 s
+  with no statement running or started (`NAMIDB_MEMORY_PURGE_IDLE_MS`). At
+  8 GiB and above, and with `NAMIDB_MEMORY_SMALL_PLAN=0`, the idle purge is
+  off by default, as 3.7 never purged when idle: after a purge the next
+  statement takes fresh pages from the kernel on every thread.
+- Statements hold each node once in their memory budget
+  (`NAMIDB_NODE_CHARGE=holder` restores 3.7's per-holder charge), so fewer
+  413 `query_memory_limit` and 503 `memory_pressure` refusals.
+- Planning counts against the per-query memory budget
+  (`NAMIDB_QUERY_MEMORY_MAX_BYTES`), at 16 KiB per relationship step of
+  the statement's patterns (planning memory is now linear in the steps,
+  see **Fixed**). A statement that would need more is refused with 413
+  `query_memory_limit` (Bolt `ResourceLimitExceeded`) before it is
+  planned. The bound is never below 320 MiB (20,480 steps), ten times the
+  2,048 steps the parser accepts, so on a 512 MiB, 1 GiB or 2 GiB engine
+  (and on any budget) no statement that parses is refused by it: the
+  2,048-step parse limit is the limit. With the budget at `0` there is no
+  bound.
+- With a memory ceiling, statements being planned at once share at most
+  the query pool, or the planner's floor when that is larger, never more
+  than 80% of `NAMIDB_MEMORY_MAX_BYTES`: a statement waits in line for its
+  planning within its admission window and is then refused with a retryable
+  503 `memory_pressure` (`details.reason: "planning"`), or with 413
+  `query_memory_limit` at once when its planning alone is past that limit.
+  Planning is estimated as the planner charges it, 16 KiB per relationship
+  step, so a statement the parser accepts (2,048 steps at most, 32 MiB) is
+  never past that limit on a ceiling of 40 MiB or more, and long
+  statements plan side by side: on a 410 MiB ceiling ten 2,048-step
+  statements at once, on a 1.6 GB ceiling four 1,500-step ones with room
+  to spare. A statement waits only when more than that are planned at
+  once, or when the memory in use leaves no room for its planning.
+- The parse and plan caches share one budget (`NAMIDB_STATEMENT_CACHE_MAX_BYTES`,
+  a sixteenth of the ceiling between 4 and 64 MiB, 64 MiB without one): a
+  statement whose parse or plan is larger than a quarter of it is planned
+  again each time it is sent instead of being reused. With planning
+  linear this takes more than one long pattern: on a release build with
+  the 4 MiB minimum, `MATCH` chains of 100 to 2,048 steps were all kept
+  (a 1,000-step one took about 0.8 MB).
+- Over the memory ceiling with no statement running, the guard admits one
+  statement at a time after its reclaim, and the readiness probe reports
+  memory pressure only while a statement is running (both refused for as
+  long as the memory stayed high before). An HTTP request is admitted this
+  way only once its body has arrived. Bodies read this way share 4 MiB: a
+  body takes its whole read limit (its declared size, at most 4 MiB) when
+  its first byte arrives, so a client that has sent nothing holds
+  nothing, and a body still unread at the end of the request's admission
+  wait is refused with 503 `memory_pressure` and gives its room back. A
+  client that has started its body and then stalls can hold its share of
+  the 4 MiB, and keep other over-ceiling HTTP statements waiting, for at
+  most that admission wait. A chunked body or one declared over 4 MiB that
+  is longer than 1 MiB is refused the same way, as before.
+
+**Cypher and schema**
+
+- A write that would store a node property value nested more than 32
+  levels of lists or maps deep is refused with 400 `eval_error` before
+  anything is staged, whether the value is a literal, a parameter or
+  computed (`reduce`, a comprehension, `collect`, `SET`, `MERGE`). 3.7.0
+  acknowledged such a node write and then failed every flush (33 levels
+  and more) and, from about 62 levels, every read of the namespace, also
+  after a restart. No switch: the node property pages of 3.7.0 and 3.8.0
+  hold at most 32 levels. Relationship values keep every depth 3.7.0
+  stored: up to 62 levels (58 for a second or later relationship of one
+  type between the same two nodes). Only a deeper relationship value is
+  refused, with the same 400; 3.7.0 acknowledged those and then failed
+  every read and flush of the namespace (its decoder stops at 128 JSON
+  levels, which is exactly where the two limits come from). Checked against
+  `namidb/namidb-server:3.7.0` in local Docker: relationship values of 33,
+  60, 61 and 62 levels (58 for a second relationship) wrote, read,
+  flushed, compacted and read back after a restart; at 63 levels (59)
+  every read and flush failed. A record that 3.7.0 wrote past these
+  depths is readable, updatable, deletable and flushed again (see
+  **Fixed**). How deep 3.7.0 itself went (`namidb/namidb-server:3.7.0`,
+  one value built with `reduce` per fresh 2-core container on a build
+  machine): it acknowledged a list nested 44,765 levels and a map nested
+  41,194 levels, on a node and on a relationship alike, and aborted the
+  whole process (stack overflow) on its own write of a list 44,843 levels
+  or a map 41,289 levels deep; such a write was never acknowledged and
+  left nothing in the WAL. The values it acknowledged at 64 levels and
+  more, it could not read back or flush itself.
+- A node write that would give a namespace more distinct node property
+  names than its property pages hold (65,536,
+  `NAMIDB_NODE_PROPERTY_MAX_PROPERTIES`, or 16 MiB of names,
+  `NAMIDB_NODE_PROPERTY_MAX_CATALOG_BYTES`), or a property name that is
+  empty or longer than 1,024 bytes, is refused with 400 `eval_error`
+  naming the limit, before anything is staged: `CREATE`, `SET`, `SET +=`,
+  `MERGE`, `UNWIND` batches and Parquet loads, over HTTP and Bolt. 3.7.0
+  acknowledged such a write and then failed every flush and compaction of
+  the namespace. The names are counted as nodes are written (one lookup
+  per property, nothing read from the store). A name no node holds any
+  more is freed at the next flush when only unflushed writes held it, or
+  at the next compaction when it was already flushed, without a restart
+  (the refusal says so; near the limit each flush and compaction recounts
+  the names the stored rows hold). A namespace that 3.7.0 already took
+  past the limit opens, reads, says so in `/v0/health` (`stored_values`)
+  and flushes (see **Fixed**); new names are refused there until the
+  extra properties (or the nodes holding them) are removed and a
+  compaction has run.
+- A node write holding a property value the property pages cannot store
+  is refused with 400 `eval_error` naming the limit and its setting,
+  before anything is staged: a Map key longer than 1,024 bytes
+  (`NAMIDB_NODE_PROPERTY_MAX_NAME_BYTES`), a value of more than 1,000,000
+  elements (`NAMIDB_NODE_PROPERTY_MAX_VALUE_ELEMENTS`), or a value whose
+  encoded form exceeds 64 MiB (`NAMIDB_NODE_PROPERTY_MAX_VALUE_BYTES`).
+  3.7.0 acknowledged such a write (a map parameter or literal with a
+  1,025-byte key, `range(1, 1000001)`, a list of 900,000 80-character
+  strings), then failed every flush of the namespace. The check is the
+  measure the flush runs, stopped at the first limit crossed. A store
+  3.7.0 left in that state opens, reads and flushes on 3.8.0 (see
+  **Fixed**).
+- A list or map literal that would nest more than 32,768 levels (built
+  level by level at run time, such as `reduce(acc = [], i IN range(1, n) |
+  [acc])`) is refused with 400 `eval_error`. 3.7.0 aborted the whole
+  process on such values from 16,384 levels over Bolt and 32,768 over
+  HTTP, so no answer 3.7.0 gave is refused.
+- Sibling `COUNT { … }` and `COLLECT { … }` subqueries of one expression
+  count their bodies once against the statement depth limit (each body is
+  a branch of the plan), so 1,350 sibling `COLLECT` bodies, which 3.7.0
+  answered, parse again (an earlier 3.8 build refused them from 1,024).
+
+- `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` first flushes the
+  memtable (up to `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES`, 128 MiB, without
+  holding the writer), so it takes seconds instead of milliseconds and the
+  base build starts at once (`NAMIDB_INDEX_DDL_FLUSH_FIRST=0` restores the
+  3.7 behaviour).
+- `SHOW INDEXES` has three more columns after `migrationPercent`:
+  `analyzer`, `analyzerState`, `options` (HTTP, Bolt, CLI, Python). No
+  switch.
+- A `CALL` subquery may not `RETURN` a column named like an outer variable:
+  refused with `DoubleBinding` (3.7.0 silently replaced the outer value).
+- Writing `CALL` subqueries follow openCypher: a unit subquery (no
+  `RETURN`) keeps each outer row once and exposes none of its variables, a
+  body that imports nothing runs once per incoming row (3.7.0: once per
+  statement), and a `CREATE` / `MERGE` / `FOREACH` after a writing `CALL`
+  runs (3.7.0 answered success and wrote nothing). A correlated writing
+  body that reads first, or `RETURN`s, runs instead of failing. No switch.
+- `DISTINCT` over an undirected variable-length hop of three or more hops
+  returns the seed when it lies on a closed trail, and a seed reached back
+  through a parallel relationship (3.7.0 omitted it). No switch.
+- `ORDER BY` a projected expression after an aggregation now works; a
+  function named `__keep_on_error` is refused. No switch (3.7.0 answered
+  the first with an error; the name is reserved).
+- New 400 refusals around the new syntax (`OPTIONAL CALL` without `YIELD`
+  or with a writing body, a `CALL` with hoisted arguments but no `YIELD`,
+  a `CREATE` / `MERGE` value that reads a variable the same clause
+  introduces) and reworded parse and evaluation errors. No switch: a client
+  that matches error text should match `code` instead.
+- A node a late-bound plan proved but cannot read inside its snapshot
+  fails the statement (`late binding: node ... was proven but cannot be
+  read`) instead of returning a stub (`NAMIDB_LATE_BIND=0` restores the
+  3.7 route).
+- A statement deeper than 4,096 plan levels, or whose patterns have more
+  than 2,048 relationship steps, gets 400 `parse_error` (Bolt
+  `Neo.ClientError.Statement.SyntaxError`, code E012, "statement is too
+  deep") before it is planned. Levels are clauses, `WHERE`, `ORDER BY`,
+  `SKIP`, `LIMIT`, aggregating projections, `UNION` parts, subquery
+  expressions, pattern parts, relationship steps after a pattern's first,
+  labels after a node's first and property-map entries after the first of
+  a matched node or relationship; the patterns a `CREATE` or `MERGE`
+  writes do not count. 3.7.0 answered no statement above about 2,700
+  levels or 2,048 steps: past about 1,350 chained clauses it aborted the
+  whole process (see **Fixed**). No switch.
+
+**Search**
+
+- Full-text: two new opt-in limits, both off by default (`0`), so every
+  search 3.7.0 answered is still answered: with
+  `NAMIDB_SEARCH_TEXT_MAX_TERMS` set, a search above that many distinct
+  terms, and with `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` set, one that would
+  walk more than that many bytes of one segment's postings, fails before
+  any posting is read with 422 `query_too_expensive`. (The 3.8.0 release
+  candidates set them to 1024 terms and 1 GiB and refused searches 3.7.0
+  answered, for example one of 1,100 distinct terms.) A query whose term
+  statistics do not fit the search workspace runs the exact flat scan of
+  the whole label, as in 3.7.
+  MaxScore takes up to `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` (256; 3.7: 64)
+  terms. Hits and scores are unchanged.
+- Vector, with RaBitQ codes: by default the probe width and the first exact
+  re-rank wave are 3.7's for every `k`. The faster, less accurate setting
+  of earlier 3.8 builds is opt-in: `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast
+  NAMIDB_VECTOR_RERANK_FIRST=half` (on the Cohere 200k x 768 set through the
+  server, over one index, recall@10 at `k = 10` 0.970 against 0.983 for
+  the default and 3.7.0, for 9-23 % more queries per second). Over
+  an index 3.7.0 built, the default returns 3.7.0's answers (the same rows
+  in the same order, 1,000 queries at each `k` from 1 to 100). Over its own
+  index 3.8.0 can answer differently, because 3.8 rebuilds the base at
+  other row counts while rows arrive: over seven loads of that set by each
+  version, mean recall@k of 3.8.0 was within 0.0016 of 3.7.0's at every
+  `k`, while single loads of either version varied by up to 0.009 at
+  `k = 1`. An `ef` below 64 probes 3.7's floor, as `ef` 64 does (3.7
+  behaviour); narrowing the probe in proportion to `ef` is the opt-in
+  `NAMIDB_VECTOR_EF_NARROWS_PROBE=1` (with it, over the index 3.7.0 built,
+  recall@10 at `k = 10` was 0.885 at `ef` 16 and 0.950 at `ef` 32,
+  against 0.984). `NAMIDB_VECTOR_FASTSCAN=0` restores the 3.7 probe scan; it
+  returned the same answers as FastScan (1,000 queries at each `k`).
+- Vector, under sustained writes: a rebuild of a vector base is due at
+  25 % of the base (`NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT=0`
+  restores 3.7's 32,768-row rule), within a flat-tail cap derived from what
+  the resident tail caches hold at the index's dimension: 32,768 rows (3.7's
+  bound) at 768 and 1,024 dimensions with the default caches, 64,198 at 384
+  and 131,072 at 128 and below. `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`
+  sets the cap directly; a tail larger than the caches is re-scored from
+  pages on every query (at 768 dimensions about 0.3 s per query at 65,536
+  rows and 0.75 s at 131,072, against 23 ms at 32,768), so raise
+  `NAMIDB_VECTOR_CODE_CACHE_BYTES` and `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`
+  with it (raising them also raises the derived cap). The derived cap is
+  set per index while the two caches are shared by every vector index of
+  the engine, so it assumes one busy vector index per engine: two busy
+  384-dimension indexes can together outgrow the caches (still faster than
+  3.7.0 in every pair measured). See **Sustained ingest keeps the L0 merge
+  going** under **Changed**.
+- Vector, on a small engine: the RAM tier of the range cache picks its
+  eviction policy by the kind of store and its size when it opens
+  (`NAMIDB_RANGE_CACHE_EVICTION=auto`, the default). In front of an object
+  store (`s3://`, `gs://`, `az://`) it is S3-FIFO at every size; in front
+  of a local store (`file://`, `memory://`) S3-FIFO from 256 MiB and LRU
+  (3.7's policy) below. With S3-FIFO at every size, a 1 GiB engine
+  (`NAMIDB_MEMORY_MAX_BYTES` 858,993,459, `NAMIDB_CACHE_MAX_BYTES`
+  256 MiB, a RAM tier of about 39-54 MiB) answered `k = 100` vector
+  searches at 16 and 64 connections with up to 7-16 % fewer queries per
+  second than 3.7.0 and left a third of its cores idle. In a tier that
+  small most lookups miss, each miss inserts a page that evicts another
+  under its shard's write lock, and S3-FIFO's eviction can walk past many
+  pages read since its last pass before it drops one. Under this load the
+  server threads waited mostly on those shard locks: about 2,300 context
+  switches a statement with S3-FIFO, about 1,450 with LRU. With LRU at
+  that size (Cohere 200k x 768 over the index 3.7.0 built, server on 12
+  cores, 20 s per point, two interleaved runs a side), `k = 100` at 64
+  connections answered 465.4-474.5 q/s against 392.0-400.0 for 3.7.0
+  (349.5-349.8 with S3-FIFO), at 16 connections 512.8-516.7 against
+  402.9-403.8 (390.0-395.6), at one connection 98.7-105.8 against 66.8-69.8
+  (105.7-111.1), and `k = 10` at 64 connections 2,314.6-2,346.0 against
+  1,568.0-1,575.8 (1,942.5-1,962.1). The answers are the same (ids and
+  order of 1,000 queries at `k` = 1, 10, 32 and 100, with `ef: 64` and
+  without `ef`), and memory peaks stay at 0.86-1.0 GB, no errors. LRU
+  was also the faster below 256 MiB on larger engines (one run each,
+  `k = 100` at 16 / 64 connections): a 2 GiB engine (512 MiB cache
+  maximum, a 78 MiB tier) 713.3 / 716.1 q/s against 596.8 / 562.2 with
+  S3-FIFO and 499.8 / 497.1 for 3.7.0, a 4 GiB engine (1 GiB, 155 MiB)
+  1,057.9 / 1,008.5 against 978.7 / 926.2 and 597.1 / 599.9 (`k = 10` at
+  64 connections there: 4,881.6 against 5,008.5 with S3-FIFO and 1,844.1
+  for 3.7.0). A tier of 256 MiB or more keeps S3-FIFO, which is faster
+  there: with a 2 GiB cache maximum (an 8 GiB engine, a 311 MiB tier)
+  `k = 100` answered 2,156.8 / 2,263.5 q/s at 16 / 64 connections
+  against 2,059.8 / 2,138.9 with LRU and 770.3 / 790.3 for 3.7.0.
+  `NAMIDB_RANGE_CACHE_EVICTION=s3fifo` or `lru` sets one policy for every
+  size. The trade at a small tier depends on the store: behind an object
+  store with 20 ms latency (Cohere 40k, a 1 GiB engine on 3 cores, two
+  interleaved runs) S3-FIFO answered `k = 100` 5-12 % faster than LRU at
+  1, 4 and 16 connections and issued 11-18 % fewer object-store reads per
+  statement (hit ratio 0.87 against 0.84 at one connection); both answered
+  far faster than 3.7.0. That is why `auto` keeps S3-FIFO in front of an
+  object store, where every miss is a request with the store's latency,
+  and picks LRU only for a small tier in front of a local store, where a
+  miss is cheap and the shard lock is what limits (the server records the
+  kind of store from `--store` before the cache opens; an embedding, from
+  the first database it opens; a store of unknown kind is treated as
+  local). 64 connections behind latency were not measured. With a local
+  store and an NVMe tier, `auto` chooses from the RAM tier
+  as it is when the cache opens, before the persistent index reservation
+  (`used`) gives room back, so a large device can leave a tier under
+  256 MiB at open and LRU for good; set the policy there. At the 1 GiB size 3.8 reports about 1.9 times 3.7's
+  `namidb_object_store_reads_total{path="range"}` per statement only
+  because it also counts the coalesced fine-page runs of a re-rank (about
+  280 a statement here), which 3.7 left out (see the metrics item below);
+  counted the same way, 3.8 issues fewer.
+- A search no longer waits for its read-ahead
+  (`NAMIDB_SEARCH_READAHEAD_WAIT=1` restores the wait); a query whose full
+  read-ahead exceeds the pool now runs trimmed instead of failing.
+- Filtered vector searches answer from member sets built once in the
+  background (`NAMIDB_FILTER_MEMBERSHIP_BACKGROUND=0`,
+  `NAMIDB_VECTOR_NATIVE_SKIP_MEMBERSHIP=0` restore 3.7).
+
+**Readiness, caches and operations**
+
+- Every `/v0/health` body has a `warm` object, and `?ready=warm` answers
+  503 `warming` until the namespace's warm-up is done (the plain probe is
+  unchanged). The open-time warm-up also seeds label counts
+  (`NAMIDB_WARM_COUNT_SEED_MAX_ROWS=0` turns it off) and builds vector
+  filter partitions (`NAMIDB_WARM_FILTER_SETS=0`): new background reads at
+  open, each bounded.
+- The cache tiers inside `NAMIDB_CACHE_MAX_BYTES` lend unused room
+  (`NAMIDB_CACHE_ELASTIC=off` restores the fixed 3.7 shares), unused cache
+  entries age out after `NAMIDB_CACHE_IDLE_SECS` (900; `0` off), and the
+  memory guard sheds part of the caches before it clears them all
+  (`NAMIDB_CACHE_RECLAIM_SHED=0`). In a replica process the followers'
+  node views share one node-view share inside the maximum (3.7 gave each
+  follower a share of its own outside it; no switch). The range-page
+  request is the larger of 1.5 GiB and a quarter of the maximum, evicted
+  over 64 shards with S3-FIFO, except a tier under 256 MiB in front of a
+  local store, which keeps LRU (`NAMIDB_RANGE_CACHE_EVICTION=lru`,
+  `NAMIDB_RANGE_CACHE_SHARDS=8` restore 3.7 at every size).
+- Metrics whose meaning changed: `namidb_range_cache_lookups_total{outcome="disk_hit"}`
+  includes small reads served from a device span;
+  `namidb_range_cache_remote_fetches_total` counts one per object-store
+  read (each span GET of a small read across extents);
+  `namidb_object_store_reads_total{path="range"}` includes coalesced
+  fine-page runs; candidates the label sidecars drop are counted as
+  `namidb_equality_confirmations_total{outcome="label_filtered"}`, no longer
+  `other_label`; `namidb_store_request_seconds{class="write"}` excludes the
+  write limiter's wait; node views weigh about half of what 3.7 reported
+  (`node_views` tier, `NodeView::estimated_bytes`); the capacities of the
+  `range_pages`, `text_blocks`, `node_views` and `adjacency` tiers move at
+  runtime; a replica's `replica_node_views` tier is `budget="cache_max"`.
+  Many metrics are new (see Added).
+- Start-up refuses a malformed `NAMIDB_SEARCH_LSM_*` value (3.7 failed every
+  compaction pass instead), an invalid `NAMIDB_COMMIT_ACK` and an invalid
+  `NAMIDB_MEMORY_GUARD_BASIS`.
+- Very short storage-free statements run on the connection's worker once
+  they have shown they are short (`NAMIDB_HTTP_INLINE_READ_US=0` turns
+  inline reads off).
+- A single-tenant graceful shutdown waits up to 3 s for the writer to
+  settle. No switch.
+- The NVMe tier stores small reads as extents: the warm spans a 3.7 device
+  holds age out (one re-fetch after the upgrade;
+  `NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS=off` keeps the 3.7 spans).
+
+**Storage**
+
+- `/v0/version` reports `build_newest_storage_format` 5 and a
+  `build_commit_ack` field. Only `NAMIDB_COMMIT_ACK=body` (opt-in) writes
+  storage format 5, which 3.7.0 refuses; with the default `pointer`,
+  nothing 3.8.0 writes needs a format newer than 3.7.0's.
+- Opt-in key-range merges may leave several disjoint node or relationship
+  SSTs in one level; 3.7.0 reads them and merges them back.
+- A pending `ALTER FULLTEXT INDEX` analyzer change is a new optional
+  manifest field; 3.7.0 ignores it and drops it when it rewrites the
+  manifest, which only cancels the pending change.
+
+### Upgrade and rollback
+
+- **Back up every database before the upgrade**, as for every release.
+- **Upgrade.** 3.8.0 opens a 3.7.0 database (storage format 4 or earlier)
+  as it is: no conversion, no migration step. It keeps the storage format
+  the database has.
+- **Rollback to 3.7.0 (default `pointer` commit acknowledgement).** Stop
+  every 3.8.0 process and start the 3.7.0 image on the same store. 3.7.0
+  opens, reads and writes what 3.8.0 wrote, and 3.8.0 reads it again
+  afterwards (checked by the release smoke test in both directions).
+  Settings 3.7.0 does not know are ignored by it.
+- **Rollback after `NAMIDB_COMMIT_ACK=body`.** Stop every server, then run
+  `namidb-server --store <uri> [--multi-tenant] --prepare-rollback` with the
+  servers' own `--store` (and `--multi-tenant` exactly when they used it)
+  in `pointer` mode. It exits 0 only when 3.7.0 can open every namespace
+  (2: a namespace still needs format 5 or failed; 3: no namespace found;
+  1: an error before any namespace was checked). See
+  `docs/commit-ack.md`.
+
+### Added
+
+- **Statement cache and planning memory in `/v0/metrics`.**
+  `namidb_statement_cache_bytes` and `namidb_statement_cache_budget_bytes`
+  (the parse and plan caches of every namespace and their budget,
+  `NAMIDB_STATEMENT_CACHE_MAX_BYTES`), `namidb_statement_cache_not_kept_total`,
+  `namidb_statement_cache_clears_total`, `namidb_plan_analyses_forgotten_total`,
+  `namidb_planning_reserved_bytes`,
+  `namidb_planning_capacity_bytes`,
+  `namidb_planning_refusals_total{reason="busy|too_large"}` and
+  `namidb_memory_idle_admissions_total`. See `docs/memory-guard.md`.
+- **Where a write's time goes.** `/v0/metrics` gains
+  `namidb_write_phase_seconds{protocol,phase}` (phases `resolve`: endpoint
+  and unique-key lookups, `execute`: the plan on a fork, `fork_apply`:
+  applying a fork's write set to the writer, `stage`: running the plan on the
+  writer, `commit_wait`: waiting for the statement's durable commit),
+  `namidb_commit_io_seconds{part=wal_put|body_put|pointer_cas}`,
+  `namidb_writer_lock_hold_seconds{purpose}` (statements, flushes, the
+  compaction basis and install), `namidb_compaction_bucket_seconds{kind,step}`,
+  `namidb_store_request_seconds{class,size}` (every object-store request,
+  GETs until their body is read, by `small` <= 64 KiB, `medium` <= 1 MiB,
+  `large`, `unsized`), `namidb_search_build_start_delay_seconds` (from a
+  `CREATE FULLTEXT/VECTOR INDEX` to the start of its first base build) and
+  `namidb_equality_confirmations_total{outcome=candidates|confirmed|other_label|other_value}`.
+  Phases nest: `resolve` is part of `execute` or `stage`. The slow-query
+  warning carries the statement's phases and its count of dependent search
+  rounds; `RUST_LOG=namidb::write_timing=debug` logs every write statement's
+  phases.
+- **Search stage timings.** `RUST_LOG=namidb::search_timing=debug` logs one
+  `search stage` event per BM25 stage (`open_generation`, `shadowed`,
+  `expand`, `df_stats`, `member_masks`, `segment_search`, `reconcile`,
+  `score`, `hydrate`) with its elapsed time, object-store reads and bytes, and
+  the `first_round` / `maxscore_batch` posting rounds now carry `fetch_ms`.
+- **Compaction and index-build logs.** Every merged compaction bucket logs one
+  INFO line (`compaction bucket merged`: kind, scope, tiered or leveled,
+  inputs, input and output bytes, GET / merge / search rebuild / PUT ms), and
+  a full-text or vector base build logs each phase (gate wait, scan, finish,
+  upload and install) with fetch and checkpoint time and the wait since the
+  index's DDL.
+- **Readiness that means "normal latency".** `/v0/health` (single- and
+  multi-tenant, primaries and replicas) carries a `warm` object: the
+  open-time warm-up's state (`off`, `warming`, `warm`, `failed`,
+  `timed_out`), each phase with its state, time, bytes and items, the time
+  to ready, and the shared builds running. `/v0/health?ready=warm` (and
+  `/<namespace>/v0/health?ready=warm`) answers 503 `warming` with
+  `Retry-After` until the read metadata, the vector codes and full-text
+  metadata (within their range-cache budgets, as before), the label count
+  seeds and the filter-set partitions of the vector-index filter properties
+  (`filter_sets`, at most `NAMIDB_WARM_FILTER_SETS_MAX_WAIT`, 20 s) are done,
+  at most `NAMIDB_READY_MAX_WAIT` (60 s) after the open; a
+  failed phase does not hold it. The plain `/v0/health` answers as before.
+  Labels whose count the manifest cannot answer are now seeded during the
+  warm-up, smallest first, bounded by `NAMIDB_WARM_COUNT_SEED_MAX_ROWS`
+  (50,000,000), `NAMIDB_WARM_COUNT_SEED_MAX_BYTES` (8 GiB) and
+  `NAMIDB_WARM_COUNT_SEED_MAX_WAIT` (20 s); a read replica, which has no
+  background seeds, reconciles its counts once instead
+  (`NAMIDB_WARM_COUNT_RECONCILE_MAX_ROWS`, 5,000,000 node rows), under a
+  memory account of its own (`NAMIDB_WARM_COUNT_RECONCILE_MAX_BYTES`, a
+  sixteenth of the memory ceiling; it stops, installing nothing, past it or
+  under memory pressure). Measured on
+  a 200,000-passage namespace over a store with 25 ms latency: ready=warm
+  after 3.9 s (plain health 0.3 s); the first vector search after it took
+  136 ms against 112 ms for a new one on the warm engine (276 ms when routed
+  at plain health), and the first label count over overlapping node SSTs
+  0.5 ms (621 ms; 0.6 ms against 279 ms on a replica). See
+  `docs/readiness.md`.
+
+- **Memory guard metrics.** `namidb_memory_guard_basis{basis}`,
+  `namidb_memory_in_use_bytes`, `namidb_memory_allocator_retained_bytes`
+  (RSS minus in use), `namidb_memory_live_heap_bytes`,
+  `namidb_memory_in_use_baseline_bytes`,
+  `namidb_memory_guard_refusals_total{stage=admission|running,basis=in_use|rss|rss_backstop}`,
+  `namidb_memory_purges_total{trigger=reclaim|probe|idle|retained}`,
+  `namidb_memory_purge_thread_collects_total` and
+  `namidb_memory_purge_sweep_tasks_total`. New settings:
+  `NAMIDB_MEMORY_GUARD_BASIS`, `NAMIDB_MEMORY_SMALL_PLAN`,
+  `NAMIDB_MEMORY_PURGE_IDLE_MS`, `NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`,
+  `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`,
+  `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`. See `docs/memory-guard.md`.
+
+- **One-round-trip commit, opt-in.** `NAMIDB_COMMIT_ACK=body`
+  acknowledges a write once its WAL segment and manifest body have landed,
+  which is one object-store round trip instead of two. The manifest pointer
+  is created right after, and the next commit's first round waits for it
+  alongside its own PUTs. The body create decides who owns the version, so a
+  writer that dies between the acknowledgement and its pointer loses nothing:
+  the next claim's stall repair publishes exactly that pointer. At most one
+  pointer is owed, and every pointer create settles it first, so the pointer
+  family stays contiguous. An owed pointer is retried (8 attempts, 50 ms
+  doubling to 2 s) and never resolved by deleting the body. If it cannot
+  land, the session is poisoned, the next write answers
+  `commit_outcome_unknown`, and the reopen publishes the pointer.
+  - Multi-tenant eviction and a single-tenant shutdown (after the HTTP and
+    Bolt drains, for at most 3 s) wait for the owed pointer, so other
+    processes see the last acknowledged commit without waiting for the next
+    claim.
+  - The default stays `pointer`, the 3.7 commit. Any other value stops the
+    start-up.
+  - `/v0/version` has a new field, `build_commit_ack`.
+  - New metrics: `namidb_commit_ack_mode{mode}`,
+    `namidb_commit_body_acks_total`,
+    `namidb_commit_owed_pointers_total{outcome=published|published_by_peer|failed}`,
+    `namidb_commit_owed_pointer_retries_total`,
+    `namidb_commit_owed_pointer_waits_total` and
+    `namidb_commit_owed_pointer_wait_seconds_total`.
+
+  Measured against an S3-compatible store with 30 ms added latency (50-60 ms
+  per request), group commit at 5 ms, 30 s closed loops, two rounds each.
+  Throughput before this change (the `pointer` commit), then with `body`:
+
+  | load | before | `body` |
+  |---|---|---|
+  | one connection, CREATE | 9.5 st/s (p50 105 ms) | 16.1 st/s (p50 61 ms) |
+  | MERGE update, one connection | 4.3 st/s (p50 238 ms) | 5.4 st/s (p50 182 ms) |
+  | CREATE, 16 connections | 152 st/s | 256 st/s |
+  | CREATE, 64 connections | 578 st/s | 960 st/s |
+  | 500-node UNWIND, 4 connections | 29.6 st/s | 43.3 st/s |
+
+  The commit wait fell from about 106 ms to about 62 ms. The MERGE update's
+  p50 is mostly its read: the 3.8 target of under 100 ms is not reached with
+  a store 30 ms away. With the store 10 ms away it was 79 ms against 104 ms,
+  but that is a single round, because the second round was disturbed by other
+  load on the host.
+
+  A kill -9 test killed the engine 45 times during 8-connection writes in
+  `body` mode, then reopened it, in `body` mode and in `pointer` mode. Not
+  one of 24,224 acknowledged writes was lost, and no unwritten row appeared.
+  Not yet run: a long soak or a real cloud object store. See
+  `docs/commit-ack.md`.
+- **Warm-up state on `/v0/metrics`.**
+  `namidb_warm_namespaces{state}`, `namidb_warm_ready_namespaces`,
+  `namidb_warm_ready_seconds_max`, `namidb_warm_warming_seconds_max` and
+  `namidb_warm_background_namespaces` report the open namespaces' warm-up
+  with no namespace label. See `docs/readiness.md`.
+
+- **`OPTIONAL CALL`.** `OPTIONAL CALL proc(...) YIELD ...` and
+  `OPTIONAL CALL { ... }` / `OPTIONAL CALL (x) { ... }` / `OPTIONAL CALL (*)
+  { ... }` (Neo4j 5.24): an input row the call answers with no row is kept
+  once with the call's columns NULL, so it no longer has to be emulated
+  with `OPTIONAL MATCH` or `UNION`. The `YIELD ... WHERE` of an optional
+  procedure call is part of the optional call (a row whose records it all
+  rejects is kept with NULLs, as with `OPTIONAL MATCH ... WHERE`). Rows with
+  equal procedure arguments share one invocation, and constant arguments
+  run the procedure once per statement. A body that aggregates answers 0,
+  not NULL, as in Neo4j. Refused with 400: an optional body that writes, an
+  optional body without `RETURN`, `OPTIONAL CALL { } IN TRANSACTIONS`, an
+  `OPTIONAL CALL` without `YIELD`. The parse error for `OPTIONAL` followed
+  by anything else now reads "expected `MATCH` or `CALL` after `OPTIONAL`".
+- **`CALL (*) { ... }`.** The Neo4j 5 scope clause that makes the whole
+  outer scope visible to the subquery (3.7 answered 400). Only the outer
+  variables the body names are imported, so a large list in scope that the
+  body never reads is not copied for every row, and internal names never
+  leak in. A `RETURN` column named like an outer variable is refused, as in
+  Neo4j. Works with `IN TRANSACTIONS` too.
+- **Pattern comprehensions and `COUNT` / `COLLECT` / `EXISTS` subqueries in
+  the remaining clause positions:** procedure arguments
+  (`CALL search.bm25({query: head([(d)-[:T]->(x) | x.title])}) YIELD ...`),
+  `CREATE` and `MERGE` property maps, `MERGE ... ON CREATE / ON MATCH SET`,
+  inline `MATCH` property maps (`MATCH (a {n: size([(l)-->(x) | x])})`) and
+  `FOREACH` lists. These answered 400 "pattern comprehensions are only
+  supported as top-level projection items" before. In `CREATE` and `MERGE`
+  the value is computed before the clause writes and may read only
+  variables bound before it (a value that reads one the clause introduces
+  is refused with a message that says so). The one position left (a
+  `reduce()` body, a `FOREACH` body, a `DELETE` target) is named in the
+  error. See `docs/architecture/correlated-subqueries.md`.
+- Metrics for the correlated-subquery routes (they were not exported):
+  `namidb_apply_join_total{event="rows"|"build_evaluations"|"probe_evaluations"}`,
+  `namidb_subquery_memo_total{event="hits"|"stores"|"end_sets"|"end_skips"|"batched_rows"}`,
+  `namidb_id_chain_total{event="walked"|"reused"|"semi_rows"|"optional_rows"|"tail_rows"|"declined"}`
+  and `namidb_apply_subplan_runs_total{path="concurrent"|"serial",outcome="run"|"reused"}`.
+  See `docs/architecture/correlated-subqueries.md`.
+- **`SHOW INDEXES` reports each full-text index's analyzer.** Three
+  columns are appended after `migrationPercent` (positional clients keep
+  working): `analyzer` (`exact`, `folded`, `spanish` or `english` for a
+  `FULLTEXT` index, null otherwise), `analyzerState` (`CHOSEN`; `LEGACY` for
+  an index created before 3.5.2 with no analyzer chosen, which serves
+  `exact` until the background migration to `folded`; `PENDING` while an
+  `ALTER` waits for its rebuild; and, on the server that runs the
+  migration, `MIGRATING`, `MIGRATION_FAILED` after five failed attempts, or
+  `MIGRATION_OFF` under `NAMIDB_TEXT_REANALYSIS=0`), and `options` in
+  Neo4j's shape (`{indexProvider, indexConfig}` with
+  `fulltext.analyzer` / `fulltext.stopwords` / `fulltext.stopword_gaps`,
+  `vector.dimensions` / `vector.similarity_function`, or `{}` for a range
+  index). Neo4j lists `options` only under `YIELD *`; here it is a default
+  column. Before, an index created before 3.5.2 could not be told from one
+  created with `analyzer: 'exact'`, and a migration that had stopped was
+  invisible.
+- **`ALTER FULLTEXT INDEX <name> SET OPTIONS {analyzer: ..., stopwords: ...}`**
+  changes a full-text index's analyzer without dropping it. The
+  options take the keys and spellings of `CREATE FULLTEXT INDEX` (including
+  `indexConfig: {`fulltext.analyzer`: ...}`); a key left out keeps its
+  current value. An index that serves natively keeps serving with its old
+  analyzer while a background rebuild (the legacy migration's machinery,
+  one at a time per process, under the index-build memory budget) builds it
+  with the new one, and switches in one commit together with a catch-up of
+  the writes made meanwhile: there is no window of flat-scan answers, unlike
+  `DROP` + `CREATE`. An index that does not serve natively yet switches at
+  once and its build starts over. Asking for the analyzer it already uses
+  changes nothing, or cancels a pending change; `analyzer: 'exact'` on a
+  pre-3.5.2 index records the choice and stops its migration (metadata
+  only). The requested analyzer is stored in the manifest as the new
+  optional `pending_analyzer` field of the full-text descriptor, so a
+  restart resumes the rebuild (from its durable checkpoint when it wrote
+  one). Releases before 3.8 ignore the field and drop it when they rewrite
+  the manifest, which only cancels the pending change; no storage format
+  change. A language analyzer raises the namespace's storage format when
+  the index starts using it (at the switch), never while it is pending.
+  Refused with 400: an unknown index (the `DROP INDEX` error), an unknown
+  option or analyzer, `stopwords` without a language analyzer, and a
+  change of analyzer while `NAMIDB_TEXT_REANALYSIS=0` keeps the rebuild
+  from running. Also over Bolt and in the embedded Python client (which
+  rebuilds before the call returns). New metric
+  `namidb_text_reanalysis_total{outcome="started"|"done"|"failed"|"gave_up"}`
+  covers both the legacy migration and ALTER rebuilds.
+- Metrics `namidb_rel_prefilter_edges_total{outcome="kept"|"dropped"}`
+  (relationships decided on the adjacency read) and
+  `namidb_rel_projection_expands_total` (expansions that read their
+  relationships projected).
+- Metrics `namidb_endpoint_distinct_total{route="bfs"|"bfs_filtered"|"chain_bfs"|"chain_exact2"}`
+  (statements whose `DISTINCT` over a variable-length hop walked each
+  endpoint once) and `namidb_pushdown_computed_copies_total` (tolerant
+  copies of filters on computed aliases planned).
+- Metrics `namidb_batched_list_total{event="rows"|"windows"|"fallback"}`
+  (rows answered by the batched list comprehension, its batched runs,
+  windows handed back to the row-by-row loop) and
+  `namidb_id_chain_late_proof_total` (id-only chain walks with the late
+  proof).
+- Metric `namidb_late_bind_total{event="hydrations"|"nodes"|"rows"|"pruned"|"fallbacks"}`
+  (late-binding hydrations run, distinct nodes they read, rows they
+  rewrote, rows a top-k left out before hydrating, top-ks that went back to
+  their 3.7 routes).
+
+- Metric `namidb_statement_overhead_seconds{phase="intake"|"parse"|"params"|"plan"|"admit"|"hop"|"exec"|"body"}`:
+  a histogram (5 us to 1 s buckets) of where every HTTP read's time
+  goes, from its arrival to its response bytes: the body read and JSON
+  decoding, parsing, parameter conversion, planning (with the catalog, the
+  caches and the authorization hook), the read admission (waits included),
+  the move to its own thread and back (0 when it runs on the connection's
+  worker), the executor, and the response.
+  `NAMIDB_STATEMENT_OVERHEAD_METRICS=0` stops recording (recording measured
+  within noise of off). Counter `namidb_http_trivial_inline_reads_total`:
+  storage-free statements that ran on the connection's worker (also
+  counted in `namidb_http_inline_reads_total`).
+- `namidb-bench http-load --scenario fixed-cost`: `RETURN 1`, the same
+  with a `--dim`-float list parameter, and a point read of a `Doc` by id
+  (`--setup` loads `--count` of them), `--queries` times each at
+  `--concurrency` connections; prints statements/s, p50 and p99 and, from a
+  3.8 server, the mean of each `namidb_statement_overhead_seconds` phase.
+
+- Gauge `namidb_node_view_cache_entries`: node views and cached
+  absences the shared node-view cache keeps, so
+  `namidb_cache_tier_resident_bytes{tier="node_views"}` can be read per
+  entry.
+
+### Changed
+
+- **A malformed `NAMIDB_SEARCH_LSM_*` value stops the start-up, naming the
+  variable**. In 3.7 the value failed every compaction
+  pass instead, so the Nodes and edge merges stopped too, L0 grew and writes
+  eventually stalled for good. An unknown `NAMIDB_SEARCH_LSM_*` name is
+  warned about. If a value still fails to parse at run time, a full
+  compaction pass now merges the node and edge buckets and skips only the
+  search consolidations (logged as an error).
+- **Per-object read cap is a setting.** `NAMIDB_STORE_OBJECT_RANGE_READS`
+  (default 16, as before) bounds the concurrent page-range and coalesced
+  span GETs of one SST object, `NAMIDB_STORE_OBJECT_SMALL_READS` (default
+  128, as before) its block reads (point-index probes, record confirms), and
+  `namidb_store_object_cap_waits_total{cap}`
+  / `namidb_store_object_cap_wait_seconds_total{cap}` count the reads that
+  waited for it. The read limiter defaults are unchanged: on 2 CPUs with a
+  30 ms store, a cold 121-term BM25 query never waited for one of the 64
+  read permits, sixteen at once did not get faster with 256 permits or with
+  64 per object (64 per object was slower), and the time went to about 240
+  dependent posting rounds instead.
+- Object-store requests are now always routed through the limiter's wrapper,
+  also when every limit is off, so they are timed; with the limits off it
+  admits every request at once, as before.
+- **Relationship endpoint lookups read less.** An equality lookup of
+  one label (a write statement's `MATCH (a:Person {id: row.s})`, `MERGE`,
+  correlated `MATCH`) no longer confirms the nodes of other labels that hold
+  the same value by reading their records once that label's ids are in
+  memory: the per-SST label sidecars drop them first
+  (`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns this off). A lookup never waits
+  for a label sidecar read to do so: an SST whose label ids are not in memory
+  yet keeps its candidates and has the label loaded in the background, so
+  the next lookups are filtered without any read. A lookup with a single
+  candidate skips the filter and confirms that record, as 3.7 did: for the
+  usual point lookup (the candidate carries the label) the filter could
+  only cost time, about 3,000 instructions per lookup, 1% of a one-key
+  read (counted on IS1 and IS4 of LDBC SF1).
+  `NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED=1` reads the sidecar before the
+  confirm instead. Measured with a
+  10 ms delay per GET on a cold store (a 400-pair
+  batch over 40,000 nodes per label, RAM page cache on), reading it first
+  cost 55 GETs / 22 dependent round trips against 15 / 15 without the
+  prefilter, both when no candidate had another label and when every key
+  had an other-label twin; the background load costs no round trip of the
+  lookup (15 rounds either way) and the next batch is filtered from memory.
+  The remaining candidates are confirmed in one batched read instead of 256
+  at a time, one batch after the other (`NAMIDB_EQUALITY_CONFIRM_BATCH=256`
+  gives the 3.7 behaviour). Without a RAM page cache
+  (`NAMIDB_RAM_PAGE_CACHE_MAX_BYTES=0`) a dense batch of records is now
+  read as coalesced block requests instead of one GET per record: the
+  400-pair batch of 2,000 nodes per label took 776 GETs / 58 rounds in one
+  batch and 70 / 22 in 256-id batches, and now takes 11 / 11 and 53 / 21. A
+  lookup of 64 nodes or fewer probes the record
+  locators of up to 32 SSTs at once instead of 8
+  (`NAMIDB_BATCH_LOOKUP_SMALL_FAN_OUT`); the two endpoint `MATCH`es of
+  `UNWIND $rows AS r MATCH (a:L {k: r.s}) MATCH (b:L {k: r.d}) CREATE ...`
+  resolve both key lists in one batched lookup, String keys (UUID strings)
+  as well as numeric ones (`NAMIDB_SIBLING_LOOKUP_MERGE=0` turns this off;
+  a 400-pair batch on unique String keys went from 98 GETs / 40 rounds to
+  66 / 31 with a 10 ms delay per GET); and a correlated batch
+  lookup no longer reads the nodes it matched a second time
+  (`NAMIDB_CORRELATED_SINGLE_HYDRATION=0` turns this off). Answers are
+  unchanged. `/v0/metrics` gains the `label_filtered` outcome of
+  `namidb_equality_confirmations_total` and
+  `namidb_equality_label_prefilter_total{answer=resident|paged|skipped}`, and
+  `RUST_LOG=namidb::store_get=trace` logs every object-store GET. Measured
+  locally against an S3-compatible store with 30 ms added latency, 500-row
+  relationship batches at 16 connections went from 1,750-2,008 to
+  2,742-2,875 rows/s; at 4 connections, where that store's throughput was the
+  limit, they did not change (about 900-1,100 rows/s before and after); a
+  single `MERGE` update kept its p50 (274 ms before, 266 ms after).
+  Against 3.7.0 with 100,000 Person and 300,000 Event nodes (an S3-compatible store 30 ms
+  away, 500-row Person relationship batches, 3.8 defaults): with the RAM
+  page cache, 16 statements right after a start took 14.1 s against 25.9 s
+  (median of 5; every Person key also held by an Event) and 10.6 s against
+  17.2 s (no shared keys), with 27% and 51% of the GETs, and 16
+  connections went from 4,983 to 7,900 rows/s; with
+  `NAMIDB_RAM_PAGE_CACHE_MAX_BYTES=0`, 4 connections went from 258 to
+  1,667 rows/s and 16 connections from 1,267 to 7,042.
+- **A new full-text or vector index starts building at once.**
+  `CREATE FULLTEXT INDEX` / `CREATE VECTOR INDEX` first flushes the rows
+  still in the memtable (up to `NAMIDB_INDEX_DDL_FLUSH_MAX_BYTES`, default
+  128 MiB; `NAMIDB_INDEX_DDL_FLUSH_FIRST=0` turns this off), so the index's
+  Building generation starts with the DDL instead of at the next flush, and
+  its first base covers every row without a delta build. The flush builds
+  and uploads its SSTs without holding the writer, as the background flush
+  does, so writes go on while it runs; only its install and the catalog
+  change hold the writer. One such flush build runs per namespace at a
+  time: a DDL that finds the periodic flush building waits for it to
+  install and then flushes what is left, instead of building the same rows
+  a second time. A flush that another flush overtook is skipped and the
+  index is created anyway. The DDL then
+  requests compaction; when the compaction worker is busy (a Nodes merge
+  after a bulk load can take minutes) the first base is built in a lane of
+  its own beside it (`NAMIDB_SEARCH_FIRST_BUILD_LANE=0` turns the lane
+  off). Only the first base of a Building generation goes to the lane; the
+  two never build the same base. A lane base whose index a running Nodes
+  merge saw as building installs after that merge, so the merge is not
+  thrown away, and without write pressure a Nodes merge waits for a first
+  base being built instead of starting beside it (a merge prepared before
+  the DDL is still abandoned at its
+  install and redone, as before when a DDL changed the catalog). The lane
+  and the compaction worker it starts belong to the namespace: eviction
+  stops them, and an evicted namespace's writer is never reopened. The DDL
+  statement now takes as long as that flush.
+- **Faster full-text base builds.** The base scan decides from the raw
+  labels whether a row belongs to the index before decoding it, decodes a
+  member without re-encoding its properties, tokenizes each member once
+  instead of three times, and fetches up to
+  `NAMIDB_SEARCH_BASE_FETCH_CONCURRENCY` (default 8, at most 1 GiB in
+  flight) Nodes SST bodies at once instead of one after the other. The
+  external FT4 builder keeps each distinct term once in its sort buffer
+  instead of one string per term occurrence, and writes each spilled record
+  with one write. A base build whose label holds less than
+  `NAMIDB_SEARCH_BUILD_CHECKPOINT_MIN_BYTES` (default 2 GiB, estimated from
+  the label's share of each Nodes SST; `0` checkpoints every build as in
+  3.7) writes no durable checkpoints: it is cheaper to redo than to upload.
+  The FT4 output is byte for byte the 3.7 output, and answers are
+  unchanged. Measured against an S3-compatible store with 30 ms added
+  latency, the engine pinned to 4 CPUs of a host that
+  ran other work at the same time, after loading 200,000 vectors of another label and 200,000 NQ passages, three runs of
+  each binary taken alternately: `CREATE FULLTEXT INDEX` to ONLINE took
+  117 s median on 3.7.0 (95-142 s) and 44 s with this code (42-47 s). From
+  the moment the DDL was sent, the index status first showed build progress
+  after 45 s on 3.7.0 (35-97 s; its build starts at the next flush) and
+  after 28 s with this code (22-31 s). The DDL statement took 0.2 s on
+  3.7.0 and 2.8 s with this code (1.7-5.3 s, most of it the flush, built
+  without holding the writer); the build started 0.2-0.3 s after the DDL
+  returned, then scanned for 29-34 s and finished in 7-9 s. Answers were
+  the same on both (nDCG@10 0.5718 over 1,000 queries). Earlier single runs
+  of intermediate builds on 4 CPUs of a shared host measured 101-128 s
+  against 208 s for 3.7.0. The 30 s goal for 200,000 passages is not
+  reached: the single-threaded FT4 scan is most of what is left.
+- **Sustained ingest keeps the L0 merge going.** Under a sustained
+  load the compaction pass now does the work that frees writes first:
+  - When a bucket is at the soft write stall (`NAMIDB_WRITE_STALL_L0`, or
+    half `NAMIDB_WRITE_HARD_STALL_L0` without one), the pass runs the Nodes
+    and edge merges before the search base builds (the first base of an
+    index a user just created still goes first), and plans no opportunistic
+    vector base rebuild (row bound, idle rule, layout or RaBitQ upgrade); a
+    stall no longer makes an index look idle.
+    `NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST=0` keeps the 3.7 order.
+  - A vector base rebuild is due at the larger of 32,768 delta rows and
+    `NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT` (default 25, `0` = the 3.7
+    rule) of the base, within the flat-tail cap below; with the default
+    caches that cap is 32,768 rows at 768 and 1,024 dimensions, so there a
+    base is still rebuilt every 32,768 rows, as in 3.7.
+    The flat tail is bounded by `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`,
+    which plans a rebuild even under write pressure. Every query scans the
+    flat tail exactly, from the resident codes and decoded rows
+    (`NAMIDB_VECTOR_CODE_CACHE_BYTES`, 64 MiB, and
+    `NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`, 128 MiB, both unchanged since
+    3.7) while they hold it, and from pages past them. So when the setting is
+    unset the cap is derived per index from those two budgets at its
+    dimension: 75 % of the rows they hold, never below 3.7's 32,768 and never
+    above 131,072. With the default budgets that is 32,768 rows at 768 and
+    1,024 dimensions (3.7's rule), 64,198 at 384 and 131,072 at 128 and
+    below; raising the budgets raises it. A fixed cap of 131,072 (3.8.0
+    before this was fixed) let a busy 768-dimension tail outgrow the caches.
+    Measured over a 200,000 x 768 base, engine on 8 cores, file store,
+    k = 10: with rebuilds held off, p50 was 2.3 ms with no tail, 23 ms at
+    32,768 tail rows, 31 ms at 43,000, 301 ms at 65,536 and 749 ms at
+    131,072 (3.7.0: 6.2, 28 and 36 ms at 0, 32,768 and 43,000). During
+    15 minutes of 100 vector writes a second, one connection querying all
+    the while (the 3.7.0 run on other cores at the same time), p50 / p99
+    per query were 15.4 / 37.0 ms, against 20.2 / 151.8 ms on 3.7.0 and
+    11.4 / 227.5 ms with the fixed cap. At 500 writes a second for 10
+    minutes: 25.9 / 164 ms, against 29.2 / 1,265 ms on 3.7.0 and 30.9 /
+    555 ms with the fixed cap; weighted by how long each query took (what
+    a query arriving at a random moment meets) the p50 was 41 ms, against
+    633 ms on 3.7.0. At 1,024 dimensions and 100 writes a second: 5.1 /
+    43.7 ms against 10.6 / 332 ms on 3.7.0. At 128 dimensions, where the
+    cap is 131,072: 3.9 / 6.1 ms at 500 writes a second against 6.9 /
+    11.8 ms on 3.7.0, and 2.9 / 4.5 ms at 100 against 4.7 / 8.6 ms. Under a
+    1 GiB memory limit (128 dimensions, 300 writes a second, 100,000-row
+    base, so a rebuild was due every 32,768 rows and the tail never grew
+    past 3.7's bound): 4.0 / 8.5 ms with at most 787 MB resident, against
+    8.1 / 14.0 ms and 920 MB on 3.7.0. With transparent huge pages left
+    on, the same 1 GiB engine (256 MiB cache) did not survive a larger
+    vector load, on this build or on 3.7.0 (a 50,000 x 768 base taking 100
+    rows a second, or a 600,000 x 128 base taking 300); the 768-dimension
+    case now survives, see **A 1 GiB engine was killed by a small vector
+    write load** under **Fixed**, and so does the 128-dimension case
+    (600 s at 300 rows a second, not killed, no refusals).
+    With a large base at 128 dimensions a tail near the 131,072-row cap
+    costs a static query more than 3.7.0's largest tail did (600,000-row
+    base, `k = 10`: p50 / p99 4.55-4.77 / 5.50-5.87 ms at 125,000 tail rows,
+    against 4.08-4.09 / 5.01-5.02 ms on 3.7.0 at its largest tail of 30,000
+    rows); averaged over a rebuild cycle, and in every sustained-write run,
+    3.8.0 is faster. Set `NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS=65536`
+    for a lower worst case.
+    Above cap x 4 base rows a rebuild comes every cap rows, so total rebuild
+    work over a long load grows with the square of its size: computed from
+    the rule (rows each rebuild processes), a load of 1 M 768-dimension
+    vectors rebuilds 15.2 M rows in 30 rebuilds, as in 3.7 (at 128
+    dimensions, cap 131,072: 4.4 M in 13). Measured, one base build of
+    1,000,000 x 768 vectors took 41 s with the engine on 8 cores (3.7.0:
+    231 s), so past a million such vectors a load that keeps writing spends
+    about 41 s rebuilding for every 32,768 rows. The load measured below
+    rebuilt its base twice with either cap, so the cap did not change its
+    time: rerun later on 4 dedicated engine cores, it took 301 s with the
+    derived cap, 304 s with the fixed 131,072 and 875 s on 3.7.0 (24, 20
+    and 96 refused statements).
+    A cap proportional to the base would make rebuild work linear without a
+    format change, but the tail, and every query's cost, would grow with the
+    base; making total rebuild work linear with a bounded query cost needs a
+    clustered tier for the tail, a storage format change 3.8 does not make.
+  - New, off by default: with `NAMIDB_COMPACTION_TIERED_DRAIN=1`, a bucket
+    over `NAMIDB_COMPACTION_MAX_L0_INPUTS` that still holds an earlier
+    tiered output (an L0 of at least half the cap times the median L0, in
+    bytes or LSN span) merges its oldest run into the levels instead of
+    tiering another run back into L0, so at most one tiered output stays in
+    L0. Such a merge never rebuilds a search index from its winners, and is
+    counted as `tiered_l0_drain` in `namidb_compaction_bounded_total`. It
+    is off because each drain cascades into the deepest level once the
+    flushes outgrow the shallow level budgets, rewriting the base for a few
+    L0s: in the local benchmark below one run with it was as fast as
+    without (590 s against 603 s) and one was slower (876 s).
+  - The node and edge buckets of one pass merge concurrently, up to
+    `NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (default the build slots, at
+    most 4; a slot goes to the next bucket as soon as any merge ends, so a
+    long first bucket does not hold the others back), and each fetches its
+    inputs up to
+    `NAMIDB_COMPACTION_FETCH_CONCURRENCY` (default 8) at once instead of one
+    after the other.
+  - A statement waiting for the writer or for memtable or L0 room no longer
+    holds maintenance at the foreground duty (such a wait never cancels the
+    count of another, running statement: a Bolt `BEGIN`, or a write whose
+    client has already left, neither counts nor cancels while it waits),
+    and while statements run the
+    duty in force is the higher of the configured one and the CPU they leave
+    idle less 10% (`NAMIDB_INDEX_BUILD_DUTY_ADAPTIVE=0` keeps the fixed
+    duty). New metrics: `namidb_maintenance_duty_pauses_total{duty}` and
+    `namidb_parked_statements`.
+  - A held write wakes the flush loop once and then every 5 s, instead of
+    every 250 ms.
+  - An HTTP write refused because L0 is still at the hard bound now answers
+    `503` with `"code": "write_stall_l0"`, `l0_files` and `l0_hard_bound`,
+    and a `Retry-After` of what the running compaction pass still needs
+    (judged by the last pass that merged, 1-60 s) instead of the generic
+    writer-busy body with 2 s. Bolt refusals are unchanged.
+  Measured locally against an S3-compatible store with 30 ms added latency,
+  the engine on 4 CPUs of a shared, busy host, loading 300,000 768-d
+  vectors (the vector index created first), each with two relationships, at
+  500 rows per statement on 4 connections, with low L0 bounds so the 3.7
+  stall shows within one load (L0 trigger 3, soft stall 5, hard stall 8, 4
+  L0 inputs per merge): the load took 1,292 s and 1,175 s on 3.7 (132 and
+  118 refused statements, the slowest 591 s and 493 s) and 565-603 s over
+  three runs with these defaults (36-44 refused, the slowest 169-220 s).
+  The vector base was rebuilt once or twice per load (twice on 3.7), and
+  with the buckets merging concurrently the Nodes and edge step took
+  0.77-0.88 of its summed bucket time (the Nodes bucket is most of it). With every new switch
+  off the load took 732 s (48 refused): the parked statements, the single
+  flush-loop wake and the longer `Retry-After` are not switchable.
+- **Vector base builds run on several threads.** The external V5 base
+  builder hands the subtrees below the first split of its centroid tree to
+  helper threads. Each builds into scratch files of its own, and the subtrees
+  are appended in order with their node, page and block offsets moved. Above
+  that split, the k-means steps of the large splits run per row on the same
+  threads. The artifact is byte for byte the serial (and 3.7.0) artifact for
+  any thread count. Threads: `NAMIDB_VECTOR_BUILD_THREADS` (default the build
+  slots, at most 8; `1` builds serially). A build gets no more threads than
+  `NAMIDB_INDEX_BUILD_MEMORY_BYTES` funds at its per-thread working-set bound,
+  and each parallel stage takes only build slots that are free when it
+  starts. The serial path also does less I/O. The collector's spool becomes
+  the root partition when no row is dropped (3.7 copied it). Partitions are
+  written and read through 64 KiB buffers (3.7 made three system calls per
+  record). The hash-sampled passes decode only the rows that enter the
+  sample. Measured on 200,000 real 768-d Cohere embeddings, 8 CPUs of a
+  shared, busy host, three interleaved rounds: the build (`finish`) took
+  44-51 s on the 3.7.0 code. The new code took 24-25 s on one thread, 16-24 s
+  on two and 11.8-13.6 s on four, with the same artifact bytes in every run.
+- **Key-range merges for node and relationship buckets (opt-in).** With
+  `NAMIDB_COMPACTION_KEY_RANGE_PARTITIONS=1` a merge takes its L0s and only
+  the level SSTs whose key ranges overlap theirs, and writes one SST beside
+  the others at the bucket's deepest level. Neighbours coalesce up to
+  `NAMIDB_COMPACTION_PARTITION_BYTES` (default 256 MiB). The plan is used
+  only where it rewrites fewer level bytes than the leveled-lite plan; on a
+  tie the leveled-lite plan wins, so random keys are planned as before. Above
+  the L0 cap it is used only where it rewrites no more than the L0 run holds.
+  Node ids are UUIDv7, so under ingest new keys land past the stored ones and
+  a merge no longer rewrites them. Levels may now hold several SSTs with
+  disjoint key ranges. 3.7.0 already reads such levels, and its planner
+  merges them back into one SST per level, so the storage format version is
+  unchanged. Such a merge never rebuilds a search index from its winners
+  unless it took every SST of the bucket. New event `key_range_merge` in
+  `namidb_compaction_bounded_total`. Off by default until a longer soak.
+  Why: with the compaction changes above, the merge work of each pass still
+  grew with the data. Setup: an S3-compatible store with 30 ms added latency,
+  4 engine CPUs, 16 MiB memtable, L0 trigger 3, stall 5/8, L0 cap 4, level
+  budgets scaled to 2 MiB and ratio 4, :Doc with an 8-d vector index, and a
+  :REF and a :SIM node per doc. With the defaults, the Nodes merge of each
+  pass read 6.2, 9.7, 16.9, 24.0 and then 31.2 MB, growing with the data:
+  each pass tiered the L0 run back into L0, together with the earlier tiered
+  output. With `NAMIDB_COMPACTION_TIERED_DRAIN=1`, each drain cascaded into
+  a fresh base holding the whole bucket, at 18.6, 33.1 and 44.3 MB. With
+  key-range merges (64 MiB partitions) the passes read 6.2, 12.1, 7.6, 8.3,
+  8.5, 39.9 (L0 bytes only) and 6.6 MB, with no trend. Edge merges read 98 MB
+  where the default run read 136 MB, though that run stored 15% fewer docs.
+  The same 2.85 GB store bound stopped the default run at 736,500 docs and
+  the key-range run at 865,000. Wall time to 700,000 docs did not change on
+  this shared host (326 s default, 325 s key-range); the runs are too
+  short to show the divergence.
+
+- **One error contract for every refusal.** Every error answer carries
+  a machine `code` and `retryable`; the `Retry-After` header (and
+  `retry_after_ms` in the body) is sent exactly when `retryable` is true, so
+  a client or proxy that retries on `Retry-After` never replays a request
+  that fails the same way again. Refusals add a `details` object (`gate`,
+  `reason`, `queued_ms`, `executed_ms`, `timeout_ms`, `waited_ms`,
+  `queue_depth`, `drain_per_s`, `eta_ms`, ...). On Bolt a refusal's message
+  starts with `[code] ` and a retryable one ends with `; retry after N ms`;
+  only retryable codes use a `TransientError` class. The table of codes is
+  in `docs/error-contract.md`. Status changes, listed because clients that
+  match on status see them: `search_workspace_capacity` 503 -> 413 (not
+  retryable); `search_index_cache_capacity` 503 -> 500 (not retryable, Bolt
+  `DatabaseError`); a deadline that passed while the statement waited for
+  search workspace other statements held is a retryable 503 `overloaded`
+  (`reason: deadline_in_queue`, `gate: search_workspace`) instead of a 504;
+  a deadline that passed while a label count waited on a running count seed
+  is a retryable 503 `warming` (with `eta_ms`) instead of a 504. A 504
+  `timeout` now says how the time was spent (`queued_ms`, `executed_ms`,
+  `timeout_ms`). New `query_too_expensive` (422, gql 54000, Bolt
+  `ResourceLimitExceeded`) for a full-text search refused by an opt-in cost
+  bound before any read. Codes on answers that had none: `writer_busy`
+  (`applied: false`), `writer_unavailable`, `namespace_unavailable`,
+  `storage_degraded` (the persistence-degraded 507; Bolt no longer
+  `TransientError`), `storage_error` (retryable store or file-system
+  failures) and `internal_error` (corruption, invariants: Bolt
+  `DatabaseError`, no longer `TransientError`); any other uncoded 503 is
+  `unavailable`, and the request-timeout 408 has a JSON body with
+  `code: "request_timeout"`. A statement list or a `CALL { ... } IN
+  TRANSACTIONS` that stops after earlier statements or batches were applied
+  says `retryable: false`. `replica_behind` advises 1 s instead of 2 s.
+- **Waits bounded by the statement's deadline.** With
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` the scan permit
+  (`NAMIDB_MAX_CONCURRENT_SCANS`) is waited for only until the admission
+  window ends, then refused with 503 `overloaded` (`gate: scan`). By
+  default it is waited for as in 3.7, with no bound but the statement's
+  time limit and the HTTP request ceiling, and the time spent waiting for
+  it does not shorten the window of the read slot that follows (3.8.0
+  release candidates refused it at the end of the window by default, where
+  3.7.0 waited and answered). By default the admission window is sized from
+  the server's time limit, as in 3.7; with `NAMIDB_ADMISSION_EARLY_REFUSE=1`
+  it is also never longer than half the statement's own limit (a request's
+  smaller `timeout_ms` included). Release candidates applied that cut by
+  default and refused a read with `timeout_ms` 10,000 that queued for a
+  read slot for 5 s with 503 `overloaded` (`gate: read_slots`), where 3.7.0
+  admitted it and answered after 6.9 s. With
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` a
+  read whose queue wait left it less than 20 ms is refused as `overloaded`
+  (`reason: deadline_in_queue`) instead of running into a 504 (a statement
+  whose own limit is shorter than that still gets its 504); by default it
+  runs with what is left, as in 3.7.
+- **`Retry-After` from the queue.** An `overloaded` refusal advises the
+  time the queued reads need to drain at the rate reads have been finishing
+  (about a 2 s average), 1-30 s plus up to 20% jitter (2 s before a first
+  measurement). `memory_pressure` advises the average statement time plus
+  the reclaim interval, 1-30 s; it says "split the request" only when the
+  request's projected headroom is at least 1 MiB.
+- **Read admission that can degrade gracefully (opt-in).** With
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1`, a read that would queue
+  for a read slot is refused at once with 503 `overloaded`
+  (`reason: expected_wait`) when, at the rate reads have been leaving the
+  full gate over the last 10 s (from at least 20 such completions in at least
+  2 seconds), its turn
+  would come more than 1.2 x after its admission window ends; a queue that
+  drains fast still serves everyone. `NAMIDB_READ_QUEUE_MAX` (default 0,
+  none) is an optional hard bound, and `NAMIDB_READ_QUEUE_COLD_MAX` (default
+  0, none) bounds the queue while the meter has no rate: after a start and
+  after any 10 s in which the gate was not saturated; both answer
+  `reason: queue_full`. With no rate and no cold bound the window decides,
+  as in 3.7 (a 16 x slots default refused 75-85% of a burst from idle that
+  3.7.0 served).
+  The early refusals are opt-in (`NAMIDB_ADMISSION_EARLY_REFUSE=1`); the
+  default admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`) stays 30 s,
+  at most half the time limit, as in 3.7 (with the refusals on and a 10 s
+  window by default, release candidates refused a read queued behind a
+  15 s statement after 10 s, which 3.7.0 answered after 13.7 s).
+- **Adaptive read slots.** Unless `NAMIDB_MAX_CONCURRENT_QUERIES` is
+  set, the read gate grows by an eighth every second while reads queue and
+  the CPUs are under 60% busy (reads waiting on object-store I/O held all
+  two-per-CPU slots with the CPUs idle), keeps a step only while it raises
+  the drain rate, and shrinks when the CPUs pass 85%, after 10 s without a
+  queue, or at once when live memory reaches its bound. It stays between two
+  slots per CPU and `NAMIDB_ADAPTIVE_READ_SLOTS_MAX` (8 x that, at least 32);
+  `NAMIDB_ADAPTIVE_READ_SLOTS=0|1` forces it off or on.
+- **A reserve of read slots for short statements (opt-in).** A statement
+  whose recent executions held their slot longer than `NAMIDB_LONG_READ_MS`
+  (100 ms) takes a permit of the long-read class first:
+  `NAMIDB_LONG_READ_SLOTS` (default 0, no class, as in 3.7; with
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` one per CPU, half the slots, plus the
+  adaptive extra; off when `NAMIDB_MAX_CONCURRENT_QUERIES` is set). One that
+  waited out its admission window for a permit goes on to the read slots
+  without one (with `NAMIDB_ADMISSION_EARLY_REFUSE=1` it is refused,
+  gate `long`). On by default in the release candidates, the class made a
+  long statement wait behind its permits for its whole window where 3.7.0
+  found a free read slot and answered at once.
+- **Admission order.** Memory headroom and the scan permit are now taken
+  before the read slot, so a read waiting for them no longer holds a slot.
+- **A bound on the live memory of admitted reads.** When resident
+  memory outside the caches reaches `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of
+  the memory the process may use (`NAMIDB_MEMORY_MAX_BYTES`, else the
+  container limit or physical memory), new reads wait while at least one
+  read runs, at most their admission window, and are then admitted (with
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` refused with `memory_pressure`,
+  `reason: live_memory`).
+- **The HTTP request cap can wait a bounded time, then refuse (opt-in).**
+  With `NAMIDB_HTTP_SHED=1` a request over `NAMIDB_HTTP_MAX_CONCURRENCY`
+  (1024) waits for a permit at most the admission window
+  (`NAMIDB_QUERY_ADMISSION_WAIT_MS`; `0` refuses at once) and then gets
+  503 `overloaded` (`gate: http`, `reason: queue_full`). By default it
+  waits without a bound in front of the request timeout, as in 3.7.
+  `/v0/livez`, `/v0/health`, `/v0/version` and `/v0/metrics` are outside the
+  cap and answer while it is full, and so are the operator routes
+  (`/v0/admin/flush`, `compact`, `sweep`, `backup`, `restore-points`,
+  `restore`, `queries` and `queries/:id/cancel`), which have a waiting cap of
+  their own (`NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY`, 64). The HTTP and Bolt listeners accept with a
+  backlog of `NAMIDB_HTTP_LISTEN_BACKLOG` (4096; tokio's default was 1024),
+  and the runtime's blocking-thread ceiling is sized above the most reads
+  admission can run at once (at least tokio's 512).
+- **Reads that outlive their client.** `namidb_reads_abandoned_total{stage=queued|running}`
+  counts reads whose client left while they queued or ran; a running one
+  stays in `/v0/admin/queries` with `abandoned: true` until it has really
+  stopped (`namidb_reads_abandoned_running`). A watchdog logs once, at WARN
+  with the statement, every read still running at twice its time limit and
+  counts it in `namidb_reads_overrun_total`. New admission metrics:
+  `namidb_read_slots{kind}`, `namidb_read_slot_adjustments_total`,
+  `namidb_read_queue_depth{gate}`, `namidb_read_drain_per_second`,
+  `namidb_read_admission_refusals_total{gate,reason}`,
+  `namidb_read_admission_wait_seconds`, `namidb_reads_isolated`,
+  `namidb_read_live_memory_bytes{kind}`.
+- **The memory ceiling guards the memory in use, not the resident
+  set.** `NAMIDB_MEMORY_MAX_BYTES` is compared with live heap bytes (a
+  counting wrapper around the allocator) plus shared resident pages plus
+  the start-up baseline. Memory the allocator keeps after it was freed no
+  longer refuses or stops statements: RSS at the ceiling makes every
+  runtime thread return its free pages (a purge) and is sampled again; RSS
+  at 105% of the ceiling is a backstop that refuses and, as on the old
+  basis, clears the caches. At the ceiling only the running statement
+  holding the most working memory is stopped (any growing one after 1 s).
+  `NAMIDB_MEMORY_GUARD_BASIS=rss` restores the 3.7 guard. The 503 body adds
+  `details.basis` (`in_use`, `rss`, `rss_backstop`) and
+  `details.rss_bytes`; `details.reason` stays `process_ceiling`. The read
+  admission live bound (above) compares the same measure. Measured (2 CPUs,
+  50,000 NQ passages, 60 sequential BM25 k=40): at a 64 MiB ceiling 60 of
+  60 answered (6 of 60 before; the rest were `memory_pressure`); at 128,
+  256 and 512 MiB all answered on both. At 20,000,000 bytes, under the
+  process's own footprint, every BM25 is still refused, and RETURN 1 is now
+  refused too (0 of 20, was 18 of 20): the idle RSS (21.3-21.9 MB) stays
+  above the 21 MB backstop. On a 4.8 GiB ceiling with 2 CPUs (a 6 GiB
+  container) and 4 hybrid k=40 + 1 chained OPTIONAL MATCH clients over 200,000
+  passages with embeddings, neither build refused anything (0
+  `memory_pressure` before and after, so that report did not reproduce
+  here); peak RSS 1,375 MiB against 1,888 MiB, 1,212 against 1,792 MiB at
+  the end; hybrid 47.1/s against 47.7/s (37.6/s against 39.3/s with 8 + 2
+  clients; single runs). Counting costs nothing
+  measurable: vector search k=10 at 64 connections on 16 cores ran
+  2,516/s counting, 2,491/s with the wrapper only forwarding and 2,487/s
+  before this change (3 rounds each, spread about 2%; measured with an
+  earlier out-of-line wrapper that skipped the count with
+  `NAMIDB_MEMORY_GUARD_BASIS=rss`; the released wrapper counts with `rss`
+  too, since checking the switch at every allocation would cost more than
+  the count, and nothing reads it).
+- **Small engines.** Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0`
+  turns it off): freed memory goes back at once from 30 % of the ceiling
+  in use (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`, until under 25 %; the
+  purge delay otherwise stays 10 s, see **Fixed**), a statement's
+  guaranteed share of the query pool is min(budget/8, pool/16, 64 MiB),
+  caches are reclaimed at 85% (was 90%) and idle runtime threads leave
+  after 10 s (was 60 s; `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`). At every
+  ceiling a concurrent write's fork reserves
+  at most 1/16 of the ceiling for its projected growth.
+- **Retained memory is returned.** The watchdog purges when RSS minus
+  in use is above 10% of the ceiling (at most every 5 s) while the
+  allocator returns memory at once (from 80 % of the ceiling resident, or
+  on a small engine from 30 % in use; before the final 3.8.0 change it
+  purged at any level, which made reads far from the ceiling fault their
+  memory in again and, on a 9 GiB engine whose retained memory sat in
+  huge pages, purged every 5 s for nothing while idle) and, under an
+  8 GiB ceiling, once per idle period after 2 s with no statement running
+  or started. After a 20 s burst of 8
+  hybrid k=40 clients on a 6 GiB container, RSS fell from 943 to 860 MiB in
+  1 s and to 730 MiB in 30 s (before this change: 1,078, then 937 MiB after 30 s).
+  What stays (about 300 MiB over 420 MiB in use) did not go with more
+  purges; most likely pages that still hold a live block, which mimalloc
+  cannot return (not verified). The design's "retained memory gone within
+  5 s" was not reached.
+- **Storage format 5.** While `NAMIDB_COMMIT_ACK=body` is on, every
+  manifest is stamped format 5, so 3.7 refuses a namespace whose newest
+  commits may still lack their pointer. A 3.8 writer started in `pointer`
+  mode relaxes an exact 5/5/5 stamp back to what the contents need, at its
+  claim (`NAMIDB_STORAGE_FORMAT_RELAX=0` keeps it). A server claims a
+  namespace only when it opens it (a `--multi-tenant` server when a request
+  does, after the first reads), and a body-mode server stopped mid-claim can
+  leave a format-5 body above the pointer, so rolling back to 3.7 from `body`
+  mode takes the new one-shot step `namidb-server --store <uri>
+  [--multi-tenant] --prepare-rollback` (pointer mode, every server stopped):
+  it claims every namespace whose current manifest or a body above its
+  pointer is stamped exactly 5/5/5, opened by a request or not, prints one
+  line per namespace and exits 0 only when 3.7 can open them all (2 when
+  one still needs format 5 or failed, 3 when it found no namespace: a
+  wrong store URI or `ns=`, or an empty store). See
+  `docs/commit-ack.md`.
+  - `NEWEST_STORAGE_FORMAT_VERSION` is now 5, so `/v0/version`
+    `build_newest_storage_format` reports 5. With the setting off, nothing 3.8
+    writes needs format 5.
+  - The janitor keeps the WAL segments and objects of manifest bodies above
+    the current pointer, whatever their age.
+  - Multi-tenant eviction settles an owed pointer before it lets the
+    namespace go.
+- **The periodic orphan sweep also runs under sustained ingest.**
+  Before, it waited for the compaction scheduler to go idle with no limit.
+  During a long load the scheduler never goes idle, so the sweep never ran
+  and superseded objects (merged-away SSTs, flushed WAL segments, retired
+  manifest versions) piled up in the store. The restore point window
+  refresh and the read-fence probe of the same loop stopped with it. Now
+  the sweep waits at most
+  `NAMIDB_SWEEP_IDLE_WAIT` (default `30s`) for idle. After that it takes the
+  maintenance guard between two passes: it does not queue on the guard
+  (a queued sweep would hold back the first base of a new index), it
+  waits for the compaction steps in flight to install, and the compaction
+  worker starts no further step while it waits; an admin drain or the
+  first-build lane lets it in after its current pass (the sweep then runs
+  under the budget below, also when the compaction worker is idle). A pass
+  of the compaction worker is a chain of steps (search delta runs, base
+  builds, the Nodes and edge merges), each with its own basis and install;
+  under sustained ingest one pass can run for many minutes, and a sweep
+  that waited for the whole pass did not run for the last 10 minutes of a
+  21-minute load. Every step, drain pass and first-build pass holds the
+  guard from its basis to its install, so none is between an upload and
+  its install while the sweep deletes. In a 21-minute load of 8 writers
+  with a replica, the engine on 3 CPUs (the build before this change and
+  this one at the same time on separate CPUs, twice, the CPUs swapped
+  between the runs), the longest stretch of the load without a sweep went
+  from 12.0 and 4.7 minutes to 7.6 and 3.7 minutes, the sweeps freed 1.7
+  and 1.5 GB during the load instead of 1.0 and 0.7 GB, and the store held
+  9.0 and 5.7 GB at the end of the load instead of 10.7 and 6.8 GB; the
+  rows written differed by 1.1 % and 0.1 %. A single step can still run
+  for minutes (the 7.6 minutes above were one Nodes merge under that write
+  load, and a sweep waited 4.4 minutes behind one merge in a later run), so
+  the sweep no longer waits for it: when the gate has not come within 5 s
+  (counted inside `NAMIDB_SWEEP_IDLE_WAIT`), the sweep runs beside the
+  steps in flight without the gate. It then normally starts within
+  `NAMIDB_SWEEP_IDLE_WAIT` (30 s by default) of being due, whatever step
+  runs, and the worker's next step does not wait for it; a process starved
+  of CPU starts it later (in a replica soak during machine-wide stalls,
+  waits of 37-69 s were seen, and the build before waited up to 157 s in
+  the same stall). Beside
+  steps, nothing a running or about-to-commit step reads or writes is
+  deleted: every step is registered from before it takes its basis to
+  after it installed or discarded its uploads; the sweep keeps everything
+  the basis manifest of each step in flight references (and that manifest
+  body), and a basis whose body is missing stops the sweep before it
+  deletes anything; it keeps every unreferenced SST object younger than
+  the oldest step in flight plus 15 minutes (a margin for clock skew, as
+  for a full-text re-analysis), so an upload not yet installed stays
+  whatever `--sweep-min-age` says. A step's age is the larger of its age
+  on the monotonic clock and on the wall clock the sweep judges object
+  ages by, so a forward wall-clock step (or a suspend) on a local-disk
+  store, which makes uploads look older, makes the step look older too
+  (the same for a full-text re-analysis); before, with a
+  `--sweep-min-age` set below the jump plus 15 minutes, such a jump could
+  expose an upload of a running step. It leaves `build/` and restore
+  point thinning to a sweep that holds the gate. A true orphan older than
+  that is still removed. Tests hold a long merge before it reads its
+  inputs (with its inputs merged away by another compaction meanwhile),
+  while it writes its outputs, between its upload and its manifest commit
+  and between the body and the pointer of that commit, run a sweep there,
+  and then let it finish or kill it and reopen the store: every object a
+  manifest or the step references is still there, the true orphan and the
+  dead step's uploads are gone, and every row reads back.
+  `NAMIDB_SWEEP_BESIDE_STEPS=0` restores the wait for the gate without a
+  bound. The restore point window refresh between sweeps no longer waits
+  for the gate at all (it deletes nothing); it and every sweep take a
+  separate per-namespace sweep slot instead, so two of them never run at
+  once. The
+  search delta runs beside a long step go on while a sweep waits (a sweep
+  cannot get in before the long step ends anyway), so the indexes' delta
+  segments do not pile up toward their ceiling meanwhile. A sweep taken
+  between passes, or beside steps, runs for at most
+  `NAMIDB_SWEEP_BUSY_BUDGET` (default `5s`) and the next tick resumes it:
+  it deletes up to 16 objects at once (never past a pin re-check) and
+  starts no retired-manifest load past the middle of the budget. Listing
+  the store is not cut short, so with very many objects such a sweep can
+  run past the budget, as can a sweep in a process starved of CPU (one
+  sweep beside steps took 450 s during a machine-wide stall in a replica
+  soak; every other one took under 8 s). The sweep's log line says
+  whether it ran beside steps (`beside_steps`) and how long it took
+  (`elapsed_ms`).
+  The retention horizon, the age guards and the restore point window are
+  unchanged. New metrics: `namidb_sweep_periodic_total{entry="idle"|"between_passes"|"beside_steps"}`,
+  `namidb_sweep_periodic_wait_seconds_total` and
+  `namidb_sweep_periodic_last_start_seconds`.
+  Measured with a small-L0 ingest setup (1.5 M documents
+  with 64-dim vectors, the engine pinned to 4 CPUs, store 30 ms away,
+  `NAMIDB_COMPACTION_INTERVAL=30s`) and
+  `NAMIDB_SWEEP_SUPERSEDED_MIN_AGE=60s` (the default is `1h`), one run
+  each. With the sweep unbounded (the first version of this change) each
+  sweep between passes kept the next pass waiting 10-33 s; the load took
+  745 s with 44 L0 refusals and a p99 of 9.2 s, and the store held
+  4,606 MB after a 240 s idle. With the budget the sweeps held it
+  1.5-5.1 s; the load took 589 s with 20 refusals and a p99 of 1.2 s, and
+  the store held 8,832 MB after the idle. The budget trades space
+  reclaimed during the load for ingest speed; what is left waits for later
+  sweeps. With the default `1h` the same load freed nothing during the load
+  or the idle (so all the 60 s runs freed was superseded objects past that
+  age) and the store held 14,829 MB after it. A load longer than an hour
+  frees what was superseded more than an hour earlier; that was not
+  measured. With the default 300 s interval the
+  sweep runs at most once per 5 minutes.
+  A read replica (`--role replica`) now moves its retention lease up to
+  the oldest version one of its reads still uses within 10 s (one small
+  write per 10 s while new versions arrive, none while idle). The lease
+  only moved when it was renewed, once per half its 15-minute TTL, so
+  during a load the sweep could free nothing the replica had already left
+  behind. In a 21-minute load of 8 writers (an 8-dimensional vector index
+  and a full-text index, the settings above; mean of the store sizes
+  sampled every 30 s while it held 6 to 7 M documents) the
+  store held 24.6 GB with a replica before this change and 12.9 GB with one
+  after it, against 14.8 to 20.9 GB in three runs without a replica
+  (3.7.0: 17.9 GB with a replica, 17.6 GB without). A version a replica
+  read still uses is never freed.
+- **A statement fetches each bloom of a compacted-away SST once.**
+  Installing a compaction prunes its inputs from the shared SST cache and
+  stops the cache admitting them again. A statement whose snapshot was
+  taken before the install still reads those inputs, and it fetched the
+  same bloom side-car again for every key it looked up. With 64
+  connections of 500-row relationship batches and a store 30 ms away, a
+  compaction during a 60 s run made 2,000-92,000 bloom GETs and a p99 of
+  up to 117 s before this change (3.7.0 did not compact during that run). The snapshot now keeps such blooms itself (at most
+  4 MiB and 128 blooms, dropped with the snapshot). In the same run, bloom
+  GETs fell from 75,327 to 114 and the batches went from 11.9 to 14.1 per
+  second (p99 74.9 s to 18.6 s). New metric:
+  `namidb_snapshot_bloom_memo_total{outcome="hit"|"kept"}`.
+
+- Vector search: `NAMIDB_VECTOR_RERANK_FIRST=half|bound` (opt-in)
+  re-ranks a smaller first exact wave for `k <= 128` (`half`: `4k` rows for
+  `k >= 32`; `bound`: `max(2k, k + 16)`; both plus every candidate whose
+  code bound reaches the `k`-th best estimate) instead of 3.7's `8k`. They
+  re-rank fewer rows (`bound` at `k = 100` on a 200k x 768 set: 425 instead
+  of 799) but give up the rows of the wider wave whose probabilistic code
+  bound failed (0.1-0.5% recall@k measured), so the default stays 3.7's.
+  (An earlier 3.8 build made `half` the default after measuring it on real
+  embeddings; the release verification measured it less accurate than
+  3.7.0 and it is opt-in again; see below.)
+- Vector search: `NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1` (opt-in) makes the
+  member scan of a filtered search (the pass over the index's codes that
+  answers a filter whose members an ANN probe keeps missing) return the
+  exact top-`k` of the filter's members. By default, as in 3.7, it
+  re-ranks the rows whose code estimate, widened by twice its statistical
+  error bound, can still reach the `k`-th best, and that bound now and
+  then misses a true top-`k` member (see **Known limits**). With the
+  setting the bound is the code's worst-case error, and every row inside
+  it is re-ranked with no cap on their count. Measured on synthetic sets
+  (300,000 rows, 200 queries, one machine, default and exact runs
+  alternated): 2-10 times as many rows read and scored exactly at 16-64
+  dimensions and 1.8-5.1 times the member scan's warm latency (5.1 times
+  at 32 dimensions, 1.5-2.3 times cold); at 384 dimensions 3.9 times the
+  rows and 2.8 times the latency, most members being re-ranked. The
+  uncapped candidate list (one entry per admitted row) is not charged to
+  the search workspace's plan, so for a large tight member cluster it can
+  grow past the search's planned share. The default stays 3.7's.
+- Vector search: `NAMIDB_VECTOR_EF_NARROWS_PROBE=1` (opt-in) lets an `ef`
+  below the default 64 narrow the probe in proportion (`ef: 16` probes a
+  quarter of the 128-leaf floor), as the procedure documentation always
+  allowed. By default the floor applies to every `ef` up to 512, as in
+  3.7, so `ef` 16 or 32 probes and answers what `ef` 64 does; `ef` 64 and
+  above probe exactly what 3.7 probed. Measured over the index 3.7.0 built
+  (Cohere 200k x 768, 1,000 queries), recall@k at `k` = 1 / 10 / 31 / 50 /
+  100: 3.7.0 at `ef` 16, 32 and 64 alike 0.9900 / 0.9842 / 0.9775 / 0.9739
+  / 0.9655; with the narrowing, `ef` 16 0.9300 / 0.8852 / 0.9321 / 0.9603
+  / 0.9655 and `ef` 32 0.9760 / 0.9504 / 0.9345 / 0.9603 / 0.9655 (at
+  `ef` 16 half of the `k = 10` answers differ from 3.7.0's). An earlier
+  3.8 build narrowed by default. (An opt-in floor in rows for an index with
+  RaBitQ codes and a search of fewer than 32 neighbours,
+  `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast`, probes fewer rows at `ef` 64; see
+  below. By default, and for a search of 32 or more neighbours, an
+  int8-only index and `NAMIDB_VECTOR_MIN_NPROBE`, the width is 3.7's.)
+- Vector search: `NAMIDB_VECTOR_PROBE_FLOOR_ROWS` sets the probe floor
+  in rows instead of leaf pages (unset keeps the 128-page floor), the setting
+  to calibrate a narrower floor on a real corpus. (Its calibration is the
+  opt-in `fast`, see below.)
+- Vector search: the RaBitQ probe rotates the query once per search
+  (`P(q - c) = Pq - Pc`) and scans each probed page from 4-bit lookup tables
+  quantized to bytes, 32 rows per shuffle (NEON on aarch64; AVX2 on x86-64
+  when the CPU has it, chosen at run time; a portable loop otherwise). A row
+  is skipped only when its quantized estimate, with the table's computed
+  error bound added, cannot reach the threshold; every other row is scored
+  from the exact table, so the candidates, their bounds and the answers are
+  those of the exact table (no bound widening). `NAMIDB_VECTOR_FASTSCAN=0`
+  restores the 3.7 scan.
+- Vector search: probed pages are kept decoded (codes transposed,
+  factors, rotated centre; checksummed once) in a new cache tier
+  `vector_scan_pages`, `NAMIDB_VECTOR_SCAN_CACHE_BYTES` (default a sixteenth
+  of `NAMIDB_CACHE_MAX_BYTES`, in addition to it; about 120 bytes per 768-d
+  row), evicted by a clock across readers and emptied by the memory guard. A
+  page the tier cannot hold is scanned the 3.7 way.
+- Vector search: a re-ranked row is scored in one pass (exact score and
+  estimator quality from the same sums, the same bits as before) and its
+  check against its code sums in four lanes without a division per
+  coordinate; those loops and the page preparation use NEON or AVX2 and
+  return the portable loop's bits.
+- Measured on two 200k x 768 sets (single thread, aarch64, warm cache,
+  300 queries, same bases and truth, interleaved runs): warm p50 at `k = 10`
+  9.8 ms to 3.5 ms and 10.5 ms to 4.7 ms, at `k = 100` 20.2 ms to 9.8 ms
+  and 25.6 ms to 15.3 ms; recall@k and re-ranked rows unchanged (0.9353,
+  0.9143, 0.8926, 0.8720); cold queries unchanged (they are bound by store
+  round trips). The scan stage (probe scoring with page preparation) went
+  from 7.8-9.0 ms to 2.3-3.4 ms per query.
+- Full-text search: MaxScore now takes queries of up to
+  `NAMIDB_TEXT_MAXSCORE_MAX_TERMS` distinct terms (default 256, range
+  2-4096; 3.7: a fixed 64). A 65-term query no longer falls to the block-max
+  window scorer, which walked the whole posting list of every common word one
+  store round trip at a time. Hits and scores are unchanged, bit for bit.
+  Queries of up to 64 terms keep 3.7's round sizes; beyond 64 terms on a
+  search workspace under 512 MiB the rounds shrink with the term count, so a
+  256-term query reserves under a quarter of a 256 MiB workspace.
+- Full-text search: the window scorer (phrase queries, queries over the
+  MaxScore limit, `NAMIDB_TEXT_MAXSCORE=0`) sizes each cursor's read-ahead
+  in proportion to its list's bytes (3.7: 8 MiB / terms each), a store round
+  that one cursor needs also tops up every other cursor below half its window
+  (paused while pruning skips blocks), and when all of a query's lists fit
+  `NAMIDB_TEXT_QUERY_PREFETCH_BYTES` (64 MiB, at most an eighth of the search
+  workspace) they are read in the first round. It no longer scans every
+  cursor twice per scored document to find the next due block.
+- Full-text search: a phrase query's window scorer jumps to the next
+  document that holds every phrase term. It walked the union of every
+  query term's postings and checked the phrase at each document, so a
+  phrase of a common word and a rarer one decoded, positions included,
+  every block of the common word. A document can match only at or after
+  the largest next document of the phrase terms' cursors, so every cursor
+  now moves there and drops the blocks wholly before it unread. Hits and
+  score bits are unchanged (tests compare with the exhaustive merge and
+  with the walk over every candidate). With the decoded-block change below,
+  measured paired on one 800,000-passage index written by 3.7.0 (every
+  server on the same 5 CPUs, one statement at a time, 2 passes of 100
+  two-word phrases, same toolchain): the median phrase read took 0.25 of
+  the time of the build before and 0.26 of 3.7.0's (two copies of the
+  same build: 0.99, p10-p90 0.94-1.01), with identical answers; plain and
+  prefix reads stayed inside the copies' spread.
+- Full-text search: the decoded-block cache also keeps a phrase term's
+  posting blocks decoded with their positions (3.7 cached only the blocks
+  without positions, so every phrase read decompressed and parsed its
+  phrase terms' blocks again). The two forms are separate entries under
+  the same budget, checksum check and accounting; a read finds only the
+  form it asked for. `NAMIDB_TEXT_BLOCK_CACHE=0` turns both off.
+- Full-text search over unflushed documents: the phrase check compares a
+  document's token window only where its first token matches (one slice
+  comparison per window was about a tenth of a phrase read's CPU during a
+  load).
+- Sizing estimates of a label (how a search loads its hits, how a filter
+  is resolved) read the number of unflushed node rows from a count the
+  memtable keeps up to date with every write, flush and restore, instead
+  of walking every unflushed node row on each read; the number is the
+  same.
+- Full-text search: new storage error `SearchQueryTooExpensive`
+  (deterministic; change the query, do not retry), raised before any posting
+  is read only when an operator opts in: when a query has more distinct
+  analysed terms than `NAMIDB_SEARCH_TEXT_MAX_TERMS` (default `0`, no limit;
+  phrase words count, and each prefix `foo*` counts once, not its up to 64
+  expansions, so a statement answers or fails the same way with or without
+  the full-text index), or when a multi-term window-scorer search would walk
+  more than `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (default `0`, no limit) of
+  one segment's postings. A query whose term statistics do not fit the
+  search workspace goes to the exact flat scan of the whole label, as in
+  3.7 (the release candidates refused it). It answers 422
+  `query_too_expensive` over HTTP (Bolt `ResourceLimitExceeded`; see the
+  error contract above). Every
+  posting store round now checks the statement deadline and cancel flag
+  first.
+- Full-text search: the decoded-block cache takes read locks for
+  lookups, counts hits and misses per shard, marks an entry referenced only
+  when the clock cleared it, and the first-round planner checks presence
+  without counting a lookup: 1,195 lookups per NQ query instead of 2,020.
+- Measured on 200,000 synthetic passages (45 % function words) behind a
+  store with 20 ms added latency, engine on 2 CPUs, k = 40, cold engine,
+  median of 3 interleaved runs (before / after this change): 64 terms 2.9 s
+  / 2.4 s (same 8 store rounds); 65 terms 5.6 s / 2.8 s; 90 terms 8.6 s /
+  3.7 s; 121 terms 16.0 s / 6.5 s (307 dependent window rounds / 20 MaxScore
+  batches and 1); 200 terms 26.8 s / 9.1 s; 300 terms 40.8 s / 9.2 s (1,063
+  window rounds / 11); 1,100 terms more than 120 s / refused in 42 ms with no
+  store read. `NAMIDB_TEXT_MAXSCORE=0` at 121 terms: 12.8-15.2 s / 5.2-5.6 s
+  (307 window rounds / 12). On BEIR NQ (200,000 passages, 1,000 queries,
+  k = 100) the top-10 hits and scores of every query are identical and
+  nDCG@10 stays 0.5718.
+- Full-text search: a decoded posting block (what search cursors hold
+  and the `text_blocks` cache keeps) is stored as columns: `u32` ordinal
+  offsets from the block's first ordinal (`u64` when a block spans more than
+  `u32::MAX` ordinals), `u16` term frequencies (`u32` when the block's largest
+  does not fit), `u32` document lengths, and positions only for the terms a
+  phrase reads. 10 bytes per posting instead of 40, so the `text_blocks` tier
+  holds about four times as many blocks in the same budget; the search
+  workspace models 16 bytes per decoded posting instead of 40. Scores are
+  computed from the same values and are identical bit for bit; nothing on
+  disk changes.
+- Full-text search: MaxScore scores its essential terms window by window
+  (up to 4,096 ordinals, cut at the end of every participating essential
+  block) instead of document by document through a heap. A window whose block
+  bounds (essential blocks plus the overlapping non-essential blocks) cannot
+  reach the top-k threshold is skipped without reading it: block-max pruning
+  on the essential lists, which 3.7 did not do. Hits and scores are identical
+  to the 3.7 loop's, which `NAMIDB_TEXT_BULK_SCORER=0` restores. New metrics
+  `namidb_text_postings_scored_total` and `namidb_text_bulk_windows_total
+  {outcome="scored"|"skipped"}`.
+- Measured on BEIR NQ (200,000 passages, 1,000 queries), engine on 2 CPUs
+  with a 768 MiB cache (a 19 MiB `text_blocks` tier), warm, k = 10, median of
+  3 interleaved runs on a loaded shared host (before / after this change):
+  engine CPU per query 37.7 / 20.5 ms at one connection and 39.6 / 19.4 ms at
+  16; 22.8 / 36.1 q/s at one connection and 45.7 / 88.5 q/s at 16;
+  `text_blocks` hit ratio 24.5 % / 74.4 % (k = 100 run). Nearly all of the
+  gain is the compact columns; there the window scorer alone (against
+  `NAMIDB_TEXT_BULK_SCORER=0`) changed CPU per query within noise at k = 10
+  and saved 5-10 % at k = 100 (3 of 3 pairs), because most of a search's CPU
+  is completing candidates from non-essential blocks, not merging essential
+  lists. Re-measured on the final build (same set, engine on 2
+  CPUs of a shared host, 3 interleaved pairs, each run 2,000 queries
+  at one connection and 2,000 at 16). At k = 10 with the same fixed 18 MiB
+  tier (`NAMIDB_CACHE_ELASTIC=off`), the window scorer decodes about 5 % more
+  posting blocks (1.97-1.98 M against 1.88-1.89 M tier misses per run) and
+  walks 11 % fewer postings, and its CPU per query is about the same: 9.8-9.9
+  ms against 9.8-10.0 ms at one connection (one bulk run at 12.6 ms) and
+  10.3-10.4 ms against 10.5-10.7 ms at 16. With the elastic budget, which grew
+  the tier to 79-83 MiB, it used 2.7-2.9 ms against 3.2-3.5 ms at k = 10 and
+  3.5-4.0 ms against 4.6-5.0 ms at k = 100, at either connection count. A
+  window loads its essential blocks up front, so a term that leaves the
+  essential set inside a window may have one block loaded that the 3.7 loop
+  would not have read. In the test corpus a query fetched at most 11 % more
+  blocks than the loop, and every `k` fetched fewer in total. Behind a store
+  with 20 ms added latency, 200 cold queries took a median 31.0 / 23.6 s.
+  nDCG@10 stays 0.5718 and every query's top-10 hits and scores are identical.
+- Search workspace: a search no longer waits for its read-ahead. The
+  bytes it cannot do without (one page of each kind, the posting cursors'
+  current blocks and windows, a 1 MiB MaxScore fetch round, heaps, filters)
+  are still reserved through the fair queue, up to the statement's deadline;
+  vector batches and re-rank waves beyond one page, VG6 scan waves beyond one
+  page, MaxScore fetch rounds beyond 1 MiB and the first posting round are
+  taken only from workspace that is free at that moment, never from the
+  pool's last planning share, and the segments of one index search
+  (`search.vector`, `search.bm25`, each leg of `search.hybrid`) hold at most
+  one planning share of read-ahead together. A trimmed grant runs smaller
+  batches; results are identical. `NAMIDB_SEARCH_READAHEAD_WAIT=1` restores
+  3.7's waiting. The MaxScore fetch-round reservation is also capped by what
+  the query's posting lists hold in all (a short-list query reserved up to
+  32 MiB it could never fill).
+- New metrics: `namidb_search_workspace_readahead_trimmed_total`,
+  `namidb_search_workspace_readahead_bytes_total{kind="wanted"|"granted"}`,
+  the histogram `namidb_search_workspace_wait_seconds` (waits for required
+  bytes), and the histogram `namidb_search_hybrid_seconds{part="dense"|
+  "sparse"|"hydrate"|"total"}`.
+- Measured: 200,000 NQ passages with 768-d Cohere embeddings, engine on
+  2 CPUs (256 MiB workspace, 768 MiB cache), store behind 20 ms added
+  latency, 60 s of 8 closed-loop `search.hybrid` (k = 40) next to one
+  closed-loop 60-term `search.bm25`, two interleaved runs each on a loaded
+  shared host (before / after this change): contended reservations 35-39 %
+  / 0 %, hybrid 5.2-6.0 / 6.9 statements/s, hybrid p50 1.33-1.49 / 1.02-1.07
+  s, 60-term BM25 p50 2.25-2.46 / 1.52-1.78 s; one hybrid alone reserved
+  110 / 93 MiB at its peak. With `NAMIDB_SEARCH_READAHEAD_WAIT=1` the same
+  run still had 11 % contended reservations (7 s of waiting) at about the
+  same throughput: on 2 CPUs the CPUs, not the pool, bound once the
+  reservations fit. Every hybrid, vector and BM25 result was identical.
+  At the big-set size (825,000 synthetic documents with 768-d
+  vectors and about 900-word bodies, engine on 12 CPUs, a 2 GiB workspace, a
+  local file store, 60 s runs), a 70/30 BM25/hybrid mix at 64 connections had
+  0 contended of 114,932 reservations and no waits, trimmed read-ahead 8,041
+  times (89 % of the wanted bytes granted), peaked at 99.6 % of the workspace
+  and kept the engine 99 % busy (313 BM25 and 132 hybrid statements/s); BM25
+  alone at 64 connections had 0 contended of 247,271 at 94 % busy. Charging a
+  cached block once per statement and resident scan pages without a
+  reservation were therefore not needed there. A run started right after the
+  bulk load is not counted: 31,500 unflushed documents sent every full-text
+  read to the exact scan until the early flush finished, and its statements
+  failed with memory pressure meanwhile. With the shared analysis of
+  unflushed documents (see **Fixed**), two runs of that scenario (31,500
+  extra documents, a restart, then the mix at 64 connections for 60 s)
+  had 5 errors in 22,836 statements and 55 in 20,231 (memory pressure,
+  overloaded read slots and client timeouts, most in the last 10 s; those
+  runs also had 25 and 23 searches that outgrew their memory model and fell
+  back to the exact scan, see **Fixed**, and the run with no extra
+  documents had neither), against 627 answers and repeated memory-pressure
+  refusals on 3.7.0.
+- Range cache: with an NVMe tier, the RAM reserved for Foyer's
+  persistent index now follows what the index holds (128 bytes per entry or
+  the measured tables, plus a quarter, plus 64 MiB, never more than the
+  full-device bound) and the RAM page tier is resized as the device fills.
+  3.7 always reserved the bound for a device full of its smallest entries,
+  which took 6.7 GB of a 15.4 GB assignment for a 3.4 TB device holding
+  28 GB. Measured with a sparse 512 GiB device, 4 GiB cache maximum and a
+  1.5 GiB range request: RAM page capacity 0.47 GiB instead of 0.30 GiB
+  (index reservation 64 MiB instead of 270 MiB).
+  `NAMIDB_NVME_CACHE_INDEX_RESERVATION=full` restores 3.7. A device whose full bound and buffers would
+  take more than half of the range assignment is lowered at start (3.7 only
+  when they did not fit at all), with a warning naming the settings.
+  New gauges: `namidb_range_cache_bytes{tier="ram",
+  kind="persistent_index_full_estimate"}` and
+  `namidb_range_cache_nvme_index_entries`; `kind="persistent_index_estimate"`
+  is now the reservation in effect.
+- Range cache: the default range-page request is the larger of 1.5 GiB
+  and a quarter of `NAMIDB_CACHE_MAX_BYTES` (3.7: 1.5 GiB whatever the
+  maximum). At a 16 GiB maximum with a sparse 512 GiB device the range
+  assignment is 3.25 GiB instead of 1.22 GiB and the RAM page capacity
+  3.16 GiB instead of 0.19 GiB. An explicit
+  `NAMIDB_RAM_PAGE_CACHE_MAX_BYTES` is kept.
+- Range cache: counters. A read too small for the device that is
+  served from the device-sized span around it is now a `disk_hit` (3.7
+  counted it as a miss and an object-store fetch, so
+  `namidb_range_cache_lookups_total{outcome="disk_hit"}` read 0 on graph
+  workloads while the device answered half the misses);
+  `namidb_range_cache_remote_fetches_total` counts one per object-store read
+  (reads that join a span or coalesced run another read is fetching are
+  misses, not fetches); a coalesced read no longer counts its lookup twice.
+  On a graph read run behind 20 ms store latency (second pass, 256 MiB
+  cache maximum, 4 GiB device), 3.7 reported 15,213 remote fetches and
+  10,092 disk hits for 206 object-store range reads; 3.8 reports 177 remote
+  fetches for 177 reads and 24,923 disk hits.
+- Range cache: the RAM tier evicts with S3-FIFO over up to 64 shards,
+  except a tier under 256 MiB in front of a local store, which keeps LRU
+  (3.7: LRU over 8 at every size; see **Breaking and behaviour changes**
+  for why). A hit takes the shard's read lock instead of its write
+  lock, and a small probation queue keeps pages read once from pushing out
+  pages read again. Graph point reads with the working set resident (2 GiB
+  cache maximum, 16 cores, 64 connections): 65,000-66,000 statements/s at
+  0.223-0.226 ms CPU per statement against 64,000-64,700 at 0.233-0.235 ms
+  for 3.7, p99 of a person's friends 3.5 ms instead of 4.4 ms; the same
+  build with LRU over 8 shards gave 64,200 at 0.235 ms. In the other warm
+  phases the gain is within run-to-run variation (two runs a side). With a
+  RAM tier much smaller than the working set (256 MiB maximum, every
+  statement waiting on the store) 3.8 was slower than 3.7 in every phase of
+  both runs, by 0.3-4.5 % statements/s (e.g. 498.6-501.6 against
+  507.0-510.8, and 483.0-493.3 against 495.5-500.3), with 0.5-6 % more
+  object-store reads per statement. The cause is the cache-budget floors
+  below, which shrink the range tier from 41.9 to 38.8 MiB at that maximum,
+  not the eviction policy: at that size LRU over 8 shards was 0-4.7 %
+  behind S3-FIFO over 64 per phase (one LRU run against the first S3-FIFO
+  run; 2.3-4.3 % against the second). In front of an object store, as in
+  this run, the default keeps S3-FIFO at every tier size (see **Breaking
+  and behaviour changes**); with `NAMIDB_RANGE_CACHE_EVICTION=lru` this
+  graph read gave 480.5 / 474.3 statements/s in the second and third warm
+  phases over 8 shards and 485.3 / 474.9 over 64, against 498.6 / 483.0
+  with S3-FIFO and 507.0-510.8 / 495.5-500.3 for 3.7 (one LRU run each). On the
+  same graph set over a local store at that maximum (a 1 GiB engine; three
+  passes of 12,000 statements at 16 connections; two runs of each build)
+  LRU kept S3-FIFO's hit ratio and store reads: in the repeated pass
+  0.716-0.719 of the lookups hit and 4.04 range reads went to the store
+  per statement, against 0.721-0.722 and 4.02-4.04 with S3-FIFO and
+  0.654-0.655 and 5.19 for 3.7.0. That run was bound by its client (about
+  6,500-6,950 statements/s for every build), so it compares reads, not
+  time. `NAMIDB_RANGE_CACHE_EVICTION=lru` and
+  `NAMIDB_RANGE_CACHE_SHARDS=8` restore 3.7.
+- Cache budget: when the tier requests do not fit
+  `NAMIDB_CACHE_MAX_BYTES`, the proportional split now keeps each tier at a
+  working floor (or its own smaller request): SST bodies and edge readers
+  `min(128 MiB, max/16)`, SST metadata and bloom filters `min(64 MiB,
+  max/32)`, the path registry `min(32 MiB, max/64)`, decoded search indexes
+  `min(256 MiB, max/8)`; the rest is shared by the other tiers. An explicit
+  budget below its floor is kept, with a warning (a floor never overrides
+  an operator's value). At small maxima the floors come out of the other
+  tiers: at a 256 MiB maximum the range pages get 38.8 MiB instead of
+  41.9 MiB, which cost 0.3-4.5 % statements/s (0.5-6 % more object-store
+  reads per statement) on an I/O-bound graph read at that maximum (range
+  cache entry above). New metrics:
+  `namidb_cache_tier_floor_bytes{tier}`, `namidb_cache_tier_below_floor{tier}`
+  and `namidb_cache_tier_oversize_rejections_total{tier}` (entries a tier
+  refused because one entry was larger than the tier), the last also as
+  `oversize_rejections` in the cache-tier stats.
+- NVMe tier: reads smaller than a device entry (posting blocks of
+  about 5 KB, 16 KiB vector re-rank pages, index pages, node records) are
+  backed by aligned device extents. Each object is cut into extents of
+  `NAMIDB_NVME_CACHE_EXTENT_BYTES` (default 64 KiB, the last one also takes
+  the tail); a small read that misses RAM is served from its extent(s) on
+  the device, read without admitting the extent to the RAM tier, and a
+  store read of small entries is widened to extent boundaries (at most one
+  extent on each side) and writes the extents of the entries it fetched to
+  the device only. 3.7 used the device only for exact small reads, through
+  spans widened around each read (a read across a 64 KiB boundary got a
+  128 KiB span holding the same bytes again) that were read through the RAM
+  tier and evicted right after; coalesced posting-block reads and coalesced
+  fine-page re-rank reads never used the device, so after every RAM
+  eviction and every restart they went back to the object store. Measured
+  with 200,000 NQ passages and their Cohere embeddings, the store behind
+  20 ms, a 4 GiB device and a 59 MB RAM range assignment (16 cores, 16
+  connections, two runs each, warm pass / pass after a restart): BM25
+  169-191 / 174-195 statements/s became 849-855 / 753-856 (object-store
+  GETs per statement 4.0-4.5 to 0), vector k=10 127-131 / 128-130 became
+  325-327 / 318-320 (GETs per statement 39 to 0; p50 116 ms to 48 ms, CPU
+  per statement 7.0-7.2 ms to 4.0 ms), hybrid k=40 34-35 / 33-36 became
+  66-71 / 66-68 (GETs 141 to 0). The cost is device bandwidth: a 16 KiB
+  page served from the device reads its 64 KiB extent (the vector run read
+  about 1 GB/s from the device). `NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS=off`
+  restores 3.7. New counter `namidb_range_cache_extent_lookups_total{outcome}`.
+  Warm-up spans are now written as extents too, so the warm-up spans a 3.7
+  device holds are not read again after the upgrade (one re-fetch). A
+  RAM-only cache is unchanged (in the same cell without a device, BM25
+  varied from 190 to 640 statements/s between runs of either build; vector
+  and hybrid were within 5 %).
+- NVMe tier: a restart no longer loses device entries. Foyer's block
+  engine took an entry's sequence number before handing it to its flusher,
+  so two threads could deliver entries out of sequence order, and recovery,
+  which stops reading a block at the first lower sequence, dropped every
+  entry after that point in the block. Eight threads writing 192 entries
+  lost 18 to 110 of them in each of 40 restarts; with the vendored
+  foyer-storage now taking the sequence and submitting under one lock per
+  flusher, none in 80. The 3.7 test of small reads after a restart, which
+  failed about one run in ten, passed 100 of 100 runs alone and 240 of 240
+  with twelve at once. Two caches in one process also no longer share a
+  small read's store fetch: the cache that led it wrote the bytes to its own
+  device only, so the other went back to the store after an eviction or a
+  restart (in 3.7.0 too; it took caches over stores holding the same paths
+  and versions, as the tests of one process do).
+- Counters: ranged GETs of coalesced fine-page runs (vector re-rank)
+  are now counted in `namidb_object_store_reads_total{path="range"}` (3.7
+  left them out: the vector run above showed 0 GETs per statement against
+  39 real ones), and a coalesced posting-block read counts a block's lookup
+  once and a span's GET as one store fetch.
+- Filtered vector search: the first filtered search for each filter
+  value after a restart no longer reads the filter's column over the whole
+  label. In 3.7 a filter's exact member set was built from that column the
+  first time a value was seen on a process, inside the statement and its
+  deadline. Concurrent statements read the same column side by side, and a
+  statement that timed out threw its half-built set away; on the labels of
+  a three-node load test of 3.7.0 this read outlasted the 30 s statement
+  timeout. Three changes:
+  - A filter the vector index decides natively (every conjunct a String/Bool
+    equality or `IN` on a property the index keeps postings for,
+    `groups_native == Some(true)`) is answered without the set, which only
+    re-checked native hits. Hydrated rows are still checked against the
+    filter. If a native round under-fills and the member scan is needed, the
+    set is built then. More than `NAMIDB_VECTOR_NATIVE_DELTA_HYDRATE_MAX`
+    (default 4096) unflushed rows keep the set.
+    `NAMIDB_VECTOR_NATIVE_SKIP_MEMBERSHIP=0` (or
+    `NAMIDB_VECTOR_FILTER_LEGACY=1`) restores 3.7.
+  - Any other set over the flushed corpus is built once per process on a
+    background task, single-flight per node-data lineage, filter and
+    watermark. At most `NAMIDB_FILTER_MEMBERSHIP_BUILDS_MAX` (default 2)
+    builds read at once, each with its own memory account and a deadline of
+    `NAMIDB_FILTER_MEMBERSHIP_BUILD_TIMEOUT` (default 300 s). Statements wait
+    for the build only until their own deadline. A statement that times out
+    leaves the build running, so the next statement is answered from it.
+    Closing the namespace cancels the builds. The property-index seek still
+    runs first. Where it declines, a single String/Bool equality or `IN`
+    filter reads its column once as a partition of the property, which holds
+    every value's members (`NAMIDB_FILTER_PARTITION_MAX_VALUES`, default
+    1024, within `NAMIDB_FILTER_CACHE_MAX_BYTES`), so a 64-value tenant column
+    costs one read instead of 64. A kept set whose carry runs past the carry
+    wait is answered by whichever finishes first, the carry or a build of the
+    new corpus. In 3.7 the statement read the column itself. Builds wait
+    in a bounded queue (`NAMIDB_FILTER_MEMBERSHIP_QUEUE_MAX`, 64, and
+    `NAMIDB_FILTER_MEMBERSHIP_QUEUE_MAX_PER_NAMESPACE`, 16) and start in
+    arrival order, their deadline counting from the queue; past the bound
+    a statement reads its filter set itself, as in 3.7, and a build is
+    cancelled when every statement waiting for it has gone.
+    `NAMIDB_FILTER_MEMBERSHIP_BACKGROUND=0` restores 3.7.
+  - At open, after the existing warm-up and in the background, the
+    partition of every vector index's native filter properties is built
+    (`NAMIDB_WARM_FILTER_SETS`, labels up to
+    `NAMIDB_WARM_FILTER_SETS_MAX_ROWS`, default 2,000,000).
+
+  Answers are unchanged: the tests compare every route with the exact member
+  scan, flushed, with unflushed writes and after compaction, for
+  `search.vector` and the hybrid dense leg.
+
+  Measured against a store with 20 ms added latency, using
+  450k `:Doc` nodes with 768-d embeddings and a 64-value skewed `tenant`
+  property that the vector index filters natively. The smallest tenant is
+  about 1 % of the label, so every seek declines. The engine ran on 16 cores
+  with a 2 GiB cache and a 30 s statement timeout.
+
+  | Measure | 3.7 | 3.8 default | 3.8, skip off |
+  |---|---|---|---|
+  | First 90 s after a start (16 connections, 30 % filtered): filtered p99 / max | 1411 / 2982 ms | 618 / 729 ms | 625 / 749 ms |
+  | Same run: column reads | 80 | 0 | 0 (warm partition) |
+  | Same run: engine CPU | 152 s | 77 s | 76 s |
+  | First sighting of each of the 64 tenants, after a restart and 30 s of unfiltered warm-up: p50 / max | 1083 / 1958 ms | 134 / 206 ms | 132 / 206 ms |
+
+  Without the open-time warm-up, 15 of the first 16 statements joined one
+  partition build, and the 64 values cost one read (max 2.7 s once, then
+  p99 723 ms). With every 3.8 switch off, the same binary measured like
+  3.7. `NAMIDB_PROJECTION_SCAN_FANOUT=32` did not shorten the 3.7 column
+  read (first-sighting p50 1081 ms). New series:
+  `namidb_filter_membership_skipped_total{reason}`,
+  `namidb_filter_membership_builds_total{outcome}`,
+  `namidb_filter_membership_partition_total{outcome}`,
+  `namidb_filter_membership_warm_total{outcome}` and the gauge
+  `namidb_filter_membership_builds{state}`.
+- Elastic cache budget: the cache tiers inside
+  `NAMIDB_CACHE_MAX_BYTES` now lend unused room to a tier that is full and
+  missing. In 3.7 each tier kept a fixed share: in the 3-node load test's
+  text cell, 17 GiB of the 24 GiB cache maximum sat idle,
+  most of it in the empty node-view and CSR shares, while the range tier was
+  full. A governor thread moves at most 2 % of the maximum per second
+  (`NAMIDB_CACHE_REBALANCE_MS`) between the RAM range pages, decoded
+  full-text blocks, node views and CSR adjacency. Only free room is lent, never below a quarter of a tier's
+  planned share, and a lender keeps the room its entries would fill to
+  85 % at their peak of the last 30 s (below the 90 % that makes a tier
+  full; the window spans several dead-generation sweeps, so a tier whose
+  superseded node views are dropped every 5 s is not lent out on each dip
+  and taken back on each regrowth, evicting range pages every few ticks).
+  A lender whose entries grow to fill what it kept and that misses, or
+  that refuses a CSR that fits its planned share, takes its share back
+  before any other tier borrows (whatever the borrower's misses), and only
+  what brings its fill back to 85 %, at most a step, so nothing it takes
+  back is lent again on the next tick. Lending alone never makes a lender
+  full, so it is not hungry again until its entries grow, and the targets
+  settle instead of oscillating. A CSR refused while its tier was lent out is built again once
+  the room is back, and the tier is not lent below it again. The sum never exceeds the
+  plan. The SST, search-index, index-page, label-member and projected-read
+  tiers keep their fixed shares. `NAMIDB_CACHE_ELASTIC=off` restores the
+  fixed 3.7 tier shares, not the 3.7 replica node-view sizing (below).
+  Also new:
+  - Idle ageing (`NAMIDB_CACHE_IDLE_SECS`, default 900, `0` off): node views,
+    decoded text blocks and CSRs unused for the period are evicted while the
+    tier holds more than a quarter of its share. The range RAM tier's target
+    drops by a tenth of its share per idle period, to that quarter, while it
+    misses at most one lookup in a thousand.
+  - Node views of superseded node-data generations are dropped by a sweep
+    every `NAMIDB_NODE_CACHE_DEAD_SWEEP_SECS` (default 5, `0` off). Every node
+    commit moves later snapshots to a new generation, so their views are read
+    again, and 3.7 kept the old ones until capacity eviction.
+  - Under memory pressure the watchdog first sheds part of these tiers (least
+    valuable first, at most half of each) and clears every cache only if that
+    is not enough (`NAMIDB_CACHE_RECLAIM_SHED=0` restores 3.7).
+  - A replica process no longer creates the process-wide node-view cache. Its
+    followers' private caches divide the node-view share inside the maximum
+    (`replica_node_views` now reports `budget="cache_max"`). In 3.7 each
+    follower took a share on top of the maximum. No switch restores that
+    per-follower sizing (`NAMIDB_CACHE_ELASTIC=off` does not); only the 3.7.0
+    image does. A replica process always runs the governor thread, and a
+    follower sizes the private caches again right after it replaces its own
+    (a cache shed, an identity reset), so a replaced or closed follower's
+    part goes back to the others at once or within a tick once nothing holds
+    it.
+  - `NAMIDB_SEARCH_HYDRATE_PROJECTED=1` (opt-in) makes id-only search
+    (`RETURN node.id`) try the projected property route before whole
+    records. It stays off: on the set below the route declined every top-k
+    chunk, and the attempt cost 2-7 % of engine CPU.
+
+  Measured against a store with 20 ms added latency: 200k NQ
+  passages paired with 768-d Cohere embeddings, FULLTEXT and VECTOR indexes, a
+  1 GiB cache with a RAM-only range tier, the engine on 16 cores, 16
+  connections, 40 s per kind after a warm pass. Before is the build
+  before this change.
+
+  | Measure | before | 3.8 | 3.8, `NAMIDB_CACHE_ELASTIC=off` |
+  |---|---|---|---|
+  | BM25: statements/s, p99, GETs per statement | 1678, 74.5 ms, 0.101 | 4184, 20.5 ms, 0.019 | 1555, 78.3 ms, 0.110 |
+  | Vector: statements/s, p99, GETs per statement | 183, 175 ms, 27.4 | 403, 85.9 ms, 10.6 | 166, 191 ms, 27.5 |
+  | Hybrid: statements/s, p99, GETs per statement | 46.0, 804 ms, 106.5 | 71.1, 418 ms, 71.3 | 43.7, 823 ms, 107.1 |
+  | Tier targets after the run: range pages / text blocks / node views / adjacency | 163 / 25 / 268 / 58 MB (fixed) | 329 / 87 / 84 / 15 MB | 163 / 25 / 268 / 58 MB |
+
+  The governor moved 231 MB in the warm pass, mostly from the node-view and
+  CSR shares, which this workload barely used, to the range and text tiers.
+  Store reads per statement fell by 81 % for BM25 and by 61 % for vector
+  search. With the switch off the binary measured within 10 % of before
+  (single runs).
+
+  Superseded generations: 20,000 `:Item` nodes, one 50-node `SET` and then
+  3 s of 8-thread reads of the whole label, 40 rounds. Before, the node-view
+  tier filled to its 268 MB share by round 8 and stayed full. With the 5 s
+  sweep it held 64-128 MB, and RSS peaked at 807 MB instead of 1144 MB (796
+  instead of 976 MB at the end). Reads were 274 statements/s over rounds
+  11-40, against 270 before. With a 30 s sweep the tier borrowed from the
+  idle range and text tiers, grew to 394 MB and stayed full, which is why
+  the default is 5 s. Idle ageing with `NAMIDB_CACHE_IDLE_SECS=60`,
+  after the warm pass and 150 s idle: decoded text blocks went from 82 to
+  6 MB, node views from 82 to 67 MB and the range target from 329 to 313 MB.
+  RSS fell by 191 MB, against 178 MB before with nothing evicted, so most of
+  the RSS drop is the allocator's, not the eviction's. New series:
+  `namidb_cache_tier_target_bytes{tier}`,
+  `namidb_cache_governor_moves_total`,
+  `namidb_cache_governor_moved_bytes_total`,
+  `namidb_cache_governor_idle_decays_total`,
+  `namidb_cache_governor_idle_evicted_entries_total`,
+  `namidb_cache_governor_idle_evicted_bytes_total`,
+  `namidb_node_cache_dead_generation_entries_total`,
+  `namidb_node_cache_dead_generation_bytes_total`,
+  `namidb_cache_governor_shed_bytes_total` and
+  `namidb_memory_reclaim_passes_total{outcome="shed"}`.
+
+- Vector search: an opt-in probe of a vector index with RaBitQ codes,
+  `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast`, for a search of fewer than 32
+  neighbours: a floor in rows, calibrated on the real Cohere 200k x 768 set
+  (1,000 queries, exact top-100) against recall@10 at `k = 10`: at least
+  28,000 rows of the nearest leaves at `ef = 64`, scaled with `ef` both
+  ways, never wider than 3.7's 128-leaf floor. A search of 32 or more
+  neighbours keeps 3.7's 128-leaf width: at 28,000 rows recall@k fell to
+  0.960 at `k = 32`, 0.953 at `k = 50` and 0.949 at `k = 64` (with 3.7's
+  width: 0.977, 0.973, 0.971). A filtered search asks the index for an
+  over-fetch of its `k` (8x on its first round), so most filtered searches
+  keep 3.7's width. The row floor was not calibrated on a larger,
+  production-shaped set. An earlier 3.8 build made it the default, together with the `half`
+  first exact re-rank wave (`4k` plus every candidate whose bound reaches
+  the `k`-th estimate, for `k >= 32`; 3.7's `8k` below). The release
+  verification measured that default less accurate than 3.7.0, so 3.8.0
+  ships 3.7's probe floor and first wave as the default and the faster
+  setting stays available as `NAMIDB_VECTOR_PROBE_FLOOR_ROWS=fast
+  NAMIDB_VECTOR_RERANK_FIRST=half` (see the measurement below). Single
+  thread (`rabitq-eval`, warm p50 on one core of a test machine), 3.7's
+  probe and wave against `fast` with `half`, recall@k and time: `k = 10`
+  0.984 / 1.08 ms against 0.971 / 0.87-0.88 ms, `k = 20` 0.981 / 1.36 ms
+  against 0.964 / 1.13-1.17 ms, `k = 50` 0.975 / 2.20 ms against 0.973 /
+  1.61-1.63 ms, `k = 100` (recall@100) 0.967 / 3.44 ms against 0.965 /
+  2.35-2.39 ms. An `ef` below 64 narrows this probe only with
+  `NAMIDB_VECTOR_EF_NARROWS_PROBE=1`. An int8-only base and `NAMIDB_VECTOR_MIN_NPROBE` keep the
+  page floor.
+- Vector search defaults (release verification): through the server on
+  the Cohere 200k x 768 set (1,000 queries, exact top-100, `ef` 64),
+  recall@k at each `k` (the answers over one index are deterministic: two
+  runs of a setting gave the same rows):
+
+  | Search | 1 | 5 | 10 | 20 | 31 | 32 | 50 | 100 |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | Over the index 3.7.0 built: | | | | | | | | |
+  | 3.7.0 image | 0.9890 | 0.9866 | 0.9828 | 0.9810 | 0.9790 | 0.9788 | 0.9752 | 0.9682 |
+  | 3.8.0 default (3.7 probe and wave) | 0.9890 | 0.9866 | 0.9828 | 0.9810 | 0.9790 | 0.9788 | 0.9752 | 0.9682 |
+  | an earlier 3.8 build's default, now `fast` + `half` | 0.9800 | 0.9744 | 0.9697 | 0.9640 | 0.9597 | 0.9771 | 0.9736 | 0.9667 |
+  | `fast` with the 3.7 wave | 0.9800 | 0.9744 | 0.9697 | 0.9640 | 0.9597 | 0.9788 | 0.9752 | 0.9682 |
+  | `half` with the 3.7 probe | 0.9890 | 0.9866 | 0.9828 | 0.9810 | 0.9790 | 0.9771 | 0.9736 | 0.9667 |
+  | a floor of 38,000 rows, 3.7 wave | 0.9880 | 0.9852 | 0.9812 | 0.9786 | 0.9763 | 0.9761 | 0.9725 | 0.9648 |
+  | a floor of 36,000 rows, 3.7 wave | 0.9870 | 0.9832 | 0.9793 | 0.9762 | 0.9737 | 0.9736 | 0.9694 | 0.9609 |
+  | Each over its own index (mean of seven loads): | | | | | | | | |
+  | 3.7.0 image | 0.9883 | 0.9856 | 0.9834 | 0.9800 | 0.9780 | 0.9779 | 0.9746 | 0.9671 |
+  | 3.8.0 default | 0.9899 | 0.9865 | 0.9841 | 0.9805 | 0.9781 | 0.9779 | 0.9742 | 0.9664 |
+
+  Over 3.7.0's index the 3.8.0 default returned exactly 3.7.0's rows in
+  3.7.0's order for every query at every `k`, and 3.7.0 over 3.8.0's index
+  exactly 3.8.0's, so what still differs between the two versions over
+  their own indexes is the index each builds, not the search (a single
+  load of either version varied by up to 0.009 at `k = 1` and 0.0035 at
+  `k = 100`). The Neo4j HNSW index measured recall@10 0.9552 at `k = 10`
+  and recall@100 0.9415 at `k = 100` on this set in a three-node load
+  test of 3.7.0. Every row floor tried lost more than 0.002 at some `k`
+  under 32, so no row floor is the default. `NAMIDB_VECTOR_FASTSCAN=0`
+  returned exactly FastScan's rows at every `k` (1,000 of 1,000 queries,
+  with the `fast` probe and with the page floor). On small stores (the first
+  20,000 and 40,000 Cohere rows, and 40,000 and 300,000 of the
+  8-dimension rows of the data-safety test, 300 queries each) the default
+  answers as 3.7.0 does: every answer exact while the rows are still in
+  the flat tail, and over a built base the same rows as 3.7.0 over the
+  same index. The `half` wave did not: over the first 20,000 Cohere
+  rows, which the page floor probes whole, it returned the exact top 32
+  for 91 % of queries against 99.7 %, and on the 40,000-row 8-dimension
+  store it missed neighbours at `k >= 32` that 3.7.0 returns. Queries per
+  second at 1 / 16 / 64 connections and CPU per statement (a test machine,
+  engine pinned to 12 cores, load generator on 4 others, local store,
+  20 s per point after a 10 s warm-up, two runs each unless noted; the
+  3.8 rows over the index 3.7.0 built):
+
+  | Build and setting | `k = 10` q/s | CPU ms | `k = 100` q/s | CPU ms |
+  | --- | ---: | ---: | ---: | ---: |
+  | 3.7.0 image (four runs, own index) | 187-198 / 2,097-2,196 / 2,146-2,246 | 5.05-5.41 | 91-94 / 1,024-1,064 / 1,030-1,086 | 10.6-11.4 |
+  | an earlier 3.8 build's default (three runs over its own index, one over 3.7.0's) | 699-734 / 7,309-7,787 / 7,710-8,152 | 1.34-1.43 | 267-275 / 2,534-2,740 / 2,801-2,913 | 3.63-3.89 |
+  | 3.8.0, `fast` + `half` | 713-746 / 7,562-7,856 / 7,884-8,496 | 1.30-1.40 | 264-280 / 2,680-2,791 / 2,891-2,990 | 3.56-3.85 |
+  | 3.8.0 default | 639-643 / 6,431-6,900 / 6,935-7,230 | 1.53-1.61 | 215-224 / 2,121-2,165 / 2,261-2,316 | 4.45-4.92 |
+
+  The 3.8.0 default answers 2.9-3.4x the queries of 3.7.0 at `k = 10` and
+  2.0-2.5x at `k = 100`, with the same answers over the same index; the
+  opt-in answers 9-23 % more than the default at `k = 10` and 18-32 % more
+  at `k = 100`.
+
+- Vector search: the leaf centroids every probe ranks are scored from a
+  table built at open with each leaf's code norm stored, so a cosine ranking
+  computes one dot product per leaf instead of a dot product and a norm (same
+  scores and order as before): 134 to 106 us per query on Cohere 200k.
+- Statement costs: a read statement's CPU time (its own thread) and
+  its waits for search workspace, object-store read permits and a pinned
+  object's per-object read gates (16 ranged, 128 small reads in flight) are
+  measured per statement. `"stats": true` on a single read statement returns
+  them in a `namidb-statement-stats` response header (`cpu_us`,
+  `workspace_wait_us`, `store_wait_us`, `object_gate_wait_us`); every read
+  statement is observed in `namidb_read_statement_cpu_seconds` and
+  `namidb_read_statement_wait_seconds{kind}`, and gate waits in
+  `namidb_range_object_gate_wait_seconds{gate}`. The waits follow the
+  statement into the range-cache fetch it started and into the hybrid's
+  second-thread leg.
+- Measured end to end through the server: 200k Cohere 768-d vectors
+  and 200k NQ passages, engine on 16 arm64 cores with the settings of a
+  three-node load test of 3.7.0, object store behind 20 ms, load generator on 8 other
+  cores, 30 s per point after a 60 s warm-up, the same data loaded by each
+  build. Queries per second at 1 / 16 / 64 connections (two runs each, one
+  for the last row; `search.vector` `k = 10` `ef` 64, `search.text`
+  `k = 10`):
+
+  | Build | Vector q/s | Vector CPU ms / statement | Text q/s | Text CPU ms / statement |
+  | --- | ---: | ---: | ---: | ---: |
+  | 3.7.0 image | 189-200 / 2,832-2,924 / 2,936-3,041 | 5.0-5.3 | 349-367 / 3,850-3,948 / 4,858-4,886 | 2.7-3.2 |
+  | an earlier 3.8 build, before the leaf table and row floor | 593-643 / 7,946-7,966 / 9,241-9,347 | 1.5-1.7 | 485-487 / 5,379-5,393 / 6,631-6,800 | 2.1-2.2 |
+  | an earlier 3.8 build with the row floor and `half` (now the opt-in `fast` + `half`) | 737-773 / 9,568-9,574 / 10,872-10,946 | 1.28-1.35 | 490-494 / 5,297-5,495 / 6,801-6,810 | 2.0-2.2 |
+  | the same with the 3.7 probe and wave (the 3.8.0 default) | 659 / 8,256 / 9,371 | 1.50-1.58 | 442 / 5,159 / 6,635 | 2.2-2.3 |
+
+  NQ nDCG@10 0.5718 and recall@100 0.8847 through the server for the 3.7.0
+  image and for 3.8 with either probe (1,000 queries, `k = 100`). The
+  statement-cost accounting showed no measurable cost (two 3.8 builds that
+  differ only by it and the leaf table). The search workspace was never contended at 64
+  connections (`namidb_search_workspace_reservations_total{outcome="contended"}`
+  0 in every run).
+
+- **Correlated subqueries and `OPTIONAL MATCH` do repeated work once.**
+  - The hash join that answers a whole-pattern `OPTIONAL MATCH` evaluates
+    the leading `WHERE` predicates that read only the pattern's own
+    variables (and parameters) once per matched row on its build side,
+    instead of once per (input row x matched row) pair. Two chained
+    `OPTIONAL MATCH` over the same 700 neighbours with a filtered second
+    one (`... OPTIONAL MATCH (l)-[:T]->(b) WHERE b.num <= 2`) no longer
+    evaluates the filter 490,000 times. A predicate that errors on a
+    matched row still raises the error of the row-by-row path.
+  - Correlated `CALL (x) { ... }` subqueries, `COUNT { }`, `COLLECT { }`,
+    pattern comprehensions moved out of expressions and whole-pattern
+    `OPTIONAL MATCH` subplans that run concurrently
+    (`NAMIDB_APPLY_CONCURRENCY` > 1, the default) now run once per distinct
+    value of the variables they import and reuse that answer for the other
+    rows, as the one-at-a-time loop already did through the statement memo
+    (`NAMIDB_SUBQUERY_MEMO=0` turns the reuse off). Rows are returned in
+    the same order, and a row past a `LIMIT` never raises an error.
+  - A whole-pattern `OPTIONAL MATCH` imports only the outer variables its
+    pattern and `WHERE` name, so rows that differ only in a variable the
+    pattern never reads share one answer.
+  - The hash join and the id-only chain walk of `OPTIONAL MATCH` also run
+    under a `LIMIT` (they stop at the limit, like the row-by-row path).
+
+- **Node values are charged once to the per-query memory budget.**
+  A node value shared by many rows (an expansion's input node, the same
+  node in every row after an `UNWIND`, a `collect()` list or a cross
+  product) was charged in full to every row that held it, so statements
+  far below the real memory they used were refused with 413
+  `query_memory_limit` or 503 `memory_pressure`. Now each node is charged
+  once, when the statement first sizes it, and credited when its last
+  holder drops it; the holders count only their reference. The cross
+  product's up-front check also counts one binding map per output row
+  instead of a whole left row plus a whole right row. Measured on a local
+  build with a 1 GiB per-query budget: `MATCH (a:E),(b:E) RETURN count(*)`
+  over 200 nodes with 1,024-float lists went from 413 (2.7 GB estimated)
+  to an answer with a 44 MB estimated peak; 10,000 rows holding one node
+  with a 1 MiB property (sorted or collected) from 413 to 3-9 MB; the
+  900 x 1,100 node cross product from 413 (2.6 GB) to an answer (734 MB
+  estimated, 268 MB resident growth). The HTTP response still charges
+  every row's copy of a node, since the JSON body copies it, and the
+  statement memo, the columnar aggregate's endpoint memo and
+  `NodeSimilarity`'s byte cap keep their per-holder sizes.
+  `NAMIDB_NODE_CHARGE=holder` restores the 3.7 rule. Charging and
+  crediting a node no longer touches anything shared: a node carries an
+  8-byte ticket of its statement's ledger instead of a reference-counted
+  pointer to it, and its charge and credit are added to a per-thread
+  delta that reaches the ledger's shared counter only every 64 KiB either
+  way (`NODE_LEDGER_FLUSH_BYTES`), when the thread moves to another
+  statement, and when it exits. Before, every node made four atomic
+  updates of one shared cache line (the pointer's reference count up and
+  down, the charge, the credit): an earlier 3.8 build made node-heavy reads
+  slower than 3.7.0 (on one LDBC SF1 store, paired with 3.7.0 on the same
+  cores, IC6 6% and IC12 7% slower), and with the per-node updates made
+  relaxed IC12 was still 2.2-2.9% slower on every store layout and IC6
+  1.1% in the last paired rounds, while `NAMIDB_NODE_CHARGE=holder` was
+  2% faster than 3.7.0 on IC12. A test counts the shared updates: 100,000
+  nodes built, sized and dropped under a budget now make at most two per
+  64 KiB of node heap (charges and credits) instead of 200,000. The
+  ledger a statement checks is exact for the thread that checks it and
+  misses less than 64 KiB per other thread that charged it (a statement
+  runs on its worker and the threads of its parallel legs, which flush
+  when they end); refusals still trip within one check step
+  (`METER_FLUSH_BYTES`, 256 KiB) plus that. The first sizing of a node
+  (every node built) brings its charge up to its size with a plain load
+  and store instead of a compare-and-swap, which cost about 5 ns per
+  node: in a
+  release microbenchmark (50,000 nodes built, sized and dropped per round,
+  one core of the build host, three runs, the second of two alternations
+  in each) the default rule went from 6.6-8.0 ns per node over `holder`
+  (about 1.2-1.4%) to -0.4 to 2.7 ns. Two threads sizing the same new
+  shared node at the same moment may both charge it: the statement's
+  ledger is then over-counted by that node until the statement ends, and
+  still below the per-holder rule. A node sized again after an in-place
+  change keeps the compare-and-swap, so threads sizing it at once credit
+  a shrink once (a test shrinks a shared node and sizes it from 8
+  threads, 300 rounds). A ledger slot is identified
+  by a 24-bit generation that moves on with every statement that uses
+  the slot, so a late credit of an ended statement is dropped; a slot
+  whose generation would wrap (after 16,777,216 statements on it, under
+  five hours at 1,000 statements a second one at a time) is retired
+  instead of reused, so such a credit can never land on a later
+  statement (a test drives 2^24 + 2 statements through one slot).
+
+- **`size()` of a pattern comprehension or of `COLLECT { }` counts the
+  matches instead of building the list.** `size([(l)-[:T]->(a) | a.num])`
+  and `size(COLLECT { ... RETURN e })` are planned as `COUNT { ... }` over the
+  same body (`e` is still evaluated for every match, so its errors stay).
+  Measured on a local build, file store: `RETURN l.name, size([(l)-[:HAS]->(a)
+  | a.num])` over 700 rows sharing one `l` with 700 neighbours went from
+  146 ms to 8 ms.
+
+- **Relationship predicates are decided as each relationship is read, and
+  relationships are read with only the properties the statement uses.**
+  The `WHERE` predicates right after a single-hop, non-`OPTIONAL`
+  relationship pattern that read only the relationship's properties
+  (`MATCH (friend)<-[m:HAS_MEMBER]-(forum) WHERE m.joinDate > $minDate`) are
+  evaluated on each relationship before its far node is looked up, so the
+  nodes of relationships the filter refuses are no longer read, bound and
+  dropped. The filter stays in the plan; a predicate that raises an error
+  keeps the row, so the error is raised as before. A relationship variable
+  read only as `r.key` is read with only those keys (declared property
+  streams it does not use are not fetched); any use of the whole
+  relationship (`RETURN r`, `properties(r)`, `keys(r)`, `r{.*}`, `type(r)`,
+  `startNode(r)`, `WITH r`, a write) reads it whole. Applies to the row
+  expansion, the streamed pipeline and both expand aggregates. Measured on a
+  local build with an LDBC SF1 subset (persons, forums, posts, `KNOWS`,
+  `HAS_MEMBER` and others; first 6 official parameters, median): LDBC
+  Interactive 5 from 5.9 s to 1.4 s warm on a file store (expansion
+  endpoints read as whole nodes from 14.4 M to 0.8 M), and from 20.2 s to
+  7.0 s cold on an S3-compatible store with 10 ms added per request (store
+  reads from about 6,600 to 300); Interactive 11 from 78 ms to 71 ms warm and
+  unchanged cold; Interactive 7 and Short 3 unchanged. Answers are identical.
+  `NAMIDB_REL_PREFILTER=0` and `NAMIDB_REL_PROJECTION=0` restore 3.7. See
+  `docs/architecture/relationship-reads.md`.
+
+- **`DISTINCT` over a variable-length hop walks each endpoint once in more
+  shapes.** The endpoint walk of 2.2 (one visit per endpoint and seed
+  instead of every path) now also serves (a) `WHERE` predicates between the
+  hop and the `DISTINCT` that read only the endpoint, the seed row,
+  parameters and literals (LDBC Interactive 5 and 11:
+  `WHERE NOT person = friend`), decided once per (seed, endpoint) before
+  the cross-seed deduplication; and (b) row-local, deterministic operators
+  between them (single hops, `[NOT] EXISTS`, projections, filters) with
+  `DISTINCT` keys that read the seed or what those operators bind (LDBC
+  Interactive 10): the operators above get one row per (seed, endpoint) in
+  the order the path enumeration first reaches it, so the answer and its
+  order are the same. An exact length of two (`*2..2`) enumerates trails
+  by relationship identity and binds only the distinct endpoints. An
+  undirected range past two hops takes the new routes only when a filter
+  drops the seed as its own endpoint (see
+  `docs/architecture/traversal-shapes.md`). `NAMIDB_ENDPOINT_BFS_FILTERS=0`
+  and `NAMIDB_ENDPOINT_DISTINCT_CHAIN=0` restore 3.7.
+- **A `WHERE` on an alias a `WITH` computes is also tried below the
+  projection.** `WITH friend, datetime({epochMillis: friend.birthday})
+  AS birthday WHERE birthday.month = $month ...` gets a copy with the
+  definition substituted, pushed down like any filter (EXPLAIN:
+  `(prefilter)`); the copy keeps a row on which it raises and the original
+  filter stays above, so answers and errors are unchanged. Only
+  deterministic definitions, and no copy right above an `UNWIND` that binds
+  what it reads when the `WITH` computes nothing but what the filter reads
+  (there it would only evaluate the filter twice per row; when the `WITH`
+  computes other values too, the copy spares computing them on the rows it
+  drops, and is kept).
+  `NAMIDB_PUSHDOWN_COMPUTED=0` restores 3.7.
+- **`DISTINCT` and the streamed grouping key rows by bytes.** One
+  reused buffer per operator with the raw 128-bit node id, the 8 bytes of an
+  integer, one byte for a boolean, and the old string form only for other
+  values, hashed with xxh3; same equality, same group order.
+  `NAMIDB_ID_FINGERPRINTS=0` restores 3.7.
+- Measured for the three entries above on a local build with the LDBC SF1
+  subset (file store, warm, first 20 official parameters, base = the build
+  before them, medians over alternated server runs; the host was shared with
+  other work, load 17-23 on 16 cores, so differences under about 15% are
+  noise): Interactive 10's friend stage (`*2..2`, city, anti-join,
+  birthday filter, `DISTINCT`) from 76 ms to 46 ms, its bare
+  `*2..2` + `DISTINCT` from 29 ms to 24 ms; Interactive 10, 5 and 11 whole,
+  and their `*1..2` + filter + `DISTINCT` stage, within noise (Interactive
+  10's time is above the `DISTINCT`). Answers identical on all 200
+  statement x parameter pairs.
+- **A list comprehension whose predicate reads the graph runs batched.**
+  `size([p IN posts WHERE (p)-[:HAS_TAG]->()<-[:HAS_INTEREST]-(person)])`
+  (LDBC Interactive 10) is hoisted as a subquery holding an `UNWIND`, which
+  ran one row at a time, each with its own `[NOT] EXISTS` batch. Now up to
+  1,024 rows (16,384 elements) are unwound together, the predicate runs once
+  over all their elements, and each row's survivors are aggregated in
+  order. A window whose batched run fails is answered row by row again, so
+  errors are unchanged. `NAMIDB_BATCHED_LIST_PATTERNS=0` restores 3.7.
+- **Collected lists read only by identity are not hydrated.** An
+  expansion target gathered by `collect()` whose lists are read only by
+  `size()`, `IS NULL`, `IN`, `=`, as the source of a further hop or through
+  a comprehension that reads its elements the same way (Interactive 10's
+  `collect(post) AS posts`) binds as the id-only stub, labels still proved,
+  instead of reading every property of every element. Any other read keeps
+  it hydrated. `NAMIDB_ID_LISTS=0` restores 3.7.
+- **Late proof in the id-only chain walk.** `OPTIONAL MATCH
+  (friend)<-[:HAS_CREATOR]-(post)<-[:CONTAINER_OF]-(forum) WHERE friend IN
+  friends` (Interactive 5) proved the label of every post of every forum
+  while walking. With an `IN` test on the last node, the walk now keeps only
+  the paths ending on a listed node and proves only their nodes once the
+  last hop is read; same paths, same order. A correlated `[NOT] EXISTS`
+  ending on a bound node walks the same way. `NAMIDB_ID_CHAIN_LATE_PROOF=0`
+  restores 3.7. A meet-in-the-middle walk (reading the last hop backwards
+  from the listed nodes) was tried and measured 1.4x slower on the heaviest
+  parameter, so it is not in.
+- Measured for the three entries above. Interactive 5 (full LDBC SF1, file store, warm, the first 20 official parameters x
+  3 passes x 3 rounds, servers alternated one at a time, pinned to 12
+  cores): from 480 ms to 440 ms p50 (per parameter 8% faster at the
+  median, from 1% slower to 16% faster, faster on 18 of 20), and its
+  `OPTIONAL MATCH ... WHERE friend IN friends` stage from 458 ms to 418 ms
+  (9% at the median, 18 of 20). With the three switches off, 488 ms and
+  483 ms: per parameter within 1% of the base at the median (-1% to +4% on
+  ic5, -2% to +6% on the stage). On the 3.8 release branch the switches
+  give the same 9% (462 against 489 ms). Answers identical. Interactive 10
+  (an earlier run on the LDBC SF1 subset with posts, load 16-30 on
+  16 cores, where differences under about 20% are noise): from 704 ms to
+  310 ms, and per statement posts hydrated from 29,052 to 2,800. On an S3
+  store with 10 ms added per request (first 3 parameters, a fresh server
+  per run): Interactive 10's first run from 7.6-8.9 s to 5.7-5.8 s with
+  object reads from about 1,700 to about 870, Interactive 5's from 21.3 s
+  to 16.8 s (reads 5,090 to 2,254) on the second parameter, and on the
+  third from a 30 s timeout to 25.4 s; warm runs on that store, Interactive
+  10 from 361 ms to 322 ms (within noise) and Interactive 5's `OPTIONAL
+  MATCH` stage from 2,215 ms to 1,785 ms.
+- **Nodes read below a grouping or a top-k only by identity or a few
+  properties are hydrated where the statement reads them.** An
+  expansion bound its target with every property the whole statement reads,
+  on every row. Now a target that, below a grouping (as its key or inside a
+  `FirstBy` fold) or a `LIMIT`ed `ORDER BY`, is compared, counted, grouped,
+  deduplicated, expanded from or read through a few properties is bound
+  there with only those properties (an id-only stub when none, labels still
+  proved) and hydrated, in one batched read of the distinct nodes, in the
+  rows that operator hands up; when the `ORDER BY` itself reads the node,
+  in the rows it ranks, after leaving out those behind the window by its
+  leading keys when the keys after them cannot raise (`ORDER BY postCount
+  DESC, forum.id`). The value then held is the one the plain path binds, so
+  answers, order and errors are unchanged. LDBC Interactive 7's liker and
+  message, 11's friend and company, 5's forum, 4's tag and 10's city and
+  friend are bound late. A top-k whose materialised input would pass 64
+  times its window (at least 16,384 rows), the row cap or the memory budget
+  goes back to its 3.7 routes, on the budget as it stood before. Not with
+  `NAMIDB_FACTORIZE=1`, nor in writing statements, UNION, procedures or
+  vector search. EXPLAIN adds a `# late binding:` line per alias.
+  `NAMIDB_LATE_BIND=0` restores 3.7. See
+  `docs/architecture/late-binding.md`.
+- Measured for the entry above on the LDBC SF1 subset with posts and
+  comments (3.18 M nodes, 9.03 M relationships), release builds, server
+  pinned to 30 cores of a shared host, first 10
+  official parameters; base = the build before this change. Warm, local
+  file store (3 rounds x 3 passes, median): Interactive 2 from 144 ms to
+  106 ms, 7 from 31.1 to 25.2 ms, 10 from 124 to 120 ms, 11 from 23.6 to
+  17.5 ms; 1, 4, 5, 6, 12 and 14 unchanged (within 2%), and with
+  `NAMIDB_LATE_BIND=0` every statement within noise of the base. Nodes
+  hydrated over the measured passes of those ten statements: 2.77 M to
+  1.72 M. Answers identical
+  for all 210 statement x parameter pairs of Interactive 1-14 and Short
+  1-7. Against an S3-compatible store with 20 ms added per request (first 5
+  parameters, a fresh server per run): the first run of each statement,
+  Interactive 5 from 86.8 s to 64.8 s in all, 7 from 15.8 to 13.7 s, 11
+  from 1.19 to 0.81 s, 2, 4 and 10 within 5%; repeated runs (median),
+  Interactive 7 from 136 to 76 ms, 10 from 531 to 270 ms, 11 from 18.6 to
+  14.1 ms, 5 from 1,243 to 1,304 ms (the late read of the twenty ranked
+  forums is one more dependent store request), 2 and 4 within 5%.
+
+- **The fixed cost of an HTTP statement is lower.**
+  - A storage-free statement (`RETURN 1`, `RETURN $p`, the admission's
+    trivial class) runs on the connection's runtime worker, instead of
+    hopping to a thread of its own and back, when its parameters are at
+    most 64 KiB and a run of the same statement text, with parameters of
+    the same size (rounded up to a power of two), finished within the
+    inline budget (`NAMIDB_HTTP_INLINE_READ_US`, 1 ms); after a run over
+    the budget it needs four fast runs in a row again. Its parameters do
+    not bound its cost (`split($s, '')` turns one string into thousands of
+    values), so it is measured like an anchored read; running it inline
+    from its first run let one client stall half the runtime workers for
+    hundreds of milliseconds per read, and so would a fast run with a
+    one-byte `$s` followed by one with a 60 KB `$s`. A statement whose
+    cost depends on what its parameters hold, not only on their size
+    (`=~`, which compiles its pattern on every evaluation: `'a'` in
+    microseconds, `'\w{100}'` in about 600 ms; `split`, `bm25`,
+    `normalize`), never runs inline: a fast run with cheap content would
+    otherwise earn inline runs for costly content of the same size. Only
+    functions audited as following the size of their arguments may run
+    inline (an allow-list: a function added later stays off the inline path
+    until it is audited; `valueType` is not on it, since its cost grows with
+    the number of distinct types in a list), and `btrim($s, $chars)` scans
+    `$chars` as 3.7 did for the first characters it trims and switches to a
+    set (a bitmap for ASCII) once that scan would cost more, so its work
+    follows `|s| + |chars|` (3.7 scanned `$chars` for every character: 30
+    KB of each took 175 ms) while a short call costs no more than in 3.7
+    (over 1,000,000 rows with a 17- or 40-byte set: 0.75-0.80 times 3.7.0's
+    time, see **CPU-bound statements at least as fast as 3.7.0** under
+    **Fixed**). It uses the same
+    bounded inline
+    slots as the 3.7 inline reads (at most half the workers at once), and
+    `NAMIDB_HTTP_INLINE_READ_US=0` still runs every read on its own thread.
+    Anchored reads keep the 3.7 rule (four fast runs in a row first).
+  - The read path no longer copies the whole server state three times per
+    request (the memory admission and auth middlewares now take only what
+    they read; the handler shares one copy), the futures of the HTTP
+    handler are 10 KB instead of 137 KB (the executor and the rare schema
+    and `IN TRANSACTIONS` branches are boxed), and the in-flight query
+    registry behind `/v0/admin/queries` is split in 16 shards and keeps a
+    1,200-byte prefix of the statement, sanitized when it is listed rather
+    than on every request. A statement longer than that is listed cut, with
+    `...`.
+  - Measured on a shared host, server pinned to 24 cores, load
+    generator to 8 (closed loop, 3 rounds, median of rounds), 200,000
+    1,024-dim vectors on the local file store; base = the build before this
+    change: `RETURN 1` from 183,853 to 411,578 statements/s at 64
+    connections (p99 0.96 to 0.42 ms, server CPU 124 to 51 us per
+    statement), from 133,269 to 242,158 at 16, from 11,970 to 19,804 at 1
+    (p50 82 to 50 us); a point read by an indexed key from 192,191 to
+    292,933 at 64 connections (CPU 117 to 72 us per statement), 141,899 to
+    193,388 at 16 and 12,202 to 14,328 at 1; a vector search (5 ms of
+    execution) unchanged. With `NAMIDB_HTTP_INLINE_READ_US=0` (no inline
+    reads at all) `RETURN 1` still went from about 181,000 to 281,000
+    statements/s at 64 connections. Answers are byte for byte the same.
+
+- **Node views take a third less memory, and the node-view cache weighs
+  them by what they really hold.** A decoded node view's properties
+  were an `Arc<BTreeMap<String, Value>>`: an owned `String` per key and a
+  B-tree leaf with room for eleven entries however few the node has, for
+  every node the node-view cache keeps. They are now one reference-counted
+  vector of entries sorted by key and trimmed to its length, with keys from
+  the process-wide property-name interner the query's node values already
+  used (moved to `namidb-core`; a key is two words, so an entry is 48
+  bytes), built straight from the SST and property-page columns; a query
+  value made from a view copies the key pointers instead of interning
+  again. The cache weighed every entry with a 96-byte allowance per
+  property and per label (labels are interned and cost nothing per view)
+  plus a flat 256 bytes, about 1.8 times what it held; it now weighs the
+  layout it keeps (the map slot with the hash table's slack, the queue and
+  ghost share, the key's scope, the property vector and the values' own
+  heap) and keeps each entry's sizes in 32 bits. New gauge
+  `namidb_node_view_cache_entries`. Answers are unchanged. Measured on a
+  shared host (server pinned to 30 cores, the local file
+  store), all 3.18 M LDBC SNB SF1 nodes with their full properties
+  (3,208,873 views, every one read by id twice per pass, base = the build
+  before this change): resident memory with every view cached from 5.37 to
+  4.10 GB; the views' own heap (resident memory with the cache on minus with
+  it off) from 1,016 to 643 bytes per view; their charge on the tier from
+  1,846 to 895 bytes per view (5.92 to 2.87 GB), so a 1 GiB node-view tier
+  holds 1.15 M views instead of about 0.58 M; passes answered from the
+  cache within run-to-run noise (median 35.4 s before, 36.3 s after), and
+  passes that decode every node (cache off) 2-8% faster (medians of 2-4
+  runs; other work on the host made single runs vary by up to 10%).
+- **Lower per-row cost in relationship expansion.** The expansion's
+  visited, emitted, per-level and neighbour-memo sets use the executor's
+  node-id hasher instead of SipHash; the binding names a hop sets on every
+  row are interned once per hop instead of once per edge; the cooperative
+  memory check reads a coarse monotonic clock on every
+  call and the precise clock on every 64th, instead of the precise clock on
+  every call (a first version read no clock between those 64 calls,
+  so a statement with few checks was never probed); aggregation group keys
+  write node and relationship ids without `format!` (same text, so group
+  order is unchanged); the edge decode limit
+  (`NAMIDB_EDGE_DECODE_MAX_BYTES`) is read once per process instead of once
+  per decoded block. Answers are unchanged. Measured warm on LDBC SNB SF1
+  (3.18 M nodes, 17.26 M relationships, the local file store, server pinned
+  to 30 cores of a shared host), 20 official parameter rows
+  per query, 3 rounds of 3 passes alternating the two builds, p50 ms before
+  and after: ic3 396.8 to 388.5, ic5 420.0 to 409.5, ic6 390.1 to 374.5,
+  ic7 15.8 to 14.7, ic9 404.1 to 389.1, ic11 15.4 to 13.7, ic14 47.5 to
+  44.0; every answer of IS1-IS7 and IC1-IC14 equals 3.7.0's.
+- **Interactive 4 5% faster.** On the columnar grouping route, the
+  set of endpoints a hop proved lack the target label (on Interactive 4 the
+  `Comment`s that `HAS_CREATOR` also reaches) uses the node-id hasher, and
+  the `DISTINCT` key set uses xxh3, both instead of SipHash
+  (`NAMIDB_EXPAND_ID_HASH=0` still selects SipHash for the first). Measured
+  on the full LDBC SF1 (20 official parameters, 3 passes x 4 rounds
+  alternating the two builds, 12 cores): ic4 7.88 to 7.56 ms p50, faster on
+  20 of 20 parameters (5% at the median); ic5, ic7 and ic11 within 0.5%.
+  Answers unchanged. Interactive 4 remains about level with Neo4j at the
+  median and up to 1.27x its time on the heaviest parameters; the reason is
+  written down in `docs/architecture/relationship-reads.md`, with ic7 and
+  ic11.
+- **CPU-bound statements at least as fast as 3.7.0.** The memory guard's
+  count of live heap bytes now costs a thread-local add, a compare and a
+  store inside the allocator entry each allocation and free already calls
+  (it was an extra call per allocation, which made statements that allocate per row 9-22% slower than
+  3.7.0 in earlier 3.8 builds). The evaluator also allocates less per row:
+  a function call no longer builds its lowercased name on the heap, string
+  `+` allocates its result once, `UNWIND` and projections bind by the
+  interned name instead of a copy of it per row, a global aggregate
+  (`RETURN count(*)`, `sum(...)`) no longer looks up its group per row,
+  and a filter on a computed alias gets no tolerant copy right above an
+  `UNWIND` (see **Changed**, `WHERE` on an alias a `WITH` computes).
+  Measured on 1,000,000-row `UNWIND range(...)` statements (both versions
+  built with the same compiler, 4 pinned cores, median of 7, two
+  interleaved rounds), time as a share of 3.7.0's: string building
+  (`'ab' + toString(i) + 'ba'`, then `size`) 0.75, `btrim` with and
+  without a character set 0.75-0.80, arithmetic with a `WHERE` on a
+  computed alias 0.91, `CASE` 0.94, list building and `size` 0.87,
+  grouping 0.62, `ORDER BY ... LIMIT` 0.88, a property read over 300,000
+  nodes 0.93-0.98.
+- **A bulk `CREATE` costs about what it cost in 3.7.0 again.** Earlier 3.8
+  builds made a large single-statement `CREATE` 6-9 % slower than 3.7.0
+  (`UNWIND range(1, 300000) AS i CREATE (:P {v: i, s: 'x' + toString(i)})`
+  on a fresh store). The cost was spread over several per-row additions,
+  now removed while what they were for stays: the memory guard's
+  allocation counter kept a stack frame on every allocation (small blocks
+  are now counted before the allocator is called; see
+  `docs/memory-guard.md`, "Cost"); the property-name budget looked up every
+  name of every staged row four times (a row with the previous row's names
+  now costs one comparison); the value check before staging allocated a
+  walk for every string property; an ordinary `CREATE` pattern hashed every
+  node it created into a per-row set (a short list again below 64 parts);
+  staging a node copied its whole record to set its labels (it is now
+  encoded from the borrowed record, same bytes); and a staged record was
+  decoded through a generic wrapper that serde_json inlined less well than
+  its own `from_slice`. Measured as user-space instructions and CPU cycles
+  of the server process (`perf stat`) during each statement, both versions
+  built with the same compiler, server on 4 pinned cores, fresh store, 8
+  paired rounds with a second 3.7.0 copy: the 300,000-row string `CREATE`
+  ran 0.8 % more instructions and 0.7 % more cycles than 3.7.0 (per-round
+  cycle ratio 0.994-1.018; the second 3.7.0 copy 0.992-1.009; the earlier
+  3.8.0 build +8.3 %), a second such statement into the same store +0.6 %
+  and +0.8 % (copy 0.999-1.009; earlier build +8.1 %), and the integer-only
+  `CREATE` +2.8 % and +3.2 % (earlier build +8.8 %), and 200,000 nodes
+  created under a property index in batches of 10,000 +3.5 % and +2.9 %
+  (earlier build +8.9 % and +8.7 %; see **Known limits**).
+  A scan `SET` over the 300,000 nodes (`MATCH (n:P) SET n.w = n.v + 1`)
+  went from +13.8 % to +8.1 % instructions (+9.6 % to +5.4 % cycles, 4
+  rounds); a bulk `SET` of 20,000 wide nodes ran the same instructions as
+  the earlier build (+6.8 % against 3.7.0) and 1.4 % more cycles than it
+  (+4.4 % against +3.0 %, 4 rounds; see **Known limits**); 100,000
+  relationships created between indexed nodes were unchanged (+6.1 %
+  instructions for both builds). On the build before the decode change an
+  LDBC SF1 load took 1,227 s against the earlier build's 1,231 s (one load
+  each, side by side). Wall-clock rounds of that run
+  were too noisy to resolve differences of this size (two 3.7.0
+  copies differed by up to 15 % within a round), so no time ratio is
+  claimed from them. In later, quieter runs, with the final build (six paired rounds
+  per shape, a second 3.7.0 copy as the control, median time ratio to
+  3.7.0): the string `CREATE` 1.008 (control 1.001), the integer-only
+  `CREATE` 1.005 (control 1.004; +2.3 % instructions, +2.1 % cycles),
+  relationship creation 0.994 and the wide-node load 0.991, all within the
+  control's spread; the indexed `CREATE` 1.049 (control 1.016; +4.0 %
+  instructions, +8.1 % cycles), the scan `SET` 1.044 (control 0.999) and
+  the bulk `SET` of wide nodes 1.022 (control 1.000, with fewer cycles than
+  3.7.0) remain above it (see **Known limits**).
+- **Streamed chain reads check for volatile functions without formatting
+  the expression.** A read that streams an id-only chain (multi-hop and
+  shortest-path reads; in a nested read once per outer row) first asks
+  whether an expression of the stages above the chain may call a function
+  whose value changes between calls (`rand()`, `timestamp()`, `date()`,
+  `datetime()` and the like). The answer came from the expression's debug
+  text, built, lowercased and searched every time: about 2 % of the CPU of
+  LDBC Interactive 14 (3.7.0 did the same). The expression is now walked
+  directly, with the same answer (tested against the text search on every
+  expression of a set of statements and on 20,000 generated strings). With
+  it, and with the memory guard's allocation count now one unsigned
+  compare per allocation and per free (see `docs/memory-guard.md`,
+  "Cost"), Interactive 14 took 0.2-0.4 % less time than 3.7.0 in three
+  paired rounds (two copies of each build and of a 3.7.0 build of the same
+  compiler, 20 official parameters, 10 passes, rotated order, 6 shared
+  cores; the 3.7.0 copies 0.0-0.4 % apart), where the build before took
+  1.3-2.0 % longer, beyond that spread in every round.
+
+### Fixed
+
+- **A clean shutdown during an index build logged an error (3.8.0 release
+  candidates).** Stopping a server while it created an index (an automatic
+  one after filtered reads, for example) could log `ERROR background
+  compaction failed ... Error joining spawned task: task N was cancelled`:
+  the stopping runtime cancelled the store task the index's compaction pass
+  waited for. Nothing was lost (the pass never installed, and the next
+  start redoes it); such a pass is now logged at INFO as cancelled by the
+  shutdown. Any other compaction failure is still an ERROR.
+
+- **A thread could deadlock on itself when a runtime shut down during a
+  cache miss (also in 3.7.0).** The in-memory cache under the object-range
+  cache held its lock while it spawned the fetch of a miss; on a runtime
+  that is shutting down the spawn drops the fetch at once, and the fetch's
+  drop takes the same lock. The thread then never ended, and every other
+  user of that cache shard blocked behind it. The server already bounds its
+  runtime shutdown (5 s after the 10 s HTTP drain), so a process still
+  exited; the hang showed in test runs, which wait for their runtimes. The
+  cache (foyer-memory 0.22.6, now vendored with a one-line fix like
+  foyer-storage) releases the lock before it spawns: the miss ends with an
+  error instead. On a test machine, ten SIGTERMs each of the build before
+  this fix and of 3.8.0, with 24 graph reads in flight, all exited after
+  the HTTP drain (6.7-8.9 s and 6.9-8.6 s), none needing the runtime bound.
+
+- **An engine could keep refusing every statement after planning long
+  patterns (3.8.0 release candidate).** The statement cache kept every plan
+  it built, bounded only by entries and text: the plan of one 1,500-step
+  `MATCH` (7.5 KB of text) holds about 200 MB, so an engine with a 1.6 GB
+  ceiling that answered eight such distinct statements kept 1.6 GB of plans
+  that nothing reused, and refused every statement (`RETURN 1` included)
+  and its readiness probe with 503 `memory_pressure` for as long as it
+  idled; only a restart ended it. The parse and plan caches of all
+  namespaces now share one budget, measured as each entry is built (a
+  sixteenth of `NAMIDB_MEMORY_MAX_BYTES`, between 4 and 64 MiB; 64 MiB
+  without a ceiling; `NAMIDB_STATEMENT_CACHE_MAX_BYTES`): an entry over a
+  quarter of it is served but not kept, the analysis kept with a cached
+  plan (about as large as the plan, and kept until 512 plans had been
+  cached) is forgotten once the plans given up add up to the budget, and
+  the memory guard's reclaim empties the caches. And the guard no longer
+  leaves an idle engine refusing everything: over the ceiling with nothing
+  running it reclaims, then admits one statement at a time, and the
+  readiness probe reports memory pressure only while something is running.
+  An HTTP request takes that one admission only once its body has arrived,
+  so a client slow to send its body does not hold every other statement
+  off (with the probe saying ready meanwhile). The bodies read ahead this
+  way share 4 MiB; a body takes its whole read limit, all or nothing, when
+  its first byte arrives (a client that has sent nothing holds nothing,
+  and bodies that each fit never hold the 4 MiB between them half read),
+  and the read ends with the request's admission wait: a client that has
+  not sent its whole body by then is refused (503 `memory_pressure`,
+  connection closed) and gives its room back, so a client that starts and
+  stalls holds its share for at most that wait. A chunked body, or one declared larger than 4 MiB, may read 1 MiB
+  and is refused for memory if longer, as 3.7.0 refused every statement
+  over its ceiling. Tests: four slow clients declaring 1 MiB each, five slow
+  chunked clients, five declaring 8 MiB and two hundred declaring 32 KiB
+  each left `RETURN 1` answered (each spent the shared allowance and had
+  it refused before), stalled bodies are refused at their deadline, and
+  six concurrent bodies of 1 MB sent in 64 KiB frames are all answered
+  (counting bytes frame by frame had left all six refused).
+  Idle admission relies on the
+  per-query budget to stop a statement that grows: with
+  `NAMIDB_QUERY_MEMORY_MAX_BYTES=0` there is none, and an engine over its
+  ceiling refuses as 3.7.0 did.
+  Measured on a development machine with a 2 GiB engine: after two rounds
+  of four such statements the release candidate held 2.05 GB and refused
+  `RETURN 1` for the 40 s it was watched; 3.8.0 holds 14 MB in use and
+  answers at once. The idle rule was checked on its own by keeping the
+  memory over the ceiling with nothing running: `RETURN 1` and the
+  readiness probe answered at every 5 s poll.
+- **Concurrent long plans could get a small engine OOM-killed (also in
+  3.7.0).** Every statement could take the planner's floor (320 MiB) for
+  its planning at the same time, so on an engine with a 410 MiB ceiling in
+  a 512 MiB container two 1,300-step `MATCH`es right after two 1,000-step
+  ones got the process killed. Planning is now admitted before it starts,
+  from an estimate read from the parse (16 KiB per relationship step, what
+  the planner charges): statements being planned at once share at
+  most the query pool, or the planner's floor when that is larger, never
+  more than 80% of the ceiling, and a planning starts only when the memory
+  in use plus its estimate stays under the ceiling. A statement waits in
+  line within its admission window, then gets a retryable 503
+  `memory_pressure` (`details.reason: "planning"`); one whose planning alone
+  is past that limit gets 413 `query_memory_limit`. Measured on a
+  development machine: the release candidate was killed in 2 of 2 runs,
+  3.8.0 in 0 of 10 (peak 322 MB), and a single 1,000-, 1,300- or 1,440-step
+  `MATCH` is answered (the release candidate was killed by the 1,440-step
+  one after the other two). On that machine, slower than a production
+  engine, the second 1,300-step statement, planned after the first, ran
+  past the 10 s statement timeout and got 504. These runs were made while
+  planning memory still grew with the square of the steps and the estimate
+  was about 320 bytes per pair of relationships; since planning is linear
+  (see **Long patterns could get a small engine OOM-killed**) such
+  statements take a few MB each and are admitted together.
+- **Statements that are expensive to plan stalled the health probes (also
+  in 3.7.0).** Planning moved off the request workers only for statements
+  of 8 KiB or more, so four distinct 1,500-step `MATCH`es (7.5 KB each)
+  planned at once on a 1-CPU engine left `/v0/livez` unanswered past a
+  10 s probe timeout and `/<db>/v0/health` for 3.5 s (measured on a
+  development machine). Planning now also moves off the workers by its
+  cost, read from the parse (about 128 relationship steps in one clause,
+  or 512 steps or 256 clauses in all), whatever the text size: on the same
+  machine the worst `/v0/livez` over six runs was 0.17 s and the worst
+  health probe 0.17 s. `/v0/livez` takes no lock and reads no namespace,
+  so it only waits for a free runtime worker; the first health probe of a
+  namespace opens it, which on a 1-CPU engine took up to 0.35 s in one of
+  six runs on a test machine (0.01 s once the namespace is open).
+- **A value an earlier release acknowledged no longer blocks every flush of
+  its namespace (also in 3.7.0).** A node property value nested more than
+  32 levels, a Map key longer than 1,024 bytes, a value of more than
+  1,000,000 elements or more than 64 MiB, or a namespace past 65,536
+  distinct node property names, once acknowledged by 3.7.0, kept every
+  flush of its namespace failing (on 3.7.0 and on 3.8.0 before this fix)
+  and the WAL growing. The node property pages cannot store those, so the
+  flush now writes that node SST without them and marks it in the manifest
+  (`property_pages_refused`, which 3.7.0 ignores): the SST body and the
+  exact records keep every value, and they read back identically after the
+  flush, a restart and a compaction. New writes of such values are still
+  refused at statement time.
+
+  Any depth 3.7.0 acknowledged (up to 44,765 levels, see **Cypher and
+  schema**) is kept, on nodes and on relationships. A stored record nested
+  past serde_json's default recursion limit (128 JSON levels, a value about
+  62 levels deep) is decoded with its values cut at 32 levels: the lists
+  and maps below are kept as their exact stored JSON text, which is skipped
+  without recursion and written back byte for byte by the flush, the
+  compaction and an update. No storage path builds or walks a deeper tree,
+  so no thread's stack size decides whether a stored row opens, flushes or
+  compacts (before this, 3.8 builds aborted the process in the compaction
+  of a node value about 10,000 levels deep and in the open from about
+  15,000 levels, and every flush failed while a relationship row nested
+  past 127 JSON levels was in the memtable; 3.7.0 itself failed every read
+  and flush of such rows). A read returns the value as it was written: the
+  stored text is expanded on a thread of its own and the statement threads
+  (64 MiB of stack) walk the tree; a value nested past 65,536 levels,
+  deeper than any release acknowledged, reads as null with a warning in
+  the log. An expression built around such a value (`[n.v]`, for example)
+  answers 400 past the evaluator's 32,768-level cap; returning the value
+  itself does not. The embedded Python client converts a value up to 2,000 levels
+  deep into Python objects and raises `ValueError` for a deeper one (that
+  conversion runs on the caller's thread, whose stack the library does not
+  size); the server reads it back. Updating another property or a label of a node or relationship
+  holding such a value (`SET n.x`, `SET n += {..}`, `SET n:Label`,
+  `REMOVE`, `MERGE ... ON MATCH SET`) is accepted again, as 3.7.0 accepted
+  it (3.8 builds before this refused it with 400): the value rides along
+  unchanged, and only values the statement writes are checked. Checked by
+  tests that nest values to 100,000 levels on runtime threads with the
+  default 2 MiB stack (open, read, flush, update, compaction, restart,
+  delete, for a node and a relationship) and over HTTP at 100 and 3,000
+  levels; and on a build machine with stores the `namidb/namidb-server:3.7.0`
+  image wrote and was then killed (`kill -9`) with the value still in its
+  WAL: a node list 100, 10,000, 20,000 and 44,000 levels deep, a node map
+  41,000 levels deep, a relationship list 64, 10,000 and 44,000 levels deep
+  and parallel relationships 60 and 10,000 levels deep. This build opened
+  each store, read the value back equal to what was written, flushed,
+  accepted the updates of other properties and labels (five on the node,
+  two on the relationship; a further relationship between the same two
+  nodes holding a value 59 to 62 levels deep was refused with 400 before
+  this fix), refused a new
+  40-level value with 400, flushed, compacted, was killed again right after
+  an acknowledged update, reopened with every row, and deleted the rows; no
+  process aborted (before this fix the same runs aborted the compaction at
+  10,000 levels and the open at 20,000, failed the relationship flushes and
+  refused the updates). 3.7.0 opened each store this build had written,
+  flushed new writes and answered the deep rows' reads, and a compaction
+  that merged them, with the same 500 it answered before the upgrade; this
+  build then opened that
+  copy again, read, flushed and compacted it. Values past the other page
+  limits, as 3.7.0 wrote them (a list of 50,000,000 elements, a 1 GiB
+  string, a Map key of 10,000,000 bytes), read back byte for byte equal to
+  3.7.0's answer after the open, a flush, an update of another property, a
+  compaction, a restart, a rollback to 3.7.0 and back, and were deleted.
+  Before this fix that update answered 400: an HTTP or Bolt auto-commit
+  statement stages its rows through a concurrent-write fork, and the writer
+  checked the values again when it took them over, where the fork had
+  already checked the ones the statement wrote.
+  When a namespace opens, the rows replayed from its WAL that the current
+  checks refuse are logged (a warning naming up to 8 nodes or
+  relationships and the reason) and reported in `/v0/health` as
+  `stored_values`; while a namespace's flushes fail, `/v0/health` also
+  reports `flush` (failures in a row, since when, the last error) until a
+  flush lands. Checked in local Docker: a store `namidb/namidb-server:3.7.0`
+  wrote with one node of each class (a value 40 levels deep, a 1,025-byte
+  Map key, `range(1, 1000001)`, 900,000 80-character strings) failed every
+  flush on 3.7.0 and on the 3.8.0 release candidate; this build opened it,
+  reported the four nodes, flushed, flushed again and compacted, and every
+  value read back equal to what 3.7.0 returned, also after a restart. A
+  value 100 levels deep (which 3.7.0 itself could no longer read) did the
+  same. `namidb migrate` counts a node SST written without property pages
+  for this reason as being in the current layout (rewriting it would leave
+  the pages out again) and lists such SSTs separately, so it finishes;
+  before, every run rewrote the SST and reported it as left to rewrite.
+- **Long patterns could get a small engine OOM-killed (also in 3.7.0).**
+  Planning a pattern of 2,048 relationship steps took about 620 MB and was
+  not counted by the query memory budget, so a 1 GiB, 2-core engine was
+  killed on the second run; `EXISTS` with 2,048 one-step parts was killed
+  after about eight or nine runs. Relationship uniqueness (the
+  relationships of one `MATCH` never repeat) was held as one check per
+  pair of relationships: each hop listed every earlier one, and every copy
+  of the plan copied the lists. Each hop now points into one shared chain
+  of the relationships its clause bound so far, so a plan grows by a
+  constant per step; the relationships each hop compares with, and so
+  every answer, are unchanged (checked against the pairwise form on
+  random patterns and graphs). `EXPLAIN` and `PROFILE` output is
+  unchanged (it never listed these relationships); only the plan's
+  internal debug form, as printed in logs and test failures, now
+  abbreviates a hop's list past 32 names to its count. Three analyses
+  that walked the whole pattern once per step are linear too (path-count
+  detection, the late
+  node binding analysis, which now leaves plans of more than 512 chained
+  operators alone, and the liveness analysis that lets a row drop the
+  bindings nothing above it reads, now bounded per plan at 4,096 names plus
+  4 per operator: hops past that bound keep every binding below them, with
+  the same answers; a statement of a few hops trims as 3.7.0 did however
+  many names it reads; a hop reading 260 of 300 or 600 carried names ran
+  4-5% faster than on 3.7.0 and within 1.1% of 3.8.0 before this bound,
+  paired on a test machine). Peak live heap to plan a `MATCH` of 500 / 1,000 /
+  1,500 / 2,000 / 4,000 steps on an empty store went from 10 / 40 / 92 /
+  157 / 626 MB to 1.0 / 2.0 / 3.1 / 4.0 / 6.5 MB, and to run it from 21 /
+  82 / 187 / 333 / 1,344 MB to 0.7 / 1.0 / 1.4 / 1.7 / 3.0 MB (test build,
+  `tests/plan_memory_linear.rs`; 4,000 steps past the parser's limit,
+  built for the measurement). Statements the parser accepts are no
+  longer refused for planning memory (3.8.0 before this fix refused one
+  `MATCH` of 1,833 steps or more on a 1 GiB engine). The
+  per-plan analysis cache also kept a copy of every plan it analysed (up
+  to 512), so a long statement that the statement cache does not keep
+  added a whole plan copy per run: a 1,376-step `MATCH` sent with that
+  cache off was killed on its fifth run on 1 GiB (on 3.7.0 a 1,024-step
+  one on its eighth). Plans over 1 MiB are no longer copied into it (a plan
+  the statement cache keeps, which comes back at the same address, keeps
+  its analysis without a copy, so a repeated long statement is analysed
+  once: a 1,300-step `MATCH` sent six times takes 0.00 s per repeat, as on
+  3.7.0, against 0.15 s in a build that analysed it every time), and a
+  long parse or plan gives its memory back when it ends: 8 runs each of a
+  1,376-step and a 1,800-step `MATCH` with that cache off now stay under
+  370 MB and 525 MB resident on 1 GiB, and the largest pattern the budget
+  then admitted there (1,832 steps) ran 6 times under 515 MB (these runs
+  were measured before uniqueness became linear).
+
+- **One `CREATE` with tens of thousands of parts took minutes, and long
+  statements could starve the health probe (also in 3.7.0).** Each
+  anonymous node of a pattern searched for its internal name from the
+  first one again, so the time grew with the square of the parts: on a
+  2-core engine a `CREATE` of 8,192 / 16,384 / 32,768 nodes took 3.3 /
+  13.6 / 57 s and 65,536 nodes (a 1.4 MB statement) gave no answer within
+  150 s, past the write timeout, on 3.7.0 as on 3.8.0 before this fix; now
+  0.09 / 0.25 / 0.49 / 0.88 s. The same `CREATE` with one relationship per
+  part (2.1 MB at 65,536) took 3.35 / 13.8 / 58.9 / 246 s on 3.7.0 at
+  8,192 / 16,384 / 32,768 / 65,536 parts and 0.14 / 0.32 / 0.71 / 1.39 s
+  (6.1 s at 131,072) in the 3.8 build before this fix; from 32,768 parts it still grew
+  faster than linear, because each part's name was inserted into the
+  row's sorted bindings one at a time, shifting every name after it. A
+  pattern of 64 parts or more now binds its new nodes and relationships
+  in one sorted merge (before any part that reads one of them, and at the
+  end): a test counts the binding entries moved and finds the same work
+  per part at 8,192, 32,768 and 131,072 relationship parts (at most two
+  moves per part). This build: 0.14 / 0.24 / 0.50 / 0.98 / 2.05 s at 8,192 to
+  131,072 relationship parts (median of 3 rounds, one 2-core 3 GiB container
+  per binary on a build machine, fresh store, the same toolchain for every
+  binary; an identical copy of the binary, run as a control, came within
+  11 %). Such a `CREATE` now
+  honours the statement's timeout and cancellation between its parts:
+  with a 2 s write timeout a 65,536-relationship `CREATE` stopped after
+  2.3 s with nothing written (before, 9 s; parse and plan are not under the
+  timeout). Statements of 8 KiB or
+  more are now parsed and planned with the worker's other tasks handed to
+  the rest of the pool, and a parse or plan that took long gives its
+  memory back when it ends: two 16,384-part `CREATE`s at once left
+  `/v0/livez` unanswered on a 2-core engine for 13.6 s on 3.7.0 and 17.7 s
+  on 3.8.0 before this fix, and four 2,048-step `MATCH`es at once for
+  9.7 s; now `/v0/livez` answers throughout (longest gap 0.3 s).
+
+- **Merged-away vector delta segments held the flat-tail caches for two
+  minutes (also in 3.7.0).** The resident codes and decoded rows of a vector
+  delta left the caches only after 120 s without a query, so under
+  sustained writes the segments each tail merge replaced kept the room its
+  output needed, and every query re-scored that output from pages: at a
+  200,000 x 768 base with 100 writes a second, k = 10 latency sat at about
+  110 ms for minutes at a time with a tail of about 20,000 rows, on 3.7.0
+  as on 3.8.0. A session that installs a manifest without a vector segment
+  now drops its codes and rows at once, and a query still reading the older
+  manifest does not install them again for those two minutes (it gets the
+  same hits by the exact scan). Same 15-minute run with the fix, 3.7.0
+  alongside on other cores: no 30-second stretch had a median above 28 ms,
+  and 3.1 s went to queries over 100 ms (3.7.0: 152 ms and 474 s).
+- **The endpoint walk of `DISTINCT` over an undirected variable-length hop
+  missed the seed reached back through a second relationship.** With
+  two relationships between `a` and `b`, `MATCH (a)-[:R*1..2]-(f) RETURN
+  DISTINCT f` dropped `a` (or returned it late, for another seed): the walk
+  back along the first relationship, refused by the trail rule, had taken
+  the seed's slot in the level. The slot is now taken after the trail
+  check.
+- **The endpoint walk under a pushed `LIMIT` could return fewer distinct
+  rows than asked for.** It counted an endpoint once per seed that
+  reached it; emission is now deduplicated across seeds when the
+  `DISTINCT` reads only the endpoint.
+- **The same walk missed the seed on a longer cycle (also in 3.7.0).**
+  Undirected, a range of three hops or more (`MATCH (a)-[:R*1..3]-(f)
+  RETURN DISTINCT f` on a triangle) did not return `a` itself. The walk now
+  looks for a closed trail through the seed of at most `max` relationships
+  when it has not emitted it.
+- **`OPTIONAL CALL` could set an outer variable to `null`.** A `CALL`
+  subquery (correlated or not, optional or not) may no longer `RETURN` a
+  column named like a variable of the outer scope (the imported one, an
+  alias reusing an outer name, or one `RETURN *` would add): the statement
+  is refused (`DoubleBinding`), as Neo4j refuses it. 3.7.0 accepted the
+  non-optional form and silently replaced the outer value (`WITH 1 AS x
+  CALL (l) { ... RETURN 2 AS x }` gave `x = 2`); rename the column.
+  `RETURN *` leaves out the names it imported. New columns are padded with
+  `null` as before.
+- **A correlated writing `CALL` subquery that reads before it writes, or
+  `RETURN`s, failed with "not allowed in a FOREACH body" (also in 3.7.0).**
+  Its body now runs once per outer row through the write executor, seeded
+  with that row, and reads the statement's earlier writes; `IN
+  TRANSACTIONS` included. A body of updating clauses only takes the FOREACH
+  route as before. A body without `RETURN` (a unit subquery) keeps each
+  outer row exactly once and unchanged, whether it yields no row, one or
+  many, and none of its variables reach the outer row; a body with
+  `RETURN` adds one row per returned row, with the returned columns only.
+  An updating-only body now sees only the variables it imports.
+- **A `CREATE` or `MERGE` right after a writing `CALL` subquery was
+  silently not run (also in 3.7.0).** `UNWIND [1, 2, 3] AS x CALL (x) {
+  CREATE (:IT {x: x}) } CREATE (:After {x: x})` answered success and
+  created no `:After` node: the body's anonymous node leaked into the outer
+  row under the internal name the trailing `CREATE` also used, which then
+  took it as already bound. Fixed by the unit-subquery rule above, also when
+  the `CALL` is the first clause and its body only updates (`CALL { CREATE
+  (:IT) } CREATE (:After)` wrote no `:After`: such a body was planned as
+  the bare body, whose bindings stayed on the row); `FOREACH`, `SET`,
+  `REMOVE` and `DELETE` after the call are covered by the same tests.
+- **A writing `CALL` subquery that imports nothing ran once for the whole
+  statement (also in 3.7.0).** `UNWIND [1, 2, 3] AS x CALL { CREATE (:A) }`
+  created one node; a `CALL` subquery runs for each incoming row, so it now
+  creates three (a read-only one still runs once and is reused).
+- **`ORDER BY` a projected expression after an aggregation failed with
+  "binding not bound" (also in 3.7.0).** `RETURN b.id, count(r) ORDER BY
+  b.id` (also with an alias on the item, and `RETURN DISTINCT ... ORDER BY
+  ... LIMIT`) orders by that column, as in Cypher.
+- **User Cypher could call the optimizer's tolerant wrapper
+  `__keep_on_error`**, which swallows errors. The parser refuses the name.
+- **The process-memory probe ran only every 64th cooperative check, so a
+  statement with few checks was never probed.** It is due by time again,
+  read from a coarse monotonic clock on every check (a precise read every
+  64th).
+- **A late-bound top-k's fallback after a memory stop stopped too, and the
+  batched list route's serial fallback likewise:** the budget's refusal is
+  sticky. Both start from the budget as it stood before the try. The
+  late top-k may also materialise only 64 times its window (at least 16,384
+  rows) before it takes the 3.7 routes, except over a grouping or
+  `DISTINCT`, which every route holds whole (Interactive 5). A top-k that
+  falls back pays for the abandoned try, and the try can grow past the row
+  bound up to the memory budget: on a two-hop top-k (`LIMIT 3`) over about
+  30,000 rows, 22.8 MB peak and 55 ms against 3.9 MB and 32-36 ms with late
+  binding off; over about 100,000 rows, 34.5 MB and 157 ms against 13.1 MB
+  and 129 ms (test build). Nothing falls back on the LDBC SF1 Interactive
+  complex reads. See `docs/architecture/late-binding.md`.
+- **One deep statement aborted the server process (also in 3.7.0).** About
+  1,350 or more chained clauses (`WITH`, `UNWIND`, `MATCH`, `CALL`, `UNION`
+  parts), nested `CALL { ... }` or `FOREACH` blocks, relationship steps or
+  label alternatives, a matched node's or relationship's property map of
+  about 1,400 entries, or about 6,500 chained property or
+  index accesses (`m.a.a...`, `l[0][0]...`), overflowed the statement's
+  stack in the planner, `EXPLAIN`, execution or the plan's drop, and the
+  overflow aborted the process with every other request in it. The parser now
+  refuses such statements before planning (see **Breaking and behaviour
+  changes**; four chained accesses count as one level of the existing
+  2,048-level expression bound), and statements run on 64 MiB stacks
+  instead of 16 MiB. Every shape 3.7.0 answered still answers. Planning a
+  long `MATCH` pattern was also quadratic in its steps (4,000 steps took
+  18 s and 2.4 GB), hence the 2,048-step cap; it is linear now (see the
+  entry on long patterns), and the cap stays where 3.7.0 stopped. A write
+  statement of nested
+  `FOREACH` blocks (or nested writing `CALL` subqueries) also took time
+  doubling with each level before it ran (24 levels 0.7 s, 32 levels more
+  than a minute); it is now linear.
+- **Full-text reads right after a bulk load failed until the early flush
+  (also in 3.7.0).** With more than `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS`
+  (5,000) unflushed documents of an indexed label, every `search.bm25` (and
+  the BM25 leg of `search.hybrid`) decoded the whole memtable and then ran
+  the exact scan of the whole label until the early flush folded the
+  documents in; at 64 connections those scans failed with 503 `overloaded`
+  or memory pressure. The reads of a committed memtable now share one
+  analysis of its unflushed documents, built once by the first read that
+  needs it (at most two analyses of a whole memtable are built at a time; a
+  read that needs one waits for a slot instead of taking the exact scan),
+  and the index serves them merged in, with the same hits
+  and scores as the exact scan. A top-`k` read scores only the unflushed
+  documents that can still rank in its top `k`: the rarest query terms
+  first, then the common ones added only to the documents already found,
+  dropping those that can no longer reach the `k`-th score (during a load
+  a read used to score every unflushed document carrying any query word,
+  hundreds of thousands, and sort them all: about a third of the engine's
+  CPU in the during-load run below). `NAMIDB_SEARCH_FRESH_TEXT_PRUNE=0`
+  scores every one of them, as earlier 3.8 builds did. Quoted phrases and `prefix*` queries are
+  served the same way: the shared analysis keeps each document's words in
+  order, so a phrase is checked on the documents that carry its rarest
+  word, and a prefix expands over the flushed and unflushed words exactly
+  as the exact scan expands it. Below the bound too, a prefix that an
+  unflushed document carries no longer sends the read to the exact scan.
+  The analysis is carried from commit to commit: the first read after a
+  commit builds the new memtable's analysis from the previous one, masking
+  the earlier versions of the documents the commits changed and appending
+  their new versions as one more part (parts of similar size are merged up
+  to 16,384 documents, so there are few and no carry re-merges more than
+  about 32,000 of them).
+  A read whose memtable has no analysis to carry on its own chain (after a
+  background flush, which starts a new one for the rows written while it
+  ran, or after a commit that did not compute its text changes) carries
+  the newest analysis the writer built for the index over the rows the two
+  memtables differ in, forgetting the rows the flush moved into the index
+  (that analysis keeps the memtable it was built over alive, so the rows a
+  background flush released count against the analyses' memory bound below
+  while it is held; with no room for them it is not held); only the
+  memtable after a synchronous flush, an index change or a memory-pressure
+  pass starts from scratch. See the during-load figures
+  below and **Known limits** for what remains. The index's
+  versions of the documents the commits rewrote or deleted are looked up
+  once per analysis, not by every read (before, such a document counted
+  twice against the bound, and past it every read took the exact scan
+  until the next flush). The analyses are held in memory together up to
+  `NAMIDB_SEARCH_FRESH_TEXT_SHARED_MAX_BYTES` (an eighth of
+  `NAMIDB_MEMORY_MAX_BYTES`, or 1 GiB without it); one that would pass it
+  is not built, and its reads take the exact scan past the bound as 3.7.0
+  did, without decoding the memtable again, until the analyses hold less
+  than they held when it was refused (then the next read tries again). `/metrics` counts the analyses by kind
+  (`namidb_search_text_fresh_analyses_total{kind="full"|"carried"}`) and
+  shows the bytes they hold (`namidb_search_text_fresh_analysis_bytes`). A
+  read with native filter groups and a read inside a transaction still
+  take the exact scan past the bound; see **Known limits**. The figures
+  below were measured before the analysis was carried. Measured with
+  800,000 indexed NQ passages plus 40,000
+  unflushed ones, 12 CPUs and 64 connections for 120 s, straight after the
+  load: 0 errors and 128,937 answers (the first in the first second), where
+  the same build before the change had 135 errors and 70,173 answers (12 in
+  the first 40 s) and 3.7.0 62 errors and 7,434 answers; right after a
+  restart (the documents replayed from the WAL) 0 errors and 129,461
+  answers, against 111 errors and 76,761 answers, and 3.7.0's 62 errors and
+  7,300 answers. Phrases and prefixes on the same data (8 engine CPUs, 64
+  connections for 90 s straight after the load): quoted two-word phrases
+  0 errors and 28,307 answers, the first in the first second (before: 274
+  errors and 5,406 answers, the first after 21 s; 3.7.0: 84 errors and
+  4,153 answers), prefixes 0 errors and 89,907 answers (before: 276 and
+  9,392; 3.7.0: 48 and 6,736). Keeping the word order makes the shared
+  analysis larger: about 54 MB for those 40,000 passages (35 MB without
+  it), built in about 0.5 s. A 1 GiB engine (200,000 passages plus 20,000
+  unflushed) answered phrases and prefixes at 64 connections with 0 errors
+  at a peak resident memory of 577 MB and 616 MB. During a bulk load
+  (800,000 indexed passages plus 40,000 unflushed, then 600,000 more loaded
+  in batches of 1,000 while 64 connections query for 300 s; 5 engine CPUs,
+  the loader and the client on 3 more) no read takes the exact scan and one
+  analysis of a whole memtable is built per run, every other one carried
+  across the load's commits and background flushes: plain, phrase and
+  prefix queries answered 36,749, 31,797 and 83,525 reads with no errors,
+  the slowest in 3.4, 2.8 and 3.1 s (a repeat of the plain run: 47,209
+  reads, no errors, slowest 4.0 s). The build
+  before this change had, on the same machine and cores, 264, 417 and 412
+  errors (503 `overloaded`) on plain, phrase and prefix queries with reads
+  stalled for up to 74, 107 and 98 s, and 3.7.0 answered 1,491 plain
+  queries with 414 errors and reads of up to 113 s. Paired against that
+  build on a quiet store with 40,000 or 3,500 unflushed documents (each
+  statement to both servers back to back, a second copy of the new build
+  as control, 200 statements per mode), the median per-statement ratio of
+  that build's latency to the new one's stayed inside the control's
+  spread for plain, phrase and prefix queries (40,000: 1.000, 1.003 and
+  1.000, control 0.999, 0.998 and 0.998; 3,500: 1.001, 1.002 and 0.998,
+  control 0.998, 0.998 and 0.999), with identical answers. 3.7.0 took 18-20
+  s per query on the 40,000 store, and on the 3,500 store its median plain
+  and phrase queries took 1.35 and 1.61 times as long and its prefix
+  queries 18 s. Scoring only the unflushed documents that can reach the
+  top `k` was paired the same way against the build before it (stores
+  written by 3.7.0, 200 statements per mode, identical answers): on the
+  40,000 store the earlier build's median plain and prefix queries took
+  1.150 and 1.116 times as long (control 0.996 and 0.992) and phrase
+  queries 0.990 (control 0.996, its 10th-90th percentile 0.946-1.035); on
+  the 3,500 store all three stayed inside the control's spread (1.008,
+  0.988 and 1.006, control 0.996, 0.999 and 1.001).
+- **A full-text search that outgrew its memory model fell back to the
+  exact scan (also in 3.7.0).** When a search of a full-text index segment
+  finished having used more working memory than it had reserved, the read
+  was retried as the exact scan of the whole label, which reads every
+  document. In the two runs of the 825,000-document scenario below that had
+  failures, 25 and 23 searches fell back this way during the run, next
+  to the 503 `memory_pressure`, read-slot `overloaded` and client timeouts;
+  the run without failures had no such fallback. The search's answer is
+  exact either way, so it is now kept and the gap is logged (`text v4
+  search modeled more bytes than it reserved`); builds with debug
+  assertions still fail it. In two runs of that scenario after this
+  change no request failed (23,749 and 24,745 answers), no search fell
+  back to the exact scan, and peak resident memory was 13.8 GB and 13.2
+  GB. The gap itself (reproduced with a small decoded-block cache) came
+  from the read-ahead of a search's posting lists: its first round skips
+  the blocks the decoded-block cache holds, and when the cache dropped
+  such a block (other searches filling it) before the search reached it,
+  the search read a whole read-ahead window again and queued it behind the
+  blocks it still held, so the same block was missing again further on and
+  each such gap queued one more window it had not reserved (logged up to
+  19.6 MB against 2.4 MB reserved). The read now fills only the gap, in
+  front of the queued blocks, so a list holds at most the one window its
+  search reserved; hits and scores are unchanged.
+- **A 1 GiB engine was killed by a small vector write load (3.7.0 stalled
+  or was killed too).** Where the kernel's transparent huge page mode is
+  `always`, the allocator's heap was backed by 2 MiB pages, and memory it
+  gave back stayed resident: resident memory stayed far above the memory
+  in use and no purge brought it down. In a container limited to 1 GiB
+  (`NAMIDB_MEMORY_MAX_BYTES` 858,993,459, `NAMIDB_CACHE_MAX_BYTES` 256
+  MiB, engine on 7 CPUs), a 50,000 x 768 vector base taking 100 rows a
+  second held 826-1,002 MiB resident with 9-121 MiB in use (up to 928 MiB
+  of it in huge pages): the guard refused every statement after the first
+  30 seconds, 3,800 rows were written in ten minutes, and the cgroup
+  killed the process. Under an 8 GiB ceiling the server now turns
+  transparent huge pages off for its own process (`MIMALLOC_ALLOW_THP=1`
+  or `NAMIDB_MEMORY_SMALL_PLAN=0` keeps the kernel's setting); without a
+  ceiling nothing changes. The same run with the change was not killed in
+  15 minutes: 90,100 rows written (100 a second), 42,052 queries answered
+  (p50 / p99 16.4 / 42.3 ms), at most 858 MiB resident. 3.7.0 stalled in
+  that run: 2,141 queries answered (one waited 867
+  s), 50,900 rows written (42 a second), 323 queries refused. At the same
+  ceiling and cache without a cgroup (6 CPUs, Cohere 200,000 x 768, `ef`
+  64, one run each), vector search answered 7-9 % more queries a second at
+  `k = 10` and 36-50 % more at `k = 100` with huge pages off, and loading
+  the 200,000 rows took 42-50 s against 39-47 s with them on (3.7.0: 29-41
+  s, its index ready 50-75 s after the load against 20-40 s; one run of
+  each 3.8 build took 126-144 s).
+- **A 1 GiB engine under a sustained vector load still reached its
+  backstop.** With huge pages off, resident memory under the same load
+  (768 dimensions, 100 rows a second, on 2 CPUs) climbed to 841 MiB in 60
+  minutes against the 860 MiB backstop, and 2 queries got a retryable 503.
+  What held it: the memory in use (caches, the vector tail tiers and the
+  work of each base build) plus 180-290 MiB the allocator kept, about half
+  of it memory freed by the writes and not yet returned during the purge
+  delay. Freed memory now goes back to the operating system at once while
+  30 % of the ceiling or more is in use on a ceiling under 8 GiB
+  (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`, until the memory in use is
+  under 25 %; the allocator's prompt-return mode, which 3.7.0 already
+  entered from 80 % of the ceiling resident). Under that load 26-75 % of
+  the ceiling is in use, so the engine stays in that mode. Same load, 60
+  minutes, on the final 3.8.0 code: 360,100 rows written, none refused, no
+  errors, resident memory at most 737 MiB (10-minute medians 454-610 MiB,
+  no growth); in seven runs of this code the peak was 737-790 MiB with
+  nothing refused (see **Known limits**). The release candidates got
+  there with a fixed purge delay of
+  0 at a ceiling of 1 GiB or less (four runs: 757-776 MiB, one of them
+  8 MiB over 75 % of the container) and of 1 s up to 8 GiB (the same build
+  with 1 s at 1 GiB reached 864 MiB and refused 24 queries and 1 write in
+  one run, 796 MiB and 3 refused queries in another), and that made reads
+  on small engines slower than 3.7.0 (next entry). On a 2 GiB container
+  (ceiling 1.6 GiB) the same load holds 20-27 % of the ceiling in use: the
+  allocator keeps freed memory for 10 s as 3.7.0 did, and resident memory
+  peaked at 1,297 MiB (63 % of the container, 79 % of the ceiling, where
+  the 80 % rule takes over) against 1,071 MiB with the candidates' 1 s
+  delay; 360,100 rows written, nothing refused, no errors (one run each).
+  A lower `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT` makes a 2 GiB engine
+  under such a load return memory sooner (not measured).
+- **Small engines read slower than 3.7.0 (3.8.0 release candidates only).**
+  Under an 8 GiB ceiling the candidates returned freed memory after 1 s
+  (at once at a ceiling of 1 GiB or less) whatever was in use, and the
+  watchdog purged retained memory at any level. A read that reuses its
+  working memory faulted it in again every time: a read that gathers 400
+  values of 4 KB over an unindexed filter (one server per core, a medium
+  read every 5 s among point reads every 50 ms, 300 s, 59 reads per
+  server) took 2.1x as long as on 3.7.0 at 921 MiB (median 146-165 ms
+  against 65-82 ms; about 71,000 page faults per read against 8,000-16,000)
+  and 30-45 % longer at 1.6 to 6.4 GiB. Freed memory now goes back at
+  once only in prompt-return mode (see the entry above) and the busy
+  retained purge runs only there. Measured with the same read, every
+  engine on its own core of one machine at the same time, two copies of
+  3.7.0 built by the same toolchain as the control (they differed by up to
+  7 %), 59 reads per engine per run: the read now takes 2-13 % longer than
+  3.7.0 on average at 921 MiB (seven runs: mean 79.6-87.2 ms against
+  71.8-81.2 ms), 2-8 % at 1.6 GiB (five runs), and is level at 512 MiB
+  (-4 % to +5 %, three runs) and 6.4 GiB (-2 % and +1 % in two runs, +12 %
+  in a third); its p90 is within 1 % of 3.7.0's or below in every run (see **Known
+  limits** for what is left). Vector search on a 200,000 x 768 store (16
+  connections, 2 CPUs per engine, three rounds of 30 s per `k`, the
+  second 3.7.0 copy within 7 %) is now faster than 3.7.0 in the tail as
+  well: in a 1 GiB container `k` = 100 took 15-21 % less time at the
+  median and 10-17 % less at p99 (three runs; the candidate's p99 was
+  20-31 % above 3.7.0's in earlier runs), 28-30 % and 21-25 % less in a
+  2 GiB container (two runs), 44 % and 33-35 % less in an 8 GiB one (one
+  run); `k` = 10 24-27 %, 57-60 % and 62 % less at the median. The busy retained purge
+  also no longer fires every 5 s on an idle large engine whose retained
+  memory sits in huge pages and cannot be returned (118 purges in 600 s
+  idle on a 9 GiB engine before).
+
+- **Opening a namespace with a large unflushed WAL took about twice as long
+  as on 3.7.0 (3.8.0 release candidates only).** To count the property
+  names of the rows replayed from the WAL, and to check their values
+  against the limits, the open decoded every replayed node whose
+  properties are stored in the binary form (any node with a list of
+  numbers, a vector or bytes) into a full property map. It now walks the
+  stored bytes: it reads each name and skips each value while checking its
+  depth, size and nested key lengths, so the same names are counted and
+  the same values reported, without building the values. A test counts the
+  decodes of 200 replayed binary nodes (200 before, 0 now). Measured on a
+  test machine (2,000,000 nodes with a list each, written by 3.7.0 and
+  killed before a flush; the time from start to a healthy `/v0/health`,
+  median of four paired rounds on the same cores, with a second copy of
+  each build as control): 3.7.0 1.93 s (its copy 1.93 s), the build
+  before this fix 3.83 s, a later release candidate 2.02 s (its copy
+  2.02 s), which still spent 0.25-0.27 s between the writer opening and
+  listening on that walk (0-6 ms on 3.7.0). Two more changes since: the
+  walk runs on a thread of its own once the open has returned, so the
+  server listens without waiting for it (the first write or flush waits
+  for what is left of it, so no write is ever checked against a partial
+  name count, and `/v0/health` reports `stored_values` once it ends;
+  `NAMIDB_OPEN_SCAN_INLINE=1` walks before listening, as the release
+  candidates did); and the replay reads each row's payload in one piece.
+  The payload went through the decoder one byte at a time, the replay's
+  hottest loop, and that loop ran about 0.5 s longer for 2,000,000 rows
+  whenever the process's stack happened to start at an unlucky offset,
+  which is random per start, on 3.7.0 as on 3.8.0 (the 0.5 s steps in
+  every earlier measurement of this open). The bytes written are
+  unchanged, so 3.7.0 reads this build's WAL segments and memtable
+  snapshots and this build reads 3.7.0's; a test compares them with the
+  old encoding and checks that a payload is read in one call. Measured
+  on a test machine with the store above (each build its own copy, one
+  server at a time on the same 4 cores, order rotating, a second copy of
+  3.7.0 and of this build as controls): process start to listening
+  1.01-1.04 s in all sixteen rounds of two runs of this build and its
+  copy, against 1.39-1.92 s for 3.7.0 and its copy; start to a healthy
+  `/v0/health` 1.03-1.07 s against 1.41-1.94 s. Every open counted
+  2,000,000 nodes. A write sent the moment the server listens waits for
+  the walk (0.23-0.24 s of its 0.26 s in two such runs); writes killed
+  with `kill -9` right after they were acknowledged were all there,
+  once, when 3.7.0 and this build reopened the store.
+
+- **Bulk updates, updates by an unindexed match and reads of wide list
+  values were 8-13 % slower than 3.7.0 (3.8.0 release candidates
+  only).** Two costs were found with a profiler. The byte readers of the
+  node property decoder had stopped being inlined, so every value read
+  made several extra calls; they are inline again. And the HTTP response's
+  size estimate, which counts a node once for every row that returns it
+  (see the node ledger above), walked every value of every row again,
+  where 3.7.0 reused the size each row had already remembered. A row now
+  also remembers whether its estimate met a node charged once to the
+  statement's ledger; a row that met none has the same size either way,
+  so the response reuses it, and only rows that hold such a node (or may,
+  after a binding was added) are walked. A test checks that remembered
+  rows without such a node are not walked again, and that rows holding
+  one, their copies and a row a node was bound into still count the node
+  for every row. Measured on a test machine (20,000 nodes of 20
+  properties, one of them a list of 1,000 integers and one a map; two
+  runs on separate cores, three rounds each, binaries rotated, a second
+  3.7.0 copy as control, within 1.1 % of 3.7.0 at the median), against
+  3.7.0: `MATCH (n:B) RETURN n.l, n.m` 1.2-2.4 % faster (the build before
+  these fixes, in the second run: 9.6 % slower), 20 updates matched by an
+  unindexed property 7.5 % faster in both runs (before: 10.1 % slower),
+  and `MATCH (n:B) SET n.g = ...` 2.4-3.0 % slower (before: 13.4 %
+  slower); a second set of three paired runs put it 0-1.2 % from 3.7.0,
+  within or at the edge of a second 3.7.0 copy's spread (see **Known
+  limits**). Relationship and node writes (200,000
+  nodes, 400,000 relationships, three rounds) with the decoder fix were
+  level with the build before it.
+
+### Known limits
+
+Found in the release verification and not fixed in 3.8.0; each one also
+affects 3.7.0 unless it says otherwise.
+
+- **A read that reuses much working memory is still slower on a small
+  engine than on 3.7.0 (3.8.0 only).** The read of 400 values of 4 KB
+  described under **Fixed** takes 2-13 % longer on average than on 3.7.0
+  at 921 MiB (seven runs) and 2-8 % at 1.6 GiB (five runs), with 20-110 %
+  more page faults per read, and its median up to 28 % longer in a single
+  run at any ceiling from 512 MiB to 6.4 GiB, while its p90 stays within
+  1 % of 3.7.0's or below (the release candidates: 2.1x). Part of it is
+  that small engines let idle runtime threads go after 10 s (3.7.0: 60 s),
+  so a read load keeps starting threads that fault their heaps in again:
+  with `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS=60000` the read was level
+  with 3.7.0 in two of three runs at 921 MiB (mean 75.6-77.5 ms against
+  71.8-76.5 ms; in the third 81.8-82.7 ms against 74.2-77.8 ms) and in
+  both runs at 1.6 GiB. But a 1 GiB engine under the sustained 768-dimensional
+  write load with 60000 reached 780 MiB resident after 24 minutes and
+  refused one statement (one run, stopped there), where 10 s holds it at
+  737 MiB with none refused, so 10 s stays the default; an engine that
+  mostly reads and stays far from its ceiling can set 60000. The rest is
+  not found. Point reads in the same runs took 0.26-0.27 ms at the median
+  against 3.7.0's 0.23-0.24 ms, the same with the release candidates and
+  with `NAMIDB_MEMORY_SMALL_PLAN=0`; not found either.
+  All of this holds while less than 30 % of the ceiling is in use. An
+  engine that holds more, for example a small engine whose cache has
+  filled (one with a cache budget of about 31 % of the ceiling), stays in
+  prompt-return mode and reads as the release candidates did: with a
+  512 MiB container (ceiling 410 MiB, cache 128 MiB) warmed by 50,000
+  values of 4 KB, the same read took 157-166 ms on average against
+  3.7.0's 85-104 ms (1.6-1.9x, two runs), and 2.0x at 921 MiB with the
+  mode forced on. With `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT=40` that
+  read was level with 3.7.0 (85 ms), but the 1 GiB engine under the
+  sustained write load then reached 783 MiB resident and refused a
+  statement after 24 minutes, so 30 % stays the default. Entering the
+  mode only when resident memory is also near the ceiling may avoid both;
+  it is not in 3.8.0.
+
+- **Flushes and compactions with very many property names are slower on
+  a small engine than on 3.7.0 (3.8.0 only).** With 40,000 distinct node
+  property names in the namespace and a 4 GiB ceiling, a flush of 1,000
+  nodes took 4-13 % longer than on 3.7.0 and a compaction 3-9 % longer
+  (paired rounds of the final build by three independent runs; two 3.7.0
+  copies were within 1-5 % of each other). Part of the cause is that
+  small engines (ceilings under 8 GiB) turn transparent huge pages off for
+  the process (see **Changed**): with `NAMIDB_MEMORY_SMALL_PLAN=0` the
+  same flush took 1-4 % longer than on 3.7.0, and with
+  `MIMALLOC_ALLOW_THP=1` alone it was level in some rounds and not in
+  others. With no memory ceiling set the flush was level. Huge pages stay
+  off on small engines by default because they raised the resident peak
+  of a 1 GiB engine under a sustained vector load.
+
+- **Late in a long vector write load, searches on a 1 GiB engine are
+  slower than on 3.7.0 (3.8.0 only).** In a 60-minute load of
+  768-dimension vectors at 100 rows a second into a 1 GiB container with
+  one connection searching in a loop, the searches of the last 20 minutes
+  (each one also covering about 290,000 rows not yet in a vector base)
+  took 13-27 % longer than on 3.7.0 in two paired runs. Over the whole
+  hour 3.8.0 answered more searches (about 61,000 against 41,000, mean 59
+  ms against 88 ms) and refused none, where 3.7.0 refused 16-36.
+
+- **A store is larger right after a bulk load (3.8.0 only).** After the
+  same load of 3.2 million nodes and 17 million relationships, a flush
+  and a clean stop, the store directory was 17-23 % larger than 3.7.0's
+  (two rounds; the counts were identical and the load itself was about
+  12 % faster). The size after later compactions and the orphan sweep was
+  not measured.
+
+- **Allocation-heavy work pays a little for the memory guard's
+  allocation counter (3.8.0 only).** The `in_use` basis of the memory
+  guard (see **Added**) counts every allocation and free in a per-thread
+  counter. In one two-round run on a test machine (the 20,000-node
+  workload of the update entry in **Fixed**), a build with the counter
+  removed was about 2 % faster on `MATCH (n:B) SET n.g = ...` and on the
+  wide list read, and about 5 % on the updates matched by an unindexed
+  property, than the same build with it. Against 3.7.0 the bulk update
+  measured 0-3 % slower across five paired runs (within or at the edge of
+  a second 3.7.0 copy's spread in three of them).
+  Those figures predate the change that counts small blocks before the
+  allocator is called (see **Changed**, bulk `CREATE`): that change removed
+  about half of the counter's instructions on a bulk `CREATE` and has not
+  been measured on this workload.
+
+- **A bulk `CREATE` of nodes with one integer property, or under a property
+  index, runs about 3 % more CPU than on 3.7.0 (3.8.0 only).** After the
+  fixes listed under **Changed**, the integer-only `CREATE` of 300,000
+  nodes ran 2.8 % more user-space instructions and 3.2 % more CPU cycles
+  than 3.7.0 (per-round cycle ratio 1.024-1.041; a second 3.7.0 copy
+  0.987-1.008), and 200,000 indexed nodes created in batches of 10,000
+  3.5 % and 2.9 % more (cycle ratio 1.022-1.034; copy 0.993-1.005); the
+  string `CREATE` is level. What is left is spread thin over the write path
+  (no function accounts for more than about 2 % of the statement's
+  instructions in a profile diff); not traced further in 3.8.0.
+
+- **A scan `SET` or a bulk `SET` runs about 4-5 % more CPU than on 3.7.0
+  (3.8.0 only).** On the release build, with the stores on a memory file
+  system (six paired rounds per shape, a second 3.7.0 copy as the
+  control), the scan `SET` below took 6.1 % longer than 3.7.0 (rounds
+  2.9-7.5 %; the control 0.8 % faster to 1.6 % slower) with 12 % more
+  instructions, the bulk `SET` of wide nodes 3.5 % longer with 1.6 %
+  fewer cycles (the extra time is spent waiting, not traced), and 200,000
+  indexed nodes created in batches 4.8 % longer (the control 1.4 % faster
+  to 3.8 % slower); the integer-only and string `CREATE`, relationship creation and
+  the wide-node load were within the control. Earlier measurements: `MATCH (n:P) SET n.w = n.v + 1` over 300,000 nodes ran
+  8.1 % more user-space instructions and 5.4 % more cycles than 3.7.0 (4
+  paired rounds; the earlier 3.8.0 build +13.8 % and +9.6 %), and
+  `MATCH (n:B) SET n.g = $v` over 20,000 nodes of 20 properties 6.8 % more
+  instructions and 4.4 % more cycles (the earlier 3.8.0 build 7.0 % and
+  3.0 %: the same instructions, 1.4 % more cycles, in 4 rounds and in 6
+  rounds of the build before the decode change). Not traced further in
+  3.8.0.
+
+- **A 1 GiB engine under a sustained vector load can pass 75 % of its
+  container.** With freed memory returned at once (see **Fixed**),
+  768 dimensions at 100 rows a second for 60 minutes (ceiling 819 MiB)
+  peaked at 737-790 MiB resident in seven runs of the final code, above
+  768 MiB in three of them, 23-28 minutes in, when a leveled compaction of
+  about 530 MB of node data runs during vector base builds (757-776 MiB in
+  four runs of a release candidate). Nothing was refused and no process
+  was killed; a rule that returned memory sooner stopped 2-7 running
+  queries at the 860 MiB backstop in the same test, so it is not in 3.8.0.
+  The peaks are memory in use: about
+  315 MiB of caches and vector tail tiers, each base build's work, and
+  120-150 MiB of partly used allocator pages that cannot be returned.
+  Only 60-minute runs on 2 CPUs were measured. A 600,000 x 128 base
+  taking 300 rows a second, which killed 3.7.0 and the 3.8 build without
+  the huge-page change, ran 600 s with it: not killed, 67,166 queries
+  answered (p50 / p99 8.89 / 17.14 ms), 180,100 rows written (300 a
+  second), no refusals, at most 764 MiB of anonymous memory, and every row
+  in the store before and after a restart. Give such loads 2 GiB for
+  headroom.
+- **Full-text reads with native filter groups or inside a transaction,
+  past 5,000 unflushed documents,** take the exact scan of the label (see
+  **Fixed**): the shared analysis of the unflushed documents does not
+  carry their filter values or a transaction's staged rows. The early
+  flush ends it; `NAMIDB_SEARCH_FRESH_TEXT_MAX_DOCS` sets the bound.
+- **Full-text reads during a large bulk load cost more until the flush
+  catches up.** They no longer fail or take the exact scan (see **Fixed**),
+  and a top-`k` read scores only the unflushed documents that can still
+  reach its top `k`, but the reads still compete for CPU with the load and
+  with the background flush that folds the documents into the index.
+  Measured during a 600,000-passage load (1,000-row batches) into an
+  index of 800,000 passages with 40,000 more unflushed, 64 connections
+  querying for 300 s, the loader and the client on CPUs of their own. With
+  8 engine CPUs, three runs each of plain, phrase and prefix reads had no
+  failed request and no read over 2 s (slowest 1.2, 1.6 and 1.3 s); the
+  3.8 build before the change, in one run each, had 38 prefix reads over
+  2 s (slowest 2.9 s) and served 26-42 % fewer plain and prefix reads.
+  With 5 engine CPUs, 10, 29 and 5 of 61,439, 32,550 and 85,223 plain,
+  phrase and prefix reads took longer than 2 s (slowest 2.3, 2.6 and 2.1
+  s), against 473 of 56,787 plain reads (slowest 4.6 s) before the
+  change; phrase reads on 5 CPUs at 64 connections took over 2 s also
+  after every unflushed document had been flushed, so those are the
+  index's own phrase cost at that load, not the unflushed documents. An
+  independent repeat on 5 CPUs had 9, 68 and 3 reads over 2 s. The largest
+  cost left in a plain read there was a count of every unflushed node row,
+  made to choose how hits are loaded although below 4,096 hits the count
+  cannot change the choice; it is no longer made then, and the count is now
+  kept by the memtable instead of walked. With that change (one run each,
+  not paired) plain reads had none over 2 s (77,362 reads, slowest 1.94 s)
+  and phrase reads 67 (slowest 2.3 s). Phrase reads were then made cheaper
+  (the window scorer's jump to documents holding every phrase term, phrase
+  blocks kept decoded with their positions, the cheaper unflushed phrase
+  check; see **Changed**). Same 5-CPU layout, same harness, same machine,
+  sequential runs: the build before served 34,469 phrase reads with 82 over
+  2 s (slowest 2.2 s) spread over the whole 300 s; with the changes three
+  runs served 130,896, 132,033 and 123,730 phrase reads with 24, 7 and 0
+  over 2 s (slowest 2.9, 2.4 and 0.8 s; p99 0.38-0.39 s). Every remaining
+  slow read fell in the first 30 s, while the load commits (one of them
+  waited on a 2.2 s carry of the unflushed-document analysis just after a
+  flush); after that no phrase read took 1 s. The load itself took 37, 34
+  and 62 s in those runs; the run with no slow read had the slowest load.
+  Plain and prefix runs of the same build had 4, 0 and 0 and 0, 0 and 0
+  reads over 2 s (slowest 2.07 and 1.79 s), and the build before had 2
+  plain reads over 2 s (slowest 2.05 s) on the same cores, all in the load's
+  first 30 s. An independent check of the release build on 5 engine CPUs
+  had 8 of 71,726 plain reads over 2 s in one run of three (slowest
+  2.12 s, all in the first 30 s; the build before: 0, 3 and 21, slowest
+  3.09 s). So on 5 engine CPUs a read can still wait over 2 s while a
+  600,000-row load commits; earlier runs with 8 engine CPUs had none.
+- **The first reads after opening a store with a large WAL can finish
+  later than on 3.7.0 (3.8.0 only).** 3.8.0 answers health sooner after
+  opening such a store, and its warm-up label counts then run beside the
+  first statements: four concurrent full-scan reads sent right after
+  health answered finished 0.4-1.5 s later than on 3.7.0 (start to last
+  answer 6.9-8.2 s against 5.9-6.6 s, paired rounds). With
+  `NAMIDB_WARM_COUNT_SEED_MAX_ROWS=0` the same reads finished in
+  5.8-5.9 s, below every 3.7.0 round. On one CPU the first acknowledged
+  write came 130-160 ms after 3.7.0's fastest one, inside the spread of
+  two 3.7.0 copies.
+- **A row of a long pattern compares each relationship with every earlier
+  one.** Planning a pattern is linear in its steps (see **Fixed**), but
+  when a hop runs it still checks the relationship it binds against each
+  relationship the clause bound before it, so the work per complete row
+  grows with the square of the steps (memory stays linear). It matters
+  only for patterns of hundreds of steps that match many rows; written
+  patterns are far below that. A pattern still has at most 2,048
+  relationship steps (parse limit).
+- **A periodic orphan sweep beside a long compaction step keeps more.**
+  The sweep no longer waits for a long step (before it waited 4.4 and 7.6
+  minutes behind one Nodes merge in soaks with 8 writers); it runs beside
+  it within `NAMIDB_SWEEP_IDLE_WAIT`. Beside a step it keeps the objects
+  of the step's basis manifest until the step ends, and every unreferenced
+  SST object younger than the step plus 15 minutes, so with a
+  `--sweep-min-age` below that, orphans of failed uploads wait longer; it
+  leaves `build/` and restore point thinning to a sweep that gets the
+  gate. It also costs a little write throughput under sustained ingest.
+  Measured in a replica soak: a 21-minute load of 8 writers with a
+  replica reading every 5 s, the engine on 3 CPUs,
+  `NAMIDB_COMPACTION_INTERVAL=30s` and
+  `NAMIDB_SWEEP_SUPERSEDED_MIN_AGE=60s`, two runs at the same time on
+  separate CPUs, the CPU sets swapped between rounds. With sweeps beside
+  steps on (the default) against the same build with
+  `NAMIDB_SWEEP_BESIDE_STEPS=0`, in five rounds: every sweep started
+  within 30 s of being due (off: waits of up to 4.4 minutes), the store at
+  the end of the load held 3.9-7.4 GB instead of 11.5-15.4 GB (32-59 % of
+  it), and the rows written were 0.5 % fewer on average (+0.04 % to
+  -0.91 %, fewer in four of five rounds), while two runs of the same
+  setting differed by 0.06 % and 0.26 %; in one round the sweeps ran for
+  69 s in all during the load, against 26 s with them off. Paired rounds
+  against 3.7.0 read 0.4 % to 1.2 % fewer rows (four rounds, 0.7 % on
+  average; two copies of one build differed by 0.0-0.3 %), with a store
+  of 4.8 and 10.1 GB instead of 14.8 and 21.3 GB in the two rounds whose
+  stores were measured. These runs used the aggressive settings above.
+  At the default settings the cost is within run-to-run noise, and so is
+  the saving: a store of 15.3 million rows, 4 writers and the engine
+  sharing one CPU, 20-minute rounds of two runs at once on separate CPUs,
+  the CPUs swapped between rounds. With sweeps beside steps on, the rows
+  written were -0.8 % and +3.2 % against `NAMIDB_SWEEP_BESIDE_STEPS=0`
+  and -0.7 % and -0.8 % against sweeps held off for the whole load (as
+  3.7.0, which never sweeps under ingest), while two runs of the same
+  build differed by 4.3 %; the stores at the end differed by under 1 %.
+  At these settings each sweep beside a step (three per round) stopped at
+  its 5 s budget after loading the 23-27 manifest versions it keeps live
+  and reclaimed almost nothing, while with the setting off the one sweep
+  that got in between two passes, after waiting about 3 minutes,
+  reclaimed 402-741 superseded manifests and their WAL segments: on a
+  large store under sustained ingest, a sweep beside a step does not get
+  through the superseded manifests, and one that gets the gate does.
+  Every acknowledged row was counted in all ten runs. In the replica
+  soak, during machine-wide stalls sweeps started up to 69 s late, and
+  nothing was lost in any run: every acknowledged row read back on the
+  primary, on the replica, after a restart, and from 3.7.0 opening the
+  store. With the aggressive settings, `NAMIDB_SWEEP_BESIDE_STEPS=0` gives
+  the throughput back and keeps the larger store.
+- **Filtered vector search, member scan.** A filtered search whose members
+  are spread over the corpus can miss a true top-`k` member: 21 of 57,600
+  searches over 1,800 index builds at 16 dimensions (the widening route was
+  exact every time). A bound that cannot fail cost 1.8-5.1 times the
+  member scan's warm latency at 16-64 dimensions (2.8 times at 384) and
+  its candidate list is held outside the search workspace's plan, so it is
+  not the default:
+  `NAMIDB_VECTOR_MEMBER_SCAN_EXACT=1` turns it on (see **Added**).
+- **Short reads, and Interactive 6, 8, 13 and 14, are up to a few percent
+  slower than on 3.7.0.** Measured on one LDBC SF1 store loaded by 3.7.0,
+  every server on its own copy that it compacts when it opens (as an
+  upgrade does), the final 3.8.0 build paired with two copies of a 3.7.0
+  build of the same toolchain on the same cores (20 official parameters,
+  warm; short reads 150 passes per round, complex reads 7; rounds in
+  rotated orders, with other work running on the same machine). Of the short
+  reads (under half a millisecond), IS1, IS3, IS4, IS5 and IS7 took about
+  2% longer on average over four rounds (-0.6% to +3.2% per round,
+  usually more than the two 3.7.0 copies differed, 0.5-3.5%), IS2 1.6%
+  less and IS6 the same; with less other work the same comparison stayed
+  within the 3.7.0 copies' spread (IS3 +0.8-1.3% on average), and each
+  server alone used about 15% less CPU per short read than 3.7.0 and
+  answered faster. Of the complex reads, in two rounds, IC6 took 0.2% and
+  1.7% longer, IC8 1.5% and 0.6%, IC13 (under half a millisecond) 1.7%
+  and 6.0%, and IC14 1.7% and 0.1%, each beyond the 3.7.0 copies'
+  spread in one of the two rounds; IC1 and IC2 were level (-1.1% to
+  +0.3%), and IC3, IC4, IC5, IC7, IC9, IC10, IC11 and IC12 were 4% to 3.4
+  times faster. In further paired rounds on the store as an upgrade
+  leaves it, IC6 took 1.1% to 2.3% longer than 3.7.0 in four rounds of
+  four, beyond the 3.7.0 copies' spread (0.0-1.2%) each time, with
+  `NAMIDB_NODE_CHARGE=holder` about half a point faster than the default,
+  so most of it is outside the node ledger; IC14 took 0.4% to 1.9% longer
+  and IC12 run on its own was level (-0.2% to +0.8%). In the rounds of
+  the release build itself, on the same store as an upgrade leaves it
+  (four short rounds and two complex, test builds running on other cores
+  of the host), the short reads averaged -2.0% to +1.4% against 3.7.0:
+  IS3 took 1.4% longer (beyond the 3.7.0 copies' spread in two rounds of
+  four), IS1 0.6% (beyond it in one), IS4, IS5 and IS7 were level and IS2
+  and IS6 2.0% faster; IC14 took 0.8% and 0.9% longer, IC13 3.0% longer
+  in one round and 1.1% less in the other, IC6 2.0% and 1.0% less, IC8
+  was level, IC1 and IC2 0.4% and 2.5% faster on average, and IC3, IC4,
+  IC5, IC7, IC9, IC10, IC11 and IC12 5% to 68% faster.
+  A last set of paired rounds of the release code (two copies of each
+  build, 14 cores of the host shared by the servers, two more for the
+  client, per-pass intervals) found the following. Short reads: with four
+  servers sharing the cores, IS1 took 0.7% to 2.8% longer, IS3 1.4% to
+  4.0%, IS4 0.0% to 2.0%, IS5 1.1% to 2.9%, IS6 -0.5% to +1.0% and IS7
+  0.6% to 1.9%, while IS2 took 0.2% to 1.2% less (three rounds of 600
+  passes; beyond the 3.7.0 copies' spread for IS1, IS3, IS5 and IS6 in two
+  of them, IS4 in one). An independent check with each server on cores of
+  its own found the same: IS1, IS3 and IS5 1.2% to 3.1% longer (IS3 2.4%
+  to 2.9% on average per copy). Rounds with an
+  unbalanced mix of builds on shared cores (seven servers, five of one
+  build) showed 3.8.0 faster or slower depending on which build had run
+  the request before, so they are not counted. A profile of IS1 and IS3 (each build alone)
+  shows about 10 microseconds more of the server's own work on every short
+  read (spread over a dozen 3.8 additions of 0.3 to 1.3 microseconds each:
+  the label prefilter of equality lookups, the per-statement metrics, the
+  read admission's lanes, the error-contract and memory-admission layers
+  of the HTTP stack) and correspondingly less kernel time. In four rounds of IC6 and IC14 only (IC13
+  too in three; 10-12 passes), IC6 took 1.4% to 1.8% longer than 3.7.0
+  (beyond the 3.7.0 copies' spread in two) and 0.1% less to 0.8% longer
+  with `NAMIDB_NODE_CHARGE=holder` (inside that spread in three), so in
+  such rounds the node ledger costs IC6 about one point; 3.7's range-cache
+  eviction (`NAMIDB_RANGE_CACHE_EVICTION=lru`) did not change it. Run
+  alone, IC6 executed about 3.6% more instructions than 3.7.0 (about 2.5%
+  with `holder`), with the same cache misses; the ledger's own work per
+  node (its charge, its credit) is under 0.3% of IC6's CPU in a profile.
+  In two rounds of all fourteen complex reads in turn (as the release
+  build's rounds above ran them) IC6 was 1.8% and 1.6% faster than 3.7.0
+  (2.5% with `holder`), so which of the two is faster on IC6 depends on
+  what the server ran before it. `holder` is no remedy for the default: in
+  a round of short reads it made IS1, IS3, IS4, IS5 and IS7 1.2% to 2.7%
+  slower than 3.7.0 while the default build was 1.0% faster to 0.8%
+  slower. IC14 took 0.2% to 1.9% longer in those six rounds (beyond the
+  3.7.0 copies' spread in four), with `holder` -0.2% to +1.4%, while using
+  no more CPU per read than 3.7.0 (seven rounds of the independent check:
+  1.5% on average, 1.1% to 1.9%). IC13 (under half a millisecond) took
+  longer in 10 of 11 rounds, about 2% on average (-2.3% to +8.0%; the
+  3.7.0 copies differed by 1.0-7.8%). A round
+  on a heavily loaded host (the 3.7.0 copies 2.3% apart on IC6) had IC6
+  1.9%, IC14 2.4% and IC13 5-8% longer. Two final rounds of the release
+  build (two copies of each, 150 short and 7 complex passes) had IS3 1.6%
+  and 2.9% longer, IS1 and IS4 0.6-1.5%, IC14 1.3% and 0.8%, IC13 3.7%
+  and 0.8% (inside the 3.7.0 copies' spread), IC6 1.6% and 3.4% faster.
+  (The CPU per request these rounds reported came from a script that
+  credited each server's CPU to another build; see the counts below.)
+  IC14's remainder was the memory guard's allocation count (a build
+  without it was level with 3.7.0); with the cheaper count IC14 is level
+  with 3.7.0 (three paired rounds: -0.2 % to +0.1 %). IC13 stays about
+  2 % longer (+0.4 % to +2.9 % in five paired rounds of 10 passes, beyond
+  the 3.7.0 copies' spread in two of them). A store that
+  3.7.0 left with an L0 backlog is
+  compacted at open by 3.7.0 and by 3.8.0 alike, into the same SSTs (byte
+  for byte but for file ids and timestamps); a server that opens a store
+  an earlier process compacted (an upgrade of a store 3.7.0 already
+  compacted, or a restart; 3.7.0 and 3.8.0 alike) served IC1 up to 8%
+  slower than one that compacted the store itself in one round of four
+  and level in the others; the cause is not established. 3.8.0 on a store
+  3.7.0 compacted was level with 3.7.0 on IC1 (-0.4% and 0.0%).
+  Counted per read (instructions of the request threads, `perf stat` per
+  thread, each build alone on the store as an upgrade leaves it, its
+  background work after the warm-up finished first; release builds of the
+  same toolchain), 3.8.0 executes fewer instructions than 3.7.0 on every
+  short read: 1.04 M against 1.25 M over IS1-IS7 in turn, 871 k against
+  879 k on IS3, 259 k against 271 k on IS1 and IS4, and 256 k with the
+  single-candidate change of the label prefilter (see **Changed**). With
+  that change, in three paired rounds of IS1-IS7 (400 passes; two copies
+  each of 3.7.0, of the build without the change and of the build with
+  it, orders rotated) the build with it was beyond the 3.7.0 copies'
+  spread on no short read, the build without it on six kinds in one round
+  and two in another. In three rounds of two copies of 3.7.0 and two of
+  the build with it, it was beyond that spread on IS1 (+0.9%) and IS3
+  (+1.4%) in one round (the 3.7.0 copies 0.2% and 0.5% apart), faster
+  than 3.7.0 on every short read in another, and inside the spread in the
+  third, where IS3 still took 3.4% longer on average (the copies 2.5%
+  apart). In those rounds IC14 took 1.4% to 1.7% longer than 3.7.0
+  (beyond the spread in two rounds of three) and executed about 2% more
+  instructions; a build without the allocation count behind the memory
+  guard's measure of memory in use was level with 3.7.0 on IC14 in the
+  same rounds, so the count's work on every allocation and free was what
+  IC14, which allocates and frees an expression temporary per row, paid
+  for. The cheaper count of the release build (one thread-local add, an
+  unsigned compare and a store per allocation and per free) makes IC14
+  level with 3.7.0 (see above); IC13 stays about 2% longer.
+- **A node SST holding a value an earlier release acknowledged has no
+  property pages.** Such an SST (see **Fixed**) answers its property reads
+  from the SST body, as 3.6 did, until its rows are rewritten to values the
+  pages can store and it is merged again. 3.7.0 opens and reads a store
+  3.8.0 flushed this way, reads the values and flushes new writes; its
+  compaction of that SST fails as every 3.7.0 flush of those rows did, until
+  the rows are rewritten or deleted (checked in local Docker). A node value
+  nested past about 62 levels stays unreadable for 3.7.0, as it was before
+  the upgrade.
+
 ## [3.7.0] - 2026-12-08
 
 3.7.0 is a minor release. Flushes build their SSTs in parallel and take
@@ -9521,7 +13025,8 @@ Change License: Apache License 2.0).
 - LDBC-shaped synthetic benchmark harness with a paired Kùzu runner
   under [`bench/`](./bench/).
 
-[Unreleased]: https://github.com/namidb/namidb/compare/v3.7.0...HEAD
+[Unreleased]: https://github.com/namidb/namidb/compare/v3.8.0...HEAD
+[3.8.0]: https://github.com/namidb/namidb/compare/v3.7.0...v3.8.0
 [3.7.0]: https://github.com/namidb/namidb/compare/v3.6.1...v3.7.0
 [3.6.1]: https://github.com/namidb/namidb/compare/v3.6.0...v3.6.1
 [3.6.0]: https://github.com/namidb/namidb/compare/v3.5.5...v3.6.0

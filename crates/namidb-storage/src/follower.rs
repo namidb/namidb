@@ -82,6 +82,17 @@ pub const FOLLOWER_MAX_VERSION_AGE: Duration = crate::reader::MAX_VERSION_AGE;
 /// Default interval between identity checks of the served pointer.
 pub const DEFAULT_IDENTITY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Least time between two writes of the standing lease that only raise its
+/// floor. Renewal alone is due once per half TTL (7.5 minutes by default);
+/// a floor that waited that long held the sweep's horizon minutes behind
+/// the head under sustained ingest, so every sweep had to load (and keep)
+/// every manifest version of those minutes: with a replica attached, a
+/// 21-minute ingest at about 70 commits a second left the sweep almost
+/// nothing to reclaim. The floor now follows the oldest version a read
+/// still uses within this interval, at the cost of one small PUT per
+/// interval while new versions arrive (none while the namespace is idle).
+pub const LEASE_FLOOR_ADVANCE_EVERY: Duration = Duration::from_secs(10);
+
 fn env_flag_off(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| {
         let v = v.trim();
@@ -600,7 +611,7 @@ pub struct Follower {
     /// Unix ms of the last head check that confirmed the published version
     /// (or published a newer one).
     head_confirmed_ms: AtomicU64,
-    // 3.6 gate r3 (v3-F2)
+    // 3.6
     /// The last confirmation of the published version and of the one it
     /// replaced, so a read can tell how old its snapshot is when it answers.
     confirmations: std::sync::Mutex<Confirmations>,
@@ -622,7 +633,7 @@ impl std::fmt::Debug for Follower {
     }
 }
 
-/// 3.6 gatefix2 (F1): `NAMIDB_REPLICA_CONFIRM_AT_LOOKUP=0` stamps a head
+/// 3.6: `NAMIDB_REPLICA_CONFIRM_AT_LOOKUP=0` stamps a head
 /// confirmed when its refresh finishes (3.6.0-rc2) instead of when the head
 /// was looked up.
 fn confirm_at_lookup_enabled() -> bool {
@@ -630,7 +641,7 @@ fn confirm_at_lookup_enabled() -> bool {
     *ON.get_or_init(|| !crate::background::env_flag_off("NAMIDB_REPLICA_CONFIRM_AT_LOOKUP"))
 }
 
-// 3.6 gate r3 (v3-F2)
+// 3.6
 /// When the published version and the one before it were last confirmed as
 /// the head (Unix ms).
 #[derive(Debug, Clone, Copy)]
@@ -661,7 +672,7 @@ impl Follower {
         paths: NamespacePaths,
         options: FollowerOptions,
     ) -> Result<Self> {
-        // 3.6 gate r3 (v3-F2): the follower's own store work.
+        // 3.6: the follower's own store work.
         crate::replica_liveness::as_probe(Self::open_inner(store, paths, options)).await
     }
 
@@ -791,7 +802,7 @@ impl Follower {
         };
         self.head_confirmed_ms
             .fetch_max(observed, Ordering::Relaxed);
-        // 3.6 gate r3 (v3-F2): only this follower publishes into the cell,
+        // 3.6: only this follower publishes into the cell,
         // so its version is the one just confirmed.
         let version = self.cell.manifest_version();
         let mut log = self.confirmations.lock().unwrap_or_else(|e| e.into_inner());
@@ -804,7 +815,7 @@ impl Follower {
         }
     }
 
-    // 3.6 gate r3 (v3-F2)
+    // 3.6
     /// The published version and when it was last confirmed as the head
     /// (Unix ms), read together.
     pub fn confirmation(&self) -> (u64, u64) {
@@ -812,7 +823,7 @@ impl Follower {
         (log.version, log.confirmed_ms)
     }
 
-    // 3.6 gate r3 (v3-F2)
+    // 3.6
     /// When `version` was last confirmed as the head (Unix ms): known for
     /// the published version and the one it replaced, `None` for older ones.
     pub fn version_confirmed_ms(&self, version: u64) -> Option<u64> {
@@ -854,7 +865,7 @@ impl Follower {
     /// await that builds it, so a refresh dropped part way leaves the
     /// published version (and the follower's state) as it was.
     pub async fn refresh(&self) -> Result<RefreshOutcome> {
-        // 3.6 gate r3 (v3-F2): the follower's own store work.
+        // 3.6: the follower's own store work.
         crate::replica_liveness::as_probe(async {
             let mut state = self.state.lock().await;
             self.refresh_locked(&mut state).await
@@ -934,7 +945,8 @@ impl Follower {
         if state.property_cache.is_some() {
             state.property_cache = new_property_cache(&self.options, version);
         }
-        if state.node_cache.is_some() {
+        let replaced = state.node_cache.is_some();
+        if replaced {
             state.node_cache = new_node_cache(&self.options);
         }
         let snapshot = build_snapshot(
@@ -946,6 +958,9 @@ impl Follower {
             state.property_cache.as_ref(),
         );
         self.cell.store_from_follower(snapshot);
+        if replaced {
+            resize_private_node_caches_after_replacement();
+        }
     }
 
     /// Wait until the published version is at least `min_version`, kicking
@@ -1039,7 +1054,7 @@ impl Follower {
         let identity_due =
             relock || state.last_identity_check.elapsed() >= self.options.identity_check_interval;
 
-        // 3.6 gatefix2 (F1): the head is confirmed as of when it was looked
+        // 3.6: the head is confirmed as of when it was looked
         // up, not when the apply that follows finishes. An apply that hung
         // on the store (an outage) publishes a version that was the head
         // before the outage; stamping it "confirmed now" served it under a
@@ -1169,9 +1184,11 @@ impl Follower {
         };
 
         // Publish: no await from here until the lease upkeep below.
+        let mut node_cache_replaced = false;
         if identity_reset {
             record_identity_reset();
             state.node_cache = new_node_cache(&self.options);
+            node_cache_replaced = true;
         }
         // 3.6 c-replica (D): keep the read caches when the step changed no
         // node data, as the writer keeps its own across edge-only commits,
@@ -1184,6 +1201,7 @@ impl Follower {
                 .fetch_add(1, Ordering::Relaxed);
             if state.node_cache.is_some() {
                 state.node_cache = new_node_cache(&self.options);
+                node_cache_replaced = true;
             }
         }
         if state.property_cache.is_some() {
@@ -1220,6 +1238,9 @@ impl Follower {
         );
         let version = applied.version();
         self.cell.store_from_follower(snapshot);
+        if node_cache_replaced {
+            resize_private_node_caches_after_replacement();
+        }
         state.applied = applied;
         self.version_tx.send_replace(version);
         self.confirm_head(observed_ms);
@@ -1252,16 +1273,26 @@ impl Follower {
         })
     }
 
-    /// Renew the standing lease when half its TTL has passed, raising its
-    /// floor to the oldest version an in-process read still uses. Without a
-    /// lease (read-only credentials), retry a write once per half TTL.
+    /// Renew the standing lease when half its TTL has passed, or raise its
+    /// floor to the oldest version an in-process read still uses once that
+    /// moved and [`LEASE_FLOOR_ADVANCE_EVERY`] has passed since the last
+    /// write. Without a lease (read-only credentials), retry a write once
+    /// per half TTL.
     async fn maintain_lease(&self, state: &mut FollowState) {
         let horizon = self.cell.retention_horizon();
         let ttl = self.options.lease_ttl;
         match &mut state.lease {
             Some(pin) => {
-                let due = unix_now() >= pin.expires_at_unix - ttl_secs(ttl) / 2;
-                if !due {
+                let now = unix_now();
+                let renewal_due = now >= pin.expires_at_unix - ttl_secs(ttl) / 2;
+                // Written at `expires_at_unix - ttl`: raise the floor at most
+                // once per `LEASE_FLOOR_ADVANCE_EVERY`, and only when a read
+                // no longer uses the version it names.
+                let advance_due = horizon > pin.version()
+                    && now
+                        >= pin.expires_at_unix - ttl_secs(ttl)
+                            + ttl_secs(LEASE_FLOOR_ADVANCE_EVERY);
+                if !renewal_due && !advance_due {
                     return;
                 }
                 FOLLOWER_COUNTERS
@@ -1384,8 +1415,106 @@ fn new_node_cache(options: &FollowerOptions) -> Option<Arc<NodeViewCache>> {
     (options.read_caches && options.node_cache_bytes > 0).then(|| {
         let cache = Arc::new(NodeViewCache::new(options.node_cache_bytes));
         register_private_node_cache(&cache);
+        if crate::cache_budget::replica_process() {
+            // 3.8: in a replica process the private caches share the
+            // node-view tier's place inside the cache maximum.
+            rebalance_private_node_caches();
+        }
         cache
     })
+}
+
+/// 3.8: after a follower replaced its node-view cache and
+/// republished the snapshot, size the live private caches again. The new
+/// cache was sized while the old one was still held (by the follower state
+/// and the published snapshot), so it got a part of the share as if both
+/// stayed. Once the old one is released it no longer counts; one a running
+/// statement still holds counts until it drops, and the governor thread
+/// (which a replica process always runs) gives the rest back on its next
+/// tick.
+///
+/// The publish hands the superseded snapshot (and with it the old cache) to
+/// the drop thread ([`crate::deferred_drop`]), so sizing here at once could
+/// still count it. The resize goes through the same queue instead: the drop
+/// thread takes values in order, so it runs after that snapshot is gone.
+/// When the value is dropped inline (deferral off or the queue full) the
+/// resize runs at once, as the snapshot was then dropped inline too or is
+/// still queued (the governor's next tick covers that last case).
+fn resize_private_node_caches_after_replacement() {
+    struct ResizeWhenDropped;
+    impl Drop for ResizeWhenDropped {
+        fn drop(&mut self) {
+            rebalance_private_node_caches();
+        }
+    }
+    if crate::cache_budget::replica_process() {
+        crate::deferred_drop::defer(ResizeWhenDropped);
+    }
+}
+
+/// 3.8: the node-view share the private caches of a replica process divide
+/// between them (`usize::MAX` = not set yet: the planned share).
+static PRIVATE_NODE_SHARE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// The node-view tier's share in a replica process (3.8): the elastic cache
+/// budget's target, or the planned share.
+pub fn private_node_cache_share() -> usize {
+    match PRIVATE_NODE_SHARE.load(Ordering::Relaxed) {
+        usize::MAX => crate::cache_budget::shared_cache_capacities().node_view_capacity_bytes(),
+        share => share,
+    }
+}
+
+/// Give the private node-view caches of a replica process `share` bytes in
+/// all (3.8), divided equally between the live ones.
+pub(crate) fn set_private_node_cache_share(share: usize) {
+    PRIVATE_NODE_SHARE.store(share, Ordering::Relaxed);
+    rebalance_private_node_caches();
+}
+
+/// Size every live private cache to an equal part of
+/// [`private_node_cache_share`]. A cache a refresh replaced counts while a
+/// statement still holds it.
+pub(crate) fn rebalance_private_node_caches() {
+    let live = live_private_node_caches();
+    if live.is_empty() {
+        return;
+    }
+    let each = private_node_cache_share() / live.len();
+    for cache in &live {
+        if cache.capacity_bytes() != each {
+            cache.set_capacity(each);
+        }
+    }
+}
+
+/// The live follower-private node-view caches (3.8).
+pub(crate) fn live_private_node_caches() -> Vec<Arc<NodeViewCache>> {
+    private_node_caches()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect()
+}
+
+/// `(capacity, resident, misses, lookups)` summed over the live private
+/// caches (3.8, for the elastic cache budget). The counters go back when a
+/// cache is replaced; the governor reads their increase only.
+pub(crate) fn private_node_cache_elastic_view() -> (usize, usize, u64, u64) {
+    live_private_node_caches().iter().fold(
+        (0, 0, 0, 0),
+        |(capacity, used, misses, lookups), cache| {
+            let cache_misses = cache.misses();
+            (
+                capacity.saturating_add(cache.capacity_bytes()),
+                used.saturating_add(cache.used_bytes()),
+                misses.saturating_add(cache_misses),
+                lookups.saturating_add(cache_misses.saturating_add(cache.hits())),
+            )
+        },
+    )
 }
 
 /// Follower-private node-view caches still alive, for the per-tier cache
@@ -1411,12 +1540,7 @@ fn register_private_node_cache(cache: &Arc<NodeViewCache>) {
 /// statement still holds it, because its views are still resident. No hit or
 /// miss counters: they would go back when a cache is replaced.
 pub fn private_node_cache_bytes() -> (usize, usize) {
-    let live: Vec<Arc<NodeViewCache>> = private_node_caches()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .collect();
+    let live = live_private_node_caches();
     live.iter().fold((0, 0), |(capacity, resident), cache| {
         (
             capacity.saturating_add(cache.capacity_bytes()),
@@ -1446,7 +1570,7 @@ fn same_parallel_meta(
     if crate::background::env_flag_off(FOLLOWER_PARALLEL_META_KEYS_ONLY_ENV) {
         return prev == next;
     }
-    // 3.6 cf-writes (WP-3) added the same key-set rule behind its own knob
+    // 3.6 added the same key-set rule behind its own knob
     // (NAMIDB_REPLICA_CARRY_TOLERATES_PARALLEL_SEQ); either knob at 0 asks
     // for the full comparison.
     crate::parallel_meta::same_maintained_types(prev, next)
@@ -2145,7 +2269,7 @@ mod tests {
         assert_eq!(follower.snapshot().memtable.len(), 1);
     }
 
-    /// 3.6 gatefix2 (F1): a refresh whose apply is slow (a store outage)
+    /// 3.6: a refresh whose apply is slow (a store outage)
     /// confirms the head as of its lookup, so the published version carries
     /// its true age, not a fresh one.
     #[tokio::test]
@@ -2343,6 +2467,112 @@ mod tests {
         for path in &old_ssts {
             assert!(
                 store.head(path).await.is_err(),
+                "{path} outlived its readers"
+            );
+        }
+        assert_eq!(
+            follower
+                .snapshot()
+                .borrow()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    /// The standing lease's floor follows the head within
+    /// `LEASE_FLOOR_ADVANCE_EVERY` instead of once per half TTL (with a
+    /// replica attached, the floor lagged minutes behind a busy writer and
+    /// the sweep reclaimed almost nothing), and still never passes a version
+    /// a read uses.
+    #[tokio::test]
+    async fn the_lease_floor_follows_the_head_soon_but_never_passes_a_read() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let paths = paths("follow-advance");
+        let mut writer = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        for name in ["a", "b"] {
+            writer
+                .upsert_node(
+                    "Person",
+                    NodeId::from_uuid(Uuid::now_v7()),
+                    &person(name, 1),
+                )
+                .unwrap();
+            writer.commit_batch().await.unwrap();
+            let schema = writer.snapshot().manifest().manifest.schema.clone();
+            writer.flush(schema).await.unwrap();
+        }
+        let follower = Follower::open(store.clone(), paths.clone(), options())
+            .await
+            .unwrap();
+        let opened = follower.manifest_version();
+        let held = follower.snapshot();
+        let schema = writer.snapshot().manifest().manifest.schema.clone();
+        writer.compact_l0(&schema).await.unwrap();
+        follower.refresh().await.unwrap();
+        assert!(follower.manifest_version() > opened);
+        let ttl = ttl_secs(DEFAULT_PIN_TTL);
+        let advance = ttl_secs(LEASE_FLOOR_ADVANCE_EVERY);
+        // Backdate the last lease write by `seconds` (renewal not yet due).
+        let written_ago = |seconds: i64| {
+            let follower = &follower;
+            async move {
+                follower
+                    .state
+                    .lock()
+                    .await
+                    .lease
+                    .as_mut()
+                    .unwrap()
+                    .expires_at_unix = unix_now() + ttl - seconds;
+            }
+        };
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let sweep = || async {
+            crate::sweep_orphans(&ms, u64::MAX, Duration::ZERO, 4, true)
+                .await
+                .unwrap();
+        };
+
+        // A read still holds the opening version: the floor stays there,
+        // however long ago the lease was written, and the sweep keeps it.
+        written_ago(advance + 1).await;
+        follower.maintain().await;
+        assert_eq!(pin_versions(&store, &paths).await, vec![opened]);
+        sweep().await;
+        assert_eq!(held.borrow().scan_label("Person").await.unwrap().len(), 2);
+
+        // The read is done. A lease written just now is not rewritten ...
+        drop(held);
+        written_ago(0).await;
+        follower.maintain().await;
+        assert_eq!(pin_versions(&store, &paths).await, vec![opened]);
+        // ... but once the advance interval has passed (long before the
+        // half-TTL renewal), the floor moves up to the served version.
+        written_ago(advance + 1).await;
+        follower.maintain().await;
+        assert_eq!(
+            pin_versions(&store, &paths).await,
+            vec![follower.manifest_version()]
+        );
+        assert!(advance + 1 < ttl / 2);
+
+        // The sweep now reclaims what only the opening version read, and
+        // the follower still reads everything.
+        let old_bodies = ms.load_manifest_at(opened).await.unwrap();
+        sweep().await;
+        for sst in &old_bodies.ssts {
+            let path = Path::from(format!(
+                "{}/{}",
+                paths.namespace_prefix().as_ref(),
+                sst.path
+            ));
+            assert!(
+                store.head(&path).await.is_err(),
                 "{path} outlived its readers"
             );
         }

@@ -65,6 +65,11 @@ pub struct RabitqEvalConfig {
     /// corpus). The RaBitQ column is then the partial member probe and the
     /// int8 column the exhaustive member scan. 0 is off.
     pub member_permille: u32,
+    /// Run the RaBitQ path only.
+    pub skip_int8: bool,
+    /// Probe widths (rows) to sweep in place of the engine policy; empty
+    /// runs the engine policy.
+    pub probe_rows: Vec<usize>,
 }
 
 /// Whether row `row` belongs to the member set of `permille` rows per
@@ -109,11 +114,16 @@ pub struct PathReport {
     /// keeps resident to stay warm (code or navigation blocks plus re-rank
     /// rows touched).
     pub warm_block_bytes: u64,
+    /// Bytes of decoded scan pages (3.8 tier `vector_scan_pages`) the warm
+    /// reader holds after the timed pass.
+    pub scan_page_bytes: usize,
 }
 
 #[derive(Debug, Serialize)]
 pub struct EfReport {
     pub ef: usize,
+    /// The swept probe width in rows (`None`: the engine policy).
+    pub probe_rows: Option<usize>,
     pub epsilon: f32,
     pub nprobe: usize,
     pub int8: PathReport,
@@ -167,8 +177,10 @@ fn read_f32_rows(path: &Path, dim: usize, limit: usize) -> Result<Vec<Vec<f32>>>
         .chunks_exact(dim * 4)
         .take(limit.min(rows))
         .map(|row| {
-            row.chunks_exact(4)
-                .map(|v| f32::from_le_bytes(v.try_into().expect("4")))
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| f32::from_le_bytes(*v))
                 .collect()
         })
         .collect())
@@ -430,8 +442,8 @@ fn build(config: &RabitqEvalConfig, desc: &VectorIndexDescriptor) -> Result<Buil
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(error) => return Err(error.into()),
         }
-        for (dst, src) in vector.iter_mut().zip(row.chunks_exact(4)) {
-            *dst = f32::from_le_bytes(src.try_into().expect("4"));
+        for (dst, src) in vector.iter_mut().zip(row.as_chunks::<4>().0) {
+            *dst = f32::from_le_bytes(*src);
         }
         collector
             .push(node_id(rows), &vector, &filters)
@@ -749,6 +761,9 @@ async fn run_path(
         probed_pages += result.probed_pages;
     }
     let mut warm_us = Vec::with_capacity(queries.len());
+    // `NAMIDB_PROFILE_DUMP=1`: stage timings of the timed warm pass only.
+    namidb_core::profile::reset();
+    namidb_core::profile::resume();
     for query in queries {
         let started = Instant::now();
         search(warm.clone(), query.clone())
@@ -756,6 +771,8 @@ async fn run_path(
             .map_err(|e| anyhow!("search: {e}"))?;
         warm_us.push(started.elapsed().as_micros() as u64);
     }
+    namidb_core::profile::pause();
+    let scan_page_bytes = namidb_storage::sst::vector::v5::scan_page_cache_bytes().1;
     // Cold: a fresh reader and empty cache per query, simulated store.
     let mut cold_ms = Vec::new();
     let mut cold_bytes = Vec::new();
@@ -798,6 +815,7 @@ async fn run_path(
         probed_rows_mean: probed_rows as f64 / n,
         probed_pages_mean: probed_pages as f64 / n,
         warm_block_bytes: warm_source.cached_bytes(),
+        scan_page_bytes,
     })
 }
 
@@ -815,11 +833,7 @@ async fn exact_id_truth(
             return Ok(bytes
                 .chunks_exact(row_bytes)
                 .take(queries.len())
-                .map(|row| {
-                    row.chunks_exact(16)
-                        .map(|id| id.try_into().expect("16"))
-                        .collect()
-                })
+                .map(|row| row.as_chunks::<16>().0.to_vec())
                 .collect());
         }
     }
@@ -881,8 +895,10 @@ pub async fn run(config: RabitqEvalConfig) -> Result<RabitqEvalReport> {
             .chunks_exact(config.truth_k * 4)
             .take(queries.len())
             .map(|row| {
-                row.chunks_exact(4)
-                    .map(|v| node_id(u32::from_le_bytes(v.try_into().expect("4"))))
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|v| node_id(u32::from_le_bytes(*v)))
                     .collect()
             })
             .collect()
@@ -901,11 +917,32 @@ pub async fn run(config: RabitqEvalConfig) -> Result<RabitqEvalReport> {
         .collect();
     let stats = probe.rabitq_stats();
     let mut results = Vec::new();
-    for &ef in &config.efs {
+    let widths: Vec<Option<usize>> = if config.probe_rows.is_empty() {
+        vec![None]
+    } else {
+        config.probe_rows.iter().copied().map(Some).collect()
+    };
+    for (&ef, width) in config
+        .efs
+        .iter()
+        .flat_map(|ef| widths.iter().map(move |width| (ef, *width)))
+    {
         // The engine's own policy, so the benchmark cannot drift from it.
         // The walker asks for `ef >= k`.
-        let options = VectorV5SearchOptions::engine(&probe, ef.max(config.k));
-        let int8 = run_path(&config, &queries, &truth, options, false).await?;
+        let mut options = VectorV5SearchOptions::engine_for_k(&probe, config.k, ef.max(config.k));
+        if let Some(rows) = width {
+            options.nprobe = 1;
+            options.max_nprobe = options.max_nprobe.max(1);
+            options.min_probe_rows = rows;
+            options.max_probe_rows = options.max_probe_rows.max(rows);
+            options.max_initial_nprobe = 0;
+        }
+        namidb_core::profile::reset();
+        let int8 = if config.skip_int8 {
+            PathReport::default()
+        } else {
+            run_path(&config, &queries, &truth, options, false).await?
+        };
         for &epsilon in &config.epsilons {
             namidb_storage::sst::vector::v5::override_rabitq_epsilon_for_benchmarks(epsilon);
             let rabitq = if probe.has_rabitq() {
@@ -933,8 +970,13 @@ pub async fn run(config: RabitqEvalConfig) -> Result<RabitqEvalReport> {
             rabitq.cold_requests_mean,
             rabitq.cold_round_trips_mean,
         );
+            if namidb_core::profile::enabled() {
+                eprintln!("{}", namidb_core::profile::dump_table());
+                namidb_core::profile::reset();
+            }
             results.push(EfReport {
                 ef,
+                probe_rows: width,
                 epsilon,
                 nprobe: options.nprobe,
                 int8: int8.clone(),

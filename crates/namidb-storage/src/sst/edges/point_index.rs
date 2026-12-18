@@ -84,8 +84,10 @@ pub fn decode(bytes: &[u8], materialize_properties: bool) -> Result<EdgePointVal
         ));
     }
     let properties = if materialize_properties && !tombstone {
-        serde_json::from_slice(payload)
-            .map_err(|error| Error::invariant(format!("edge-point properties decode: {error}")))?
+        crate::flush::parse_json_deep(payload, |de| {
+            <BTreeMap<String, Value> as serde::Deserialize>::deserialize(de)
+        })
+        .map_err(|error| Error::invariant(format!("edge-point properties decode: {error}")))?
     } else {
         BTreeMap::new()
     };

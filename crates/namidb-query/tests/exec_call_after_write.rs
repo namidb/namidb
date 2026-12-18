@@ -320,7 +320,7 @@ fn shapes() -> Vec<(String, String, String)> {
              WITH component, count(*) AS size RETURN 1 AS made, size"
                 .into(),
         ),
-        // 3.6 gatefix2 (FIELD2-1): a relationship type the statement
+        // 3.6: a relationship type the statement
         // creates for the first time is projected by an unfiltered algorithm.
         (
             "MATCH (a:Doc {key: 't3'}), (b:Doc {key: 't4'}) CREATE (a)-[:FRESH]->(b) \

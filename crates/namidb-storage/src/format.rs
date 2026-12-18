@@ -15,6 +15,7 @@
 //! | 2 | NamiDB 3.x | node SSTs carry numeric arrays and byte strings in `__binary_props`; exact node records are binary |
 //! | 3 | NamiDB 3.6 | only once used: a full-text index with a language (stemming) analyzer, parallel relationship rows ([`crate::parallel_edges`]) or relationship-property index sidecars ([`crate::rel_index`]) |
 //! | 4 | NamiDB 3.7 | only once present: a node SST whose property pages carry typed key columns (`.npp` format 2, [`crate::sst::nodes::key_columns`]) |
+//! | 5 | NamiDB 3.8 | only while a writer acknowledges commits on the manifest body (`NAMIDB_COMMIT_ACK=body`, [`crate::commit_ack`]); a writer with the setting off lowers it at its claim ([`apply_commit_ack_format`]) |
 //!
 //! Format 3 is a **feature** format: this build still stamps every manifest
 //! with format 2 ([`STORAGE_FORMAT_VERSION`]) and raises a manifest to 3 only
@@ -67,7 +68,15 @@ use crate::paths::NamespacePaths;
 pub const STORAGE_FORMAT_VERSION: u32 = 2;
 
 /// The newest storage format this build reads and writes.
-pub const NEWEST_STORAGE_FORMAT_VERSION: u32 = 4;
+pub const NEWEST_STORAGE_FORMAT_VERSION: u32 = 5;
+
+/// 3.8: format of every manifest a writer commits while it acknowledges
+/// commits on the manifest body ([`crate::commit_ack`]). Such a namespace can
+/// hold an acknowledged commit whose pointer is not created yet; a release
+/// that does not know that (3.7 and older) must refuse it rather than act on
+/// a pointer one commit behind. Format 5 means nothing else: no data layout
+/// changes with it.
+pub const BODY_ACK_COMMIT_FORMAT: u32 = 5;
 
 /// Format required by a namespace with a node SST whose property pages carry
 /// key columns (`.npp` format 2). 3.6.x reads format 1 pages only, so it must
@@ -264,6 +273,13 @@ pub fn relax_after_key_columns_gone(next: &mut Manifest) {
     if required >= NODE_KEY_COLUMNS_FORMAT {
         return;
     }
+    restamp_from_contents(next);
+}
+
+/// Replace `next`'s stamp with what its contents need: the base format, the
+/// feature formats ([`stamp_feature_formats`]) and the format-3 floor of
+/// sidecars that outlive their feature.
+fn restamp_from_contents(next: &mut Manifest) {
     next.storage_format = Some(StorageFormat::current());
     stamp_feature_formats(next);
     // Relationship-index and parallel-relationship sidecars outlive the
@@ -280,6 +296,35 @@ pub fn relax_after_key_columns_gone(next: &mut Manifest) {
         stamp.min_reader_version = stamp.min_reader_version.max(floor);
         stamp.min_writer_version = stamp.min_writer_version.max(floor);
     }
+}
+
+/// 3.8, every new manifest version ([`Manifest::next_version`]): while
+/// this process acknowledges commits on the manifest body, raise the stamp to
+/// [`BODY_ACK_COMMIT_FORMAT`]; with the setting off, lower an exact `5/5/5`
+/// stamp to what the contents need. Lowering is safe at any commit of a
+/// writer with the setting off: it claimed the namespace first, and its
+/// claim's stall repair published every body a body-acknowledging writer
+/// left without a pointer (a body above the claim's base makes the claim
+/// lose its create until the repair ran), and it never owes a pointer itself.
+/// `NAMIDB_STORAGE_FORMAT_RELAX=0` keeps the raise.
+pub fn apply_commit_ack_format(next: &mut Manifest) {
+    if crate::commit_ack::body_ack_enabled() {
+        next.require_format(BODY_ACK_COMMIT_FORMAT);
+        return;
+    }
+    if !relax_enabled() {
+        return;
+    }
+    let Some(stamp) = next.storage_format.as_ref() else {
+        return;
+    };
+    if stamp.min_reader_version != BODY_ACK_COMMIT_FORMAT
+        || stamp.min_writer_version != BODY_ACK_COMMIT_FORMAT
+        || stamp.version != BODY_ACK_COMMIT_FORMAT
+    {
+        return;
+    }
+    restamp_from_contents(next);
 }
 
 /// Whether any SST of `manifest` still carries a relationship-index or
@@ -401,13 +446,25 @@ pub struct NodeSstLayout {
     /// 2 with key columns (3.7).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub property_pages_version: Option<u16>,
+    /// The flush or compaction that wrote it left the property pages out
+    /// because a row holds a value an earlier release acknowledged that the
+    /// pages cannot store (see
+    /// [`crate::manifest::node_property_pages_refused`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub property_pages_refused: bool,
 }
 
 impl NodeSstLayout {
     /// Whether `namidb migrate` rewrites this SST: the 2.x layout, no
     /// property pages, or property pages in a format other than the one this
-    /// process writes (`NAMIDB_NODE_KEY_COLUMNS`), in either direction.
+    /// process writes (`NAMIDB_NODE_KEY_COLUMNS`), in either direction. An
+    /// SST written without pages because a row holds a value the pages cannot
+    /// store is in the current layout: a rewrite would leave the pages out
+    /// again, so `namidb migrate` would never finish.
     pub fn needs_rewrite(&self) -> bool {
+        if self.property_pages_refused && !self.legacy {
+            return false;
+        }
         self.legacy
             || self.property_pages_version
                 != Some(crate::sst::nodes::property_pages::node_property_pages_write_version())
@@ -521,6 +578,7 @@ pub async fn inspect_storage_format(
             property_pages_version: crate::manifest::node_property_pages_sidecar(desc)
                 .filter(|pages| pages.is_bound_to(desc))
                 .map(|pages| pages.format_version),
+            property_pages_refused: crate::manifest::node_property_pages_refused(desc).is_some(),
         });
     }
     let mut legacy_wal_segments = 0;
@@ -611,6 +669,33 @@ mod tests {
             written_by: "namidb 9.0.0".into(),
         });
         m
+    }
+
+    /// 3.8: with the body acknowledgement off (the default), the next
+    /// version of an exact format-5 stamp needs only what its contents
+    /// need; any other stamp (a newer release's) is kept.
+    #[test]
+    fn a_body_ack_stamp_is_lowered_when_the_setting_is_off() {
+        if crate::commit_ack::body_ack_enabled() {
+            return;
+        }
+        let next =
+            stamped(BODY_ACK_COMMIT_FORMAT, BODY_ACK_COMMIT_FORMAT).next_version(Uuid::nil());
+        let stamp = next.storage_format.unwrap();
+        assert_eq!(stamp.min_reader_version, MIN_READER_FOR_WRITES);
+        assert_eq!(stamp.min_writer_version, MIN_WRITER_FOR_WRITES);
+        let newer = stamped(BODY_ACK_COMMIT_FORMAT + 1, BODY_ACK_COMMIT_FORMAT + 1)
+            .next_version(Uuid::nil());
+        assert_eq!(
+            newer.storage_format.unwrap().min_reader_version,
+            BODY_ACK_COMMIT_FORMAT + 1
+        );
+        let mixed =
+            stamped(BODY_ACK_COMMIT_FORMAT, NODE_KEY_COLUMNS_FORMAT).next_version(Uuid::nil());
+        assert_eq!(
+            mixed.storage_format.unwrap().min_reader_version,
+            BODY_ACK_COMMIT_FORMAT
+        );
     }
 
     #[test]
@@ -791,7 +876,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|view| (view.id, Arc::unwrap_or_clone(view.properties)))
+            .map(|view| (view.id, BTreeMap::from(view.properties)))
             .collect();
         rows.sort_by_key(|(id, _)| *id);
         rows

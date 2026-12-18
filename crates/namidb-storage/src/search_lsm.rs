@@ -3256,6 +3256,7 @@ mod tests {
             label: "Doc".into(),
             properties: vec!["b".into(), "a".into(), "a".into()],
             analyzer: ordered.analyzer,
+            pending_analyzer: None,
         };
         assert_eq!(
             text_catalog_signature(&ordered),

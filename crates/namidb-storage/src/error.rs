@@ -130,6 +130,31 @@ pub enum Error {
         limit_bytes: usize,
     },
 
+    /// A search whose cost, known before any posting is read, exceeds an
+    /// opt-in bound (3.8; both are off by default): too many distinct query terms
+    /// (`NAMIDB_SEARCH_TEXT_MAX_TERMS`), or more posting bytes than
+    /// `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` for a segment the window scorer
+    /// must walk in full (a phrase query, or more terms than MaxScore
+    /// takes). Deterministic: the same query fails the same way, so a
+    /// client must change the query rather than retry it. Nothing was read
+    /// or scored.
+    #[error(
+        "{index_kind} search is too expensive: {detail} ({measure} {value}, limit \
+         {limit} set by {setting}); shorten the query or remove common words \
+         (for example create the index with stopwords:true)"
+    )]
+    SearchQueryTooExpensive {
+        index_kind: &'static str,
+        /// What was measured: `"terms"` or `"posting_bytes"`.
+        measure: &'static str,
+        value: u64,
+        limit: u64,
+        /// The setting that holds `limit`.
+        setting: &'static str,
+        /// A human-readable reason.
+        detail: String,
+    },
+
     /// A `CREATE` would add one more relationship of `rel_type` to a pair of
     /// nodes that already has `cap` of them
     /// (`NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR`). Deterministic: the statement is
@@ -140,6 +165,34 @@ pub enum Error {
          these two nodes (NAMIDB_PARALLEL_EDGES_MAX_PER_PAIR)"
     )]
     RelationshipLimit { cap: usize, rel_type: String },
+
+    /// A node write would take the namespace's distinct node property names
+    /// past what the property pages hold (`setting`, at `limit`), or names
+    /// a property the catalog cannot keep (empty, or longer than its name
+    /// limit), or holds a value the property pages cannot store (a Map key
+    /// past the name limit, more elements or encoded bytes than their
+    /// limits). Refused before the write is staged, so every acknowledged
+    /// write can be flushed and compacted (3.7.0 acknowledged such a write,
+    /// then failed every flush and compaction of the namespace).
+    /// Deterministic: the statement is rolled back.
+    #[error("{detail} ({setting}={limit})")]
+    PropertyKeyLimit {
+        detail: String,
+        limit: u64,
+        setting: &'static str,
+    },
+
+    /// A write would store a property value that nests lists or maps deeper
+    /// than the storage keeps ([`crate::flush::MAX_PROPERTY_VALUE_DEPTH`]
+    /// levels). Refused before the write is staged, so every acknowledged
+    /// write can be flushed and read back (3.7.0 acknowledged such a write,
+    /// then could not flush it, and from about 62 levels could not read the
+    /// namespace). Deterministic: the statement is rolled back.
+    #[error(
+        "property `{property}` nests lists or maps more than {limit} levels deep, which cannot \
+         be stored"
+    )]
+    ValueTooDeep { property: String, limit: usize },
 
     /// The expected manifest version does not exist yet.
     #[error("manifest version {0} not found")]
@@ -203,7 +256,7 @@ pub enum Error {
     )]
     StorageFormatUpgradeRequired { found: u32, current: u32 },
 
-    /// 3.6 c-write (CP-6): `staged_bytes` are already staged behind the
+    /// 3.6: `staged_bytes` are already staged behind the
     /// commit in flight (by this writer, or by every writer of the process),
     /// and staging more would pass `cap_bytes`
     /// (`NAMIDB_STAGED_DURING_COMMIT_MAX_BYTES`, or its process-wide

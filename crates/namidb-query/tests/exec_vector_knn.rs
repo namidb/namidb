@@ -1527,22 +1527,43 @@ mod indexed {
              filter: { vigente: true } \
            }) YIELD node, score RETURN node.title AS title";
         let q = vec![1.0, 0.0, 0.0, 0.0];
-        let equality_lookups = w.property_index_cache().equality_lookup_calls();
-        let seeks = namidb_query::filter_membership_seeks().0;
-        let got = titles(&run(&w, cypher, q.clone()).await);
         let eligible: Vec<(String, Vec<f32>)> = owned
             .iter()
             .filter(|(_, kind, _)| *kind == "Y")
             .map(|(title, _, emb)| (title.clone(), emb.clone()))
             .collect();
+        // 3.8: `.vg` decides `vigente = true` natively, so the filter's
+        // membership set (which only re-checked native hits) is not built:
+        // no posting lookup at all.
+        let equality_lookups = w.property_index_cache().equality_lookup_calls();
+        let skipped = namidb_query::exec::vector_routes::membership_skipped_totals().0;
+        let got = titles(&run(&w, cypher, q.clone()).await);
         assert_eq!(got, exact_topk(&eligible, &q, 3));
         assert_eq!(got.len(), 3, "selective metadata filter must still fill k");
-        // The filter's membership set (which sizes the first round and
-        // filters the fresh delta) resolves through the equality index: one
-        // posting lookup. It is kept across statements, so it is looked up on
-        // the flushed corpus alone; that snapshot carries this writer's lookup
-        // counters without its cache, so the lookup still counts here.
-        // Native `.vg` filtering itself adds none.
+        assert!(
+            namidb_query::exec::vector_routes::membership_skipped_totals().0 > skipped,
+            "a natively decided filter skips its membership set"
+        );
+        assert_eq!(
+            w.property_index_cache().equality_lookup_calls(),
+            equality_lookups,
+            "native filtering opens no equality sidecar"
+        );
+        // With the skip off (3.7), the membership set (which sizes the first
+        // round and filters the fresh delta) resolves through the equality
+        // index: one posting lookup. It is kept across statements, so it is
+        // looked up on the flushed corpus alone; that snapshot carries this
+        // writer's lookup counters without its cache, so the lookup still
+        // counts here. Native `.vg` filtering itself adds none.
+        namidb_query::exec::vector_routes::set_switches_for_tests(Some(
+            namidb_query::exec::vector_routes::all_but(&[
+                namidb_query::exec::vector_routes::Switch::NativeSkipMembership,
+            ]),
+        ));
+        let seeks = namidb_query::filter_membership_seeks().0;
+        let got = titles(&run(&w, cypher, q.clone()).await);
+        namidb_query::exec::vector_routes::set_switches_for_tests(None);
+        assert_eq!(got, exact_topk(&eligible, &q, 3));
         assert!(
             namidb_query::filter_membership_seeks().0 > seeks,
             "the membership must resolve through the equality index"

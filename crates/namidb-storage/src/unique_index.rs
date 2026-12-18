@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use namidb_core::id::NodeId;
+use namidb_core::prop_map::PropLookup;
 use namidb_core::Value;
 
 /// Outcome of probing the writer's unique-value index.
@@ -83,7 +84,8 @@ fn key_part(v: &Value) -> Option<UniqueKeyPart> {
         | Value::Vec(_)
         | Value::VecI8 { .. }
         | Value::List(_)
-        | Value::Map(_) => None,
+        | Value::Map(_)
+        | Value::Stored(_) => None,
     }
 }
 
@@ -96,13 +98,13 @@ pub(crate) fn encode_probe_key(values: &[&Value]) -> Option<UniqueKey> {
 /// Encode a node's key for a constraint over `names` (sorted) from its
 /// property map. `None` when any property is absent or unindexable — such a
 /// node cannot equal an indexable probe tuple, so it is simply not filed.
-pub(crate) fn encode_node_key(
+pub(crate) fn encode_node_key<P: PropLookup<Value> + ?Sized>(
     names: &[String],
-    props: &BTreeMap<String, Value>,
+    props: &P,
 ) -> Option<UniqueKey> {
     names
         .iter()
-        .map(|n| props.get(n).and_then(key_part))
+        .map(|n| props.lookup(n).and_then(key_part))
         .collect()
 }
 
@@ -382,7 +384,7 @@ pub struct UniqueConstraintIndex {
         std::sync::Arc<crate::concurrent::ForkFlags>,
         std::sync::Arc<crate::concurrent::ConcurrentLog>,
     )>,
-    /// 3.6 gatefix2 (FIELD2-2): numeric lookups this fork answered with a
+    /// 3.6: numeric lookups this fork answered with a
     /// label scan.
     fork_numeric_scans: AtomicU64,
     /// 3.7 o-uniq: unique checks in flight, and whether a memory-pressure
@@ -467,7 +469,7 @@ impl UniqueConstraintIndex {
         self.concurrent.is_some()
     }
 
-    /// 3.6 gatefix2 (FIELD2-2): count one numeric lookup this fork answered
+    /// 3.6: count one numeric lookup this fork answered
     /// with a label scan; returns the count so far.
     pub(crate) fn note_fork_numeric_scan(&self) -> usize {
         usize::try_from(self.fork_numeric_scans.fetch_add(1, Ordering::Relaxed) + 1)
@@ -529,11 +531,11 @@ impl UniqueConstraintIndex {
     /// Install the `(label, names)` map from a label scan over the overlay
     /// snapshot. `entries` yields every live node of the label with its
     /// current property map.
-    pub(crate) fn populate<'a>(
+    pub(crate) fn populate<'a, P: PropLookup<Value> + ?Sized + 'a>(
         &self,
         label: &str,
         names: &[String],
-        entries: impl Iterator<Item = (NodeId, &'a BTreeMap<String, Value>)>,
+        entries: impl Iterator<Item = (NodeId, &'a P)>,
     ) {
         self.populate_inner(label, names, entries, false);
     }
@@ -544,11 +546,11 @@ impl UniqueConstraintIndex {
     /// be incrementally restored to committed state because the pre-staged
     /// tuples were never observed. Mark it for removal on rollback; commit
     /// promotes it by merely dropping that marker.
-    pub(crate) fn populate_staged<'a>(
+    pub(crate) fn populate_staged<'a, P: PropLookup<Value> + ?Sized + 'a>(
         &self,
         label: &str,
         names: &[String],
-        entries: impl Iterator<Item = (NodeId, &'a BTreeMap<String, Value>)>,
+        entries: impl Iterator<Item = (NodeId, &'a P)>,
     ) {
         self.populate_inner(label, names, entries, true);
     }
@@ -570,11 +572,11 @@ impl UniqueConstraintIndex {
         self.install_complete(label, names, map, staged);
     }
 
-    fn populate_inner<'a>(
+    fn populate_inner<'a, P: PropLookup<Value> + ?Sized + 'a>(
         &self,
         label: &str,
         names: &[String],
-        entries: impl Iterator<Item = (NodeId, &'a BTreeMap<String, Value>)>,
+        entries: impl Iterator<Item = (NodeId, &'a P)>,
         staged: bool,
     ) {
         let mut map = ConstraintMap::default();
@@ -1604,7 +1606,11 @@ mod tests {
     fn label_scoping_and_incomplete_tuples() {
         let idx = UniqueConstraintIndex::new();
         let names = vec!["a".to_string(), "b".to_string()];
-        idx.populate("L", &names, std::iter::empty());
+        idx.populate(
+            "L",
+            &names,
+            std::iter::empty::<(NodeId, &BTreeMap<String, Value>)>(),
+        );
 
         // A node not carrying the constraint's label is never filed.
         let p = props(&[("a", Value::I64(1)), ("b", Value::I64(2))]);

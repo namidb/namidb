@@ -656,7 +656,7 @@ fn filter_values(row: usize, active: bool, buckets: usize) -> BTreeMap<String, S
 }
 
 fn base_active(row: usize) -> bool {
-    row % 3 != 0
+    !row.is_multiple_of(3)
 }
 
 fn updated_vector(
@@ -1564,6 +1564,7 @@ async fn coordinated_vector_query(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn measure_vector_track(
     config: &ObjectNativeConfig,
     centroids: &[Vec<f32>],
@@ -1779,7 +1780,7 @@ async fn run_text_lsm(
     let artifact_bytes = artifacts.iter().map(|artifact| artifact.len).sum::<u64>();
     let no_cache = open_text_readers(config, state, artifacts, 0).await?;
     let sized = open_text_readers(config, state, artifacts, config.cache_bytes).await?;
-    let query = parse_query("reforma articulo");
+    let query = parse_query("reforma seccion");
     let (global, exact_unfiltered) = exact_final_text(config, &query, false);
     let (_, exact_filtered) = exact_final_text(config, &query, true);
     let queries = vec![query; config.queries];
@@ -2287,7 +2288,7 @@ impl ObjectStore for CountingObjectStore {
         self.counters.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
         if let Ok(result) = &result {
             self.counters.fetched_bytes.fetch_add(
-                result.range.end.saturating_sub(result.range.start) as u64,
+                result.range.end.saturating_sub(result.range.start),
                 AtomicOrdering::SeqCst,
             );
         }
@@ -2565,7 +2566,7 @@ fn build_graph_artifact(
             .saturating_add(config.graph_keys)
             .saturating_add(1),
     };
-    let mut options = EdgeSstWriterOptions::new(direction, "REFERENCIA", "Articulo", "Articulo");
+    let mut options = EdgeSstWriterOptions::new(direction, "REFERENCIA", "Seccion", "Seccion");
     options.schema_version = 2;
     options.skew_threshold = Some(32);
     options.expected_keys = expected_keys as u64;

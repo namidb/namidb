@@ -57,6 +57,9 @@ async-trait = { workspace = true }
 clap = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
+# Stream plumbing of the error-contract layer (refusal::normalize); already
+# in the lock through axum.
+futures = { workspace = true }
 tower-http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

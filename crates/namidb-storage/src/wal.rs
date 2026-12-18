@@ -344,7 +344,7 @@ impl WalStore {
         self.list_segments_after(None).await
     }
 
-    /// 3.6 gatefix2: the WAL segments whose seq is strictly above `floor`
+    /// 3.6: the WAL segments whose seq is strictly above `floor`
     /// (every segment with `None`), in seq order. A claim only needs the
     /// highest segment, and the segments a manifest references bound it from
     /// below, so it lists from there (an S3 `start-after` listing) instead of

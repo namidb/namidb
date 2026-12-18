@@ -637,27 +637,39 @@ async fn a_filter_value_flipped_in_the_memtable_applies_immediately_on_every_leg
     );
 }
 
-/// Past the fresh-document bound the read takes the exact scan (still
-/// exact), counts it, and asks for an early flush.
+/// Past the fresh-document bound one read collects (a bulk load), the
+/// reads of the committed memtable share one analysis of its documents
+/// instead of each taking the exact scan (3.8): served by the index, still
+/// exact, counted as merged, and the early flush is still requested. Before 3.8 every
+/// such read scanned the whole corpus until the flush landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn past_the_bound_the_read_scans_and_requests_a_flush() {
+async fn past_the_bound_the_reads_share_one_analysis_and_request_a_flush() {
     let (mut writer, mut model) = indexed("fresh-overflow", Layout::Ft4Base).await;
     let limit = namidb_storage::search_freshness::fresh_text_max_docs();
-    let before = namidb_storage::route_telemetry::snapshot().text_fresh_overflow;
+    let before = namidb_storage::route_telemetry::snapshot().text_fresh_merged;
     let _ = namidb_storage::search_freshness::take_flush_request("fresh-overflow");
     for ordinal in 0..=limit {
         let doc = model.new_doc(10_000 + ordinal);
         model.write(&mut writer, NodeId::new(), doc);
     }
+    // A rewrite and a delete of indexed documents ride along.
+    let ids = model.ids();
+    let mut doc = model.docs[&ids[3]].clone();
+    doc.body = Some("graph graph rewritten storage".into());
+    model.write(&mut writer, ids[3], doc);
+    model.delete(&mut writer, ids[5]);
     writer.commit_batch().await.unwrap();
     let parsed = namidb_storage::text::parse_query("graph");
-    assert!(writer
-        .snapshot()
-        .text_search(INDEX, LABEL, &parsed, Some(10))
-        .await
-        .unwrap()
-        .is_none());
-    assert!(namidb_storage::route_telemetry::snapshot().text_fresh_overflow > before);
+    assert!(
+        writer
+            .snapshot()
+            .text_search(INDEX, LABEL, &parsed, Some(10))
+            .await
+            .unwrap()
+            .is_some(),
+        "past the bound the index serves, from the shared analysis"
+    );
+    assert!(namidb_storage::route_telemetry::snapshot().text_fresh_merged > before);
     assert!(namidb_storage::search_freshness::take_flush_request(
         "fresh-overflow"
     ));
@@ -667,6 +679,59 @@ async fn past_the_bound_the_read_scans_and_requests_a_flush() {
         hits(&run(&writer.snapshot(), &cypher, &params).await),
         hits(&run(&oracle.snapshot(), &cypher, &params).await)
     );
+    // Every query, k and filter answers exactly like the flat oracle (a
+    // phrase, a prefix the fresh documents carry and a native filter take
+    // the exact scan, plain terms the shared analysis).
+    for query in QUERIES {
+        for k in [Some(1), Some(10), None] {
+            for filter in [None, Some("{vigente: true}")] {
+                let (cypher, params) = bm25(query, k, filter);
+                assert_eq!(
+                    hits(&run(&writer.snapshot(), &cypher, &params).await),
+                    hits(&run(&oracle.snapshot(), &cypher, &params).await),
+                    "shared: {query:?} k={k:?} filter={filter:?}"
+                );
+            }
+        }
+        let parsed = namidb_storage::text::parse_query(query);
+        if !query.contains('*') && !query.contains('"') {
+            assert!(
+                writer
+                    .snapshot()
+                    .text_search(INDEX, LABEL, &parsed, Some(10))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{query:?} fell back to the exact scan"
+            );
+        }
+    }
+
+    // One more commit: a new memtable, a new analysis, still exact.
+    let mut doc = model.new_doc(90_000);
+    doc.body = Some("fresh graph engine after the shared analysis".into());
+    model.write(&mut writer, NodeId::new(), doc);
+    writer.commit_batch().await.unwrap();
+    let oracle = model.oracle("fresh-overflow-oracle-2").await;
+    for query in ["graph engine", "fresh", "search index"] {
+        let (cypher, params) = bm25(query, Some(10), None);
+        assert_eq!(
+            hits(&run(&writer.snapshot(), &cypher, &params).await),
+            hits(&run(&oracle.snapshot(), &cypher, &params).await),
+            "after another commit: {query:?}"
+        );
+    }
+
+    // Flushed, the index holds them all and answers the same.
+    writer.flush(schema()).await.unwrap();
+    for query in ["graph engine", "fresh", "search index"] {
+        let (cypher, params) = bm25(query, Some(10), None);
+        assert_eq!(
+            hits(&run(&writer.snapshot(), &cypher, &params).await),
+            hits(&run(&oracle.snapshot(), &cypher, &params).await),
+            "flushed: {query:?}"
+        );
+    }
 }
 
 /// 3.6.1: an unflushed document larger than `NAMIDB_BM25_MAX_DOCUMENT_BYTES`
@@ -716,5 +781,133 @@ async fn an_oversized_unflushed_document_is_merged_not_refused() {
             fresh,
             "k={k:?}: the merged answer is the flushed index's"
         );
+    }
+}
+
+/// 3.8: a phrase or a prefix query no longer takes the exact scan when
+/// unflushed documents carry its words, below the fresh-document bound (each
+/// read analyses them) and past it (the reads share one analysis of a bulk
+/// load). A prefix expands over the snapshot's live vocabulary, flushed and
+/// unflushed, as the exact scan expands it: the first 64 terms, with terms
+/// only unflushed documents carry, and without index terms whose every
+/// document was deleted or rewritten. The answers are the flat oracle's, ids
+/// and score bits; the reads that can be exact are served by the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phrase_and_prefix_reads_merge_unflushed_documents_exactly() {
+    let limit = namidb_storage::search_freshness::fresh_text_max_docs();
+    for (name, bulk) in [("fresh-pp-small", 12), ("fresh-pp-bulk", limit + 1)] {
+        let (mut writer, mut model) = indexed(name, Layout::Ft4Base).await;
+        // 80 flushed terms `zq100`..`zq179`: more than one prefix expands to.
+        let mut holders = BTreeMap::new();
+        for term in 100..180 {
+            let mut doc = model.new_doc(5000 + term);
+            doc.body = Some(format!("zq{term} graph engine {}", model.words.text(4)));
+            let id = NodeId::new();
+            holders.insert(term, id);
+            model.write(&mut writer, id, doc);
+        }
+        writer.commit_batch().await.unwrap();
+        writer.flush(schema()).await.unwrap();
+        writer.compact_l0(&schema()).await.unwrap();
+        let oracle = model.oracle(&format!("{name}-clean")).await;
+        for query in ["zq*", "zq1*", "\"zq150 graph\""] {
+            let (cypher, params) = bm25(query, Some(10), None);
+            assert_eq!(
+                hits(&run(&writer.snapshot(), &cypher, &params).await),
+                hits(&run(&oracle.snapshot(), &cypher, &params).await),
+                "{name} clean: {query:?}"
+            );
+        }
+        drop(oracle);
+
+        // Unflushed: terms before every flushed one (`zq05x`) and inside
+        // the expansion (`zq1000`..`zq1002`), the only holder of
+        // `zq100` deleted, the holder of `zq101` rewritten without it, a
+        // flushed document rewritten into a phrase, and a bulk of new ones.
+        for ordinal in 0..bulk {
+            let mut doc = model.new_doc(20_000 + ordinal);
+            doc.body = Some(match ordinal % 4 {
+                0 => format!("zq05{} storage engine {}", ordinal % 6, model.words.text(5)),
+                1 => format!("graph zq100{} search {}", ordinal % 3, model.words.text(6)),
+                2 => format!("search index graph engine {}", model.words.text(3)),
+                _ => model.words.text(8),
+            });
+            model.write(&mut writer, NodeId::new(), doc);
+        }
+        model.delete(&mut writer, holders[&100]);
+        let mut doc = model.docs[&holders[&101]].clone();
+        doc.body = Some("rewritten graph engine".into());
+        model.write(&mut writer, holders[&101], doc);
+        let mut doc = model.docs[&holders[&150]].clone();
+        doc.body = Some("zq150 graph zq150 storage engine".into());
+        model.write(&mut writer, holders[&150], doc);
+        let ids = model.ids();
+        model.delete(&mut writer, ids[7]);
+        writer.commit_batch().await.unwrap();
+        let oracle = model.oracle(&format!("{name}-merged")).await;
+        let served_queries = [
+            "zq*",
+            "zq1*",
+            "zq05*",
+            "zq10*",
+            "graph w4*",
+            "fre*",
+            "\"graph engine\"",
+            "\"zq150 graph\"",
+            "\"search index\" w1",
+            "\"storage engine\" zq*",
+        ];
+        for query in served_queries {
+            for k in [Some(1), Some(10), None] {
+                let (cypher, params) = bm25(query, k, None);
+                assert_eq!(
+                    hits(&run(&writer.snapshot(), &cypher, &params).await),
+                    hits(&run(&oracle.snapshot(), &cypher, &params).await),
+                    "{name} merged: {query:?} k={k:?}"
+                );
+            }
+            let parsed = namidb_storage::text::parse_query(query);
+            assert!(
+                writer
+                    .snapshot()
+                    .text_search(INDEX, LABEL, &parsed, Some(10))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{name}: {query:?} fell back to the exact scan"
+            );
+        }
+
+        // Deleting the holders of `zq102`..`zq120` leaves fewer than 64
+        // known live terms: the terms after the last one the index selected
+        // are unknown, so that read takes the exact scan, still exact.
+        let mut model_gone = Vec::new();
+        for term in 102..=120 {
+            model.delete(&mut writer, holders[&term]);
+            model_gone.push(term);
+        }
+        writer.commit_batch().await.unwrap();
+        let oracle = model.oracle(&format!("{name}-gone")).await;
+        for query in ["zq1*", "zq*", "\"zq150 graph\""] {
+            for k in [Some(1), Some(10), None] {
+                let (cypher, params) = bm25(query, k, None);
+                assert_eq!(
+                    hits(&run(&writer.snapshot(), &cypher, &params).await),
+                    hits(&run(&oracle.snapshot(), &cypher, &params).await),
+                    "{name} gone {model_gone:?}: {query:?} k={k:?}"
+                );
+            }
+        }
+
+        // Flushed, the index holds everything and answers the same.
+        writer.flush(schema()).await.unwrap();
+        for query in served_queries {
+            let (cypher, params) = bm25(query, Some(10), None);
+            assert_eq!(
+                hits(&run(&writer.snapshot(), &cypher, &params).await),
+                hits(&run(&oracle.snapshot(), &cypher, &params).await),
+                "{name} flushed: {query:?}"
+            );
+        }
     }
 }

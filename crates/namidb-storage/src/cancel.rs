@@ -60,7 +60,7 @@ pub trait MemoryHook: Send + Sync {
         let _ = bytes;
     }
 
-    /// 3.6 c-write: charge `bytes` the query keeps until it ends (a
+    /// 3.6: charge `bytes` the query keeps until it ends (a
     /// concurrent-write fork's staged rows and read set), unlike the
     /// transient [`Self::retain`]. Returns `false` when the query may not
     /// grow by that much. The default charges nothing (accepts).
@@ -214,6 +214,14 @@ pub fn current_memory_hook() -> Option<Arc<dyn MemoryHook>> {
 /// spawned task (task-locals do not cross `tokio::spawn`).
 pub fn current_cancel_flag() -> Option<Arc<AtomicBool>> {
     CTX.try_with(|ctx| ctx.cancel.clone()).ok().flatten()
+}
+
+/// 3.8: the identity (address) of the cancel flag in scope, without
+/// cloning it ([`crate::op_timing`] keys a statement's trace by it).
+pub fn current_cancel_flag_key() -> Option<usize> {
+    CTX.try_with(|ctx| ctx.cancel.as_ref().map(|flag| Arc::as_ptr(flag) as usize))
+        .ok()
+        .flatten()
 }
 
 /// The active interrupt, if any. Operator cancel wins over the clock so the

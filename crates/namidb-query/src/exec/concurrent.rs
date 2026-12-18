@@ -165,14 +165,11 @@ pub fn concurrent_plan_labels(plan: &LogicalPlan) -> Vec<&str> {
             }
             _ => {}
         }
+        // `children()` already holds a FOREACH body and an Apply subplan:
+        // walking them once more made the walk exponential in the nesting
+        // (a statement of 32 nested FOREACH ran for minutes).
         for child in plan.children() {
             walk(child, out);
-        }
-        if let LogicalPlan::Foreach { body, .. } = plan {
-            walk(body, out);
-        }
-        if let LogicalPlan::Apply { subplan, .. } = plan {
-            walk(subplan, out);
         }
     }
     fn element_labels<'a>(elements: &'a [CreateElement], out: &mut Vec<&'a str>) {
@@ -329,7 +326,7 @@ pub async fn run_in_fork(
 }
 
 /// [`run_in_fork`], also returning how far the statement got when the fork
-/// stopped on an error it hands to the writer (3.6 r3-write: a fork that ran
+/// stopped on an error it hands to the writer (3.6: a fork that ran
 /// out of the statement's one deadline answers the timeout with it).
 pub async fn run_in_fork_reporting(
     plan: &LogicalPlan,
@@ -337,12 +334,16 @@ pub async fn run_in_fork_reporting(
     params: &Params,
     deadline: Option<Instant>,
 ) -> (ConcurrentRun, Option<WriteProgress>) {
-    // 3.6 c-write (FMW-7): route counters bumped by this attempt are
+    // 3.6: route counters bumped by this attempt are
     // buffered with its write set and count only if the writer applies it.
     let deferred = std::sync::Arc::new(namidb_storage::deferred_counters::Deferred::default());
-    namidb_storage::deferred_counters::scope(
-        deferred,
-        run_in_fork_scoped(plan, fork, params, deadline),
+    // 3.8: the plan run on a fork is the statement's `execute` phase.
+    namidb_storage::op_timing::timed_phase(
+        namidb_storage::op_timing::WritePhase::Execute,
+        namidb_storage::deferred_counters::scope(
+            deferred,
+            run_in_fork_scoped(plan, fork, params, deadline),
+        ),
     )
     .await
 }
@@ -413,7 +414,15 @@ pub async fn stage_write_prepared(
     deadline: Option<Instant>,
 ) -> Result<WriteOutcome, (ExecError, WriteProgress)> {
     if let Some(Prepared { outcome, set }) = prepared {
-        match writer.apply_concurrent_write_set(&set) {
+        // 3.8: re-validating and staging a fork's write set under the
+        // writer is the statement's `fork_apply` phase.
+        let applying = Instant::now();
+        let applied = writer.apply_concurrent_write_set(&set);
+        namidb_storage::op_timing::add_phase(
+            namidb_storage::op_timing::WritePhase::ForkApply,
+            applying.elapsed(),
+        );
+        match applied {
             Ok(Ok(_)) => {
                 PREPARED_APPLIED.fetch_add(1, Ordering::Relaxed);
                 return Ok(outcome);
@@ -434,7 +443,12 @@ pub async fn stage_write_prepared(
             Err(e) => return Err((ExecError::from(e), WriteProgress::of(&outcome))),
         }
     }
-    execute_write_staged_reporting(plan, writer, params, deadline).await
+    // 3.8: running the plan on the writer is the `stage` phase.
+    namidb_storage::op_timing::timed_phase(
+        namidb_storage::op_timing::WritePhase::Stage,
+        execute_write_staged_reporting(plan, writer, params, deadline),
+    )
+    .await
 }
 
 /// `NAMIDB_CONCURRENT_WRITES_SELFTEST=1`: the library's auto-commit write
@@ -444,4 +458,38 @@ pub async fn stage_write_prepared(
 /// concurrent path and compare it with the direct one.
 pub(crate) fn selftest_enabled() -> bool {
     std::env::var("NAMIDB_CONCURRENT_WRITES_SELFTEST").is_ok_and(|value| value == "1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::concurrent_plan_labels;
+
+    /// 3.8: the walk visits each nested FOREACH body once (it visited each
+    /// twice, 2^depth in all, and a write statement of 32 nested FOREACH
+    /// clauses never finished).
+    #[test]
+    fn plan_labels_walk_nested_foreach_once() {
+        let depth = 64;
+        let src = format!(
+            "CREATE (n:Outer) {}CREATE (:Inner){}",
+            (0..depth)
+                .map(|i| format!("FOREACH (x{i} IN [1] | "))
+                .collect::<String>(),
+            ")".repeat(depth)
+        );
+        let query = crate::parse(&src).expect("parses");
+        let plan = crate::plan::lower::lower(&query).expect("lowers");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let labels: Vec<String> = concurrent_plan_labels(&plan)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let _ = tx.send(labels);
+        });
+        let labels = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the walk finishes");
+        assert_eq!(labels, ["Inner", "Outer"]);
+    }
 }

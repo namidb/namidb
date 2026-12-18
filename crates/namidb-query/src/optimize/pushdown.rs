@@ -323,6 +323,9 @@ fn pushdown_at(plan: LogicalPlan, pending: Vec<Expression>) -> LogicalPlan {
             // fixpoint loop then re-plans it as an anchored lookup.
             let (substituted, stay) = partition_substitutable(stay, &items, distinct);
             pushable.extend(substituted);
+            // 3.8: a conjunct that reads a COMPUTED alias stays here, and a
+            // tolerant copy of it goes down (see `tolerant_copies`).
+            pushable.extend(tolerant_copies(&stay, &items, distinct, &input));
             let new_input = pushdown_at(*input, pushable);
             apply_filters(
                 LogicalPlan::Project {
@@ -695,6 +698,178 @@ fn partition_substitutable(
     (pushable, stay)
 }
 
+/// Environment switch of the tolerant pushed copy; `0` restores 3.7.
+pub const PUSHDOWN_COMPUTED_ENV: &str = "NAMIDB_PUSHDOWN_COMPUTED";
+
+thread_local! {
+    static PUSHDOWN_COMPUTED_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether filters on computed aliases get a tolerant pushed copy.
+pub fn pushdown_computed_enabled() -> bool {
+    if let Some(forced) = PUSHDOWN_COMPUTED_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !namidb_storage::background::env_flag_off(PUSHDOWN_COMPUTED_ENV))
+}
+
+/// Force the tolerant pushed copy on or off for the calling thread (`None`
+/// restores the process setting), for differential tests.
+pub fn set_pushdown_computed_for_tests(enabled: Option<bool>) {
+    PUSHDOWN_COMPUTED_OVERRIDE.with(|cell| cell.set(enabled));
+}
+
+static TOLERANT_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tolerant copies the optimizer placed since the process started
+/// (`namidb_pushdown_computed_copies_total`; planning, not execution: a
+/// cached plan counts once).
+pub fn tolerant_copies_planned() -> u64 {
+    TOLERANT_COPIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `expr` is the tolerant wrapper `__keep_on_error(p)`.
+pub(crate) fn is_tolerant_copy(expr: &Expression) -> bool {
+    matches!(
+        &expr.kind,
+        ExpressionKind::FunctionCall { name, args, .. }
+            if args.len() == 1
+                && name.joined().eq_ignore_ascii_case(crate::exec::expr::KEEP_ON_ERROR)
+    )
+}
+
+/// 3.8 (D1): tolerant pushed copies of the conjuncts that stay above a
+/// non-distinct projection because they read an alias it COMPUTES
+/// (`WITH f, datetime({epochMillis: f.birthday}) AS b WHERE b.month = $m`).
+///
+/// When every alias the conjunct reads is an identity binding or a computed
+/// one whose definition is deterministic (`traversal_shapes::deterministic`:
+/// no `rand()`, no clock, no subquery), the definitions are substituted and
+/// the result is pushed down as `__keep_on_error(<conjunct>)`, which drops a
+/// row only when the conjunct is `false` or `null` there and keeps it on an
+/// evaluation error. The original conjunct stays above the projection, so
+/// answers and errors are exactly those without the copy: a row the copy
+/// drops is one the original would have dropped (same deterministic value
+/// on the same bindings), and a row on which it raises reaches the
+/// original. The copy then descends like any conjunct (through hops, `[NOT]
+/// EXISTS`, filters; never across a DISTINCT or an aggregate, which stop
+/// every conjunct), so the operators below run on the rows that pass.
+///
+/// One copy per conjunct: a copy already present below (an earlier round of
+/// the fixpoint placed it) is not added again.
+fn tolerant_copies(
+    stay: &[Expression],
+    items: &[crate::plan::logical::ProjectionItem],
+    distinct: bool,
+    input: &LogicalPlan,
+) -> Vec<Expression> {
+    if distinct || stay.is_empty() || !pushdown_computed_enabled() {
+        return Vec::new();
+    }
+    let mut substitutions: BTreeMap<String, Expression> = BTreeMap::new();
+    let mut rebound: BTreeSet<String> = BTreeSet::new();
+    for item in items {
+        let identity = matches!(
+            &item.expression.kind,
+            ExpressionKind::Variable(id) if id.name == item.alias
+        );
+        if identity {
+            continue;
+        }
+        rebound.insert(item.alias.clone());
+        if crate::exec::traversal_shapes::deterministic(&item.expression) {
+            substitutions.insert(item.alias.clone(), item.expression.clone());
+        }
+    }
+    if substitutions.is_empty() {
+        return Vec::new();
+    }
+    let preserved = identity_projection_aliases(items);
+    let keep_as_var = BTreeSet::new();
+    let mut existing: Option<Vec<Expression>> = None;
+    let mut copies = Vec::new();
+    for term in stay {
+        if is_tolerant_copy(term) || !crate::exec::traversal_shapes::deterministic(term) {
+            continue;
+        }
+        let refs = expression_aliases(term);
+        if !refs.iter().any(|alias| substitutions.contains_key(alias))
+            || !refs
+                .iter()
+                .all(|alias| preserved.contains(alias) || substitutions.contains_key(alias))
+        {
+            continue;
+        }
+        let rewritten = crate::plan::lower::substitute_aliases(term, &substitutions, &keep_as_var);
+        let rewritten_aliases = expression_aliases(&rewritten);
+        // Above an `UNWIND`, a copy spares only the projection's other
+        // computed values on the rows it drops: placed only when there are
+        // some (see [`stops_on_unwind`]).
+        let computes_only_what_it_reads = rebound.iter().all(|alias| refs.contains(alias));
+        if rewritten_aliases
+            .iter()
+            .any(|alias| rebound.contains(alias))
+            || (computes_only_what_it_reads && stops_on_unwind(input, &rewritten_aliases))
+        {
+            continue;
+        }
+        let copy = Expression {
+            span: term.span,
+            kind: ExpressionKind::FunctionCall {
+                name: crate::parser::ast::QualifiedName::single(
+                    crate::parser::ast::Identifier::new(
+                        crate::exec::expr::KEEP_ON_ERROR,
+                        term.span,
+                    ),
+                ),
+                args: vec![rewritten],
+                distinct: false,
+            },
+        };
+        let existing = existing.get_or_insert_with(|| {
+            let mut found = Vec::new();
+            collect_filter_terms(input, &mut found);
+            found
+        });
+        if existing.contains(&copy) {
+            continue;
+        }
+        TOLERANT_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        copies.push(copy);
+    }
+    copies
+}
+
+/// Whether a copy reading `aliases` would stop right below the projection:
+/// its input (past any `Filter`) is an `UNWIND` that binds one of them. Such
+/// a copy filters no operator's input; it evaluates the conjunct a second
+/// time on every row and spares only the projection's other computed values
+/// on the rows it drops. When the projection computes nothing but what the
+/// conjunct reads (pass-throughs aside), it spares nothing, and it made
+/// `UNWIND range(...) AS i WITH i * 2 + 1 AS x WHERE x % 3 = 0 ...` about
+/// 20% slower than 3.7.0: no copy is placed there. When the projection also
+/// computes other values (`WITH i % 10 AS x, [i, toString(i)] AS l WHERE
+/// x = 0`), the copy is kept: it spares computing them on the dropped rows.
+fn stops_on_unwind(input: &LogicalPlan, aliases: &BTreeSet<String>) -> bool {
+    let mut plan = input;
+    while let LogicalPlan::Filter { input, .. } = plan {
+        plan = input;
+    }
+    matches!(plan, LogicalPlan::Unwind { alias, .. } if aliases.contains(alias))
+}
+
+/// Every conjunct of every `Filter` in `plan`.
+fn collect_filter_terms(plan: &LogicalPlan, out: &mut Vec<Expression>) {
+    if let LogicalPlan::Filter { predicate, .. } = plan {
+        out.extend(split_and_terms(predicate));
+    }
+    for child in plan.children() {
+        collect_filter_terms(child, out);
+    }
+}
+
 /// A projection expression safe to evaluate below its own projection: a
 /// bare variable or a property access chain rooted at one.
 fn is_substitutable_projection(expr: &Expression) -> bool {
@@ -820,7 +995,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: pred,
         };
@@ -854,7 +1029,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: pred,
         };
@@ -886,7 +1061,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: pred,
         };
@@ -915,7 +1090,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: compound,
         };
@@ -1297,7 +1472,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: pred,
         };
@@ -1326,7 +1501,7 @@ mod tests {
                     back_reference: false,
                     shortest: ShortestMode::None,
                     path_binding: None,
-                    unique_rels: vec![],
+                    unique_rels: crate::plan::UniqueRels::new(),
                 }),
                 predicate: p1,
             }),
@@ -1383,7 +1558,7 @@ mod tests {
                 back_reference: false,
                 shortest: ShortestMode::None,
                 path_binding: None,
-                unique_rels: vec![],
+                unique_rels: crate::plan::UniqueRels::new(),
             }),
             predicate: pred,
         };

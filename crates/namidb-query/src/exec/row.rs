@@ -321,6 +321,11 @@ impl From<Name> for Arc<str> {
 /// of the row starts from the second, so it is charged what it owns, as when
 /// it was estimated from scratch. Packed as two `u32`s; a row over 4 GiB is
 /// never remembered.
+///
+/// 3.8: the top bit of the second `u32` says the estimate counted a node
+/// charged once to its statement's ledger as a reference (see
+/// [`Bindings::cached_heap_without_charged_nodes`]), so a row whose copy
+/// estimate reaches 2 GiB is never remembered.
 struct HeapCell(AtomicU64);
 
 const UNKNOWN: u64 = u64::MAX;
@@ -328,27 +333,43 @@ const UNKNOWN: u64 = u64::MAX;
 /// A row's remembered entry estimate: (as it is, as a copy would be).
 pub(crate) type HeapPair = (usize, usize);
 
+/// The bit of a packed [`HeapCell`] set when the estimate met a node
+/// charged once to its ledger.
+const CHARGED_NODE: u64 = 1 << 31;
+
 impl HeapCell {
     const fn unknown() -> Self {
         HeapCell(AtomicU64::new(UNKNOWN))
     }
     #[inline]
-    fn pack(pair: Option<HeapPair>) -> u64 {
+    fn pack(pair: Option<HeapPair>, charged_node: bool) -> u64 {
         match pair {
-            Some((own, copy)) if own < u32::MAX as usize && copy < u32::MAX as usize => {
-                ((own as u64) << 32) | copy as u64
+            Some((own, copy)) if own < u32::MAX as usize && copy < CHARGED_NODE as usize => {
+                ((own as u64) << 32) | copy as u64 | if charged_node { CHARGED_NODE } else { 0 }
             }
             _ => UNKNOWN,
         }
     }
+    /// The remembered pair, and whether its estimate met a charged-once node.
     #[inline]
-    fn get(&self) -> Option<HeapPair> {
+    fn get_marked(&self) -> Option<(HeapPair, bool)> {
         let packed = self.0.load(Ordering::Relaxed);
-        (packed != UNKNOWN).then_some(((packed >> 32) as usize, (packed & 0xffff_ffff) as usize))
+        (packed != UNKNOWN).then_some((
+            (
+                (packed >> 32) as usize,
+                (packed & (CHARGED_NODE - 1)) as usize,
+            ),
+            packed & CHARGED_NODE != 0,
+        ))
     }
     #[inline]
-    fn set(&self, pair: Option<HeapPair>) {
-        self.0.store(Self::pack(pair), Ordering::Relaxed);
+    fn get(&self) -> Option<HeapPair> {
+        self.get_marked().map(|(pair, _)| pair)
+    }
+    #[inline]
+    fn set(&self, pair: Option<HeapPair>, charged_node: bool) {
+        self.0
+            .store(Self::pack(pair, charged_node), Ordering::Relaxed);
     }
     #[inline]
     fn forget(&mut self) {
@@ -361,8 +382,10 @@ impl Clone for HeapCell {
     /// second number for both.
     #[inline]
     fn clone(&self) -> Self {
+        let marked = self.get_marked();
         HeapCell(AtomicU64::new(Self::pack(
-            self.get().map(|(_, copy)| (copy, copy)),
+            marked.map(|((_, copy), _)| (copy, copy)),
+            marked.is_some_and(|(_, charged_node)| charged_node),
         )))
     }
 }
@@ -450,7 +473,8 @@ impl Bindings {
                 if let Some(heap) = self.heap.get() {
                     let old = super::memory::binding_value_heap(&self.entries[at].1);
                     let new = super::memory::binding_value_heap(&value);
-                    self.heap.set(Some(sub_add(heap, old, new)));
+                    // The new value may hold a charged-once node.
+                    self.heap.set(Some(sub_add(heap, old, new)), true);
                 }
                 Some(std::mem::replace(&mut self.entries[at].1, value))
             }
@@ -458,12 +482,65 @@ impl Bindings {
                 let name: Name = name.into();
                 if let Some(heap) = self.heap.get() {
                     let add = super::memory::binding_entry_heap(&name, &value);
-                    self.heap.set(Some(sub_add(heap, (0, 0), add)));
+                    // The new value may hold a charged-once node.
+                    self.heap.set(Some(sub_add(heap, (0, 0), add)), true);
                 }
+                note_entry_moves(self.entries.len() - at);
                 self.entries.insert(at, (name, value));
                 None
             }
         }
+    }
+
+    /// Insert many bindings at once: sorted once and merged with the
+    /// existing ones in one pass, so `n` new names cost `O(n log n + len)`
+    /// instead of one shifting insert each (`O(n * len)`). A name already
+    /// bound, or repeated in `batch`, takes the last value given, as
+    /// [`Self::insert`] one by one would.
+    pub fn insert_batch(&mut self, mut batch: Vec<(Name, RuntimeValue)>) {
+        match batch.len() {
+            0 => return,
+            1 => {
+                let (name, value) = batch.pop().expect("one entry");
+                self.insert(name, value);
+                return;
+            }
+            _ => {}
+        }
+        self.heap.forget();
+        // Stable: of repeated names the last one given is kept.
+        batch.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut deduped: Vec<(Name, RuntimeValue)> = Vec::with_capacity(batch.len());
+        for entry in batch {
+            match deduped.last_mut() {
+                Some(last) if last.0 == entry.0 => *last = entry,
+                _ => deduped.push(entry),
+            }
+        }
+        let old = std::mem::take(&mut self.entries);
+        note_entry_moves(old.len() + deduped.len());
+        let mut merged = Vec::with_capacity(old.len() + deduped.len());
+        let mut old = old.into_iter().peekable();
+        let mut new = deduped.into_iter().peekable();
+        loop {
+            let take_new = match (old.peek(), new.peek()) {
+                (None, None) => break,
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                (Some(a), Some(b)) => match a.0.cmp(&b.0) {
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => {
+                        // The new value replaces the bound one.
+                        old.next();
+                        true
+                    }
+                },
+            };
+            let entry = if take_new { new.next() } else { old.next() };
+            merged.push(entry.expect("peeked"));
+        }
+        self.entries = merged;
     }
 
     pub fn remove(&mut self, name: &str) -> Option<RuntimeValue> {
@@ -473,9 +550,10 @@ impl Bindings {
     pub fn remove_entry(&mut self, name: &str) -> Option<(Name, RuntimeValue)> {
         let at = self.position(name).ok()?;
         let (name, value) = self.entries.remove(at);
-        if let Some(heap) = self.heap.get() {
+        if let Some((heap, charged_node)) = self.heap.get_marked() {
             let gone = super::memory::binding_entry_heap(&name, &value);
-            self.heap.set(Some(sub_add(heap, gone, (0, 0))));
+            self.heap
+                .set(Some(sub_add(heap, gone, (0, 0))), charged_node);
         }
         Some((name, value))
     }
@@ -573,10 +651,22 @@ impl Bindings {
         self.heap.get()
     }
 
-    /// Remember the heap estimate of the entries (see [`Self::cached_heap`]).
+    /// The remembered estimate of the entries as they are, when the
+    /// estimate met no node charged once to its statement's ledger: the
+    /// row's size counted per holder too (3.8).
     #[inline]
-    pub(crate) fn remember_heap(&self, heap: HeapPair) {
-        self.heap.set(Some(heap));
+    pub(crate) fn cached_heap_without_charged_nodes(&self) -> Option<usize> {
+        match self.heap.get_marked() {
+            Some(((own, _), false)) => Some(own),
+            _ => None,
+        }
+    }
+
+    /// Remember the heap estimate of the entries (see [`Self::cached_heap`]),
+    /// and whether it met a node charged once to its ledger.
+    #[inline]
+    pub(crate) fn remember_heap(&self, heap: HeapPair, charged_node: bool) {
+        self.heap.set(Some(heap), charged_node);
     }
 
     /// Build from entries already sorted by name with no repeats.
@@ -587,6 +677,19 @@ impl Bindings {
             heap: HeapCell::unknown(),
         }
     }
+}
+
+// Test counter: binding entries shifted or copied by inserts on this thread
+// (an insert in the middle shifts every entry after it).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ENTRY_MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn note_entry_moves(_moved: usize) {
+    #[cfg(test)]
+    ENTRY_MOVES.with(|moves| moves.set(moves.get() + _moved as u64));
 }
 
 #[inline]
@@ -742,6 +845,7 @@ impl<'a, K: AsRef<str> + Into<Name>> Entry<'a, K> {
                 let name: Name = entry.name.into();
                 let at = entry.map.position(&name).unwrap_err();
                 entry.map.heap.forget();
+                note_entry_moves(entry.map.entries.len() - at);
                 entry.map.entries.insert(at, (name, make()));
                 &mut entry.map.entries[at].1
             }
@@ -799,6 +903,37 @@ mod tests {
             .with("b", RuntimeValue::String("x".into()));
         assert_eq!(row.get("a"), Some(&RuntimeValue::Integer(1)));
         assert_eq!(row.get("missing"), None);
+    }
+
+    /// A batch insert ends where inserting one by one ends: sorted names,
+    /// the last value of a repeated or already bound name kept.
+    #[test]
+    fn insert_batch_matches_inserting_one_by_one() {
+        let mut rng = Lcg(7);
+        for round in 0..200 {
+            let mut one_by_one = Bindings::new();
+            let mut batched = Bindings::new();
+            for _ in 0..(rng.next() % 6) {
+                let name = format!("k{}", rng.next() % 20);
+                let value = RuntimeValue::Integer(rng.next() as i64);
+                one_by_one.insert(name.clone(), value.clone());
+                batched.insert(name, value);
+            }
+            let mut batch = Vec::new();
+            for _ in 0..(rng.next() % 12) {
+                let name = format!("k{}", rng.next() % 20);
+                let value = RuntimeValue::Integer(rng.next() as i64);
+                one_by_one.insert(name.clone(), value.clone());
+                batch.push((Name::from(name), value));
+            }
+            batched.insert_batch(batch);
+            assert_eq!(batched, one_by_one, "round {round}");
+            assert!(batched
+                .keys()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .all(|w| w[0] < w[1]));
+        }
     }
 
     /// Small deterministic generator (no extra dependency).

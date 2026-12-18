@@ -96,10 +96,16 @@ fn code_cache_bytes() -> usize {
 }
 
 /// Default process-wide budget for the decoded f32 rows kept next to the
-/// codes: a whole unclustered tail below the base-rebuild threshold
-/// (32Ki rows) at 1024 dimensions. Shared-cache reclamation under memory
-/// pressure empties it with the codes; `0` keeps no rows (the 3.7 page
-/// re-score).
+/// codes: a 3.7-sized unclustered tail (32Ki rows) at 1024 dimensions,
+/// about 43k rows at 768. A tail that outgrows this (or the code budget) is
+/// re-scored from pages on every query, which at 768 dimensions and a
+/// 128Ki-row tail measured 0.75 s p50 against 54 ms with every row resident.
+/// So the flat tail's default cap is derived from what these two budgets
+/// hold at the index's dimension ([`resident_tail_rows`], used by
+/// `search_lsm_compact`), not the other way round: the defaults stay at
+/// their 3.7 size and no plan's memory grows. Shared-cache reclamation
+/// under memory pressure empties it with the codes; `0` keeps no rows (the
+/// 3.7 page re-score).
 const DEFAULT_EXACT_ROW_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 fn exact_row_cache_bytes() -> usize {
@@ -122,6 +128,23 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Flat-tail rows of `dim` dimensions whose codes and decoded rows both fit
+/// the process-wide budgets ([`code_cache_bytes`] and
+/// [`exact_row_cache_bytes`], each with its operator setting). A tail this
+/// size or smaller is searched from resident memory; past it, the rows that
+/// do not fit are re-scored from pages on every query.
+pub(crate) fn resident_tail_rows(dim: u32) -> u64 {
+    resident_tail_rows_within(dim, code_cache_bytes(), exact_row_cache_bytes())
+}
+
+/// [`resident_tail_rows`] for given code and decoded-row budgets.
+pub(crate) fn resident_tail_rows_within(dim: u32, code_budget: usize, row_budget: usize) -> u64 {
+    let dim = dim.max(1) as usize;
+    let codes = code_budget / coded_row_bytes(dim);
+    let rows = row_budget / exact_row_bytes(dim);
+    u64::try_from(codes.min(rows)).unwrap_or(u64::MAX)
+}
+
 /// Resident bytes of one row's decoded copy at `dim` dimensions.
 fn exact_row_bytes(dim: usize) -> usize {
     16 + 8 + 8 + dim.saturating_mul(std::mem::size_of::<f32>())
@@ -137,6 +160,11 @@ struct CodeCache {
     bytes: usize,
     /// Of the entries' [`SegmentCodes::exact_bytes`].
     exact_bytes: usize,
+    /// Segments [`forget_resident_codes`] dropped, and when. A query still
+    /// reading one from an older snapshot would otherwise install it again
+    /// and hold the room of the live tail for another [`CODE_IDLE`]; for
+    /// that long it is answered by the exact scan instead.
+    retired: HashMap<Uuid, Instant>,
 }
 
 impl CodeCache {
@@ -193,7 +221,7 @@ impl CodeCache {
             self.bytes -= old.bytes;
             self.exact_bytes -= old.exact_bytes;
         }
-        if !self.admits(codes.bytes, budget) {
+        if self.is_retired(&id) || !self.admits(codes.bytes, budget) {
             return;
         }
         if codes.exact.is_some() && !self.admits_exact(codes.exact_bytes, exact_budget) {
@@ -203,6 +231,27 @@ impl CodeCache {
         self.bytes += codes.bytes;
         self.exact_bytes += codes.exact_bytes;
         self.entries.insert(id, (Arc::new(codes), Instant::now()));
+    }
+
+    /// Whether `id` was forgotten less than [`CODE_IDLE`] ago.
+    fn is_retired(&self, id: &Uuid) -> bool {
+        self.retired
+            .get(id)
+            .is_some_and(|at| at.elapsed() < CODE_IDLE)
+    }
+
+    /// Drop the entries of `segments` and keep them out for [`CODE_IDLE`].
+    fn forget(&mut self, segments: impl IntoIterator<Item = Uuid>) {
+        let now = Instant::now();
+        self.retired
+            .retain(|_, at| now.duration_since(*at) < CODE_IDLE);
+        for id in segments {
+            if let Some((forgotten, _)) = self.entries.remove(&id) {
+                self.bytes -= forgotten.bytes;
+                self.exact_bytes -= forgotten.exact_bytes;
+            }
+            self.retired.insert(id, now);
+        }
     }
 }
 
@@ -225,6 +274,21 @@ pub fn resident_code_cache_bytes() -> (usize, usize) {
 pub fn resident_exact_row_cache_bytes() -> (usize, usize) {
     let resident = cache().lock().map(|cache| cache.exact_bytes).unwrap_or(0);
     (exact_row_cache_bytes(), resident)
+}
+
+/// Drop the resident codes (and decoded rows) of `segments`, which a
+/// compaction just merged away. Every live delta is read by every query, so
+/// an entry is otherwise only dropped once idle for [`CODE_IDLE`]; until
+/// then merged-away entries hold budget a new merge output needs, and that
+/// output is re-scored from pages on every query (measured under sustained
+/// writes: plateaus of about 110 ms at a 20k-row 768-dim tail, on 3.7.0
+/// too). A query still reading such a segment from an older snapshot gets
+/// the same hits by the exact scan, and does not install it again for
+/// [`CODE_IDLE`].
+pub(crate) fn forget_resident_codes(segments: impl IntoIterator<Item = Uuid>) {
+    if let Ok(mut cache) = cache().lock() {
+        cache.forget(segments);
+    }
 }
 
 /// Drop every resident code; the next query per segment rebuilds them.
@@ -257,10 +321,11 @@ impl VectorV6Reader {
         let estimate = usize::try_from(self.footer.binding.segment.live_payload_count)
             .unwrap_or(usize::MAX)
             .saturating_mul(coded_row_bytes(self.footer.dim as usize));
+        let id = self.footer.binding.segment.sst_id;
         budget > 0
             && cache()
                 .lock()
-                .is_ok_and(|mut cache| cache.admits(estimate, budget))
+                .is_ok_and(|mut cache| !cache.is_retired(&id) && cache.admits(estimate, budget))
     }
 
     /// [`Self::search_exact`] served from resident codes: the same hits with
@@ -528,6 +593,29 @@ pub(crate) fn exact_rows_served() -> u64 {
     EXACT_ROWS_SERVED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Install empty codes of `bytes` for segment `id` in the process cache.
+#[cfg(test)]
+pub(crate) fn install_resident_codes_for_tests(id: Uuid, bytes: usize, exact_bytes: usize) {
+    let codes = SegmentCodes {
+        metric: VectorMetric::Cosine,
+        dim: 4,
+        rows: Vec::new(),
+        bytes,
+        exact: Some(ExactRows::default()),
+        exact_bytes,
+    };
+    cache()
+        .lock()
+        .unwrap()
+        .insert(id, codes, usize::MAX, usize::MAX);
+}
+
+/// Whether segment `id` has resident codes in the process cache.
+#[cfg(test)]
+pub(crate) fn has_resident_codes(id: Uuid) -> bool {
+    cache().lock().unwrap().entries.contains_key(&id)
+}
+
 /// Bytes of decoded VG6 rows held resident next to their codes.
 #[cfg(test)]
 pub(crate) fn resident_exact_row_bytes() -> usize {
@@ -600,6 +688,55 @@ mod tests {
         cache.entries.get_mut(&a).unwrap().1 = Instant::now() - CODE_IDLE;
         cache.evict_idle();
         assert_eq!((cache.bytes, cache.exact_bytes), (20, 0));
+    }
+
+    /// What the default budgets hold, which the default flat-tail cap is
+    /// derived from: the decoded rows bind at every dimension.
+    #[test]
+    fn resident_tail_rows_follow_the_dimension_and_both_budgets() {
+        let (codes, rows) = (DEFAULT_CODE_CACHE_BYTES, DEFAULT_EXACT_ROW_CACHE_BYTES);
+        // 128 MiB of decoded rows at 32 + 4 * dim bytes each.
+        assert_eq!(resident_tail_rows_within(1024, codes, rows), 32_513);
+        assert_eq!(resident_tail_rows_within(768, codes, rows), 43_240);
+        assert_eq!(resident_tail_rows_within(384, codes, rows), 85_598);
+        assert_eq!(resident_tail_rows_within(128, codes, rows), 246_723);
+        // The codes bind once the row budget is raised far enough.
+        let code_rows = (codes / coded_row_bytes(768)) as u64;
+        assert_eq!(resident_tail_rows_within(768, codes, 1 << 40), code_rows);
+        // Both scale with their budgets; a zero row budget holds no tail.
+        assert_eq!(
+            resident_tail_rows_within(768, 4 * codes, 4 * rows),
+            4 * 43_240
+        );
+        assert_eq!(resident_tail_rows_within(768, codes, 0), 0);
+        assert_eq!(resident_tail_rows_within(768, 0, rows), 0);
+        // A zero dimension is counted as one, never a division by zero.
+        assert!(resident_tail_rows_within(0, codes, rows) > 0);
+    }
+
+    /// A segment merged away stays out of the caches while older
+    /// snapshots may still read it, then may come back.
+    #[test]
+    fn forgotten_codes_are_not_installed_again_by_an_older_snapshot() {
+        let mut cache = CodeCache::default();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        cache.insert(a, codes_with_rows(60, 60), 100, 100);
+        cache.forget([a]);
+        assert!(cache.get(&a).is_none());
+        assert_eq!((cache.bytes, cache.exact_bytes), (0, 0));
+        // A query on the snapshot that still lists A does not bring it back.
+        cache.insert(a, codes_with_rows(60, 60), 100, 100);
+        assert!(cache.get(&a).is_none());
+        assert_eq!((cache.bytes, cache.exact_bytes), (0, 0));
+        // The live tail gets the room.
+        cache.insert(b, codes_with_rows(60, 60), 100, 100);
+        assert!(cache.get(&b).unwrap().exact.is_some());
+        // The mark lapses after the idle window and is pruned on the next
+        // forget.
+        cache.retired.insert(a, Instant::now() - CODE_IDLE);
+        assert!(!cache.is_retired(&a));
+        cache.forget([]);
+        assert!(cache.retired.is_empty());
     }
 
     #[test]

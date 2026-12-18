@@ -29,13 +29,14 @@ use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use foyer::{
-    BlockEngineConfig, Cache, CacheBuilder, DeviceBuilder, FsDeviceBuilder, HybridCache,
-    HybridCacheBuilder, HybridCachePolicy, RecoverMode, Source,
+    BlockEngineConfig, Cache, CacheBuilder, DeviceBuilder, EvictionConfig, FsDeviceBuilder,
+    HybridCache, HybridCacheBuilder, HybridCachePolicy, LruConfig, RecoverMode, S3FifoConfig,
+    Source,
 };
 use fs2::FileExt as _;
 use futures::{stream, FutureExt, StreamExt, TryStreamExt};
@@ -51,7 +52,215 @@ const CACHE_KEY_FORMAT: &[u8] = b"namidb-immutable-range-v1";
 const STORAGE_ENTRY_HEADROOM_BYTES: usize = PAGE_BYTES;
 const STORAGE_KEY_BYTES: usize = 102;
 const MAX_PARALLEL_PAGE_FETCHES: usize = 16;
-const MEMORY_CACHE_SHARDS: usize = 8;
+
+/// `NAMIDB_STORE_OBJECT_RANGE_READS`: concurrent page-range and span reads
+/// of one pinned object (default [`MAX_PINNED_OBJECT_RANGE_READS`]). Read
+/// once. 3.8 measured 64 against 16 with sixteen cold BM25 queries at
+/// once on 2 CPUs and a 30 ms store: no waits, but slower queries (mean
+/// 10.9 s against 7.7 s), so the default stays.
+pub fn object_range_reads() -> usize {
+    static READS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *READS.get_or_init(|| {
+        object_reads_from_env(OBJECT_RANGE_READS_ENV, MAX_PINNED_OBJECT_RANGE_READS)
+    })
+}
+
+/// See [`object_range_reads`].
+pub const OBJECT_RANGE_READS_ENV: &str = "NAMIDB_STORE_OBJECT_RANGE_READS";
+/// See [`object_small_reads`].
+pub const OBJECT_SMALL_READS_ENV: &str = "NAMIDB_STORE_OBJECT_SMALL_READS";
+
+/// `NAMIDB_STORE_OBJECT_SMALL_READS`: concurrent block and fine reads of one
+/// pinned object, the reads of point-index probes and record confirms
+/// (default [`MAX_PINNED_OBJECT_SMALL_READS`]). Read once. Every read still
+/// takes a slot of the store-wide read limiter
+/// (`NAMIDB_STORE_MAX_INFLIGHT_READS`). A setting so the cap can be
+/// raised where `namidb_store_object_cap_waits_total{cap="small"}` shows
+/// waits; it never did in the 3.8 runs, so the default stays.
+pub fn object_small_reads() -> usize {
+    static READS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *READS.get_or_init(|| {
+        object_reads_from_env(OBJECT_SMALL_READS_ENV, MAX_PINNED_OBJECT_SMALL_READS)
+    })
+}
+
+/// A per-object read cap from `name`: 1-1024, `default` when unset, and
+/// `default` with a warning when malformed.
+fn object_reads_from_env(name: &str, default: usize) -> usize {
+    match optional_usize_env(name) {
+        Ok(Some(value)) => value.clamp(1, 1024),
+        Ok(None) => default,
+        Err(error) => {
+            tracing::warn!(%error, "ignoring malformed {name}");
+            default
+        }
+    }
+}
+
+/// Default number of RAM-tier shards (8 before 3.8), each still at least
+/// one largest entry (see [`ImmutableRangeCache::open`]).
+pub const DEFAULT_RANGE_CACHE_SHARDS: usize = 64;
+/// `NAMIDB_RANGE_CACHE_SHARDS`: RAM-tier shards, 1-1024.
+pub const RANGE_CACHE_SHARDS_ENV: &str = "NAMIDB_RANGE_CACHE_SHARDS";
+/// `NAMIDB_RANGE_CACHE_EVICTION`: `auto`, `s3fifo` or `lru` (see
+/// [`RangeCacheEviction`]).
+pub const RANGE_CACHE_EVICTION_ENV: &str = "NAMIDB_RANGE_CACHE_EVICTION";
+
+/// Smallest RAM tier (at open) that [`RangeCacheEviction::Auto`] evicts
+/// with S3-FIFO in front of a local store; a smaller one evicts with LRU,
+/// as 3.7 did. In front of a remote object store `Auto` is S3-FIFO at every
+/// size (see [`StoreLocality`]).
+pub const S3FIFO_MIN_RAM_TIER_BYTES: usize = 256 * 1024 * 1024;
+
+/// What kind of store the process's range cache sits in front of, as far
+/// as [`RangeCacheEviction::Auto`] is concerned (3.8.0).
+///
+/// Behind a remote object store a miss costs a request with the store's
+/// latency, so the policy with the higher hit ratio wins even when its
+/// eviction holds a shard lock longer: on a 1 GiB engine with a 20 ms store
+/// (Cohere 40k, k = 100 at 1-16 connections) S3-FIFO answered 5-12% more
+/// searches than LRU and issued 11-18% fewer reads per statement. On a local
+/// store a miss is cheap and the lock is what limits, so a small tier keeps
+/// LRU (8-36% faster there at 16-64 connections).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreLocality {
+    /// Not said (an embedding that never called
+    /// [`note_primary_store_uri`]): `Auto` chooses by the tier's size alone,
+    /// as for a local store.
+    Unknown,
+    /// `file://` and `memory://` stores.
+    Local,
+    /// `s3://`, `gs://` and `az://` object stores.
+    Remote,
+}
+
+impl StoreLocality {
+    /// The kind of store a NamiDB storage URI names.
+    pub fn of_uri(uri: &str) -> Self {
+        let scheme = uri
+            .trim()
+            .split_once("://")
+            .map(|(scheme, _)| scheme.to_ascii_lowercase());
+        match scheme.as_deref() {
+            Some("file" | "memory") => Self::Local,
+            Some("s3" | "gs" | "az") => Self::Remote,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Local => 1,
+            Self::Remote => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Local,
+            2 => Self::Remote,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+static PRIMARY_STORE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Record the store this process serves (the server's `--store`, the first
+/// database an embedding opens), before the shared range cache opens: its
+/// [`RangeCacheEviction::Auto`] policy follows the kind of store. The first
+/// store recorded wins; a URI of no known kind records nothing.
+pub fn note_primary_store_uri(uri: &str) {
+    let locality = StoreLocality::of_uri(uri);
+    if locality != StoreLocality::Unknown {
+        let _ =
+            PRIMARY_STORE.compare_exchange(0, locality.code(), Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// The store recorded by [`note_primary_store_uri`].
+pub fn primary_store_locality() -> StoreLocality {
+    StoreLocality::from_code(PRIMARY_STORE.load(Ordering::Acquire))
+}
+
+/// Eviction policy of the range cache's RAM tier (3.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeCacheEviction {
+    /// The default: [`Self::S3Fifo`] in front of a remote object store
+    /// ([`StoreLocality::Remote`]) whatever the tier's size, where a miss
+    /// costs a request and S3-FIFO's higher hit ratio wins (a 20 ms store:
+    /// 5-12% more `k = 100` searches, 11-18% fewer reads). In front of a
+    /// local store: [`Self::S3Fifo`] for a RAM tier of at least
+    /// [`S3FIFO_MIN_RAM_TIER_BYTES`] when the cache opens, [`Self::Lru`]
+    /// below. A small tier is a small part of the working set, so most
+    /// lookups miss and every miss inserts a page that evicts another under
+    /// its shard's write lock. S3-FIFO's eviction walks its main queue,
+    /// re-queueing every entry still marked as read since its last pass,
+    /// before it finds one to drop, and the pages of a vector search are
+    /// read several times each, so the lock can be held long enough that
+    /// readers of the shard wait (a 1 GiB engine, 256 MiB cache maximum,
+    /// k = 100 searches at 64 connections: about 350 statements/s with
+    /// S3-FIFO, 465-475 with LRU, 392-400 for 3.7).
+    Auto,
+    /// Least recently used (3.7). Every hit takes its shard's write lock to
+    /// move the entry, and so does dropping the hit's handle.
+    Lru,
+    /// S3-FIFO: a hit takes the shard's read lock and bumps a frequency
+    /// counter; a small FIFO queue keeps one-time reads (scans, warm-up)
+    /// from pushing out entries read again.
+    S3Fifo,
+}
+
+impl RangeCacheEviction {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "lru" => Some(Self::Lru),
+            "s3fifo" | "s3-fifo" => Some(Self::S3Fifo),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Lru => "lru",
+            Self::S3Fifo => "s3fifo",
+        }
+    }
+
+    /// The policy a RAM tier of `memory_capacity` bytes in front of a
+    /// `store` runs with: [`Self::Auto`] picks by the kind of store and the
+    /// tier's size, the others are kept.
+    pub fn resolve(self, memory_capacity: usize, store: StoreLocality) -> Self {
+        match self {
+            Self::Auto if store == StoreLocality::Remote => Self::S3Fifo,
+            Self::Auto if memory_capacity >= S3FIFO_MIN_RAM_TIER_BYTES => Self::S3Fifo,
+            Self::Auto => Self::Lru,
+            other => other,
+        }
+    }
+
+    fn config(self) -> EvictionConfig {
+        match self {
+            // `open` resolves `Auto` first; LRU is 3.7's policy.
+            Self::Lru | Self::Auto => LruConfig::default().into(),
+            Self::S3Fifo => S3FifoConfig::default().into(),
+        }
+    }
+}
+
+/// Default RAM-tier eviction policy.
+pub const DEFAULT_RANGE_CACHE_EVICTION: RangeCacheEviction = RangeCacheEviction::Auto;
 
 /// Maximum number of authoritative range GETs issued concurrently by one
 /// pinned source, including cache misses from overlapping batch reads.
@@ -224,15 +433,68 @@ pub const NVME_CACHE_DIRECT_IO_ENV: &str = "NAMIDB_NVME_CACHE_DIRECT_IO";
 /// Switch for [`DeviceTierOptions::small_read_spans`].
 pub const NVME_CACHE_SMALL_READ_SPANS_ENV: &str = "NAMIDB_NVME_CACHE_SMALL_READ_SPANS";
 
-/// Small-read spans in flight at once, process-wide. Above it a small read
+/// `used` (default, 3.8) or `full` (3.7): how much RAM the range cache
+/// reserves for the NVMe tier's persistent index (see
+/// [`DeviceTierOptions::index_reservation_by_use`]).
+pub const NVME_CACHE_INDEX_RESERVATION_ENV: &str = "NAMIDB_NVME_CACHE_INDEX_RESERVATION";
+
+/// `on` (default) or `off`: back small reads (blocks, fine pages, exact
+/// records) with aligned device extents (see
+/// [`DeviceTierOptions::small_entry_extents`]).
+pub const NVME_CACHE_SMALL_ENTRY_EXTENTS_ENV: &str = "NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS";
+
+/// Length of a device extent (see [`DeviceTierOptions::extent_bytes`]).
+pub const NVME_CACHE_EXTENT_BYTES_ENV: &str = "NAMIDB_NVME_CACHE_EXTENT_BYTES";
+
+/// Default device extent: the device's smallest entry. A small read served
+/// from the device reads its whole extent, so a larger extent only costs
+/// device bandwidth per hit.
+pub const DEFAULT_NVME_CACHE_EXTENT_BYTES: usize = DISK_MIN_ENTRY_BYTES;
+
+/// Default headroom above the index's measured size in the by-use
+/// reservation ([`RangeCacheConfig::index_reservation_headroom_bytes`]): the
+/// index can grow by this much (about half a million entries) before a
+/// refresh has to shrink the RAM tier.
+pub const DEFAULT_INDEX_RESERVATION_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
+
+/// The by-use reservation is refreshed at most this often.
+const INDEX_RESERVATION_REFRESH_MS: u64 = 1_000;
+
+/// Where a read-through's fetch found its bytes (3.8 accounting, see
+/// [`ImmutableRangeCache::get_or_fetch_traced`]): an authoritative read.
+const FETCH_FROM_STORE: u8 = 0;
+/// From a device span on the NVMe tier (no object-store request).
+const FETCH_FROM_DEVICE_SPAN: u8 = 1;
+/// From a span resident in the RAM tier (no object-store request).
+const FETCH_FROM_MEMORY_SPAN: u8 = 2;
+/// From an object-store read another reader issued and this one joined.
+const FETCH_JOINED: u8 = 3;
+/// From span GETs this read led, each already counted as an outer fetch
+/// where it was issued (one small read across an extent boundary issues
+/// two): a miss, but the read-through must not count it again.
+const FETCH_SPANS_COUNTED: u8 = 4;
+
+/// Filled in by a read-through's fetch: one of the `FETCH_*` values.
+type FetchOrigin = Arc<std::sync::atomic::AtomicU8>;
+
+fn fetch_origin() -> FetchOrigin {
+    Arc::new(std::sync::atomic::AtomicU8::new(FETCH_FROM_STORE))
+}
+
+/// Small-read spans in flight at once, per cache. Above it a small read
 /// fetches its span without joining the single-flight map (still correct,
 /// only possibly a duplicate GET).
 const MAX_SMALL_READ_SPAN_FLIGHTS: usize = 4096;
 
 type SpanFlight = futures::future::Shared<futures::future::BoxFuture<'static, Option<Bytes>>>;
 
+/// The device extent(s) of a small read: one, or two adjacent ones when it
+/// crosses an extent boundary.
+type ExtentPair = (Range<u64>, Option<Range<u64>>);
+
 /// What a small read's device-span fetch needs (see
-/// [`ImmutableRangeCache::small_read_from_span`]).
+/// [`ImmutableRangeCache::small_read_from_spans`]).
+#[derive(Clone)]
 struct SpanRead {
     store: Arc<dyn ObjectStore>,
     location: ObjectPath,
@@ -242,18 +504,22 @@ struct SpanRead {
     path: String,
     token: String,
     remote_limit: Option<Arc<Semaphore>>,
+    /// Which per-object gate `remote_limit` is (for wait accounting).
+    gate_kind: crate::statement_waits::WaitKind,
     counters: Option<Arc<PinnedObjectRangeCounters>>,
 }
 
 /// In-flight device-span fetches by storage key, so concurrent small reads
-/// that miss inside one span share one GET of it.
-fn small_read_span_flights(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, SpanFlight>> {
-    static FLIGHTS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, SpanFlight>>,
-    > = std::sync::OnceLock::new();
-    FLIGHTS.get_or_init(Default::default)
-}
+/// that miss inside one span share one GET of it. One map per cache: the
+/// GET's leader writes the span to its own cache's device, so a read of
+/// another cache that joined it would get its bytes but leave its own
+/// device without the span, and go back to the store after an eviction or
+/// a restart. Storage keys do not name the cache (two caches over stores
+/// that hold the same paths and e-tags have equal keys), so a process-wide
+/// map let such caches join each other's GETs (in 3.7.0 too: the
+/// range-cache restart test failed about one run in ten when other fault
+/// tests of the same process read the same fixture at the same time).
+type SpanFlights = Arc<std::sync::Mutex<std::collections::HashMap<String, SpanFlight>>>;
 
 /// Device-tier behaviour of a hybrid cache. Every switch defaults to the 3.6
 /// behaviour; turning one off restores what 3.5.4 did.
@@ -300,6 +566,33 @@ pub struct DeviceTierOptions {
     /// them back to the object store (`NAMIDB_NVME_CACHE_SMALL_READ_SPANS=0`
     /// fetches exactly the small range, as before 3.7).
     pub small_read_spans: bool,
+    /// Reserve RAM for the device's persistent index by what the device
+    /// holds (the entries Foyer's index has, plus a margin and headroom),
+    /// never more than the full-device bound, instead of always reserving
+    /// the full-device bound (3.8). A 3.4 TB device reserved 6.7 GB of a
+    /// 15.4 GB RAM tier for an index that held a few hundred MB worth of
+    /// entries; the RAM tier gets that back and shrinks only as the device
+    /// fills (`NAMIDB_NVME_CACHE_INDEX_RESERVATION=full` restores 3.7).
+    pub index_reservation_by_use: bool,
+    /// Back every small read (posting blocks, vector re-rank pages, index
+    /// pages, exact records) with the aligned device extent that holds it
+    /// (3.8). An object is cut into extents of
+    /// [`RangeCacheConfig::extent_unit_bytes`] at fixed offsets (the last
+    /// one also takes the tail), so every reader of a byte uses one device
+    /// key for it. A small read that misses RAM is looked up in its
+    /// extent(s) on the device, read without being admitted to the RAM
+    /// tier; a store read of small entries is widened to extent boundaries
+    /// and the extents it covers are written to the device only. 3.7 backed
+    /// only exact small reads, with spans widened around each read (two
+    /// keys, 64 and 128 KiB, could hold the same bytes) whose device reads
+    /// went through the RAM tier, and coalesced posting-block and fine-page
+    /// reads never used the device (`NAMIDB_NVME_CACHE_SMALL_ENTRY_EXTENTS=off`
+    /// restores 3.7). Needs [`Self::small_read_spans`].
+    pub small_entry_extents: bool,
+    /// Extent length (`NAMIDB_NVME_CACHE_EXTENT_BYTES`, default
+    /// [`DEFAULT_NVME_CACHE_EXTENT_BYTES`]); never below the device's
+    /// smallest entry.
+    pub extent_bytes: usize,
 }
 
 impl Default for DeviceTierOptions {
@@ -312,6 +605,9 @@ impl Default for DeviceTierOptions {
             recover_concurrency: DEFAULT_NVME_CACHE_RECOVER_CONCURRENCY,
             preallocate: true,
             small_read_spans: true,
+            index_reservation_by_use: true,
+            small_entry_extents: true,
+            extent_bytes: DEFAULT_NVME_CACHE_EXTENT_BYTES,
         }
     }
 }
@@ -327,6 +623,9 @@ impl DeviceTierOptions {
             recover_concurrency: 4,
             preallocate: false,
             small_read_spans: false,
+            index_reservation_by_use: false,
+            small_entry_extents: false,
+            extent_bytes: DEFAULT_NVME_CACHE_EXTENT_BYTES,
         }
     }
 
@@ -354,8 +653,30 @@ impl DeviceTierOptions {
         if let Some(value) = optional_switch_env(NVME_CACHE_SMALL_READ_SPANS_ENV)? {
             options.small_read_spans = value;
         }
+        if let Some(value) = optional_switch_env(NVME_CACHE_SMALL_ENTRY_EXTENTS_ENV)? {
+            options.small_entry_extents = value;
+        }
+        if let Some(value) = optional_usize_env(NVME_CACHE_EXTENT_BYTES_ENV)? {
+            if value == 0 || value > 64 * 1024 * 1024 {
+                return Err(RangeCacheError::Configuration(format!(
+                    "{NVME_CACHE_EXTENT_BYTES_ENV} must be between 1 and 67108864, got {value}"
+                )));
+            }
+            options.extent_bytes = value;
+        }
         if let Some(value) = optional_usize_env("NAMIDB_NVME_CACHE_RECOVER_CONCURRENCY")? {
             options.recover_concurrency = value.clamp(1, 1024);
+        }
+        if let Some(raw) = optional_nonempty_env(NVME_CACHE_INDEX_RESERVATION_ENV)? {
+            options.index_reservation_by_use = match raw.trim().to_ascii_lowercase().as_str() {
+                "used" => true,
+                "full" => false,
+                _ => {
+                    return Err(RangeCacheError::Configuration(format!(
+                        "{NVME_CACHE_INDEX_RESERVATION_ENV} must be used or full, got {raw:?}"
+                    )))
+                }
+            };
         }
         if let Some(raw) = optional_nonempty_env("NAMIDB_NVME_CACHE_SIZING")? {
             options.sized_buffers = match raw.to_ascii_lowercase().as_str() {
@@ -588,6 +909,21 @@ pub struct RangeCacheConfig {
     /// Smaller entries stay in RAM; the persistent index is reserved for a
     /// device full of entries of this size.
     pub device_min_entry_bytes: usize,
+    /// Most RAM-tier shards (`NAMIDB_RANGE_CACHE_SHARDS`, default
+    /// [`DEFAULT_RANGE_CACHE_SHARDS`]); fewer when the tier is too small for
+    /// that many shards of one largest entry each.
+    pub memory_shards: usize,
+    /// RAM-tier eviction policy (`NAMIDB_RANGE_CACHE_EVICTION`, default
+    /// [`DEFAULT_RANGE_CACHE_EVICTION`]); [`ImmutableRangeCache::open`]
+    /// resolves [`RangeCacheEviction::Auto`] by [`Self::store`] and the
+    /// tier's size.
+    pub eviction: RangeCacheEviction,
+    /// The kind of store the cache fronts (default: what
+    /// [`note_primary_store_uri`] recorded when the configuration was built).
+    pub store: StoreLocality,
+    /// Headroom of the by-use persistent-index reservation above what the
+    /// index measures (default [`DEFAULT_INDEX_RESERVATION_HEADROOM_BYTES`]).
+    pub index_reservation_headroom_bytes: usize,
 }
 
 impl RangeCacheConfig {
@@ -605,6 +941,10 @@ impl RangeCacheConfig {
             key_namespace: "default".into(),
             device: DeviceTierOptions::default(),
             device_min_entry_bytes: DISK_MIN_ENTRY_BYTES,
+            memory_shards: DEFAULT_RANGE_CACHE_SHARDS,
+            eviction: DEFAULT_RANGE_CACHE_EVICTION,
+            store: primary_store_locality(),
+            index_reservation_headroom_bytes: DEFAULT_INDEX_RESERVATION_HEADROOM_BYTES,
         }
     }
 
@@ -643,6 +983,10 @@ impl RangeCacheConfig {
             key_namespace: String::new(),
             device,
             device_min_entry_bytes: DISK_MIN_ENTRY_BYTES,
+            memory_shards: DEFAULT_RANGE_CACHE_SHARDS,
+            eviction: DEFAULT_RANGE_CACHE_EVICTION,
+            store: primary_store_locality(),
+            index_reservation_headroom_bytes: DEFAULT_INDEX_RESERVATION_HEADROOM_BYTES,
         }
     }
 
@@ -737,6 +1081,19 @@ impl RangeCacheConfig {
             device,
             device_min_entry_bytes: optional_usize_env("NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES")?
                 .unwrap_or(DISK_MIN_ENTRY_BYTES),
+            memory_shards: optional_usize_env(RANGE_CACHE_SHARDS_ENV)?
+                .unwrap_or(DEFAULT_RANGE_CACHE_SHARDS)
+                .clamp(1, 1024),
+            eviction: match optional_nonempty_env(RANGE_CACHE_EVICTION_ENV)? {
+                Some(raw) => RangeCacheEviction::parse(&raw).ok_or_else(|| {
+                    RangeCacheError::Configuration(format!(
+                        "{RANGE_CACHE_EVICTION_ENV} must be auto, s3fifo or lru, got {raw:?}"
+                    ))
+                })?,
+                None => DEFAULT_RANGE_CACHE_EVICTION,
+            },
+            store: primary_store_locality(),
+            index_reservation_headroom_bytes: DEFAULT_INDEX_RESERVATION_HEADROOM_BYTES,
         };
         let mut config = config;
         if degrade_to_memory_enabled() {
@@ -746,13 +1103,17 @@ impl RangeCacheConfig {
         Ok(Some(config))
     }
 
-    /// Lower an NVMe capacity whose persistent index and write buffers do not
-    /// fit the RAM budget (which [`Self::validate`] rejects, and which 3.5.4
-    /// turned into a failure of every ranged read) to the largest capacity
-    /// whose reservation takes at most half of the budget. A configuration
-    /// that already fits is left alone. Returns the requested capacity when
-    /// it was lowered; a budget too small for any device leaves the
-    /// configuration invalid (the shared cache then runs from RAM only).
+    /// Lower an NVMe capacity whose full-device persistent index and write
+    /// buffers would take more than half of the RAM budget to the largest
+    /// capacity whose reservation takes at most half of it. 3.7 lowered only
+    /// a capacity whose reservation did not fit at all (which
+    /// [`Self::validate`] rejects, and which 3.5.4 turned into a failure of
+    /// every ranged read); 3.8 keeps at least half of the budget for RAM
+    /// pages even when the device is full of its smallest entries. A
+    /// configuration that already fits is left alone. Returns the requested
+    /// capacity when it was lowered; a budget too small for any device
+    /// leaves the configuration invalid (the shared cache then runs from RAM
+    /// only).
     pub fn clamp_disk_capacity_to_index_room(&mut self) -> Option<usize> {
         if self.disk_path.is_none() || self.disk_capacity_bytes == 0 {
             return None;
@@ -760,7 +1121,7 @@ impl RangeCacheConfig {
         let reserved = self
             .write_buffer_reservation_bytes()
             .saturating_add(self.disk_index_estimate_bytes());
-        if reserved < self.ram_budget_bytes {
+        if reserved <= self.ram_budget_bytes / 2 {
             return None;
         }
         let index_room = (self.ram_budget_bytes / 2)
@@ -779,9 +1140,43 @@ impl RangeCacheConfig {
             requested_bytes = requested,
             effective_bytes = capacity,
             ram_budget_bytes = self.ram_budget_bytes,
-            "NVMe range-cache capacity lowered to what its RAM budget can index"
+            min_entry_bytes = self.disk_min_entry_bytes(),
+            "NVMe range-cache capacity lowered so that a full device's index \
+             takes at most half of the RAM budget; raise \
+             NAMIDB_RAM_PAGE_CACHE_MAX_BYTES or NAMIDB_NVME_CACHE_MIN_ENTRY_BYTES \
+             (the index costs about 128 bytes per smallest entry) to use more of it"
         );
         Some(requested)
+    }
+
+    /// RAM to reserve for the persistent index when it holds `entries`
+    /// entries in tables of about `heap_bytes` (3.8,
+    /// [`DeviceTierOptions::index_reservation_by_use`]): the larger of
+    /// 128 bytes per entry and the measured tables, plus a quarter, plus
+    /// [`Self::index_reservation_headroom_bytes`], never more than the full-device
+    /// bound [`Self::disk_index_estimate_bytes`]. Without by-use sizing, or
+    /// without a device, the full-device bound.
+    pub fn index_reservation_for(&self, entries: usize, heap_bytes: usize) -> usize {
+        let full = self.disk_index_estimate_bytes();
+        if !self.device.index_reservation_by_use || full == 0 {
+            return full;
+        }
+        let measured = entries
+            .saturating_mul(FOYER_INDEX_BYTES_PER_ENTRY)
+            .max(heap_bytes);
+        measured
+            .saturating_add(measured / 4)
+            .saturating_add(self.index_reservation_headroom_bytes)
+            .saturating_add(FOYER_INDEXER_SHARDS.saturating_mul(FOYER_INDEX_SHARD_OVERHEAD_BYTES))
+            .min(full)
+    }
+
+    /// RAM pages left when `index_reserved` bytes are reserved for the
+    /// persistent index next to both write buffers.
+    pub fn memory_capacity_with_index(&self, index_reserved: usize) -> usize {
+        self.ram_budget_bytes
+            .saturating_sub(self.write_buffer_reservation_bytes())
+            .saturating_sub(index_reserved)
     }
 
     /// Conservative bytes reserved for Foyer's persistent hash index.
@@ -799,6 +1194,42 @@ impl RangeCacheConfig {
     /// page size when pages are smaller.
     pub fn disk_min_entry_bytes(&self) -> usize {
         self.device_min_entry_bytes.min(self.page_size_bytes).max(1)
+    }
+
+    /// Length of a device extent (3.8, see
+    /// [`DeviceTierOptions::small_entry_extents`]): the configured extent,
+    /// never below the device's smallest entry.
+    pub fn extent_unit_bytes(&self) -> usize {
+        self.device.extent_bytes.max(self.disk_min_entry_bytes())
+    }
+
+    /// The device extent of an object of `object_size` bytes that holds
+    /// byte `offset` (3.8). Extents are [`RangeCacheConfig::extent_unit_bytes`]
+    /// long and start at multiples of it; the last one runs to the end of
+    /// the object, so it also takes the tail (up to twice the unit). `None`
+    /// for an object shorter than one unit, or when that extent could not
+    /// be a device entry.
+    pub fn extent_at(&self, offset: u64, object_size: u64) -> Option<Range<u64>> {
+        let unit = self.extent_unit_bytes() as u64;
+        let full = object_size / unit;
+        if full == 0 || offset >= object_size {
+            return None;
+        }
+        let index = (offset / unit).min(full - 1);
+        let start = index * unit;
+        let end = if index + 1 == full {
+            object_size
+        } else {
+            start + unit
+        };
+        let len = usize::try_from(end - start).ok()?;
+        if len < self.disk_min_entry_bytes()
+            || len > self.disk_max_entry_bytes()
+            || len > self.max_entry_bytes
+        {
+            return None;
+        }
+        Some(start..end)
     }
 
     /// Largest entry written to the device: the max entry, but never more
@@ -832,7 +1263,10 @@ impl RangeCacheConfig {
     }
 
     /// Bytes available to Foyer's resident entries after reserving both disk
-    /// write buffers and the conservative persistent-index bound.
+    /// write buffers and the conservative persistent-index bound: the
+    /// smallest RAM tier the cache ever runs with. With by-use index
+    /// sizing, [`ImmutableRangeCache::memory_capacity_bytes`] is the tier
+    /// in effect now.
     pub fn memory_capacity_bytes(&self) -> usize {
         self.ram_budget_bytes
             .saturating_sub(self.write_buffer_reservation_bytes())
@@ -1082,6 +1516,10 @@ struct RangeCacheCounters {
     small_read_span_hits: AtomicU64,
     /// Device spans fetched from the store to serve a small read.
     small_read_span_fetches: AtomicU64,
+    /// Device extent lookups that found the extent (3.8).
+    extent_hits: AtomicU64,
+    /// Device extent lookups that did not.
+    extent_misses: AtomicU64,
 }
 
 /// Stable counter snapshot for diagnostics and tests.
@@ -1107,7 +1545,12 @@ pub struct SharedRangeCacheSnapshot {
     pub memory_capacity_bytes: usize,
     pub memory_usage_bytes: usize,
     pub write_buffer_reservation_bytes: usize,
+    /// RAM reserved for the persistent index now.
     pub disk_index_estimate_bytes: usize,
+    /// The index bound for a device full of its smallest entries (3.8).
+    pub disk_index_full_estimate_bytes: usize,
+    /// Entries the persistent index held at its last refresh (3.8).
+    pub disk_index_entries: usize,
     pub disk_capacity_bytes: usize,
     pub disk_read_bytes: usize,
     pub disk_write_bytes: usize,
@@ -1131,6 +1574,11 @@ pub struct DeviceTierStats {
     pub small_read_span_hits: u64,
     /// Device spans fetched from the store to serve a small read.
     pub small_read_span_fetches: u64,
+    /// Device extent lookups that found the extent (see
+    /// [`DeviceTierOptions::small_entry_extents`]).
+    pub extent_hits: u64,
+    /// Device extent lookups that did not find it.
+    pub extent_misses: u64,
     /// Whether the device was opened with direct I/O.
     pub direct_io: bool,
 }
@@ -1200,6 +1648,20 @@ impl RangeCacheBackend {
         }
     }
 
+    /// Resize the RAM tier (3.8, elastic cache budget). Foyer evicts down
+    /// to the new capacity synchronously, so callers keep this off the
+    /// request path.
+    fn resize_memory(&self, capacity: usize) -> Result<(), String> {
+        match self.current() {
+            Some(Self::Memory(cache)) => cache.resize(capacity.max(1)).map_err(|e| e.to_string()),
+            Some(Self::Hybrid(cache)) => cache
+                .memory()
+                .resize(capacity.max(1))
+                .map_err(|e| e.to_string()),
+            _ => Ok(()),
+        }
+    }
+
     fn disk_read_bytes(&self) -> usize {
         match self.current() {
             Some(Self::Hybrid(cache)) => cache.statistics().disk_read_bytes(),
@@ -1242,6 +1704,26 @@ impl RangeCacheBackend {
             Some(Self::Hybrid(cache)) => cache.storage_writer(key).insert(value).is_some(),
             _ => false,
         }
+    }
+
+    /// Look up a device-eligible key without admitting what the device
+    /// returns to the memory tier (3.8 extents): a plain memory lookup
+    /// (no in-flight fetch is joined), then the device itself. A hybrid
+    /// `get` inserts a device hit into the memory tier, which for an extent
+    /// read on behalf of one small entry evicted resident small entries to
+    /// make room for bytes that were dropped again right after.
+    async fn get_device(&self, key: &str) -> Result<Option<(Bytes, Source)>, RangeCacheError> {
+        let Some(Self::Hybrid(cache)) = self.current() else {
+            return Ok(None);
+        };
+        if let Some(entry) = cache.memory().get(key) {
+            return Ok(Some((entry.value().clone(), Source::Memory)));
+        }
+        Ok(match cache.storage().load(key).await? {
+            foyer::Load::Entry { value, .. } => Some((value, Source::Disk)),
+            foyer::Load::Piece { piece, .. } => Some((piece.value().clone(), Source::Disk)),
+            _ => None,
+        })
     }
 
     /// Drop the RAM copy of a hybrid cache's entry, keeping its device copy.
@@ -1368,14 +1850,59 @@ impl RangeCacheBackend {
     }
 }
 
+/// RAM reserved for a hybrid cache's persistent index and the RAM tier
+/// that leaves (3.8, [`DeviceTierOptions::index_reservation_by_use`]).
+#[derive(Debug, Default)]
+struct IndexReservation {
+    /// Bytes reserved for the persistent index now.
+    reserved: AtomicUsize,
+    /// Capacity of the RAM tier now; the tier's admission filter reads it.
+    memory_capacity: Arc<AtomicUsize>,
+    /// Entries Foyer's index held at the last refresh.
+    entries: AtomicUsize,
+    /// Estimated heap bytes of Foyer's index at the last refresh.
+    heap_bytes: AtomicUsize,
+    /// Times the RAM tier was resized to follow the index.
+    resizes: AtomicU64,
+    last_refresh_ms: AtomicU64,
+    resizing: std::sync::Mutex<()>,
+    /// RAM budget in effect when the elastic cache budget (3.8,
+    /// [`crate::cache_governor`]) moved it away from the configured one;
+    /// `0` = the configured budget.
+    elastic_budget: AtomicUsize,
+}
+
+impl IndexReservation {
+    fn new(reserved: usize, memory_capacity: Arc<AtomicUsize>) -> Self {
+        Self {
+            reserved: AtomicUsize::new(reserved),
+            memory_capacity,
+            ..Self::default()
+        }
+    }
+}
+
+/// Milliseconds since the first call (a monotonic clock for rate limits).
+fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
 /// Cloneable process cache for immutable object-store ranges.
 #[derive(Clone)]
 pub struct ImmutableRangeCache {
     cache: RangeCacheBackend,
     config: Arc<RangeCacheConfig>,
     counters: Arc<RangeCacheCounters>,
+    /// The persistent-index reservation and the RAM tier it leaves.
+    index: Arc<IndexReservation>,
     /// The device was opened with direct I/O (see [`DirectIoMode`]).
     direct_io: bool,
+    /// This cache's small-read span GETs in flight ([`SpanFlights`]).
+    span_flights: SpanFlights,
     // Holding the file keeps the cache directory process-exclusive. Foyer's
     // filesystem device does not lock the directory itself.
     _directory_lock: Option<Arc<File>>,
@@ -1406,8 +1933,17 @@ impl ImmutableRangeCache {
             fit_block_files_to_fd_limit(&mut config, open_file_limit())?;
         }
 
+        // The smallest RAM tier this cache runs with: everything but the
+        // write buffers and the full-device index bound. With by-use index
+        // sizing the tier is grown right after the device is recovered
+        // (`refresh_index_reservation`), so shards are sized for the
+        // smallest tier.
         let memory_capacity = config.memory_capacity_bytes();
-        let logical_memory_capacity = memory_capacity;
+        let logical_memory_capacity = Arc::new(AtomicUsize::new(memory_capacity));
+        let index = Arc::new(IndexReservation::new(
+            config.disk_index_estimate_bytes(),
+            logical_memory_capacity.clone(),
+        ));
         let max_entry_bytes = config.max_entry_bytes;
         // Foyer divides the capacity evenly between shards. Keep every shard
         // large enough for the heaviest admissible resident entry; otherwise
@@ -1418,13 +1954,15 @@ impl ImmutableRangeCache {
             .min(memory_capacity)
             .max(1);
         let memory_shards =
-            (memory_capacity / maximum_resident_weight).clamp(1, MEMORY_CACHE_SHARDS);
+            (memory_capacity / maximum_resident_weight).clamp(1, config.memory_shards.max(1));
+        // The policy is chosen once, for the store and the tier the cache
+        // opens with.
+        config.eviction = config.eviction.resolve(memory_capacity, config.store);
         let weighter = |key: &String, value: &Bytes| key.len().saturating_add(value.len());
         let admits = move |key: &String, value: &Bytes| {
             let weight = key.len().saturating_add(value.len());
-            logical_memory_capacity > 0
-                && value.len() <= max_entry_bytes
-                && weight <= logical_memory_capacity
+            let capacity = logical_memory_capacity.load(Ordering::Relaxed);
+            capacity > 0 && value.len() <= max_entry_bytes && weight <= capacity
         };
 
         // No disk tier means no Foyer storage engine, and therefore no
@@ -1434,6 +1972,7 @@ impl ImmutableRangeCache {
         let Some(disk_path) = config.disk_path.clone() else {
             let cache = CacheBuilder::new(memory_capacity.max(1))
                 .with_shards(memory_shards)
+                .with_eviction_config(config.eviction.config())
                 .with_weighter(weighter)
                 .with_filter(admits)
                 .build();
@@ -1441,6 +1980,9 @@ impl ImmutableRangeCache {
                 range_cache_ram_budget_bytes = config.ram_budget_bytes,
                 range_cache_memory_bytes = config.memory_capacity_bytes(),
                 range_cache_max_entry_bytes = config.max_entry_bytes,
+                range_cache_shards = memory_shards,
+                range_cache_eviction = config.eviction.as_str(),
+                range_cache_store = config.store.as_str(),
                 range_cache_hybrid = false,
                 "opened immutable object-range cache"
             );
@@ -1448,7 +1990,9 @@ impl ImmutableRangeCache {
                 cache: RangeCacheBackend::Memory(cache),
                 config: Arc::new(config),
                 counters: Arc::new(RangeCacheCounters::default()),
+                index,
                 direct_io: false,
+                span_flights: SpanFlights::default(),
                 _directory_lock: None,
             });
         };
@@ -1459,6 +2003,7 @@ impl ImmutableRangeCache {
             .with_flush_on_close(true)
             .memory(memory_capacity.max(1))
             .with_shards(memory_shards)
+            .with_eviction_config(config.eviction.config())
             .with_weighter(weighter)
             .with_filter(admits)
             .storage();
@@ -1511,17 +2056,183 @@ impl ImmutableRangeCache {
             range_cache_disk_index_estimate_bytes = config.disk_index_estimate_bytes(),
             range_cache_disk_bytes = config.disk_capacity_bytes,
             range_cache_max_entry_bytes = config.max_entry_bytes,
+            range_cache_shards = memory_shards,
+            range_cache_eviction = config.eviction.as_str(),
+            range_cache_store = config.store.as_str(),
             range_cache_hybrid = config.is_hybrid(),
             range_cache_direct_io = direct_io,
             "opened immutable object-range cache"
         );
-        Ok(Self {
+        let opened = Self {
             cache,
             config: Arc::new(config),
             counters: Arc::new(RangeCacheCounters::default()),
+            index,
             direct_io,
+            span_flights: SpanFlights::default(),
             _directory_lock: directory_lock,
-        })
+        };
+        // The device is recovered: size the index reservation by what it
+        // holds now.
+        opened.refresh_index_reservation(true);
+        Ok(opened)
+    }
+
+    /// The cache that serves: a deferred open's recovered cache once it is
+    /// ready, this one otherwise.
+    fn served(&self) -> &ImmutableRangeCache {
+        match &self.cache {
+            RangeCacheBackend::Deferred(deferred) => deferred.ready.get().unwrap_or(self),
+            _ => self,
+        }
+    }
+
+    /// Size the persistent-index reservation by what Foyer's index holds
+    /// now and resize the RAM tier to what it leaves (3.8,
+    /// [`DeviceTierOptions::index_reservation_by_use`]). At most once per
+    /// [`INDEX_RESERVATION_REFRESH_MS`] unless `force`. The reservation
+    /// grows once the index has used half of its headroom and shrinks when
+    /// it is a whole headroom (or a 64th of the budget) above what is
+    /// needed, so the tier is not resized on every refresh.
+    fn refresh_index_reservation(&self, force: bool) {
+        let cache = self.served();
+        let config = cache.config.as_ref();
+        if !config.device.index_reservation_by_use {
+            return;
+        }
+        let RangeCacheBackend::Hybrid(hybrid) = &cache.cache else {
+            return;
+        };
+        let state = &cache.index;
+        let now = monotonic_ms();
+        if force {
+            state.last_refresh_ms.store(now, Ordering::Relaxed);
+        } else {
+            let last = state.last_refresh_ms.load(Ordering::Relaxed);
+            if now.saturating_sub(last) < INDEX_RESERVATION_REFRESH_MS
+                || state
+                    .last_refresh_ms
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+            {
+                return;
+            }
+        }
+        let Some(usage) = hybrid.storage().index_usage() else {
+            return;
+        };
+        state.entries.store(usage.entries, Ordering::Relaxed);
+        state.heap_bytes.store(usage.heap_bytes, Ordering::Relaxed);
+        let Ok(_resizing) = state.resizing.try_lock() else {
+            return;
+        };
+        let target = config.index_reservation_for(usage.entries, usage.heap_bytes);
+        let current = state.reserved.load(Ordering::Relaxed);
+        let headroom = config.index_reservation_headroom_bytes;
+        let step = headroom.max(config.ram_budget_bytes / 64);
+        let grow = target > current
+            && (target == config.disk_index_estimate_bytes() || target - headroom / 2 > current);
+        let shrink = target.saturating_add(step) < current;
+        if !(force || grow || shrink) || target == current {
+            return;
+        }
+        let capacity = cache.memory_capacity_for(target);
+        if let Err(error) = hybrid.memory().resize(capacity.max(1)) {
+            tracing::warn!(%error, capacity, "range cache RAM tier was not resized");
+            return;
+        }
+        state.reserved.store(target, Ordering::Relaxed);
+        state.memory_capacity.store(capacity, Ordering::Relaxed);
+        state.resizes.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            index_entries = usage.entries,
+            index_heap_bytes = usage.heap_bytes,
+            index_reserved_bytes = target,
+            index_full_estimate_bytes = config.disk_index_estimate_bytes(),
+            range_cache_memory_bytes = capacity,
+            "range cache RAM tier resized to follow the NVMe index"
+        );
+    }
+
+    /// The RAM budget in effect (3.8): the configured one, or the one the
+    /// elastic cache budget ([`crate::cache_governor`]) set.
+    pub fn ram_budget_now_bytes(&self) -> usize {
+        let cache = self.served();
+        match cache.index.elastic_budget.load(Ordering::Relaxed) {
+            0 => cache.config.ram_budget_bytes,
+            bytes => bytes,
+        }
+    }
+
+    /// RAM pages left by the budget in effect when `index_reserved` bytes
+    /// are reserved for the persistent index next to both write buffers.
+    fn memory_capacity_for(&self, index_reserved: usize) -> usize {
+        self.ram_budget_now_bytes()
+            .saturating_sub(self.config.write_buffer_reservation_bytes())
+            .saturating_sub(index_reserved)
+    }
+
+    /// Move the RAM budget to `bytes` (3.8, the elastic cache budget): the
+    /// RAM tier is resized to what the new budget leaves after the write
+    /// buffers and the persistent-index reservation in effect, through the
+    /// same lock and capacity word as the index reservation's resizes.
+    /// Foyer evicts down synchronously, so this runs on the cache
+    /// governor's thread, never on a read. Returns whether the tier was
+    /// resized (false while a deferred open is still recovering, or when
+    /// the budget is already in effect).
+    pub fn set_ram_budget(&self, bytes: usize) -> bool {
+        let cache = self.served();
+        if cache.cache.current().is_none() {
+            return false;
+        }
+        let state = &cache.index;
+        let _resizing = state
+            .resizing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stored = if bytes == cache.config.ram_budget_bytes {
+            0
+        } else {
+            bytes.max(1)
+        };
+        if state.elastic_budget.swap(stored, Ordering::Relaxed) == stored {
+            return false;
+        }
+        let capacity = cache.memory_capacity_for(state.reserved.load(Ordering::Relaxed));
+        if let Err(error) = cache.cache.resize_memory(capacity) {
+            tracing::warn!(%error, capacity, "range cache RAM tier was not resized");
+            return false;
+        }
+        state.memory_capacity.store(capacity, Ordering::Relaxed);
+        state.resizes.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Evict about `bytes` from the RAM tier (3.8, partial reclaim under
+    /// memory pressure) by resizing it below what it holds and back.
+    /// Returns the bytes it released. The device keeps its entries.
+    pub fn shed_memory(&self, bytes: usize) -> usize {
+        let cache = self.served();
+        if cache.cache.current().is_none() || bytes == 0 {
+            return 0;
+        }
+        let state = &cache.index;
+        let _resizing = state
+            .resizing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = cache.cache.usage();
+        let capacity = state.memory_capacity.load(Ordering::Relaxed);
+        if before == 0 {
+            return 0;
+        }
+        if let Err(error) = cache.cache.resize_memory(before.saturating_sub(bytes)) {
+            tracing::warn!(%error, "range cache RAM tier was not shed");
+        }
+        if let Err(error) = cache.cache.resize_memory(capacity) {
+            tracing::warn!(%error, capacity, "range cache RAM tier was not restored after a shed");
+        }
+        before.saturating_sub(cache.cache.usage())
     }
 
     /// The configuration in effect: for a deferred open, the opened cache's
@@ -1597,7 +2308,12 @@ impl ImmutableRangeCache {
             cache: RangeCacheBackend::Deferred(deferred.clone()),
             config: Arc::new(config.clone()),
             counters: Arc::new(RangeCacheCounters::default()),
+            index: Arc::new(IndexReservation::new(
+                config.disk_index_estimate_bytes(),
+                Arc::new(AtomicUsize::new(config.memory_capacity_bytes())),
+            )),
             direct_io: false,
+            span_flights: SpanFlights::default(),
             _directory_lock: None,
         };
         // A device that does not open leaves its whole RAM budget to the
@@ -1652,8 +2368,10 @@ impl ImmutableRangeCache {
         self.config().ram_budget_bytes
     }
 
+    /// Capacity of the RAM tier now: the budget less both write buffers and
+    /// the persistent-index reservation in effect.
     pub fn memory_capacity_bytes(&self) -> usize {
-        self.config().memory_capacity_bytes()
+        self.served().index.memory_capacity.load(Ordering::Relaxed)
     }
 
     pub fn memory_usage_bytes(&self) -> usize {
@@ -1664,8 +2382,27 @@ impl ImmutableRangeCache {
         self.config().write_buffer_reservation_bytes()
     }
 
+    /// RAM reserved for the persistent index now (with by-use sizing, what
+    /// the index holds plus margin and headroom; otherwise the full-device
+    /// bound).
     pub fn disk_index_estimate_bytes(&self) -> usize {
+        self.served().index.reserved.load(Ordering::Relaxed)
+    }
+
+    /// The persistent index's bound for a device full of its smallest
+    /// entries: the most [`Self::disk_index_estimate_bytes`] can reach.
+    pub fn disk_index_full_estimate_bytes(&self) -> usize {
         self.config().disk_index_estimate_bytes()
+    }
+
+    /// Entries Foyer's persistent index held at the last refresh and its
+    /// estimated heap bytes (zero without by-use sizing).
+    pub fn disk_index_usage(&self) -> (usize, usize) {
+        let index = &self.served().index;
+        (
+            index.entries.load(Ordering::Relaxed),
+            index.heap_bytes.load(Ordering::Relaxed),
+        )
     }
 
     pub fn disk_capacity_bytes(&self) -> usize {
@@ -1701,6 +2438,8 @@ impl ImmutableRangeCache {
                 .counters
                 .small_read_span_fetches
                 .load(Ordering::Relaxed),
+            extent_hits: self.counters.extent_hits.load(Ordering::Relaxed),
+            extent_misses: self.counters.extent_misses.load(Ordering::Relaxed),
             direct_io: self.direct_io(),
         }
     }
@@ -1772,6 +2511,12 @@ impl ImmutableRangeCache {
         source_counters: Option<Arc<PinnedObjectRangeCounters>>,
         granularity: ReadGranularity,
     ) -> Result<Bytes, RangeCacheError> {
+        let gate_kind = match granularity {
+            ReadGranularity::Pages => crate::statement_waits::WaitKind::ObjectRangeGate,
+            ReadGranularity::Block | ReadGranularity::Fine => {
+                crate::statement_waits::WaitKind::ObjectSmallGate
+            }
+        };
         if range.start > range.end || range.end > object_size {
             return Err(RangeCacheError::InvalidKey(format!(
                 "requested range {}..{} is outside object {} of size {object_size}",
@@ -1830,41 +2575,47 @@ impl ImmutableRangeCache {
                 let source_counters = source_counters.clone();
                 async move {
                     let fetch_page = page.clone();
+                    let origin = fetch_origin();
+                    let fetch_origin = origin.clone();
                     // A page too small for the device is backed by the
                     // device-sized span around it (see
                     // `DeviceTierOptions::small_read_spans`).
-                    let span_backing = cache.small_read_span(&page, object_size).map(|span| {
+                    let span_backing = cache.small_read_spans(&page, object_size).map(|spans| {
                         (
                             cache.clone(),
-                            span,
+                            spans,
                             path_string.clone(),
                             generation_token.clone(),
                         )
                     });
                     let value = cache
-                        .get_or_fetch(
+                        .get_or_fetch_traced(
                             &path_string,
                             &generation_token,
                             page.clone(),
+                            origin,
                             move || async move {
-                                if let Some((span_cache, span, path, token)) = span_backing {
-                                    if let Some(bytes) = span_cache
-                                        .small_read_from_span(
+                                if let Some((span_cache, spans, path, token)) = span_backing {
+                                    if let Some((bytes, from)) = span_cache
+                                        .small_read_from_spans(
                                             SpanRead {
                                                 store: store.clone(),
                                                 location: location.clone(),
                                                 generation: generation.clone(),
                                                 object_size,
-                                                span,
+                                                span: spans.0.clone(),
                                                 path,
                                                 token,
                                                 remote_limit: remote_limit.clone(),
+                                                gate_kind,
                                                 counters: source_counters.clone(),
                                             },
+                                            spans,
                                             &fetch_page,
                                         )
                                         .await
                                     {
+                                        fetch_origin.store(from, Ordering::Release);
                                         return Ok(bytes);
                                     }
                                 }
@@ -1881,10 +2632,11 @@ impl ImmutableRangeCache {
                                 }
                                 let _permit = match remote_limit {
                                     Some(limit) => Some(
-                                        limit
-                                            .acquire_owned()
-                                            .await
-                                            .expect("pinned range semaphore is never closed"),
+                                        crate::statement_waits::acquire_gate_owned(
+                                            limit, gate_kind,
+                                        )
+                                        .await
+                                        .expect("pinned range semaphore is never closed"),
                                     ),
                                     None => None,
                                 };
@@ -1980,16 +2732,85 @@ impl ImmutableRangeCache {
         Ok(output.freeze())
     }
 
-    /// The device-sized span that backs a small read of `page` (see
-    /// [`DeviceTierOptions::small_read_spans`]): `page` widened to the
-    /// device's smallest entry on both sides, clipped to the object. `None`
-    /// when the option is off, the cache has no device, `page` is itself
-    /// device-sized, or the span would not be a device entry (too small an
-    /// object, or larger than two smallest entries or the largest one).
-    fn small_read_span(&self, page: &Range<u64>, object_size: u64) -> Option<Range<u64>> {
+    /// Whether small reads are backed by aligned device extents (see
+    /// [`DeviceTierOptions::small_entry_extents`]).
+    pub(crate) fn extents_enabled(&self) -> bool {
+        let device = &self.config().device;
+        device.small_read_spans && device.small_entry_extents && self.is_hybrid()
+    }
+
+    fn extent_at(&self, offset: u64, object_size: u64) -> Option<Range<u64>> {
+        self.config().extent_at(offset, object_size)
+    }
+
+    /// The extents (one, or two when it crosses a boundary) that hold the
+    /// small read `range`. `None` when extents are off, `range` is itself
+    /// device-sized (it is a device entry of its own) or empty, or a byte of
+    /// it has no usable extent.
+    fn extents_for(&self, range: &Range<u64>, object_size: u64) -> Option<ExtentPair> {
+        if !self.extents_enabled() || range.is_empty() {
+            return None;
+        }
+        if usize::try_from(range.end - range.start).ok()? >= self.config().disk_min_entry_bytes() {
+            return None;
+        }
+        let first = self.extent_at(range.start, object_size)?;
+        let last = self.extent_at(range.end - 1, object_size)?;
+        if first == last {
+            Some((first, None))
+        } else if first.end == last.start {
+            Some((first, Some(last)))
+        } else {
+            None
+        }
+    }
+
+    /// Look up one extent without admitting it to the RAM tier, counted as
+    /// an extent lookup. A damaged entry (wrong length) is removed and is a
+    /// miss.
+    async fn extent_lookup(&self, path: &str, token: &str, extent: &Range<u64>) -> Option<Bytes> {
+        let key = ImmutableRangeKey::new(path, token, extent.clone()).ok()?;
+        self.extent_lookup_key(&self.storage_key(&key), extent.end - extent.start)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    async fn extent_lookup_key(&self, storage_key: &str, len: u64) -> Option<(Bytes, Source)> {
+        match self.cache.get_device(storage_key).await {
+            Ok(Some((bytes, source))) if bytes.len() as u64 == len => {
+                self.counters.extent_hits.fetch_add(1, Ordering::Relaxed);
+                Some((bytes, source))
+            }
+            Ok(Some(_)) => {
+                self.cache.remove(storage_key);
+                self.counters
+                    .corrupt_entries
+                    .fetch_add(1, Ordering::Relaxed);
+                self.counters.extent_misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            _ => {
+                self.counters.extent_misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// The device-sized span(s) that back a small read of `page` (see
+    /// [`DeviceTierOptions::small_read_spans`]). With extents (3.8) the
+    /// aligned extent(s) that hold it. Without them (3.7), `page` widened to
+    /// the device's smallest entry on both sides, clipped to the object.
+    /// `None` when the option is off, the cache has no device, `page` is
+    /// itself device-sized, or the span would not be a device entry (too
+    /// small an object, or larger than two smallest entries or the largest
+    /// one).
+    fn small_read_spans(&self, page: &Range<u64>, object_size: u64) -> Option<ExtentPair> {
         let config = self.config();
         if !config.device.small_read_spans || !self.is_hybrid() || page.is_empty() {
             return None;
+        }
+        if config.device.small_entry_extents {
+            return self.extents_for(page, object_size);
         }
         let unit = config.disk_min_entry_bytes();
         let len = usize::try_from(page.end - page.start).ok()?;
@@ -2011,86 +2832,161 @@ impl ImmutableRangeCache {
         {
             return None;
         }
-        Some(start..end)
+        Some((start..end, None))
     }
 
-    /// Serve the small read `page` from its device span `read.span`: the
-    /// device copy when there is one, else one GET of the span (shared by
+    /// Serve the small read `page` from its device span(s) `spans`: the
+    /// device copy of each when there is one, else one GET of it (shared by
     /// every small read of that span in flight) that is written to the
     /// device only. `None` on any failure: the caller then fetches `page`
-    /// itself, so a span problem only costs the old exact read.
-    async fn small_read_from_span(&self, read: SpanRead, page: &Range<u64>) -> Option<Bytes> {
+    /// itself, so a span problem only costs the old exact read. With the
+    /// bytes comes where they were found (a `FETCH_*` value: the store if
+    /// any span was fetched, else joined if any waited on another's GET).
+    async fn small_read_from_spans(
+        &self,
+        read: SpanRead,
+        spans: ExtentPair,
+        page: &Range<u64>,
+    ) -> Option<(Bytes, u8)> {
+        let (first, second) = spans;
+        let first_read = SpanRead {
+            span: first.clone(),
+            ..read.clone()
+        };
+        // A span GET this read led was counted where it was issued (see
+        // `fetch_small_read_span`), so the read reports it as counted.
+        let counted = |from: u8| {
+            if from == FETCH_FROM_STORE {
+                FETCH_SPANS_COUNTED
+            } else {
+                from
+            }
+        };
+        let Some(second) = second else {
+            let (wire, from) = self.span_bytes(first_read).await?;
+            return Self::slice_spans(&[(first, wire)], page).map(|bytes| (bytes, counted(from)));
+        };
+        let second_read = SpanRead {
+            span: second.clone(),
+            ..read
+        };
+        let (a, b) = futures::join!(self.span_bytes(first_read), self.span_bytes(second_read));
+        let ((wire_a, from_a), (wire_b, from_b)) = (a?, b?);
+        let rank = |from: u8| match from {
+            FETCH_FROM_STORE => 3,
+            FETCH_JOINED => 2,
+            FETCH_FROM_DEVICE_SPAN => 1,
+            _ => 0,
+        };
+        let from = if rank(from_a) >= rank(from_b) {
+            from_a
+        } else {
+            from_b
+        };
+        Self::slice_spans(&[(first, wire_a), (second, wire_b)], page)
+            .map(|bytes| (bytes, counted(from)))
+    }
+
+    /// `page` copied out of the adjacent `spans` that cover it. A copy, not
+    /// a slice: the small entry is accounted at its own length, and a slice
+    /// would keep the whole span alive in RAM.
+    fn slice_spans(spans: &[(Range<u64>, Bytes)], page: &Range<u64>) -> Option<Bytes> {
+        let mut out = BytesMut::with_capacity(usize::try_from(page.end - page.start).ok()?);
+        for (span, wire) in spans {
+            if wire.len() as u64 != span.end - span.start {
+                return None;
+            }
+            let from = page.start.max(span.start);
+            let to = page.end.min(span.end);
+            if from >= to {
+                continue;
+            }
+            let start = usize::try_from(from - span.start).ok()?;
+            let end = usize::try_from(to - span.start).ok()?;
+            out.extend_from_slice(&wire[start..end]);
+        }
+        (out.len() as u64 == page.end - page.start).then(|| out.freeze())
+    }
+
+    /// One span of a small read: its resident copy (counted as a span hit),
+    /// else its single-flight GET (written to the device only). With
+    /// extents the device is read without admitting the span to the RAM
+    /// tier; 3.7 read it through the hybrid tier and evicted it after.
+    async fn span_bytes(&self, read: SpanRead) -> Option<(Bytes, u8)> {
         let span = read.span.clone();
         let key = ImmutableRangeKey::new(&read.path, &read.token, span.clone()).ok()?;
         let storage_key = self.storage_key(&key);
         let span_len = usize::try_from(span.end - span.start).ok()?;
-        let resident = match self.cache.get(&storage_key, false).await {
-            Ok(Some((bytes, _))) if bytes.len() == span_len => {
-                // The span is the device's copy; the RAM tier keeps only the
-                // small entries read from it.
-                if self.config().device.span_disk_only {
-                    self.cache.evict_memory(&storage_key);
+        let resident = if self.config().device.small_entry_extents {
+            self.extent_lookup_key(&storage_key, span_len as u64).await
+        } else {
+            match self.cache.get(&storage_key, false).await {
+                Ok(Some((bytes, source))) if bytes.len() == span_len => {
+                    // The span is the device's copy; the RAM tier keeps only
+                    // the small entries read from it.
+                    if self.config().device.span_disk_only {
+                        self.cache.evict_memory(&storage_key);
+                    }
+                    Some((bytes, source))
                 }
+                Ok(Some(_)) => {
+                    self.cache.remove(&storage_key);
+                    self.counters
+                        .corrupt_entries
+                        .fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+                _ => None,
+            }
+        };
+        let (wire, from) = match resident {
+            Some((bytes, source)) => {
                 self.counters
                     .small_read_span_hits
                     .fetch_add(1, Ordering::Relaxed);
-                Some(bytes)
+                let from = if source == Source::Disk {
+                    FETCH_FROM_DEVICE_SPAN
+                } else {
+                    FETCH_FROM_MEMORY_SPAN
+                };
+                (bytes, from)
             }
-            Ok(Some(_)) => {
-                self.cache.remove(&storage_key);
-                self.counters
-                    .corrupt_entries
-                    .fetch_add(1, Ordering::Relaxed);
-                None
-            }
-            _ => None,
-        };
-        let wire = match resident {
-            Some(bytes) => bytes,
             None => {
                 let cache = self.clone();
                 let fetch = async move { cache.fetch_small_read_span(read).await }
                     .boxed()
                     .shared();
                 let flight = {
-                    let mut flights = small_read_span_flights().lock().unwrap();
-                    if flights.len() >= MAX_SMALL_READ_SPAN_FLIGHTS
-                        && !flights.contains_key(&storage_key)
-                    {
-                        None
-                    } else {
-                        Some(
-                            flights
-                                .entry(storage_key.clone())
-                                .or_insert(fetch.clone())
-                                .clone(),
-                        )
+                    let mut flights = self.span_flights.lock().unwrap();
+                    let full = flights.len() >= MAX_SMALL_READ_SPAN_FLIGHTS;
+                    match flights.entry(storage_key.clone()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            Some((entry.get().clone(), FETCH_JOINED))
+                        }
+                        std::collections::hash_map::Entry::Vacant(_) if full => None,
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(fetch.clone());
+                            Some((fetch.clone(), FETCH_FROM_STORE))
+                        }
                     }
                 };
                 match flight {
-                    Some(flight) => {
+                    Some((flight, from)) => {
                         let result = flight.clone().await;
-                        let mut flights = small_read_span_flights().lock().unwrap();
+                        let mut flights = self.span_flights.lock().unwrap();
                         if flights
                             .get(&storage_key)
                             .is_some_and(|current| current.ptr_eq(&flight))
                         {
                             flights.remove(&storage_key);
                         }
-                        result?
+                        (result?, from)
                     }
-                    None => fetch.await?,
+                    None => (fetch.await?, FETCH_FROM_STORE),
                 }
             }
         };
-        if wire.len() != span_len || page.start < span.start || page.end > span.end {
-            return None;
-        }
-        let start = usize::try_from(page.start - span.start).ok()?;
-        let end = usize::try_from(page.end - span.start).ok()?;
-        // A copy, not a slice: the small entry is accounted at its own
-        // length, and a slice would keep the whole span alive in RAM.
-        Some(Bytes::copy_from_slice(&wire[start..end]))
+        (wire.len() == span_len).then_some((wire, from))
     }
 
     /// One authoritative GET of a small read's device span, validated as an
@@ -2105,6 +3001,7 @@ impl ImmutableRangeCache {
             path,
             token,
             remote_limit,
+            gate_kind,
             counters,
         } = read;
         let expected = usize::try_from(span.end - span.start).ok()?;
@@ -2113,12 +3010,20 @@ impl ImmutableRangeCache {
                 Some(bytes) => bytes,
                 None => {
                     let _permit = match remote_limit {
-                        Some(limit) => Some(limit.acquire_owned().await.ok()?),
+                        Some(limit) => Some(
+                            crate::statement_waits::acquire_gate_owned(limit, gate_kind)
+                                .await
+                                .ok()?,
+                        ),
                         None => None,
                     };
                     if let Some(counters) = counters.as_ref() {
                         counters.remote_requests.fetch_add(1, Ordering::Relaxed);
                     }
+                    // Counted where it is issued: a small read across an
+                    // extent boundary leads two of these, and a body this
+                    // process just uploaded (above) issues none.
+                    self.counters.outer_fetches.fetch_add(1, Ordering::Relaxed);
                     let options = generation.get_options(span.clone());
                     let result = store.get_opts(&location, options).await.ok()?;
                     validate_get_result(&result, &location, &generation, object_size, &span)
@@ -2142,7 +3047,12 @@ impl ImmutableRangeCache {
         if bytes.len() != expected {
             return None;
         }
-        self.persist_span(&path, &token, span, bytes.clone());
+        if self.config().device.small_entry_extents {
+            // An extent lives on the device only, whatever span_disk_only says.
+            let _ = self.insert_disk_only(&path, &token, span, bytes.clone());
+        } else {
+            self.persist_span(&path, &token, span, bytes.clone());
+        }
         Some(bytes)
     }
 
@@ -2159,19 +3069,47 @@ impl ImmutableRangeCache {
 
     /// Read one prevalidated range key.
     pub async fn get_key(&self, key: &ImmutableRangeKey) -> Result<Option<Bytes>, RangeCacheError> {
+        self.get_key_counted(key, true).await
+    }
+
+    /// A lookup whose miss is not counted, for a caller that reads every
+    /// miss through [`Self::get_or_fetch_traced`] next (which counts it):
+    /// one miss, not two, per range neither tier holds. Hits are counted.
+    pub(crate) async fn probe(
+        &self,
+        object_path: &str,
+        generation: &str,
+        range: Range<u64>,
+    ) -> Result<Option<Bytes>, RangeCacheError> {
+        let key = ImmutableRangeKey::new(object_path, generation, range)?;
+        self.get_key_counted(&key, false).await
+    }
+
+    async fn get_key_counted(
+        &self,
+        key: &ImmutableRangeKey,
+        count_miss: bool,
+    ) -> Result<Option<Bytes>, RangeCacheError> {
         key.validate()?;
+        let miss = |counters: &RangeCacheCounters| {
+            if count_miss {
+                counters.misses.fetch_add(1, Ordering::Relaxed);
+            }
+        };
         if !self.can_cache_key(key) {
-            self.counters
-                .admission_rejections
-                .fetch_add(1, Ordering::Relaxed);
-            self.counters.misses.fetch_add(1, Ordering::Relaxed);
+            if count_miss {
+                self.counters
+                    .admission_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            miss(&self.counters);
             return Ok(None);
         }
         let storage_key = self.storage_key(key);
         let memory_only =
             self.memory_only(usize::try_from(key.len()).expect("key validation checked usize"));
         let Some((value, source)) = self.cache.get(&storage_key, memory_only).await? else {
-            self.counters.misses.fetch_add(1, Ordering::Relaxed);
+            miss(&self.counters);
             return Ok(None);
         };
         self.record_source(source);
@@ -2180,7 +3118,7 @@ impl ImmutableRangeCache {
             self.counters
                 .corrupt_entries
                 .fetch_add(1, Ordering::Relaxed);
-            self.counters.misses.fetch_add(1, Ordering::Relaxed);
+            miss(&self.counters);
             return Ok(None);
         }
         Ok(Some(value))
@@ -2213,13 +3151,17 @@ impl ImmutableRangeCache {
             return Ok(false);
         }
         let memory_only = self.memory_only(value.len());
-        if self.is_hybrid() && !memory_only {
+        let device = self.is_hybrid() && !memory_only;
+        if device {
             self.counters
                 .disk_eligible_bytes
                 .fetch_add(value.len() as u64, Ordering::Relaxed);
         }
         self.cache.insert(self.storage_key(key), value, memory_only);
         self.counters.inserts.fetch_add(1, Ordering::Relaxed);
+        if device {
+            self.refresh_index_reservation(false);
+        }
         Ok(true)
     }
 
@@ -2251,6 +3193,7 @@ impl ImmutableRangeCache {
         self.counters
             .disk_only_inserts
             .fetch_add(1, Ordering::Relaxed);
+        self.refresh_index_reservation(false);
         Ok(true)
     }
 
@@ -2307,13 +3250,51 @@ impl ImmutableRangeCache {
         let key = ImmutableRangeKey::new(object_path, generation, range)?;
         // The fetch runs on the cache's task, outside the statement's scope:
         // a waiter gives up at its own deadline (see `interruptible`).
-        interruptible(self.get_or_fetch_key(&key, fetch)).await
+        interruptible(self.get_or_fetch_key_traced(&key, fetch, None)).await
+    }
+
+    /// [`Self::get_or_fetch`] whose fetch reports in `origin` where it found
+    /// the bytes (a `FETCH_*` value), so that a small read served from a
+    /// device span counts as a device hit and not as a miss and an
+    /// object-store fetch, and a read that joined another's GET is not
+    /// counted as a fetch of its own (3.8). 3.7 counted every such read as
+    /// a miss and a remote fetch, which made the NVMe tier look unused
+    /// (`disk_hit` 0 while it served half of the misses).
+    pub(crate) async fn get_or_fetch_traced<F, Fut, E>(
+        &self,
+        object_path: &str,
+        generation: &str,
+        range: Range<u64>,
+        origin: FetchOrigin,
+        fetch: F,
+    ) -> Result<Bytes, RangeCacheError>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Bytes, E>> + Send + 'static,
+        E: Into<anyhow::Error>,
+    {
+        let key = ImmutableRangeKey::new(object_path, generation, range)?;
+        interruptible(self.get_or_fetch_key_traced(&key, fetch, Some(origin))).await
     }
 
     pub async fn get_or_fetch_key<F, Fut, E>(
         &self,
         key: &ImmutableRangeKey,
         fetch: F,
+    ) -> Result<Bytes, RangeCacheError>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Bytes, E>> + Send + 'static,
+        E: Into<anyhow::Error>,
+    {
+        self.get_or_fetch_key_traced(key, fetch, None).await
+    }
+
+    async fn get_or_fetch_key_traced<F, Fut, E>(
+        &self,
+        key: &ImmutableRangeKey,
+        fetch: F,
+        origin: Option<FetchOrigin>,
     ) -> Result<Bytes, RangeCacheError>
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -2342,13 +3323,25 @@ impl ImmutableRangeCache {
         let memory_only = self.memory_only(expected);
         let memory_first =
             self.is_hybrid() && !memory_only && self.config().device.memory_first_hits;
+        let fetch_origin = origin.clone();
+        // A fetch may run on another task: it carries the wait account of
+        // the statement that started it.
+        let waits = crate::statement_waits::current();
         let (value, source) = self
             .cache
             .get_or_fetch(
                 &storage_key,
                 move || async move {
-                    counters.outer_fetches.fetch_add(1, Ordering::Relaxed);
-                    let value = fetch().await.map_err(Into::into)?;
+                    let fetched = crate::statement_waits::scoped(waits, fetch())
+                        .await
+                        .map_err(Into::into);
+                    let from = fetch_origin
+                        .as_ref()
+                        .map_or(FETCH_FROM_STORE, |origin| origin.load(Ordering::Acquire));
+                    if from == FETCH_FROM_STORE {
+                        counters.outer_fetches.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let value = fetched?;
                     if value.len() != expected {
                         return Err(anyhow::anyhow!(
                             "authoritative range length mismatch for {path} {start}..{end}: \
@@ -2362,13 +3355,23 @@ impl ImmutableRangeCache {
                 memory_first,
             )
             .await?;
-        self.record_source(source);
+        // The leader's fetch filled `origin` before its value was published.
+        let counted = match (source, origin) {
+            (Source::Outer, Some(origin)) => match origin.load(Ordering::Acquire) {
+                FETCH_FROM_DEVICE_SPAN => Source::Disk,
+                FETCH_FROM_MEMORY_SPAN => Source::Memory,
+                _ => Source::Outer,
+            },
+            _ => source,
+        };
+        self.record_source(counted);
         if self.is_hybrid() && !memory_only {
             match source {
                 Source::Outer => {
                     self.counters
                         .disk_eligible_bytes
                         .fetch_add(expected as u64, Ordering::Relaxed);
+                    self.refresh_index_reservation(false);
                 }
                 Source::Memory if memory_first => {
                     self.counters
@@ -2618,7 +3621,7 @@ impl fmt::Debug for PinnedObjectRangeSource {
             .field("object_size", &self.meta.size)
             .field("generation", &self.generation)
             .field("range_cache", &self.range_cache.is_some())
-            .field("remote_concurrency", &MAX_PINNED_OBJECT_RANGE_READS)
+            .field("remote_concurrency", &object_range_reads())
             .field("stats", &self.stats())
             .finish()
     }
@@ -2751,8 +3754,8 @@ impl PinnedObjectRangeSource {
             meta,
             generation,
             range_cache,
-            remote_limit: Arc::new(Semaphore::new(MAX_PINNED_OBJECT_RANGE_READS)),
-            small_remote_limit: Arc::new(Semaphore::new(MAX_PINNED_OBJECT_SMALL_READS)),
+            remote_limit: Arc::new(Semaphore::new(object_range_reads())),
+            small_remote_limit: Arc::new(Semaphore::new(object_small_reads())),
             counters: Arc::new(PinnedObjectRangeCounters::default()),
         })
     }
@@ -2915,8 +3918,8 @@ impl PinnedObjectRangeSource {
         granularity: ReadGranularity,
     ) -> crate::error::Result<Vec<Bytes>> {
         let concurrency = match granularity {
-            ReadGranularity::Pages => MAX_PINNED_OBJECT_RANGE_READS,
-            ReadGranularity::Block | ReadGranularity::Fine => MAX_PINNED_OBJECT_SMALL_READS,
+            ReadGranularity::Pages => object_range_reads(),
+            ReadGranularity::Block | ReadGranularity::Fine => object_small_reads(),
         };
         stream::iter(ranges.iter().cloned())
             .map(|range| self.read_range_as(range, granularity))
@@ -3014,12 +4017,29 @@ impl PinnedObjectRangeSource {
         let mut values: Vec<Option<Bytes>> = vec![None; starts.len()];
         for (slot, start) in values.iter_mut().zip(&starts) {
             let page = page_of(*start);
-            // A local cache failure is only a miss here.
-            if let Ok(Some(bytes)) = cache.get(&path, &token, page.clone()).await {
+            // A local cache failure is only a miss here. The miss is counted
+            // once, by the run's read-through below.
+            if let Ok(Some(bytes)) = cache.probe(&path, &token, page.clone()).await {
                 if bytes.len() as u64 == page.end - page.start {
                     *slot = Some(bytes);
                 }
             }
+        }
+        // 3.8: pages not in RAM from their device extents.
+        let mut found_extents = std::collections::HashSet::new();
+        if cache.extents_enabled() {
+            let missing: Vec<usize> = (0..starts.len())
+                .filter(|slot| values[*slot].is_none())
+                .collect();
+            let pages: Vec<Range<u64>> =
+                missing.iter().map(|slot| page_of(starts[*slot])).collect();
+            let (served, found) = self.ranges_from_extents(cache, &path, &token, &pages).await;
+            for (slot, bytes) in missing.iter().zip(served) {
+                if bytes.is_some() {
+                    values[*slot] = bytes;
+                }
+            }
+            found_extents = found;
         }
         let hits = values.iter().filter(|value| value.is_some()).count();
         // Runs of missing pages: `(first slot, end slot)` over `starts`.
@@ -3041,13 +4061,22 @@ impl PinnedObjectRangeSource {
             }
         }
         crate::vector_telemetry::record_fine_coalesced(starts.len(), hits, runs.len());
+        let found_extents = &found_extents;
         let fetched: Vec<Vec<(usize, Bytes)>> = stream::iter(runs.into_iter().map(|run| {
             let span = starts[run[0]]..page_of(starts[*run.last().expect("non-empty")]).end;
             let pages: Vec<(usize, Range<u64>)> = run
                 .iter()
                 .map(|slot| (*slot, page_of(starts[*slot])))
                 .collect();
-            self.read_fine_run(cache, &path, &token, span, pages)
+            // With extents the run is widened to whole extents, which go to
+            // the device.
+            let (span, extents) = if cache.extents_enabled() {
+                let ranges: Vec<Range<u64>> = pages.iter().map(|(_, page)| page.clone()).collect();
+                self.extents_to_persist(cache, &ranges, found_extents, span)
+            } else {
+                (span, Vec::new())
+            };
+            self.read_fine_run(cache, &path, &token, span, pages, extents)
         }))
         .buffer_unordered(MAX_PINNED_OBJECT_SMALL_READS)
         .try_collect()
@@ -3124,6 +4153,7 @@ impl PinnedObjectRangeSource {
         token: &str,
         span: Range<u64>,
         pages: Vec<(usize, Range<u64>)>,
+        extents: Vec<Range<u64>>,
     ) -> crate::error::Result<Vec<(usize, Bytes)>> {
         // Checked before the run starts, never inside the shared fetch:
         // other readers awaiting these pages must not inherit it.
@@ -3131,9 +4161,17 @@ impl PinnedObjectRangeSource {
         let wire = {
             let source = self.clone();
             let span = span.clone();
-            async move { source.small_read(span).await.map_err(Arc::new) }
-                .boxed()
-                .shared()
+            let persist =
+                (!extents.is_empty()).then(|| (cache.clone(), path.to_owned(), token.to_owned()));
+            async move {
+                let wire = source.small_read(span.clone()).await.map_err(Arc::new)?;
+                if let Some((cache, path, token)) = persist {
+                    persist_extents(&cache, &path, &token, &span, &wire, &extents);
+                }
+                Ok::<_, Arc<crate::error::Error>>(wire)
+            }
+            .boxed()
+            .shared()
         };
         let slice = |bytes: &Bytes, page: &Range<u64>| {
             let start =
@@ -3142,14 +4180,24 @@ impl PinnedObjectRangeSource {
             bytes.slice(start..end)
         };
         let span = &span;
+        // The run is one GET however many of its pages miss: the first
+        // page whose fetch runs is counted as the store fetch, the others
+        // as joined (see `get_or_fetch_traced`).
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reads = pages.into_iter().map(|(slot, page)| {
             let wire = wire.clone();
             let span_start = span.start;
             let slice = &slice;
+            let started = started.clone();
             async move {
                 let fetch_page = page.clone();
+                let origin = fetch_origin();
+                let fetch_origin = origin.clone();
                 let fetched = cache
-                    .get_or_fetch(path, token, page.clone(), move || async move {
+                    .get_or_fetch_traced(path, token, page.clone(), origin, move || async move {
+                        if started.swap(true, Ordering::Relaxed) {
+                            fetch_origin.store(FETCH_JOINED, Ordering::Release);
+                        }
                         let bytes = wire.await?;
                         let start = usize::try_from(fetch_page.start - span_start)
                             .expect("validated range fits usize");
@@ -3187,11 +4235,12 @@ impl PinnedObjectRangeSource {
         if let Some(bytes) = self.fresh_read(&range) {
             return Ok(bytes);
         }
-        let _permit = self
-            .small_remote_limit
-            .acquire()
-            .await
-            .expect("pinned range semaphore is never closed");
+        let _permit = crate::statement_waits::acquire_gate(
+            &self.small_remote_limit,
+            crate::statement_waits::WaitKind::ObjectSmallGate,
+        )
+        .await
+        .expect("pinned range semaphore is never closed");
         self.counters
             .remote_requests
             .fetch_add(1, Ordering::Relaxed);
@@ -3210,6 +4259,9 @@ impl PinnedObjectRangeSource {
         self.counters
             .remote_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        // 3.8: counted like every other ranged GET (3.7 left fine runs out
+        // of `namidb_object_store_reads_total{path="range"}`).
+        record_object_store_read(ObjectReadKind::Range, bytes.len());
         Ok(bytes)
     }
 
@@ -3242,7 +4294,7 @@ impl PinnedObjectRangeSource {
         max_gap: u64,
         parallel: usize,
     ) -> crate::error::Result<Vec<Bytes>> {
-        self.prime_blocks_spans(blocks, span_bytes, max_gap, parallel, false)
+        self.prime_blocks_spans(blocks, span_bytes, max_gap, parallel, false, false)
             .await
     }
 
@@ -3268,10 +4320,12 @@ impl PinnedObjectRangeSource {
             ),
             _ => (false, span_bytes),
         };
-        self.prime_blocks_spans(blocks, span_bytes, max_gap, parallel, persist)
+        self.prime_blocks_spans(blocks, span_bytes, max_gap, parallel, persist, false)
             .await
     }
 
+    /// `probed`: the caller already looked every block up in the cache
+    /// (see [`Self::read_blocks_coalesced`]).
     async fn prime_blocks_spans(
         &self,
         blocks: &[Range<u64>],
@@ -3279,6 +4333,7 @@ impl PinnedObjectRangeSource {
         max_gap: u64,
         parallel: usize,
         persist_spans: bool,
+        probed: bool,
     ) -> crate::error::Result<Vec<Bytes>> {
         for block in blocks {
             self.validate_range(block)?;
@@ -3289,21 +4344,16 @@ impl PinnedObjectRangeSource {
                 detail: "primed blocks must be sorted and must not overlap".into(),
             });
         }
-        // Group consecutive blocks into spans; a gap above `max_gap` starts
-        // a new span.
-        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut start = 0usize;
-        for index in 1..=blocks.len() {
-            let split = index == blocks.len()
-                || blocks[index].start.saturating_sub(blocks[index - 1].end) > max_gap
-                || blocks[index].end - blocks[start].start > span_bytes.max(1);
-            if split {
-                if start < index {
-                    groups.push(start..index);
-                }
-                start = index;
-            }
+        if let Some(cache) = self
+            .range_cache
+            .as_ref()
+            .filter(|cache| cache.extents_enabled())
+        {
+            return self
+                .prime_blocks_extents(cache, blocks, span_bytes, max_gap, parallel, probed)
+                .await;
         }
+        let groups = group_blocks(blocks, span_bytes, max_gap);
         let token = match &self.range_cache {
             Some(_) => Some(format!(
                 "{}@{}",
@@ -3334,7 +4384,15 @@ impl PinnedObjectRangeSource {
                     if cached_span.is_none() {
                         if let (Some(cache), Some(token)) = (&self.range_cache, &token) {
                             return self
-                                .prime_span_cached(cache, path, token, members, span, persist_spans)
+                                .prime_span_cached(
+                                    cache,
+                                    path,
+                                    token,
+                                    members,
+                                    span,
+                                    persist_spans,
+                                    Vec::new(),
+                                )
                                 .await;
                         }
                     }
@@ -3384,7 +4442,11 @@ impl PinnedObjectRangeSource {
     /// caller is fetching (a query, or a concurrent warm-up of the same
     /// base) is awaited instead of read a second time. With `persist_span`
     /// the span is also kept as one entry of its own once it is read (see
-    /// [`Self::prime_blocks_persistent`]).
+    /// [`Self::prime_blocks_persistent`]), and each of `extents` (sub-ranges
+    /// of `span`) is written to the device only (3.8). The span's GET is
+    /// counted once as a store fetch; the other blocks that waited on it
+    /// count as joined.
+    #[allow(clippy::too_many_arguments)]
     async fn prime_span_cached(
         &self,
         cache: &ImmutableRangeCache,
@@ -3393,21 +4455,27 @@ impl PinnedObjectRangeSource {
         members: &[Range<u64>],
         span: Range<u64>,
         persist_span: bool,
+        extents: Vec<Range<u64>>,
     ) -> crate::error::Result<Vec<Bytes>> {
         let wire = {
             let source = self.clone();
             let span = span.clone();
-            let persist = persist_span.then(|| (cache.clone(), path.to_owned(), token.to_owned()));
+            let persist = (persist_span || !extents.is_empty())
+                .then(|| (cache.clone(), path.to_owned(), token.to_owned()));
             async move {
                 let wire = source.direct_read(span.clone()).await.map_err(Arc::new)?;
                 if let Some((cache, path, token)) = persist {
-                    cache.persist_span(&path, &token, span, wire.clone());
+                    persist_extents(&cache, &path, &token, &span, &wire, &extents);
+                    if persist_span {
+                        cache.persist_span(&path, &token, span, wire.clone());
+                    }
                 }
                 Ok::<_, Arc<crate::error::Error>>(wire)
             }
             .boxed()
             .shared()
         };
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let slice = |wire: &Bytes, block: &Range<u64>| {
             let start =
                 usize::try_from(block.start - span.start).expect("validated range fits usize");
@@ -3419,6 +4487,7 @@ impl PinnedObjectRangeSource {
         let reads = members.iter().map(|block| {
             let wire = wire.clone();
             let span_start = span.start;
+            let started = started.clone();
             async move {
                 if block.is_empty() || block.end - block.start > MAX_BLOCK_READ_BYTES {
                     let bytes = wire.await.map_err(|error| {
@@ -3432,8 +4501,13 @@ impl PinnedObjectRangeSource {
                     return Ok(slice(&bytes, block));
                 }
                 let fetch_block = block.clone();
+                let origin = fetch_origin();
+                let fetch_origin = origin.clone();
                 let fetched = cache
-                    .get_or_fetch(path, token, block.clone(), move || async move {
+                    .get_or_fetch_traced(path, token, block.clone(), origin, move || async move {
+                        if started.swap(true, Ordering::Relaxed) {
+                            fetch_origin.store(FETCH_JOINED, Ordering::Release);
+                        }
                         let bytes = wire.await?;
                         let start = usize::try_from(fetch_block.start - span_start)
                             .expect("validated range fits usize");
@@ -3462,6 +4536,195 @@ impl PinnedObjectRangeSource {
             }
         });
         futures::future::try_join_all(reads).await
+    }
+
+    /// The cache token of this object's keys.
+    fn range_token(&self) -> crate::error::Result<String> {
+        Ok(format!(
+            "{}@{}",
+            self.generation
+                .cache_token()
+                .map_err(|error| pinned_range_cache_error(&self.meta.location, error))?,
+            cache_store_token(&self.store)
+        ))
+    }
+
+    /// 3.8 extents: the small `ranges` (none of them in RAM) that device
+    /// extents hold, each extent read once however many ranges share it,
+    /// and never admitted to the RAM tier. A range found is admitted to the
+    /// RAM tier as its own entry and counted as a device hit. Returns the
+    /// bytes per range (`None`: not extent-backed, or an extent missed) and
+    /// the starts of the extents found.
+    async fn ranges_from_extents(
+        &self,
+        cache: &ImmutableRangeCache,
+        path: &str,
+        token: &str,
+        ranges: &[Range<u64>],
+    ) -> (Vec<Option<Bytes>>, std::collections::HashSet<u64>) {
+        let size = self.meta.size;
+        let pairs: Vec<Option<ExtentPair>> = ranges
+            .iter()
+            .map(|range| cache.extents_for(range, size))
+            .collect();
+        let mut wanted: std::collections::BTreeMap<u64, Range<u64>> = Default::default();
+        for (first, second) in pairs.iter().flatten() {
+            wanted.insert(first.start, first.clone());
+            if let Some(second) = second {
+                wanted.insert(second.start, second.clone());
+            }
+        }
+        if wanted.is_empty() {
+            return (vec![None; ranges.len()], Default::default());
+        }
+        let found: std::collections::HashMap<u64, Bytes> = stream::iter(wanted.into_values())
+            .map(|extent| async move {
+                cache
+                    .extent_lookup(path, token, &extent)
+                    .await
+                    .map(|bytes| (extent.start, bytes))
+            })
+            .buffer_unordered(EXTENT_LOOKUP_CONCURRENCY)
+            .filter_map(|found| async move { found })
+            .collect()
+            .await;
+        let served = ranges
+            .iter()
+            .zip(&pairs)
+            .map(|(range, pair)| {
+                let (first, second) = pair.as_ref()?;
+                let mut spans = vec![(first.clone(), found.get(&first.start)?.clone())];
+                if let Some(second) = second {
+                    spans.push((second.clone(), found.get(&second.start)?.clone()));
+                }
+                let bytes = ImmutableRangeCache::slice_spans(&spans, range)?;
+                // Refused by admission: only a later miss.
+                let _ = cache.insert(path, token, range.clone(), bytes.clone());
+                cache.record_source(Source::Disk);
+                Some(bytes)
+            })
+            .collect();
+        (served, found.into_keys().collect())
+    }
+
+    /// The extents to write for small `ranges` about to be read from the
+    /// store (those not in `found`), and `span` widened to cover them (at
+    /// most one extent on each side).
+    fn extents_to_persist(
+        &self,
+        cache: &ImmutableRangeCache,
+        ranges: &[Range<u64>],
+        found: &std::collections::HashSet<u64>,
+        span: Range<u64>,
+    ) -> (Range<u64>, Vec<Range<u64>>) {
+        let mut extents: Vec<Range<u64>> = Vec::new();
+        for (first, second) in ranges
+            .iter()
+            .filter_map(|range| cache.extents_for(range, self.meta.size))
+        {
+            for extent in std::iter::once(first).chain(second) {
+                if !found.contains(&extent.start) && extents.last() != Some(&extent) {
+                    extents.push(extent);
+                }
+            }
+        }
+        extents.sort_by_key(|extent| extent.start);
+        extents.dedup();
+        let start = extents
+            .first()
+            .map_or(span.start, |e| e.start.min(span.start));
+        let end = extents.last().map_or(span.end, |e| e.end.max(span.end));
+        (start..end, extents)
+    }
+
+    /// [`Self::prime_blocks_spans`] on a cache with device extents (3.8):
+    /// blocks found in RAM (unless `probed`) or in their extents on the
+    /// device cost no store read; the rest are read in spans as before,
+    /// each span widened to the extents of its small blocks, which are
+    /// written to the device only. No whole-span entry is kept: the extents
+    /// are what a warm-up after a restart finds.
+    async fn prime_blocks_extents(
+        &self,
+        cache: &ImmutableRangeCache,
+        blocks: &[Range<u64>],
+        span_bytes: u64,
+        max_gap: u64,
+        parallel: usize,
+        probed: bool,
+    ) -> crate::error::Result<Vec<Bytes>> {
+        let token = self.range_token()?;
+        let path = self.meta.location.to_string();
+        let (path, token) = (path.as_str(), token.as_str());
+        let cacheable = |block: &Range<u64>| {
+            !block.is_empty() && block.end - block.start <= MAX_BLOCK_READ_BYTES
+        };
+        let mut values: Vec<Option<Bytes>> = vec![None; blocks.len()];
+        if !probed {
+            // A local cache failure is only a miss here; the read below
+            // counts every miss once.
+            values = stream::iter(blocks.iter().cloned())
+                .map(|block: Range<u64>| async move {
+                    if !cacheable(&block) {
+                        return None;
+                    }
+                    match cache.probe(path, token, block.clone()).await {
+                        Ok(Some(bytes)) if bytes.len() as u64 == block.end - block.start => {
+                            Some(bytes)
+                        }
+                        _ => None,
+                    }
+                })
+                .buffered(coalesced_probe_concurrency())
+                .collect()
+                .await;
+        }
+        let missing: Vec<usize> = (0..blocks.len())
+            .filter(|index| values[*index].is_none() && cacheable(&blocks[*index]))
+            .collect();
+        let ranges: Vec<Range<u64>> = missing.iter().map(|index| blocks[*index].clone()).collect();
+        let (served, found) = self.ranges_from_extents(cache, path, token, &ranges).await;
+        for (index, bytes) in missing.iter().zip(served) {
+            if bytes.is_some() {
+                values[*index] = bytes;
+            }
+        }
+        let rest: Vec<usize> = (0..blocks.len())
+            .filter(|index| values[*index].is_none())
+            .collect();
+        if rest.is_empty() {
+            return Ok(values
+                .into_iter()
+                .map(|value| value.expect("filled"))
+                .collect());
+        }
+        let rest_blocks: Vec<Range<u64>> =
+            rest.iter().map(|index| blocks[*index].clone()).collect();
+        let groups = group_blocks(&rest_blocks, span_bytes, max_gap);
+        let rest_blocks = &rest_blocks;
+        let found = &found;
+        let fetched: Vec<Vec<Bytes>> = stream::iter(groups)
+            .map(|group| async move {
+                let members = &rest_blocks[group];
+                let span = members[0].start..members[members.len() - 1].end;
+                let (span, extents) = self.extents_to_persist(cache, members, found, span);
+                self.prime_span_cached(cache, path, token, members, span, false, extents)
+                    .await
+            })
+            .buffered(parallel.max(1))
+            .try_collect()
+            .await?;
+        for (index, bytes) in rest.into_iter().zip(fetched.into_iter().flatten()) {
+            values[index] = Some(bytes);
+        }
+        values
+            .into_iter()
+            .map(|value| {
+                value.ok_or_else(|| crate::error::Error::Corrupted {
+                    path: self.meta.location.to_string(),
+                    detail: "primed block read returned too few blocks".into(),
+                })
+            })
+            .collect()
     }
 
     /// Many small blocks of this object, in any order and possibly repeated:
@@ -3522,8 +4785,10 @@ impl PinnedObjectRangeSource {
                     if block.is_empty() || block.end - block.start > MAX_BLOCK_READ_BYTES {
                         return None;
                     }
-                    // A local cache failure is only a miss here.
-                    match cache.get(path, token, block.clone()).await {
+                    // A local cache failure is only a miss here. A miss is
+                    // counted once, by the read below (3.8; 3.7 counted it
+                    // here and again when the block was fetched).
+                    match cache.probe(path, token, block.clone()).await {
                         Ok(Some(bytes)) if bytes.len() as u64 == block.end - block.start => {
                             Some(bytes)
                         }
@@ -3549,23 +4814,23 @@ impl PinnedObjectRangeSource {
             .map(|(block, _)| block.clone())
             .collect::<Vec<_>>();
         if !missing.is_empty() {
-            let fetched = if persist_spans {
-                self.prime_blocks_persistent(
-                    &missing,
-                    COALESCED_SPAN_BYTES,
-                    COALESCED_MAX_GAP_BYTES,
-                    MAX_PINNED_OBJECT_SMALL_READS,
-                )
-                .await?
-            } else {
-                self.prime_blocks_with_gap(
-                    &missing,
-                    COALESCED_SPAN_BYTES,
-                    COALESCED_MAX_GAP_BYTES,
-                    MAX_PINNED_OBJECT_SMALL_READS,
-                )
-                .await?
+            let (persist, span_bytes) = match &self.range_cache {
+                Some(cache) if persist_spans && cache.is_hybrid() => (
+                    true,
+                    COALESCED_SPAN_BYTES.min(cache.config().disk_max_entry_bytes() as u64),
+                ),
+                _ => (false, COALESCED_SPAN_BYTES),
             };
+            let fetched = self
+                .prime_blocks_spans(
+                    &missing,
+                    span_bytes,
+                    COALESCED_MAX_GAP_BYTES,
+                    MAX_PINNED_OBJECT_SMALL_READS,
+                    persist,
+                    self.range_cache.is_some(),
+                )
+                .await?;
             let mut fetched = fetched.into_iter();
             for slot in values.iter_mut().filter(|value| value.is_none()) {
                 *slot = fetched.next();
@@ -3628,11 +4893,12 @@ impl PinnedObjectRangeSource {
         if let Some(bytes) = self.fresh_read(&range) {
             return Ok(bytes);
         }
-        let _permit = self
-            .remote_limit
-            .acquire()
-            .await
-            .expect("pinned range semaphore is never closed");
+        let _permit = crate::statement_waits::acquire_gate(
+            &self.remote_limit,
+            crate::statement_waits::WaitKind::ObjectRangeGate,
+        )
+        .await
+        .expect("pinned range semaphore is never closed");
         self.counters
             .remote_requests
             .fetch_add(1, Ordering::Relaxed);
@@ -3676,6 +4942,53 @@ impl PinnedObjectRangeSource {
         Ok(bytes)
     }
 }
+
+/// Group sorted, non-overlapping `blocks` into spans: a gap above `max_gap`
+/// or a span above `span_bytes` starts a new one. Returns index ranges.
+fn group_blocks(blocks: &[Range<u64>], span_bytes: u64, max_gap: u64) -> Vec<Range<usize>> {
+    let mut groups: Vec<Range<usize>> = Vec::new();
+    let mut start = 0usize;
+    for index in 1..=blocks.len() {
+        let split = index == blocks.len()
+            || blocks[index].start.saturating_sub(blocks[index - 1].end) > max_gap
+            || blocks[index].end - blocks[start].start > span_bytes.max(1);
+        if split {
+            if start < index {
+                groups.push(start..index);
+            }
+            start = index;
+        }
+    }
+    groups
+}
+
+/// Write each of `extents` (sub-ranges of `span`, whose bytes are `wire`)
+/// to the device only. A refusal (admission, a full queue) is only a later
+/// miss.
+fn persist_extents(
+    cache: &ImmutableRangeCache,
+    path: &str,
+    token: &str,
+    span: &Range<u64>,
+    wire: &Bytes,
+    extents: &[Range<u64>],
+) {
+    for extent in extents {
+        if extent.start < span.start || extent.end > span.end {
+            continue;
+        }
+        let start = (extent.start - span.start) as usize;
+        let end = (extent.end - span.start) as usize;
+        if end > wire.len() {
+            continue;
+        }
+        let _ = cache.insert_disk_only(path, token, extent.clone(), wire.slice(start..end));
+    }
+}
+
+/// Device extents [`PinnedObjectRangeSource::ranges_from_extents`] reads at
+/// once.
+const EXTENT_LOOKUP_CONCURRENCY: usize = 64;
 
 /// Cached-block lookups [`PinnedObjectRangeSource::read_blocks_coalesced`]
 /// keeps in flight (`NAMIDB_RANGE_CACHE_PROBE_CONCURRENCY`, default 16; `1`
@@ -4298,12 +5611,51 @@ pub fn shared_range_cache_snapshot() -> Option<SharedRangeCacheSnapshot> {
             memory_usage_bytes: cache.memory_usage_bytes(),
             write_buffer_reservation_bytes: cache.write_buffer_reservation_bytes(),
             disk_index_estimate_bytes: cache.disk_index_estimate_bytes(),
+            disk_index_full_estimate_bytes: cache.disk_index_full_estimate_bytes(),
+            disk_index_entries: cache.disk_index_usage().0,
             disk_capacity_bytes: cache.disk_capacity_bytes(),
             disk_read_bytes: cache.disk_read_bytes(),
             disk_write_bytes: cache.disk_write_bytes(),
             stats: cache.stats(),
             device: cache.device_stats(),
         })
+}
+
+/// Move the shared range cache's RAM budget (3.8, [`crate::cache_governor`]),
+/// without initializing it. Returns whether the tier was resized.
+pub(crate) fn set_shared_range_cache_ram_budget(bytes: usize) -> bool {
+    SHARED_RANGE_CACHE
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|cache| cache.set_ram_budget(bytes))
+}
+
+/// What the elastic cache budget (3.8) reads of the shared range cache, when
+/// it is open and serving: `(RAM budget in effect, RAM tier capacity, RAM
+/// tier usage, lookups the RAM tier did not answer, all lookups)`.
+pub(crate) fn shared_range_cache_elastic_view() -> Option<(usize, usize, usize, u64, u64)> {
+    let cache = SHARED_RANGE_CACHE.get().and_then(Option::as_ref)?;
+    if !cache.is_ready() {
+        return None;
+    }
+    let stats = cache.stats();
+    let missed = stats.disk_hits.saturating_add(stats.misses);
+    Some((
+        cache.ram_budget_now_bytes(),
+        cache.memory_capacity_bytes(),
+        cache.memory_usage_bytes(),
+        missed,
+        missed.saturating_add(stats.memory_hits),
+    ))
+}
+
+/// Shed about `bytes` from the shared range cache's RAM tier (3.8), without
+/// initializing it. Returns the bytes released.
+pub(crate) fn shed_shared_range_cache_memory(bytes: usize) -> usize {
+    SHARED_RANGE_CACHE
+        .get()
+        .and_then(Option::as_ref)
+        .map_or(0, |cache| cache.shed_memory(bytes))
 }
 
 /// Reclaim the shared range cache's RAM tier without initializing it and
@@ -4814,6 +6166,30 @@ mod tests {
 
     use super::*;
 
+    /// The per-object cap settings read 1-1024, keep the default
+    /// when unset or malformed (a test-only variable name: the real ones are
+    /// read once per process).
+    #[test]
+    fn object_read_caps_parse_their_setting() {
+        const NAME: &str = "NAMIDB_TEST_RW12_OBJECT_READS";
+        std::env::remove_var(NAME);
+        assert_eq!(object_reads_from_env(NAME, 128), 128);
+        for (raw, want) in [
+            ("64", 64),
+            (" 512 ", 512),
+            ("0", 1),
+            ("5000", 1024),
+            ("x", 128),
+            ("", 128),
+        ] {
+            std::env::set_var(NAME, raw);
+            assert_eq!(object_reads_from_env(NAME, 128), want, "{raw:?}");
+        }
+        std::env::remove_var(NAME);
+        assert_eq!(MAX_PINNED_OBJECT_SMALL_READS, 128);
+        assert_eq!(MAX_PINNED_OBJECT_RANGE_READS, 16);
+    }
+
     fn memory_config(bytes: usize) -> RangeCacheConfig {
         let mut config = RangeCacheConfig::memory_only(bytes);
         config.max_entry_bytes = bytes / 2;
@@ -4883,6 +6259,52 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// 3.8 (elastic cache budget): moving the RAM budget resizes the RAM
+    /// tier at once (evicting down when it shrinks), a shed releases bytes
+    /// and keeps the capacity, and the configured budget comes back.
+    #[tokio::test]
+    async fn the_ram_budget_moves_and_sheds_without_changing_the_configuration() {
+        let cache = ImmutableRangeCache::open(memory_config(256 * 1024))
+            .await
+            .unwrap();
+        let configured = cache.memory_capacity_bytes();
+        assert_eq!(cache.ram_budget_now_bytes(), 256 * 1024);
+        for i in 0..48u64 {
+            let value = Bytes::from(vec![i as u8; 4096]);
+            assert!(cache
+                .insert(&format!("objects/{i}"), "v1", 0..4096, value)
+                .unwrap());
+        }
+        let full = cache.memory_usage_bytes();
+        assert!(full > 128 * 1024, "{full}");
+
+        assert!(cache.set_ram_budget(64 * 1024));
+        assert_eq!(cache.ram_budget_now_bytes(), 64 * 1024);
+        assert_eq!(cache.memory_capacity_bytes(), 64 * 1024);
+        assert!(cache.memory_usage_bytes() <= 64 * 1024);
+        assert!(!cache.set_ram_budget(64 * 1024), "already in effect");
+
+        assert!(cache.set_ram_budget(512 * 1024));
+        assert_eq!(cache.memory_capacity_bytes(), 512 * 1024);
+        for i in 0..96u64 {
+            let value = Bytes::from(vec![i as u8; 4096]);
+            cache
+                .insert(&format!("objects/{i}"), "v1", 0..4096, value)
+                .unwrap();
+        }
+        let grown = cache.memory_usage_bytes();
+        assert!(grown > 256 * 1024, "the borrowed room is used: {grown}");
+
+        let released = cache.shed_memory(128 * 1024);
+        assert!(released >= 64 * 1024, "{released}");
+        assert_eq!(cache.memory_capacity_bytes(), 512 * 1024);
+        assert!(cache.memory_usage_bytes() <= grown - released + 4096 + 64);
+
+        assert!(cache.set_ram_budget(256 * 1024));
+        assert_eq!(cache.memory_capacity_bytes(), configured);
+        assert_eq!(cache.config().ram_budget_bytes, 256 * 1024);
     }
 
     #[tokio::test]
@@ -5324,12 +6746,25 @@ mod tests {
         for (range, bytes) in rows.iter().zip(&read) {
             assert_eq!(bytes, &slice(range));
         }
+        // 3.8 accounting: three missing pages are three misses (not a probe
+        // miss and a read-through miss each) and one store fetch, the run's
+        // GET (not one per page).
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.misses, stats.outer_fetches, stats.memory_hits),
+            (3, 1, 0)
+        );
         // Admitted as Fine pages: the per-page path now hits.
         source
             .read_ranges_as(&rows, ReadGranularity::Fine)
             .await
             .unwrap();
         assert_eq!(gets(), 1);
+        let stats = cache.stats();
+        assert_eq!(
+            (stats.misses, stats.outer_fetches, stats.memory_hits),
+            (3, 1, 3)
+        );
 
         // Pages 20 and 23 around a cached page 22: a gap of two pages (one
         // unneeded, one cached) reads through, so 20..24 is one run.
@@ -6257,6 +7692,420 @@ mod tests {
         assert!(tiny.validate().is_err());
     }
 
+    /// 3.8: a capacity whose full-device index would take more than half of
+    /// the RAM budget is lowered to half, even when it would fit (3.7 left
+    /// it), and the warning is the only effect on one that already fits.
+    #[test]
+    fn a_full_device_index_takes_at_most_half_of_the_ram_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = hybrid_config(directory.path());
+        // 2 MiB budget, 512 KiB of write buffers: 160 MiB of 16 KiB entries
+        // index into 1.3 MiB, which fits (3.7 kept it) but is over half.
+        config.disk_capacity_bytes = 160 * 1024 * 1024;
+        config.validate().expect("fits the budget");
+        let reserved = config.write_buffer_reservation_bytes() + config.disk_index_estimate_bytes();
+        assert!(reserved > config.ram_budget_bytes / 2 && reserved < config.ram_budget_bytes);
+        assert_eq!(
+            config.clamp_disk_capacity_to_index_room(),
+            Some(160 * 1024 * 1024)
+        );
+        let reserved = config.write_buffer_reservation_bytes() + config.disk_index_estimate_bytes();
+        assert!(reserved <= config.ram_budget_bytes / 2, "{reserved}");
+        config.validate().unwrap();
+    }
+
+    /// 3.8: the by-use reservation is 128 bytes per entry (or the measured
+    /// tables) plus a quarter plus the headroom, never more than the
+    /// full-device bound, which a device full of its smallest entries
+    /// reaches; `full` (and 3.5.4's options) keep the bound.
+    #[test]
+    fn the_index_reservation_is_bounded_by_the_full_device_estimate() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = hybrid_config(directory.path());
+        config.disk_capacity_bytes = 1 << 30;
+        config.index_reservation_headroom_bytes = 64 * 1024;
+        let full = config.disk_index_estimate_bytes();
+        let shards = FOYER_INDEX_SHARD_OVERHEAD_BYTES * FOYER_INDEXER_SHARDS;
+        assert_eq!(config.index_reservation_for(0, 0), 64 * 1024 + shards);
+        assert_eq!(
+            config.index_reservation_for(100, 0),
+            100 * 128 + 100 * 128 / 4 + 64 * 1024 + shards
+        );
+        // Tables larger than 128 bytes per entry are what is reserved.
+        assert_eq!(
+            config.index_reservation_for(100, 1 << 20),
+            (1 << 20) + (1 << 18) + 64 * 1024 + shards
+        );
+        // A device full of minimum-size entries reserves the full bound,
+        // and no count ever reserves more.
+        let device_full = config.disk_capacity_bytes / config.disk_min_entry_bytes();
+        assert_eq!(config.index_reservation_for(device_full, 0), full);
+        assert_eq!(config.index_reservation_for(usize::MAX, usize::MAX), full);
+        assert!(config.memory_capacity_with_index(64 * 1024) > config.memory_capacity_bytes());
+        assert_eq!(
+            config.memory_capacity_with_index(full),
+            config.memory_capacity_bytes()
+        );
+        for options in [
+            DeviceTierOptions {
+                index_reservation_by_use: false,
+                ..DeviceTierOptions::default()
+            },
+            DeviceTierOptions::v354(),
+        ] {
+            config.device = options;
+            assert_eq!(config.index_reservation_for(0, 0), full);
+        }
+    }
+
+    /// 3.8: an open hybrid cache reserves for the index what the device
+    /// holds, so its RAM tier starts near the whole budget, and the
+    /// reservation (and with it the RAM tier) follows the entries written
+    /// to the device, up to the full-device bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_index_reservation_follows_what_the_device_holds() {
+        let directory = disk_tempdir();
+        let mut config = hybrid_config(directory.path());
+        // 16 MiB budget, 128 MiB device of 4 KiB entries: a 4 MiB full
+        // index bound, so 3.7 kept about 11.4 MiB of RAM pages.
+        config.ram_budget_bytes = 16 * 1024 * 1024;
+        config.disk_capacity_bytes = 128 * 1024 * 1024;
+        config.device_min_entry_bytes = 4096;
+        config.device.preallocate = false;
+        config.index_reservation_headroom_bytes = 64 * 1024;
+        let full = config.disk_index_estimate_bytes();
+        let fixed_tier = config.memory_capacity_bytes();
+        let cache = ImmutableRangeCache::open(config.clone()).await.unwrap();
+        let RangeCacheBackend::Hybrid(hybrid) = &cache.cache else {
+            panic!("a hybrid cache");
+        };
+        let reserved = cache.disk_index_estimate_bytes();
+        assert!(reserved < 256 * 1024, "empty device reserves {reserved}");
+        assert_eq!(cache.disk_index_full_estimate_bytes(), full);
+        assert_eq!(
+            cache.memory_capacity_bytes(),
+            config.memory_capacity_with_index(reserved)
+        );
+        assert!(cache.memory_capacity_bytes() > fixed_tier + 3 * 1024 * 1024);
+        // The RAM tier really holds more than 3.7's (Foyer's `capacity()`
+        // keeps reporting the build-time value after a resize, so fill it).
+        let fill = |cache: &ImmutableRangeCache, salt: &str| {
+            for i in 0..(24 * 1024 / 2) as u64 {
+                cache
+                    .insert(
+                        "objects/fill",
+                        salt,
+                        i * 2048..(i + 1) * 2048,
+                        Bytes::from(vec![7u8; 2048]),
+                    )
+                    .unwrap();
+            }
+        };
+        fill(&cache, "a");
+        let usage = cache.memory_usage_bytes();
+        assert!(
+            usage > fixed_tier && usage <= cache.memory_capacity_bytes(),
+            "{usage} resident, 3.7 tier {fixed_tier}, tier {}",
+            cache.memory_capacity_bytes()
+        );
+
+        // Write 4 KiB entries to the device, a batch at a time (a burst
+        // larger than the submit queue is dropped by design).
+        let mut written = 0u64;
+        for batch in 0..60u64 {
+            for i in 0..32u64 {
+                let start = (batch * 32 + i) * 4096;
+                cache
+                    .insert_disk_only(
+                        "objects/index",
+                        "v1",
+                        start..start + 4096,
+                        Bytes::from(vec![(i % 251) as u8; 4096]),
+                    )
+                    .unwrap();
+                written += 1;
+            }
+            tokio::time::timeout(Duration::from_secs(20), hybrid.storage().wait())
+                .await
+                .expect("the device flushed");
+        }
+        cache.refresh_index_reservation(true);
+        let (entries, heap) = cache.disk_index_usage();
+        assert!(
+            entries as u64 > written / 2 && entries as u64 <= written,
+            "{entries} of {written} entries indexed"
+        );
+        let grown = cache.disk_index_estimate_bytes();
+        assert_eq!(grown, config.index_reservation_for(entries, heap));
+        assert!(grown >= entries * FOYER_INDEX_BYTES_PER_ENTRY && grown <= full);
+        assert!(grown > reserved);
+        assert_eq!(
+            cache.memory_capacity_bytes(),
+            config.memory_capacity_with_index(grown)
+        );
+        fill(&cache, "b");
+        assert!(cache.memory_usage_bytes() <= cache.memory_capacity_bytes());
+        // The rate limit keeps a second refresh from running at once.
+        let resizes = cache.index.resizes.load(Ordering::Relaxed);
+        cache.refresh_index_reservation(false);
+        assert_eq!(cache.index.resizes.load(Ordering::Relaxed), resizes);
+        cache.close().await.unwrap();
+
+        // `full` keeps 3.7's fixed reservation.
+        let directory = disk_tempdir();
+        let mut fixed = config.clone();
+        fixed.disk_path = Some(directory.path().to_path_buf());
+        fixed.device.index_reservation_by_use = false;
+        let cache = ImmutableRangeCache::open(fixed).await.unwrap();
+        assert_eq!(cache.disk_index_estimate_bytes(), full);
+        assert_eq!(cache.memory_capacity_bytes(), fixed_tier);
+        cache.close().await.unwrap();
+    }
+
+    #[test]
+    fn extents_are_aligned_and_the_last_one_takes_the_tail() {
+        const K: u64 = 1024;
+        let mut config = RangeCacheConfig::hybrid(64 << 20, "/nonexistent", 1 << 30);
+        config.max_entry_bytes = 1 << 20;
+        config.page_size_bytes = 256 * 1024;
+        config.write_buffer_bytes = 4 << 20;
+        assert_eq!(config.disk_min_entry_bytes(), 64 * 1024);
+        assert_eq!(config.extent_unit_bytes(), 64 * 1024);
+        let size = 1000 * K;
+        // Fixed offsets: every byte of an extent maps to the same one.
+        assert_eq!(config.extent_at(0, size), Some(0..64 * K));
+        assert_eq!(config.extent_at(64 * K - 1, size), Some(0..64 * K));
+        assert_eq!(config.extent_at(64 * K, size), Some(64 * K..128 * K));
+        // 1000 KiB = 15 whole extents and a 40 KiB tail, which the last
+        // extent takes: 896..1000 KiB.
+        assert_eq!(config.extent_at(900 * K, size), Some(896 * K..size));
+        assert_eq!(config.extent_at(960 * K, size), Some(896 * K..size));
+        assert_eq!(config.extent_at(size, size), None);
+        // An object shorter than one extent has none.
+        assert_eq!(config.extent_at(0, 63 * K), None);
+        assert_eq!(config.extent_at(0, 64 * K), Some(0..64 * K));
+        // A tail extent the device cannot take (above its largest entry) is
+        // not an extent.
+        config.max_entry_bytes = 100 * 1024;
+        assert_eq!(config.extent_at(900 * K, size), None);
+        assert_eq!(config.extent_at(800 * K, size), Some(768 * K..832 * K));
+        // A larger configured extent; never below the smallest device entry.
+        config.max_entry_bytes = 1 << 20;
+        config.device.extent_bytes = 256 * 1024;
+        assert_eq!(config.extent_at(300 * K, size), Some(256 * K..512 * K));
+        config.device.extent_bytes = 4 * 1024;
+        assert_eq!(config.extent_unit_bytes(), 64 * 1024);
+        // 3.5.4 had no extents.
+        assert!(!DeviceTierOptions::v354().small_entry_extents);
+        assert!(DeviceTierOptions::default().small_entry_extents);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_small_read_across_an_extent_boundary_uses_both_extents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = hybrid_config(dir.path());
+        config.device.extent_bytes = 16 * 1024;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
+        assert!(cache.extents_enabled());
+        let size = 100 * 1024;
+        let pair = cache.extents_for(&(16 * 1024 - 10..16 * 1024 + 10), size);
+        assert_eq!(pair, Some((0..16 * 1024, Some(16 * 1024..32 * 1024))));
+        assert_eq!(
+            cache.extents_for(&(1000..2000), size),
+            Some((0..16 * 1024, None))
+        );
+        // The 4 KiB tail belongs to the last extent (80..100 KiB).
+        assert_eq!(
+            cache.extents_for(&(99 * 1024..100 * 1024), size),
+            Some((80 * 1024..100 * 1024, None))
+        );
+        // A device-sized read is its own device entry.
+        assert_eq!(cache.extents_for(&(0..16 * 1024), size), None);
+        cache.close().await.unwrap();
+    }
+
+    #[test]
+    fn range_cache_eviction_parses_its_spellings() {
+        assert_eq!(
+            RangeCacheEviction::parse(" S3FIFO "),
+            Some(RangeCacheEviction::S3Fifo)
+        );
+        assert_eq!(
+            RangeCacheEviction::parse("s3-fifo"),
+            Some(RangeCacheEviction::S3Fifo)
+        );
+        assert_eq!(
+            RangeCacheEviction::parse("lru"),
+            Some(RangeCacheEviction::Lru)
+        );
+        assert_eq!(
+            RangeCacheEviction::parse(" Auto "),
+            Some(RangeCacheEviction::Auto)
+        );
+        assert_eq!(RangeCacheEviction::parse("lfu"), None);
+        for eviction in [
+            RangeCacheEviction::Auto,
+            RangeCacheEviction::Lru,
+            RangeCacheEviction::S3Fifo,
+        ] {
+            assert_eq!(RangeCacheEviction::parse(eviction.as_str()), Some(eviction));
+        }
+    }
+
+    /// By default a RAM tier below `S3FIFO_MIN_RAM_TIER_BYTES` in front of
+    /// a local store (or an unknown one) evicts with LRU (3.7; S3-FIFO's
+    /// eviction under the shard lock made a 1 GiB engine's vector searches
+    /// slower than 3.7), a larger one with S3-FIFO; an explicit policy is
+    /// kept whatever the size.
+    #[tokio::test]
+    async fn default_eviction_follows_the_ram_tier_size() {
+        assert_eq!(DEFAULT_RANGE_CACHE_EVICTION, RangeCacheEviction::Auto);
+        assert_eq!(
+            RangeCacheConfig::memory_only(64 * 1024 * 1024).eviction,
+            RangeCacheEviction::Auto
+        );
+        let auto = RangeCacheEviction::Auto;
+        for store in [StoreLocality::Local, StoreLocality::Unknown] {
+            assert_eq!(
+                auto.resolve(40 * 1024 * 1024, store),
+                RangeCacheEviction::Lru
+            );
+            assert_eq!(
+                auto.resolve(S3FIFO_MIN_RAM_TIER_BYTES - 1, store),
+                RangeCacheEviction::Lru
+            );
+            assert_eq!(
+                auto.resolve(S3FIFO_MIN_RAM_TIER_BYTES, store),
+                RangeCacheEviction::S3Fifo
+            );
+        }
+        for size in [1024 * 1024, S3FIFO_MIN_RAM_TIER_BYTES] {
+            for store in [
+                StoreLocality::Local,
+                StoreLocality::Remote,
+                StoreLocality::Unknown,
+            ] {
+                for eviction in [RangeCacheEviction::Lru, RangeCacheEviction::S3Fifo] {
+                    assert_eq!(eviction.resolve(size, store), eviction);
+                }
+            }
+        }
+        // The opened cache runs (and reports) the resolved policy.
+        let mut config = memory_config(2 * 1024 * 1024);
+        config.store = StoreLocality::Local;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
+        assert_eq!(cache.config().eviction, RangeCacheEviction::Lru);
+        cache.close().await.unwrap();
+        let mut config = memory_config(2 * 1024 * 1024);
+        config.store = StoreLocality::Local;
+        config.eviction = RangeCacheEviction::S3Fifo;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
+        assert_eq!(cache.config().eviction, RangeCacheEviction::S3Fifo);
+        cache.close().await.unwrap();
+    }
+
+    /// In front of a remote object store the default is S3-FIFO at every
+    /// tier size (a miss costs a request: S3-FIFO's higher hit ratio wins
+    /// there); `lru` set explicitly still wins. The kind of store comes from
+    /// the store's URI.
+    #[tokio::test]
+    async fn default_eviction_is_s3fifo_in_front_of_an_object_store() {
+        let auto = RangeCacheEviction::Auto;
+        for size in [
+            1024 * 1024,
+            40 * 1024 * 1024,
+            S3FIFO_MIN_RAM_TIER_BYTES - 1,
+            S3FIFO_MIN_RAM_TIER_BYTES,
+            4 * S3FIFO_MIN_RAM_TIER_BYTES,
+        ] {
+            assert_eq!(
+                auto.resolve(size, StoreLocality::Remote),
+                RangeCacheEviction::S3Fifo,
+                "{size}"
+            );
+            assert_eq!(
+                RangeCacheEviction::Lru.resolve(size, StoreLocality::Remote),
+                RangeCacheEviction::Lru
+            );
+        }
+        let mut config = memory_config(2 * 1024 * 1024);
+        config.store = StoreLocality::Remote;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
+        assert_eq!(cache.config().eviction, RangeCacheEviction::S3Fifo);
+        cache.close().await.unwrap();
+        let mut config = memory_config(2 * 1024 * 1024);
+        config.store = StoreLocality::Remote;
+        config.eviction = RangeCacheEviction::Lru;
+        let cache = ImmutableRangeCache::open(config).await.unwrap();
+        assert_eq!(cache.config().eviction, RangeCacheEviction::Lru);
+        cache.close().await.unwrap();
+
+        for (uri, kind) in [
+            ("s3://bucket/prefix?ns=t", StoreLocality::Remote),
+            ("S3://bucket?ns=t", StoreLocality::Remote),
+            ("gs://bucket?ns=t", StoreLocality::Remote),
+            ("az://account/container?ns=t", StoreLocality::Remote),
+            ("file:///data?ns=t", StoreLocality::Local),
+            ("memory://t", StoreLocality::Local),
+            ("ftp://elsewhere", StoreLocality::Unknown),
+            ("not a uri", StoreLocality::Unknown),
+        ] {
+            assert_eq!(StoreLocality::of_uri(uri), kind, "{uri}");
+        }
+    }
+
+    /// Both RAM-tier policies keep the weight bound and serve hits, and the
+    /// tier never has a shard smaller than its largest entry.
+    #[tokio::test]
+    async fn both_eviction_policies_bound_the_ram_tier() {
+        for eviction in [RangeCacheEviction::Lru, RangeCacheEviction::S3Fifo] {
+            let mut config = memory_config(2 * 1024 * 1024);
+            config.eviction = eviction;
+            config.max_entry_bytes = 64 * 1024;
+            config.page_size_bytes = 64 * 1024;
+            let cache = ImmutableRangeCache::open(config).await.unwrap();
+            for round in 0..3u64 {
+                for i in 0..64u64 {
+                    let range = i * 65_536..(i + 1) * 65_536;
+                    let value = Bytes::from(vec![(i % 251) as u8; 65_536]);
+                    let fetched = cache
+                        .get_or_fetch("objects/evict", "v1", range, move || async move {
+                            Ok::<_, anyhow::Error>(value)
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(fetched[0], (i % 251) as u8, "{eviction:?} round {round}");
+                }
+                assert!(
+                    cache.memory_usage_bytes() <= cache.memory_capacity_bytes(),
+                    "{eviction:?}: {} > {}",
+                    cache.memory_usage_bytes(),
+                    cache.memory_capacity_bytes()
+                );
+            }
+            // A small working set read again is served from RAM.
+            let before = cache.stats().memory_hits;
+            for _ in 0..4 {
+                for i in 0..4u64 {
+                    cache
+                        .get_or_fetch(
+                            "objects/evict",
+                            "v1",
+                            i * 65_536..(i + 1) * 65_536,
+                            || async { Ok::<_, anyhow::Error>(Bytes::from(vec![0u8; 65_536])) },
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            assert!(
+                cache.stats().memory_hits >= before + 12,
+                "{eviction:?}: {} hits",
+                cache.stats().memory_hits - before
+            );
+        }
+    }
+
     /// An NVMe directory that cannot be created, an invalid configuration
     /// and a directory held by another cache each open a RAM-only cache of
     /// the same budget, through which reads succeed.
@@ -6440,13 +8289,28 @@ mod tests {
             .collect();
         let block_bytes: usize = blocks.iter().map(|b| (b.end - b.start) as usize).sum();
         let resident_blocks = block_bytes + blocks.len() * STORAGE_KEY_BYTES;
-        for (options, span_resident) in [
-            (DeviceTierOptions::default(), false),
-            (DeviceTierOptions::v354(), true),
+        // 3.8 writes the two 64 KiB extents that hold the blocks, 3.7 the
+        // span itself, 3.5.4 kept the span resident.
+        let without_extents = DeviceTierOptions {
+            small_entry_extents: false,
+            ..DeviceTierOptions::default()
+        };
+        for (options, span_resident, device_entries) in [
+            (DeviceTierOptions::default(), false, 2),
+            (without_extents, false, 1),
+            (DeviceTierOptions::v354(), true, 0),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let mut config = hybrid_config(directory.path());
             config.device = options;
+            // One RAM shard with room for every block and the span: with
+            // several shards, which shard each key lands in follows the
+            // store token (new for every run), and a shard holding the span
+            // and some blocks could evict the span (seen once in a full
+            // run: 63,060 bytes resident, the blocks without the span).
+            config.memory_shards = 1;
+            config.ram_budget_bytes = 4 * 1024 * 1024;
+            assert!(config.memory_capacity_bytes() >= 2 * (resident_blocks + 60_000));
             let cache = ImmutableRangeCache::open(config.clone()).await.unwrap();
             let source = PinnedObjectRangeSource::from_meta_with_cache(
                 store.clone(),
@@ -6463,7 +8327,7 @@ mod tests {
                 assert!(usage >= resident_blocks + 60_000, "{options:?}: {usage}");
             } else {
                 assert!(usage <= resident_blocks + 4096, "{options:?}: {usage}");
-                assert_eq!(cache.device_stats().disk_only_inserts, 1);
+                assert_eq!(cache.device_stats().disk_only_inserts, device_entries);
             }
             cache.close().await.unwrap();
             drop(source);

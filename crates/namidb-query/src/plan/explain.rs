@@ -462,7 +462,29 @@ fn write_header(plan: &LogicalPlan, out: &mut String) {
             }
         }
         LogicalPlan::Filter { predicate, .. } => {
-            let _ = write!(out, "Filter ({})", predicate);
+            // 3.8: the tolerant pushed copy of a filter on a computed alias
+            // (`optimize::pushdown`) shows as `(prefilter) (...)`; the filter
+            // itself stays above.
+            let terms = crate::optimize::split_and_terms(predicate);
+            let (copies, plain): (Vec<_>, Vec<_>) = terms
+                .iter()
+                .partition(|term| crate::optimize::pushdown::is_tolerant_copy(term));
+            if copies.is_empty() {
+                let _ = write!(out, "Filter ({})", predicate);
+            } else {
+                out.push_str("Filter");
+                if !plain.is_empty() {
+                    let plain: Vec<String> = plain.iter().map(|t| format!("({t})")).collect();
+                    let _ = write!(out, " ({})", plain.join(" AND "));
+                }
+                for copy in copies {
+                    if let crate::parser::ast::ExpressionKind::FunctionCall { args, .. } =
+                        &copy.kind
+                    {
+                        let _ = write!(out, " (prefilter) ({})", args[0]);
+                    }
+                }
+            }
         }
         LogicalPlan::Project {
             items,
@@ -1114,6 +1136,8 @@ pub fn explain_plan_lines(
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     if !parsed.explain_raw {
         collect_route_notes(plan, snapshot, &mut lines);
+        // 3.8: nodes bound below a grouping or top-k and hydrated above it.
+        lines.extend(crate::exec::late_bind::explain_notes(plan));
     }
     lines
 }
@@ -1277,7 +1301,7 @@ mod tests {
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let project = LogicalPlan::Project {
             input: Box::new(expand),
@@ -1327,7 +1351,7 @@ TopN keys=[b DESC] limit=10
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let s = explain(&p);
         assert!(s.starts_with("OptionalExpand"));
@@ -1387,7 +1411,7 @@ TopN keys=[b DESC] limit=10
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let s = explain_verbose(&plan, &cat);
         assert!(s.starts_with("# Estimated rows: 500"));
@@ -1522,7 +1546,7 @@ TopN keys=[b DESC] limit=10
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let tree = explain_tree(&expand);
         assert_eq!(
@@ -1556,7 +1580,7 @@ TopN keys=[b DESC] limit=10
             back_reference: false,
             shortest: ShortestMode::None,
             path_binding: None,
-            unique_rels: vec![],
+            unique_rels: crate::plan::UniqueRels::new(),
         };
         let tree = explain_tree_verbose(&plan, &cat);
         assert_eq!(tree.estimated_rows, Some(500));

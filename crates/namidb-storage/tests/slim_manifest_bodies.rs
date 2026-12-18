@@ -1,4 +1,4 @@
-//! 3.7 S7: slimmer manifest bodies with no format change.
+//! Slimmer manifest bodies with no format change (3.7).
 //!
 //! - Adjacent proven-empty event ranges are merged whenever a search state
 //!   changes. The same workload with merging off (3.6 behaviour) and on
@@ -11,14 +11,15 @@
 //!   directions (an older writer appends to a merged list).
 //! - The bloat shape (many flushes that leave the indexes unchanged, no delta
 //!   segments) shrinks to the predicted size.
-//! - Commits and flushes make the same requests in the same rounds.
+//! - Commits and flushes make the same requests in the same dependent
+//!   rounds (counted, not timed).
 #![cfg(all(feature = "vector-index", feature = "text-index"))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::stream::BoxStream;
 use namidb_core::id::{NamespaceId, NodeId};
@@ -355,7 +356,11 @@ async fn merging_changes_no_answer_event_or_segment() {
     let mut runs = Vec::new();
     for merged in [false, true] {
         set_merge_empty_ranges_override(Some(merged));
-        let ns = paths(if merged { "s7-diff-on" } else { "s7-diff-off" });
+        let ns = paths(if merged {
+            "slim-diff-on"
+        } else {
+            "slim-diff-off"
+        });
         let mut writer = open_indexed(store.clone(), &ns, 120).await;
         let mut events = 0;
         let mut trace = Vec::new();
@@ -406,7 +411,7 @@ async fn rebases_accept_merged_lists_and_answer_exactly() {
     init();
     set_merge_empty_ranges_override(Some(true));
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let ns = paths("s7-rebase");
+    let ns = paths("slim-rebase");
     let mut writer = open_indexed(store.clone(), &ns, 120).await;
     let mut events = 0;
     for r in 0..4u64 {
@@ -518,7 +523,7 @@ async fn layouts_change_in_both_directions() {
     let _serial = SERIAL.lock().await;
     init();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let ns = paths("s7-layouts");
+    let ns = paths("slim-layouts");
     set_merge_empty_ranges_override(Some(false));
     let mut writer = open_indexed(store.clone(), &ns, 120).await;
     let mut events = 0;
@@ -603,7 +608,11 @@ async fn the_bloat_shape_shrinks_as_predicted() {
     for slim in [false, true] {
         set_merge_empty_ranges_override(Some(slim));
         set_stat_string_cap_override(Some(if slim { 64 } else { 0 }));
-        let ns = paths(if slim { "s7-bloat-on" } else { "s7-bloat-off" });
+        let ns = paths(if slim {
+            "slim-bloat-on"
+        } else {
+            "slim-bloat-off"
+        });
         let mut writer = open_indexed(store.clone(), &ns, 60).await;
         for n in 0..flushes {
             writer.upsert_node("Event", node(2, n), &event(n)).unwrap();
@@ -864,8 +873,13 @@ fn profile(log: &[Request]) -> BTreeMap<String, usize> {
 }
 
 /// Commits and flushes make the same requests, in the same number of
-/// dependent rounds, with merging and the string cap on as off; at 30 ms per
-/// request they take the same time, and the body PUT is smaller.
+/// dependent rounds, with merging and the string cap on as off, and the body
+/// PUT is smaller. With a fixed latency per request, a commit or flush takes
+/// its number of dependent rounds times that latency, so equal rounds mean
+/// equal latency; the test counts them instead of timing them, which a
+/// loaded machine cannot disturb (the timed check it replaces failed once
+/// under a loaded test run). The 30 ms passes keep the requests of one round
+/// overlapping, so the round count sees the real concurrency.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn commits_and_flushes_gain_no_request_and_no_round() {
     let _serial = SERIAL.lock().await;
@@ -875,7 +889,7 @@ async fn commits_and_flushes_gain_no_request_and_no_round() {
         set_merge_empty_ranges_override(Some(slim));
         set_stat_string_cap_override(Some(if slim { 64 } else { 0 }));
         let store = RecordingStore::new();
-        let ns = paths(if slim { "s7-req-on" } else { "s7-req-off" });
+        let ns = paths(if slim { "slim-req-on" } else { "slim-req-off" });
         let mut writer = open_indexed(store.clone(), &ns, 60).await;
         for n in 0..40u64 {
             writer.upsert_node("Event", node(2, n), &event(n)).unwrap();
@@ -888,20 +902,16 @@ async fn commits_and_flushes_gain_no_request_and_no_round() {
                 .upsert_node("Event", node(2, 100 + i as u64), &event(100 + i as u64))
                 .unwrap();
             store.start(latency);
-            let t = Instant::now();
             writer.commit_batch().await.unwrap();
-            let commit_time = t.elapsed();
             let commit = store.stop();
             // An empty flush (one merged range per index on the slim side).
             writer
                 .upsert_node("Event", node(2, 200 + i as u64), &event(200 + i as u64))
                 .unwrap();
             store.start(latency);
-            let t = Instant::now();
             writer.flush(schema()).await.unwrap();
-            let flush_time = t.elapsed();
             let flush = store.stop();
-            measured.push((commit, commit_time, flush, flush_time));
+            measured.push((commit, flush));
         }
         results.push(measured);
     }
@@ -914,42 +924,20 @@ async fn commits_and_flushes_gain_no_request_and_no_round() {
                 .map(|r| r.bytes)
                 .sum::<u64>()
         };
-        for (what, a, b) in [("commit", &off.0, &on.0), ("flush", &off.2, &on.2)] {
+        for (what, a, b) in [("commit", &off.0, &on.0), ("flush", &off.1, &on.1)] {
             assert_eq!(profile(a), profile(b), "{what} {i}: request kinds differ");
             assert_eq!(a.len(), b.len(), "{what} {i}: request count differs");
             assert_eq!(rounds(a), rounds(b), "{what} {i}: dependent rounds differ");
             assert!(body(b) <= body(a), "{what} {i}: body grew");
         }
         eprintln!(
-            "pass {i}: commit {} req/{} rounds off {:?} on {:?}; flush {} req/{} rounds off \
-             {:?} on {:?}; flush body off {} B on {} B",
+            "pass {i}: commit {} req/{} rounds; flush {} req/{} rounds; flush body off {} B on {} B",
             on.0.len(),
             rounds(&on.0),
-            off.1,
-            on.1,
-            on.2.len(),
-            rounds(&on.2),
-            off.3,
-            on.3,
-            body(&off.2),
-            body(&on.2)
+            on.1.len(),
+            rounds(&on.1),
+            body(&off.1),
+            body(&on.1)
         );
-        if i > 0 {
-            // 30 ms per request: the same rounds take the same time, within
-            // scheduling noise.
-            let slack = Duration::from_millis(60);
-            assert!(
-                on.1 <= off.1 + slack,
-                "commit {i}: {:?} vs {:?}",
-                on.1,
-                off.1
-            );
-            assert!(
-                on.3 <= off.3 + slack,
-                "flush {i}: {:?} vs {:?}",
-                on.3,
-                off.3
-            );
-        }
     }
 }

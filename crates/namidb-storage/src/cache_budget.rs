@@ -51,6 +51,67 @@ pub const TEXT_BLOCK_SHARE_DIVISOR: usize = 8;
 
 const CACHE_TIER_COUNT: usize = 12;
 
+/// Tier names in [`CacheCapacities::as_array`] order (the `cache_tiers`
+/// names of the same tiers).
+const CACHE_TIER_NAMES: [&str; CACHE_TIER_COUNT] = [
+    "sst_bodies",
+    "node_row_groups",
+    "property_sidecars",
+    "sst_metadata",
+    "edge_streams",
+    "edge_readers",
+    "bloom_filters",
+    "search_indexes",
+    "cache_path_registry",
+    "range_pages",
+    "node_views",
+    "adjacency",
+];
+
+/// Working floor of each proportional tier when the requests do not fit
+/// the budget `max_bytes` they are fitted into (3.8), in
+/// [`CacheCapacities::as_array`] order: raw bodies and edge readers
+/// `min(128 MiB, max/16)`, SST metadata and bloom filters
+/// `min(64 MiB, max/32)`, the path registry `min(32 MiB, max/64)`, the
+/// decoded search indexes `min(256 MiB, max/8)`; `0` for the other tiers.
+/// Fitted purely in proportion to the legacy requests, a small maximum left
+/// these tiers below what one working set of SST headers, filters and
+/// decoded indexes needs, and every statement re-read them from the store
+/// (graph reads on a 32 GiB engine made 3.3 store GETs per query with 9,390
+/// bloom misses to 346 hits). Together the floors take under a third of the
+/// budget, so the other tiers keep the rest in proportion.
+fn tier_floors(max_bytes: usize) -> [usize; CACHE_TIER_COUNT] {
+    const MIB: usize = 1024 * 1024;
+    let mut floors = [0usize; CACHE_TIER_COUNT];
+    floors[0] = (128 * MIB).min(max_bytes / 16);
+    floors[3] = (64 * MIB).min(max_bytes / 32);
+    floors[5] = (128 * MIB).min(max_bytes / 16);
+    floors[6] = (64 * MIB).min(max_bytes / 32);
+    floors[7] = (256 * MIB).min(max_bytes / 8);
+    floors[8] = (32 * MIB).min(max_bytes / 64);
+    floors
+}
+
+/// One tier with a working floor (3.8; see `tier_floors`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheTierFloor {
+    /// The tier's `cache_tiers` name.
+    pub tier: &'static str,
+    /// The floor in the resolved plan.
+    pub floor_bytes: usize,
+    /// The tier's resolved capacity.
+    pub capacity_bytes: usize,
+}
+
+impl CacheTierFloor {
+    /// An enabled tier left below its floor: only an explicit budget below
+    /// the floor does that (a proportional share never goes below it, and a
+    /// tier that is off has no capacity at all).
+    pub fn is_below(&self) -> bool {
+        self.capacity_bytes > 0 && self.capacity_bytes < self.floor_bytes
+    }
+}
+
 /// Effective capacities after applying the process-wide maximum.
 ///
 /// Individual fields are the hard admission ceilings used by their cache
@@ -86,6 +147,9 @@ pub struct CacheCapacities {
     /// before the other tiers are fitted; see
     /// [`projected_read_reservation`]. Not one of the proportional tiers.
     pub(crate) projected_read_bytes: usize,
+    /// Working floors of the proportional tiers in the budget they were
+    /// fitted into (3.8, see `tier_floors`), in `as_array` order.
+    pub(crate) floors: [usize; CACHE_TIER_COUNT],
 }
 
 impl CacheCapacities {
@@ -155,7 +219,7 @@ impl CacheCapacities {
                 "NAMIDB_CACHE_PATH_REGISTRY_BUDGET_MIB",
                 DEFAULT_PATH_REGISTRY_CACHE_BUDGET_MIB,
             ),
-            range_page_bytes: requested_ram_page_cache_bytes(),
+            range_page_bytes: requested_ram_page_cache_bytes_for(max_bytes),
             node_view_bytes: if node_enabled {
                 legacy_budget_bytes(
                     "NAMIDB_NODE_CACHE_BUDGET_MIB",
@@ -174,11 +238,19 @@ impl CacheCapacities {
                 0
             },
             projected_read_bytes: 0,
+            floors: [0; CACHE_TIER_COUNT],
         }
     }
 
+    /// Fit the requests into `max_bytes`: unchanged when they fit;
+    /// otherwise in proportion to the requests, except that no tier goes
+    /// below its working floor (`tier_floors`, at most its own request).
+    /// Floored tiers are fixed at their floor and the others share the rest
+    /// in proportion, repeated until no share is below its floor.
     fn scaled_to(mut self, max_bytes: usize) -> Self {
         self.max_bytes = max_bytes;
+        let floors = tier_floors(max_bytes);
+        self.floors = floors;
         let requested = self.as_array();
         let requested_total = requested
             .iter()
@@ -191,9 +263,34 @@ impl CacheCapacities {
             return self;
         }
 
+        let mut fixed = [false; CACHE_TIER_COUNT];
         let mut scaled = [0usize; CACHE_TIER_COUNT];
-        for (slot, requested_bytes) in scaled.iter_mut().zip(requested) {
-            *slot = ((requested_bytes as u128 * max_bytes as u128) / requested_total) as usize;
+        loop {
+            let fixed_bytes: usize = (0..CACHE_TIER_COUNT)
+                .filter(|&tier| fixed[tier])
+                .map(|tier| scaled[tier])
+                .sum();
+            let budget = max_bytes.saturating_sub(fixed_bytes);
+            let free_requested = (0..CACHE_TIER_COUNT)
+                .filter(|&tier| !fixed[tier])
+                .fold(0u128, |sum, tier| sum + requested[tier] as u128);
+            for tier in (0..CACHE_TIER_COUNT).filter(|&tier| !fixed[tier]) {
+                scaled[tier] = (requested[tier] as u128 * budget as u128)
+                    .checked_div(free_requested)
+                    .unwrap_or(0) as usize;
+            }
+            let mut newly_fixed = false;
+            for tier in 0..CACHE_TIER_COUNT {
+                let floor = floors[tier].min(requested[tier]);
+                if !fixed[tier] && scaled[tier] < floor {
+                    fixed[tier] = true;
+                    scaled[tier] = floor;
+                    newly_fixed = true;
+                }
+            }
+            if !newly_fixed {
+                break;
+            }
         }
 
         // Flooring loses fewer than CACHE_TIER_COUNT bytes. Assign those bytes
@@ -201,11 +298,11 @@ impl CacheCapacities {
         let mut remainder = max_bytes.saturating_sub(scaled.iter().sum());
         while remainder > 0 {
             let mut progressed = false;
-            for (slot, requested_bytes) in scaled.iter_mut().zip(requested) {
+            for (tier, (slot, requested_bytes)) in scaled.iter_mut().zip(requested).enumerate() {
                 if remainder == 0 {
                     break;
                 }
-                if *slot < requested_bytes {
+                if !fixed[tier] && *slot < requested_bytes {
                     *slot += 1;
                     remainder -= 1;
                     progressed = true;
@@ -216,7 +313,22 @@ impl CacheCapacities {
             }
         }
 
-        Self::from_array(max_bytes, scaled)
+        let mut resolved = Self::from_array(max_bytes, scaled);
+        resolved.floors = floors;
+        resolved
+    }
+
+    /// Every tier with a working floor, its floor and its capacity (3.8).
+    pub fn tier_floors(&self) -> Vec<CacheTierFloor> {
+        let capacities = self.as_array();
+        (0..CACHE_TIER_COUNT)
+            .filter(|&tier| self.floors[tier] > 0)
+            .map(|tier| CacheTierFloor {
+                tier: CACHE_TIER_NAMES[tier],
+                floor_bytes: self.floors[tier],
+                capacity_bytes: capacities[tier],
+            })
+            .collect()
     }
 
     /// [`Self::scaled_with_search_reservation`] with the node-view tier's
@@ -311,6 +423,7 @@ impl CacheCapacities {
             node_view_bytes: values[10],
             adjacency_bytes: values[11],
             projected_read_bytes: 0,
+            floors: [0; CACHE_TIER_COUNT],
         }
     }
 
@@ -528,6 +641,27 @@ pub fn validate_cache_configuration() -> Result<(), String> {
     Ok(())
 }
 
+/// 3.8: the process serves as a replica (`--role replica`): set by the
+/// server binary at boot, before any cache exists.
+static REPLICA_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Declare that this process serves only follower namespaces (3.8). The
+/// server binary calls it at boot for `--role replica`, before storage
+/// opens. The process-wide node-view cache is then never created (a
+/// replica reads node views through its followers' private caches), and
+/// those private caches share the node-view tier's place inside
+/// `NAMIDB_CACHE_MAX_BYTES` instead of each taking a budget of its own on
+/// top of it. Embedded users and tests that run primaries and followers in
+/// one process leave it unset and keep the 3.7 sizing.
+pub fn set_replica_process(replica: bool) {
+    REPLICA_PROCESS.store(replica, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_replica_process`] declared a replica process.
+pub fn replica_process() -> bool {
+    REPLICA_PROCESS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 3.7: the process memory ceiling (`NAMIDB_MEMORY_MAX_BYTES`, resolved)
 /// the server runs under, `0` when none; see [`set_memory_ceiling_bytes`].
 static MEMORY_CEILING_BYTES: std::sync::atomic::AtomicUsize =
@@ -547,6 +681,12 @@ pub const CACHE_MAX_FROM_CEILING_ENV: &str = "NAMIDB_CACHE_MAX_BYTES_FROM_CEILIN
 /// calls it once at startup; `0` means none.
 pub fn set_memory_ceiling_bytes(bytes: usize) {
     MEMORY_CEILING_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The process memory ceiling registered with [`set_memory_ceiling_bytes`]
+/// (`0` when none).
+pub fn memory_ceiling_bytes() -> usize {
+    MEMORY_CEILING_BYTES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The default aggregate cache limit: [`DEFAULT_CACHE_MAX_BYTES`], or less
@@ -616,21 +756,34 @@ pub fn search_index_cache_max_bytes() -> Option<usize> {
     }
 }
 
-/// Requested exact-byte RAM budget for immutable object-range pages.
-///
-/// An explicit `NAMIDB_RAM_PAGE_CACHE_MAX_BYTES` wins. When only the paired
-/// NVMe settings are present, a conservative 64 MiB request is supplied so
-/// the hybrid cache has a bounded memory/write-buffer tier. With no new
-/// settings this returns zero; see `default_ram_page_cache_request` for why
-/// that is still the default despite the paged read paths needing it.
+/// The range-page tier's default request is at least
+/// `1 / DEFAULT_RANGE_PAGE_SHARE_DIVISOR` of `NAMIDB_CACHE_MAX_BYTES` (3.8).
+pub const DEFAULT_RANGE_PAGE_SHARE_DIVISOR: usize = 4;
+
+/// Requested exact-byte RAM budget for immutable object-range pages under
+/// the current [`cache_max_bytes`]; see [`requested_ram_page_cache_bytes_for`].
 pub fn requested_ram_page_cache_bytes() -> usize {
+    requested_ram_page_cache_bytes_for(cache_max_bytes())
+}
+
+/// Requested exact-byte RAM budget for immutable object-range pages when the
+/// aggregate cache maximum is `max_bytes`.
+///
+/// An explicit `NAMIDB_RAM_PAGE_CACHE_MAX_BYTES` wins. Otherwise the request
+/// is the larger of [`DEFAULT_RAM_PAGE_CACHE_MAX_BYTES`] and a quarter of
+/// `max_bytes` (3.8; 3.7 asked for the fixed 1.5 GiB whatever the maximum,
+/// so a 77 GB maximum gave the range pages, which hold every paged read and
+/// the NVMe tier's RAM side, about 1.2 GB unless the operator set the tier
+/// by hand). Like every request it is then fitted into the maximum with the
+/// other tiers, so it never raises the process bound.
+pub fn requested_ram_page_cache_bytes_for(max_bytes: usize) -> usize {
     match parse_optional_exact_bytes(
         "NAMIDB_RAM_PAGE_CACHE_MAX_BYTES",
         std::env::var_os("NAMIDB_RAM_PAGE_CACHE_MAX_BYTES"),
         true,
     ) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => default_ram_page_cache_request(),
+        Ok(None) => default_ram_page_cache_request(max_bytes),
         Err(error) => {
             // Resolving to zero here would silently disable an explicitly
             // requested memory tier, which is the opposite of the operator's
@@ -640,12 +793,12 @@ pub fn requested_ram_page_cache_bytes() -> usize {
                 %error,
                 "invalid RAM page cache reservation; embedded caller bypassed startup validation"
             );
-            default_ram_page_cache_request()
+            default_ram_page_cache_request(max_bytes)
         }
     }
 }
 
-fn default_ram_page_cache_request() -> usize {
+fn default_ram_page_cache_request(max_bytes: usize) -> usize {
     // This tier SHOULD be on by default: the paged readers — V5/VG6 vector
     // bodies, FT4 postings, paged property indexes and the paged edge CSR —
     // serve point lookups out of small authenticated ranges, and without it
@@ -666,7 +819,7 @@ fn default_ram_page_cache_request() -> usize {
     // HEADs and bypass the cache (still exact), and byte/GET envelopes hold
     // because per-test namespaces give every object a unique cache key, so a
     // test's own first read is still a real store round trip.
-    DEFAULT_RAM_PAGE_CACHE_MAX_BYTES
+    DEFAULT_RAM_PAGE_CACHE_MAX_BYTES.max(max_bytes / DEFAULT_RANGE_PAGE_SHARE_DIVISOR)
 }
 
 /// Process-wide effective capacity plan. Environment configuration is sampled
@@ -697,6 +850,27 @@ pub fn shared_cache_capacities() -> CacheCapacities {
             projected_read_cache_bytes = capacities.projected_read_capacity_bytes(),
             "resolved process-wide cache capacities"
         );
+        // 3.8: the working floors of the proportional tiers. An explicit
+        // budget below its floor is honoured, with a warning: only the
+        // proportional split is held at the floors.
+        for floor in capacities.tier_floors() {
+            if floor.is_below() {
+                tracing::warn!(
+                    tier = floor.tier,
+                    capacity_bytes = floor.capacity_bytes,
+                    floor_bytes = floor.floor_bytes,
+                    "cache tier below its working floor: an explicit budget is smaller than \
+                     what one working set needs, expect repeated store reads"
+                );
+            } else {
+                tracing::info!(
+                    tier = floor.tier,
+                    capacity_bytes = floor.capacity_bytes,
+                    floor_bytes = floor.floor_bytes,
+                    "cache tier working floor"
+                );
+            }
+        }
         // adjacency_cache_bytes=0 reads like a budget-split bug in the field
         // (fourth field report, item 62); say why.
         if capacities.adjacency_capacity_bytes() == 0 {
@@ -729,9 +903,17 @@ pub fn shared_cache_usage_bytes() -> usize {
     let adjacency = crate::adjacency::shared_adjacency_cache()
         .as_ref()
         .map_or(0, |cache| cache.used_bytes());
+    // 3.8: in a replica process the followers' private node views hold the
+    // node-view share inside the maximum (`replica_node_views`).
+    let replica_nodes = if replica_process() {
+        crate::follower::private_node_cache_bytes().1
+    } else {
+        0
+    };
     let range_pages = crate::range_cache::shared_range_cache_usage_bytes();
     let label_members = crate::label_members::label_members_cache_bytes();
     sst.saturating_add(nodes)
+        .saturating_add(replica_nodes)
         .saturating_add(adjacency)
         .saturating_add(label_members)
         .saturating_add(range_pages)
@@ -928,6 +1110,100 @@ mod tests {
             256 * mib,
             512 * mib,
         ])
+    }
+
+    /// The default requests with both search features' 1 GiB.
+    fn default_requests_with_search() -> CacheCapacities {
+        let mut values = default_requests().as_array();
+        values[7] = 1024 * 1024 * 1024;
+        requested(values)
+    }
+
+    /// 3.8: at 64 MiB, 1 GiB and 14 GiB every floored tier keeps at least
+    /// its working floor (or its own smaller request), no tier exceeds its
+    /// request, and the sum stays within the maximum.
+    #[test]
+    fn every_tier_keeps_its_working_floor_when_requests_do_not_fit() {
+        let mib = 1024 * 1024;
+        for max in [64 * mib, 1024 * mib, 14 * 1024 * mib] {
+            let requests = default_requests_with_search().as_array();
+            let plan = default_requests_with_search().scaled_to(max);
+            assert!(plan.total_capacity_bytes() <= max, "{max}");
+            let floors = tier_floors(max);
+            for (tier, (capacity, request)) in plan.as_array().iter().zip(requests).enumerate() {
+                assert!(
+                    *capacity >= floors[tier].min(request),
+                    "{max}: tier {tier} got {capacity}, floor {}",
+                    floors[tier]
+                );
+                assert!(*capacity <= request, "{max}: tier {tier}");
+            }
+            assert!(plan.tier_floors().iter().all(|floor| !floor.is_below()));
+            assert_eq!(plan.tier_floors().len(), 6);
+        }
+        // At 64 MiB the floors are max/16, max/32, max/64 and max/8.
+        let plan = default_requests_with_search().scaled_to(64 * mib);
+        assert!(plan.sst_body_bytes >= 4 * mib && plan.edge_reader_bytes >= 4 * mib);
+        assert!(plan.sst_metadata_bytes >= 2 * mib && plan.bloom_filter_bytes >= 2 * mib);
+        assert!(plan.path_registry_bytes >= mib && plan.search_index_bytes >= 8 * mib);
+        // At 14 GiB they are capped at 128, 64, 32 and 256 MiB.
+        assert_eq!(
+            tier_floors(14 * 1024 * mib),
+            [
+                128 * mib,
+                0,
+                0,
+                64 * mib,
+                0,
+                128 * mib,
+                64 * mib,
+                256 * mib,
+                32 * mib,
+                0,
+                0,
+                0
+            ]
+        );
+        // Requests that fit are not raised to a floor.
+        let plan = requested([mib; CACHE_TIER_COUNT]).scaled_to(1024 * mib);
+        assert_eq!(plan.as_array(), [mib; CACHE_TIER_COUNT]);
+    }
+
+    /// 3.8: an explicit budget below its floor is honoured and reported.
+    #[test]
+    fn an_explicit_budget_below_its_floor_is_kept_and_reported() {
+        let mib = 1024 * 1024;
+        let mut values = default_requests_with_search().as_array();
+        values[6] = mib; // NAMIDB_BLOOM_FILTER_CACHE_BUDGET_MIB=1
+        let plan = requested(values).scaled_to(1024 * mib);
+        assert_eq!(plan.bloom_filter_bytes, mib);
+        let below: Vec<&str> = plan
+            .tier_floors()
+            .into_iter()
+            .filter(CacheTierFloor::is_below)
+            .map(|floor| floor.tier)
+            .collect();
+        assert_eq!(below, ["bloom_filters"]);
+        // A tier that is off is not below its floor.
+        values[6] = 0;
+        let plan = requested(values).scaled_to(1024 * mib);
+        assert!(plan.tier_floors().iter().all(|floor| !floor.is_below()));
+    }
+
+    /// 3.8: the range-page tier asks for a quarter of a large maximum and
+    /// for 3.7's 1.5 GiB under a small one.
+    #[test]
+    fn the_range_page_request_grows_with_the_maximum() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(
+            super::default_ram_page_cache_request(0),
+            DEFAULT_RAM_PAGE_CACHE_MAX_BYTES
+        );
+        assert_eq!(
+            super::default_ram_page_cache_request(gib),
+            DEFAULT_RAM_PAGE_CACHE_MAX_BYTES
+        );
+        assert_eq!(super::default_ram_page_cache_request(72 * gib), 18 * gib);
     }
 
     #[test]

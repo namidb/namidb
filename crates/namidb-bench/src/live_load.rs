@@ -156,7 +156,7 @@ impl Vocabulary {
             "lo", "mi", "re", "gi", "pu", "dor", "ar", "ti", "cu", "bo", "len", "fa", "pro", "ge",
             "ni", "vas", "qui", "mes",
         ];
-        let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x766f_6361_62);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x0076_6f63_6162);
         let mut words = Vec::with_capacity(size);
         let mut seen = std::collections::HashSet::with_capacity(size);
         while words.len() < size {

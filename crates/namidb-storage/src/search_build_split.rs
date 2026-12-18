@@ -1,5 +1,4 @@
-//! One node-scanned search base per pass when the corpus is large (3.6
-//! gate 3, C2).
+//! One node-scanned search base per pass when the corpus is large (3.6).
 //!
 //! A durable build checkpoint ([`crate::search_build`]) describes the state
 //! of exactly one builder. When several base builds were pending at once

@@ -51,8 +51,56 @@ use crate::wal::WalStore;
 /// Serializable mirror of [`MemOp`]. See module docs for the rationale.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WalOp {
-    Upsert(Vec<u8>),
+    Upsert(#[serde(with = "payload_bytes")] Vec<u8>),
     Tombstone,
+}
+
+/// The row payload of a [`WalOp::Upsert`] as one byte string rather than a
+/// sequence of `u8`. bincode writes both the same way (a `u64` length, then
+/// the bytes), so the WAL and memtable snapshot bytes are unchanged and every
+/// earlier release reads them; but a sequence is read and written one byte
+/// at a time through serde, which was about a third of the CPU time of a WAL
+/// replay (and, with that per-byte loop spilling its counters to the stack,
+/// up to 0.5 s more for 2,000,000 rows depending on where the process's
+/// stack happened to start). A format that writes byte strings as a list of
+/// numbers (JSON) still reads one back.
+mod payload_bytes {
+    use serde::de::{Deserializer, Error, SeqAccess, Visitor};
+    use serde::Serializer;
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        struct Payload;
+        impl<'de> Visitor<'de> for Payload {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a row payload (bytes)")
+            }
+
+            fn visit_bytes<E: Error>(self, bytes: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(bytes.to_vec())
+            }
+
+            fn visit_byte_buf<E: Error>(self, bytes: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(bytes)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes)
+            }
+        }
+        deserializer.deserialize_byte_buf(Payload)
+    }
 }
 
 /// Envelope written inside each [`crate::wal::WalRecord::payload`].
@@ -714,6 +762,94 @@ mod tests {
         let bytes = entry.encode().unwrap();
         let back = WalEntry::decode(&bytes).unwrap();
         assert_eq!(back, entry);
+    }
+
+    /// The payload is read as one byte string: bincode then reads it with a
+    /// single call to its reader, where a `Vec<u8>` read as a sequence took
+    /// one call per byte (the replay's hottest loop). The bytes on disk are
+    /// exactly what the sequence form wrote, both ways, so WALs and memtable
+    /// snapshots stay readable by 3.7.0 and this build reads theirs.
+    #[test]
+    fn wal_payload_is_read_in_one_piece_and_encodes_as_before() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        enum SequenceOp {
+            Upsert(Vec<u8>),
+            Tombstone,
+        }
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct SequenceEntry {
+            key: MemKey,
+            op: SequenceOp,
+            lsn: u64,
+        }
+        struct CountingReader<'a> {
+            bytes: &'a [u8],
+            reads: usize,
+        }
+        impl std::io::Read for CountingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                let n = buf.len().min(self.bytes.len());
+                buf[..n].copy_from_slice(&self.bytes[..n]);
+                self.bytes = &self.bytes[n..];
+                Ok(n)
+            }
+        }
+        for payload in [
+            Vec::new(),
+            b"x".to_vec(),
+            (0..=255u8).cycle().take(10_000).collect(),
+        ] {
+            let entry = WalEntry {
+                key: MemKey::Node { id: nid(9) },
+                op: WalOp::Upsert(payload.clone()),
+                lsn: 11,
+            };
+            let old = SequenceEntry {
+                key: MemKey::Node { id: nid(9) },
+                op: SequenceOp::Upsert(payload.clone()),
+                lsn: 11,
+            };
+            let bytes = entry.encode().unwrap();
+            let old_bytes = bincode::serialize(&old).unwrap();
+            assert_eq!(&bytes[..], &old_bytes[..], "the WAL bytes changed");
+            assert_eq!(WalEntry::decode(&old_bytes).unwrap(), entry);
+            assert_eq!(bincode::deserialize::<SequenceEntry>(&bytes).unwrap(), old);
+
+            let mut reader = CountingReader {
+                bytes: &bytes,
+                reads: 0,
+            };
+            let back: WalEntry = bincode::deserialize_from(&mut reader).unwrap();
+            assert_eq!(back, entry);
+            assert!(
+                reader.reads < 16,
+                "{} reads for a {}-byte payload",
+                reader.reads,
+                payload.len()
+            );
+        }
+        let tombstone = WalEntry {
+            key: MemKey::Node { id: nid(9) },
+            op: WalOp::Tombstone,
+            lsn: 12,
+        };
+        let old = SequenceEntry {
+            key: MemKey::Node { id: nid(9) },
+            op: SequenceOp::Tombstone,
+            lsn: 12,
+        };
+        assert_eq!(
+            &tombstone.encode().unwrap()[..],
+            &bincode::serialize(&old).unwrap()[..]
+        );
+        // A format that writes byte strings as a list of numbers.
+        let json = serde_json::to_string(&WalOp::Upsert(vec![1, 2, 255])).unwrap();
+        assert_eq!(json, r#"{"Upsert":[1,2,255]}"#);
+        assert_eq!(
+            serde_json::from_str::<WalOp>(&json).unwrap(),
+            WalOp::Upsert(vec![1, 2, 255])
+        );
     }
 
     #[test]

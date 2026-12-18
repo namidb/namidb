@@ -47,13 +47,19 @@ pub use exec::{
     process_resident_bytes, resident_memory_probe, set_filter_membership_carry_for_tests,
     set_filter_membership_seek_cap_for_tests, set_filter_membership_seek_enabled,
     set_filter_membership_seek_population_divisor, set_vector_member_scan_enabled,
-    show_constraints_rows, show_indexes_columns, show_indexes_rows, show_schema_columns,
-    system_memory_bytes, vector_member_scans, with_auto_index_hints, with_query_memory,
-    AutoIndexHints, EvalError, ExecError, FilterMembershipCarries, MemoryProbe, Params,
-    QueryMemoryBudget, QueryMemoryExceeded, QueryMemoryPool, QueryMemoryScope, Row, RuntimeValue,
-    WriteOutcome,
+    show_constraints_rows, show_indexes_columns, show_indexes_rows, show_indexes_rows_with,
+    show_schema_columns, system_memory_bytes, text_analyzer_state, vector_member_scans,
+    with_auto_index_hints, with_query_memory, AutoIndexHints, EvalError, ExecError,
+    FilterMembershipCarries, MemoryProbe, Params, QueryMemoryBudget, QueryMemoryExceeded,
+    QueryMemoryPool, QueryMemoryScope, Row, RuntimeValue, WriteOutcome,
 };
 pub use exec::{merge_lookup_stats, MergeLookupStats};
+// 3.8: background filter-set builds and the open-time partitions.
+pub use exec::{
+    filter_membership_builds, filter_membership_builds_pending, filter_partition_warm,
+    set_filter_membership_builds_for_tests, set_filter_membership_queue_for_tests,
+    warm_filter_partitions, FilterMembershipBuilds, FilterPartitionWarm, WarmFilterSets,
+};
 // 3.6 l
 pub use exec::{
     filter_membership_seek_multi_value_lookups, filter_membership_speculation_skips,
@@ -64,7 +70,19 @@ pub use exec::{
 // 3.6 fw2: progress-reporting write entry points.
 pub use exec::{execute_write_checked_reporting, execute_write_staged_reporting, WriteProgress};
 pub use optimize::{convert_cross_to_hash, normalize_filters, optimize, predicate_pushdown};
-pub use parser::{parse, ParseError, ParseResult, Query};
+pub use parser::{parse, ParseError, ParseResult, Query, MAX_PATTERN_STEPS, MAX_STATEMENT_DEPTH};
+
+/// Stack size of the threads statements run on in the server (its runtime
+/// threads and the hybrid second-leg thread) and in the Python client.
+///
+/// Parsing, lowering, the optimiser passes, `EXPLAIN`, execution and
+/// dropping a plan recurse once per level of the plan, and a statement may
+/// build up to [`MAX_STATEMENT_DEPTH`] levels. 16 MiB held about 1,250
+/// `WITH … WHERE` levels in a release build, under the limit; 64 MiB holds
+/// every measured statement shape at the limit with room to spare (an
+/// overflow aborts the whole process). Only the pages a statement touches
+/// are ever resident.
+pub const STATEMENT_THREAD_STACK_BYTES: usize = 64 * 1024 * 1024;
 pub use plan::{
     collect_route_notes, explain, explain_plan_lines, explain_query, explain_query_raw,
     explain_query_raw_tree, explain_query_raw_tree_verbose, explain_query_raw_verbose,
@@ -72,6 +90,7 @@ pub use plan::{
     explain_tree_verbose, explain_verbose, lower, output_columns, AggregateExpr, ExplainNode,
     LogicalPlan, LowerError, LowerErrorKind, RuntimeStats,
 };
+pub use plan::{set_plan_memory_limit, PLAN_BYTES_PER_STEP, PLAN_MEMORY_FLOOR_BYTES};
 
 /// The result column list for a finished statement, in `RETURN` order.
 ///

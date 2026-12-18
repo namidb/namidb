@@ -1,4 +1,4 @@
-//! 3.6 c-write (ab-11): an oversized `/v0/cypher` body gets a 413 the
+//! 3.6: an oversized `/v0/cypher` body gets a 413 the
 //! client can read.
 //!
 //! The admission check refuses a body whose `Content-Length` is over the
@@ -116,7 +116,7 @@ mod tests {
         })))
     }
 
-    /// ab-11 end to end: a client that sends a body over the limit reads a
+    /// End to end: a client that sends a body over the limit reads a
     /// 413 over the same connection (it used to get a broken pipe).
     #[tokio::test]
     async fn an_oversized_body_gets_a_readable_413_over_tcp() {

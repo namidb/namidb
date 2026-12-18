@@ -1179,8 +1179,8 @@ mod tests {
         let mut writer = EdgeSstWriter::new(EdgeSstWriterOptions::new(
             EdgeDirection::Inverse,
             "CITES",
-            "Articulo",
-            "Articulo",
+            "Section",
+            "Section",
         ));
         for ordinal in 0..10_000u128 {
             writer

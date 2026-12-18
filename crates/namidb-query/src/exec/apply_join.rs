@@ -18,9 +18,15 @@
 //!   the key bindings;
 //! * the chain's rows are hashed by key group (the build side) and every
 //!   input row of the window probes its group;
-//! * the subplan's top Filters are the join's residual, evaluated on each
-//!   probed pair exactly as the subplan would have (the chain row plus the
-//!   imported bindings the residual reads, in the same order);
+//! * the subplan's top Filters are the join's residual. 3.8: its longest
+//!   leading run of predicates that read no lent binding (the build part:
+//!   they read only the chain row and parameters, `b.num <= 2`) is
+//!   evaluated ONCE per chain row on the build side, and only the rest
+//!   (the probe part, `f IN fs`) on each probed pair, exactly as the
+//!   subplan would have (the chain row plus the imported bindings the
+//!   residual reads, in the same order). Keeping a prefix keeps the per-pair
+//!   evaluation order; a build predicate that errors sends its window to the
+//!   per-row runs, so the error is the per-row one;
 //! * a probe that keeps no pair emits the input row once with the
 //!   pattern's aliases NULL (left-outer), or nothing (inner join).
 //!
@@ -32,6 +38,11 @@
 //! errors on a row a per-row run would not have reached) or meets the row
 //! cap is answered by the per-row runs instead, so errors stay the per-row
 //! path's. `NAMIDB_APPLY_HASH_JOIN=0` turns the join off.
+//!
+//! Under a LIMIT (3.8) the join stops probing once the cap is reached, as
+//! the per-row loop stops before its next input row, and a window it hands
+//! to the per-row runs gets only the cap that is left, so no error from a
+//! row past the cap surfaces.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -63,6 +74,10 @@ const LARGE_RUN_ROWS: usize = 64 * 1024;
 
 /// Input rows answered through the join (for tests and metrics).
 static JOINED_ROWS: AtomicU64 = AtomicU64::new(0);
+/// Build-side predicate evaluations (one per chain row and predicate).
+static BUILD_EVALS: AtomicU64 = AtomicU64::new(0);
+/// Probe-side predicate evaluations (one per probed pair and predicate).
+static PROBE_EVALS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static TEST_SWITCH: Cell<Option<bool>> = const { Cell::new(None) };
@@ -77,6 +92,17 @@ pub fn set_for_tests(on: Option<bool>) {
 /// Input rows answered through the join since the process started.
 pub fn joined_rows() -> u64 {
     JOINED_ROWS.load(Ordering::Relaxed)
+}
+
+/// `(input rows answered through the join, build-side predicate
+/// evaluations, probe-side predicate evaluations)` since the process
+/// started (3.8).
+pub fn counters() -> (u64, u64, u64) {
+    (
+        JOINED_ROWS.load(Ordering::Relaxed),
+        BUILD_EVALS.load(Ordering::Relaxed),
+        PROBE_EVALS.load(Ordering::Relaxed),
+    )
 }
 
 thread_local! {
@@ -125,6 +151,9 @@ pub(crate) struct Shape<'a> {
     /// The top Filters' predicates, innermost first (the order a per-row
     /// run evaluates them in).
     residual: Vec<&'a Expression>,
+    /// How many leading `residual` predicates read no lent binding: they
+    /// are evaluated once per chain row on the build side (3.8).
+    build: usize,
     /// The `Argument` bindings the chain reads: the join key.
     keys: Vec<String>,
     /// The other `Argument` bindings the residual reads, lent to each
@@ -161,12 +190,44 @@ pub(crate) fn shape(subplan: &LogicalPlan) -> Option<Shape<'_>> {
         .filter(|b| !read.contains(*b) && residual_reads.contains(*b))
         .cloned()
         .collect();
+    let build = build_prefix(&residual, &lent);
     Some(Shape {
         chain,
         residual,
+        build,
         keys,
         lent,
     })
+}
+
+/// The length of the longest leading run of `residual` whose predicates
+/// read none of `lent` (3.8). A prefix, not every such predicate, so a
+/// probed pair still evaluates its predicates in the per-row order.
+fn build_prefix(residual: &[&Expression], lent: &[String]) -> usize {
+    residual
+        .iter()
+        .take_while(|predicate| {
+            let reads = crate::optimize::expression_aliases(predicate);
+            !lent.iter().any(|name| reads.contains(name))
+        })
+        .count()
+}
+
+/// Whether `row` passes every build-side predicate (3.8), evaluated in
+/// order with the per-row short circuit.
+fn build_holds(
+    shape: &Shape<'_>,
+    row: &Row,
+    params: &Params,
+) -> Result<bool, super::expr::EvalError> {
+    for predicate in &shape.residual[..shape.build] {
+        BUILD_EVALS.fetch_add(1, Ordering::Relaxed);
+        match evaluate(predicate, row, params)? {
+            RuntimeValue::Bool(true) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// The leaf `Argument`'s bindings and the number of hops of a chain, with
@@ -210,7 +271,9 @@ fn walk_chain<'a>(
 }
 
 /// Answer `rows` through the join: `optional` pads an input row the
-/// subplan rejects (left-outer), `None` drops it (inner).
+/// subplan rejects (left-outer), `None` drops it (inner). `cap` stops before
+/// the next input row once that many rows are out (a LIMIT above), exactly
+/// where the per-row loop stops.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_hash_join(
     mut rows: Vec<Row>,
@@ -221,7 +284,9 @@ pub(crate) async fn apply_hash_join(
     params: &Params,
     routing: &PlanRouting,
     keep: Option<&std::collections::BTreeSet<String>>,
+    cap: Option<usize>,
 ) -> Result<Vec<Row>, ExecError> {
+    let capped = |out: &Vec<Row>| cap.is_some_and(|cap| out.len() >= cap);
     // A hop target only the residual reads, by identity, and nothing above
     // keeps, binds as an id-only stub instead of a hydrated node.
     let stubbed = keep.and_then(|keep| stub_routing(shape, keep, routing));
@@ -233,6 +298,9 @@ pub(crate) async fn apply_hash_join(
     let mut start = 0usize;
     let mut window_groups = FIRST_WINDOW_GROUPS;
     while start < rows.len() {
+        if capped(&out) {
+            break;
+        }
         crate::exec::limits::check_deadline()?;
         meter.observe(&out)?;
         // The window: input rows from `start` until `window_groups` distinct
@@ -279,7 +347,7 @@ pub(crate) async fn apply_hash_join(
             })
             .collect();
         drop(groups);
-        let chain_rows = match super::walker::run_semi_chain(
+        let chain = match super::walker::run_semi_chain(
             shape.chain,
             batch,
             snapshot,
@@ -288,13 +356,20 @@ pub(crate) async fn apply_hash_join(
         )
         .await
         {
+            // 3.8: the build-side predicates, once per chain row.
+            Ok(chain_rows) => filter_build(shape, chain_rows, params, &mut guard),
+            Err(e) => Err(e),
+        };
+        let chain_rows = match chain {
             Ok(chain_rows) => chain_rows,
             Err(ExecError::Eval(_)) | Err(ExecError::RowCap(_)) => {
-                // Per-row runs answer this window, with their own errors.
+                // Per-row runs answer this window, with their own errors,
+                // under the cap that is left.
                 crate::exec::memory::restore(mark);
                 let window: Vec<Row> = rows[start..end].iter_mut().map(std::mem::take).collect();
+                let left = cap.map(|cap| cap.saturating_sub(out.len()));
                 let answered = super::walker::apply_rows_per_row(
-                    window, subplan, optional, snapshot, params, routing, keep,
+                    window, subplan, optional, snapshot, params, routing, keep, left,
                 )
                 .await?;
                 out.extend(answered);
@@ -321,7 +396,12 @@ pub(crate) async fn apply_hash_join(
             }
         }
         // Probe: every input row of the window, in order.
+        let mut probed = 0usize;
         for (offset, &group) in member_group.iter().enumerate() {
+            if capped(&out) {
+                break;
+            }
+            probed += 1;
             let index = start + offset;
             meter.observe(&out)?;
             let mut matched = false;
@@ -344,12 +424,33 @@ pub(crate) async fn apply_hash_join(
                 }
             }
         }
-        JOINED_ROWS.fetch_add((end - start) as u64, Ordering::Relaxed);
+        JOINED_ROWS.fetch_add(probed as u64, Ordering::Relaxed);
         crate::exec::memory::restore(mark);
         start = end;
     }
     meter.finish(&out)?;
     Ok(out)
+}
+
+/// The chain rows that pass the build-side predicates (3.8); an evaluation
+/// error is returned as is, for the caller's per-row fallback.
+fn filter_build(
+    shape: &Shape<'_>,
+    chain_rows: Vec<Row>,
+    params: &Params,
+    guard: &mut crate::exec::limits::DeadlineProbe,
+) -> Result<Vec<Row>, ExecError> {
+    if shape.build == 0 {
+        return Ok(chain_rows);
+    }
+    let mut kept = Vec::with_capacity(chain_rows.len());
+    for row in chain_rows {
+        guard.tick()?;
+        if build_holds(shape, &row, params)? {
+            kept.push(row);
+        }
+    }
+    Ok(kept)
 }
 
 /// `routing` with the chain's hop targets bound as id-only stubs where
@@ -447,7 +548,8 @@ fn residual_holds(
     input: &mut Row,
     params: &Params,
 ) -> Result<bool, ExecError> {
-    if shape.residual.is_empty() {
+    let probe = &shape.residual[shape.build..];
+    if probe.is_empty() {
         return Ok(true);
     }
     let mut present: Vec<&str> = Vec::with_capacity(shape.lent.len());
@@ -458,7 +560,8 @@ fn residual_holds(
         }
     }
     let mut verdict = Ok(true);
-    for predicate in &shape.residual {
+    for predicate in probe {
+        PROBE_EVALS.fetch_add(1, Ordering::Relaxed);
         match evaluate(predicate, candidate, params) {
             Ok(RuntimeValue::Bool(true)) => {}
             Ok(_) => {
@@ -477,4 +580,118 @@ fn residual_holds(
         }
     }
     verdict
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The optimised subplan of the first OPTIONAL Apply of `query`.
+    fn optional_subplan(query: &str) -> LogicalPlan {
+        fn find(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+            if let LogicalPlan::Apply {
+                subplan,
+                optional: Some(_),
+                ..
+            } = plan
+            {
+                return Some(subplan);
+            }
+            plan.children().into_iter().find_map(find)
+        }
+        let plan = crate::optimize(
+            crate::lower(&crate::parse(query).unwrap()).unwrap(),
+            &crate::StatsCatalog::empty(),
+        );
+        find(&plan).expect("an OPTIONAL Apply").clone()
+    }
+
+    /// The residual predicates of `query`'s join shape, as text, split into
+    /// (build, probe).
+    fn split(query: &str) -> (Vec<String>, Vec<String>) {
+        let subplan = optional_subplan(query);
+        let shape = shape(&subplan).expect("a join shape");
+        let text = |p: &&Expression| {
+            crate::optimize::expression_aliases(p)
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        (
+            shape.residual[..shape.build].iter().map(text).collect(),
+            shape.residual[shape.build..].iter().map(text).collect(),
+        )
+    }
+
+    #[test]
+    fn a_predicate_over_the_chain_row_alone_is_evaluated_on_the_build_side() {
+        let (build, probe) = split(
+            "MATCH (l:L) OPTIONAL MATCH (l)-[:T]->(a) \
+             OPTIONAL MATCH (l)-[:T]->(b) WHERE b.num <= 2 RETURN count(*)",
+        );
+        assert_eq!(build, vec!["b".to_string()]);
+        assert!(probe.is_empty(), "{probe:?}");
+    }
+
+    #[test]
+    fn a_predicate_over_a_lent_binding_stays_on_the_probe_side() {
+        let (build, probe) = split(
+            "MATCH (g:G)<-[:M]-(f) WITH g, collect(f) AS fs \
+             OPTIONAL MATCH (g)-[:O]->(q)-[:C]->(x) WHERE x IN fs RETURN count(q)",
+        );
+        assert!(build.is_empty(), "{build:?}");
+        assert_eq!(probe.len(), 1);
+        assert!(probe[0].contains("fs"), "{probe:?}");
+    }
+
+    #[test]
+    fn only_a_leading_run_goes_to_the_build_side() {
+        let residual_of = |query: &str| {
+            let subplan = optional_subplan(query);
+            let shape = shape(&subplan).expect("a join shape");
+            (shape.residual.len(), shape.build, shape.lent.clone())
+        };
+        // Whatever order the optimiser leaves the conjuncts in, the build
+        // part is exactly the leading predicates that read no lent binding.
+        for query in [
+            "MATCH (a:P) MATCH (a)-[:K]->(c) WITH a, collect(c) AS fs \
+             OPTIONAL MATCH (a)-[:K]->(b) WHERE b.w <= 2 AND b IN fs RETURN count(b)",
+            "MATCH (a:P) MATCH (a)-[:K]->(c) WITH a, collect(c) AS fs \
+             OPTIONAL MATCH (a)-[:K]->(b) WHERE b IN fs AND b.w <= 2 RETURN count(b)",
+        ] {
+            let subplan = optional_subplan(query);
+            let shape = shape(&subplan).expect("a join shape");
+            let (len, build, lent) = residual_of(query);
+            assert_eq!(lent, vec!["fs".to_string()], "{query}");
+            let expected = shape
+                .residual
+                .iter()
+                .take_while(|p| !crate::optimize::expression_aliases(p).contains("fs"))
+                .count();
+            assert_eq!(build, expected, "{query}");
+            assert!(
+                build < len,
+                "{query}: the `IN fs` test is never on the build side"
+            );
+        }
+    }
+
+    #[test]
+    fn build_prefix_stops_at_the_first_lent_read() {
+        let parse_where = |text: &str| {
+            let query = crate::parse(&format!("MATCH (b) WHERE {text} RETURN b")).unwrap();
+            let crate::parser::ast::Clause::Match(m) = &query.head.clauses[0] else {
+                panic!("a MATCH");
+            };
+            m.where_.clone().unwrap()
+        };
+        let lent = vec!["fs".to_string()];
+        let own = parse_where("b.num <= 2");
+        let other = parse_where("b.w = 1");
+        let uses = parse_where("b IN fs");
+        assert_eq!(build_prefix(&[&own, &other], &lent), 2);
+        assert_eq!(build_prefix(&[&own, &uses, &other], &lent), 1);
+        assert_eq!(build_prefix(&[&uses, &own], &lent), 0);
+        assert_eq!(build_prefix(&[], &lent), 0);
+    }
 }

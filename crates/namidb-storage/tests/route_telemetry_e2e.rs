@@ -101,8 +101,8 @@ async fn route_counters_track_native_serves_and_freshness_fallbacks() {
         "a merged serve must move the fresh-merged counter"
     );
 
-    // A fresh document that changes a prefix expansion declines, and
-    // FALLBACK moves.
+    // 3.8: a prefix that the fresh document carries is expanded over it
+    // too and served natively (before, it declined).
     let before = route_telemetry::snapshot();
     let outcome = snapshot
         .text_search(
@@ -113,7 +113,37 @@ async fn route_counters_track_native_serves_and_freshness_fallbacks() {
         )
         .await
         .unwrap();
-    assert!(outcome.is_none(), "a touched prefix expansion must decline");
+    assert!(
+        outcome.is_some_and(|hits| hits.len() == 1),
+        "a prefix the fresh document carries is merged, not scanned"
+    );
+    let after = route_telemetry::snapshot();
+    assert!(after.text_native > before.text_native);
+    assert!(after.text_fresh_merged > before.text_fresh_merged);
+    drop(snapshot);
+
+    // A transaction's staged writes past the fresh-document bound decline
+    // (no shared analysis covers a transaction), and FALLBACK moves.
+    for ordinal in 0..=namidb_storage::search_freshness::fresh_text_max_docs() {
+        writer
+            .upsert_node("Doc", NodeId::new(), &doc(&format!("staged {ordinal}")))
+            .unwrap();
+    }
+    let before = route_telemetry::snapshot();
+    let outcome = writer
+        .overlay_snapshot()
+        .text_search(
+            "doc_ft",
+            "Doc",
+            &namidb_storage::text::parse_query("alpha"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        outcome.is_none(),
+        "past the bound a transaction must decline"
+    );
     let after = route_telemetry::snapshot();
     assert!(
         after.text_fallback > before.text_fallback,

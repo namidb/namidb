@@ -35,10 +35,10 @@
 //! 3.7 it was also copied into L1 (`NAMIDB_NODE_CACHE_L1_PROMOTE=1`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use namidb_core::{NodeId, Value};
+use namidb_core::NodeId;
 
 use crate::cache_budget::{legacy_budget_bytes, shared_cache_capacities};
 use crate::read::NodeView;
@@ -155,6 +155,12 @@ pub fn shared_node_cache() -> Option<Arc<NodeViewCache>> {
     static SHARED: OnceLock<Option<Arc<NodeViewCache>>> = OnceLock::new();
     SHARED
         .get_or_init(|| {
+            // 3.8: a replica process serves node views from its followers'
+            // private caches, which take this tier's share instead
+            // (`follower::private_node_cache_share`).
+            if crate::cache_budget::replica_process() {
+                return None;
+            }
             let capacity = shared_cache_capacities().node_view_capacity_bytes();
             (capacity > 0).then(|| Arc::new(NodeViewCache::new(capacity)))
         })
@@ -638,11 +644,13 @@ struct CacheStats {
 struct Entry {
     scope: NodeKeyScope,
     view: CachedNodeView,
-    weight: usize,
+    /// 3.8: the three sizes are kept in 32 bits (saturated; a view
+    /// past 4 GiB is charged 4 GiB), so the map slot is 16 bytes smaller.
+    weight: u32,
     /// [`WeighedView::size`] and [`WeighedView::retained`] of `view`, kept
     /// so a hit hands them back without weighing the view again.
-    size: usize,
-    retained: usize,
+    size: u32,
+    retained: u32,
     /// Hits since insertion or since the last eviction pass, capped at
     /// [`MAX_FREQ`]. Atomic so a hit only needs the shard's read lock.
     freq: AtomicU8,
@@ -650,6 +658,9 @@ struct Entry {
     seq: u64,
     /// In the main queue (else in the small probation queue).
     main: bool,
+    /// Idle epoch of the last insert or hit (3.8, see
+    /// [`crate::cache_governor::idle_epoch`]).
+    touched: AtomicU8,
 }
 
 /// One shard: the map, its two eviction queues, the ghost keys and the byte
@@ -707,9 +718,9 @@ impl ShardState {
     fn remove(&mut self, slot: &SlotKey) -> Option<Entry> {
         let entry = self.map.remove(slot)?;
         if entry.main {
-            self.main_bytes = self.main_bytes.saturating_sub(entry.weight);
+            self.main_bytes = self.main_bytes.saturating_sub(entry.weight as usize);
         } else {
-            self.small_bytes = self.small_bytes.saturating_sub(entry.weight);
+            self.small_bytes = self.small_bytes.saturating_sub(entry.weight as usize);
         }
         Some(entry)
     }
@@ -724,12 +735,15 @@ impl ShardState {
     ) {
         let seq = self.next_seq;
         self.next_seq += 1;
+        // The entry keeps the weight in 32 bits; account what it keeps, so
+        // a removal subtracts exactly what this insert added.
+        let weight = saturate_u32(weight);
         if main {
             self.main.push_back((slot, seq));
-            self.main_bytes = self.main_bytes.saturating_add(weight);
+            self.main_bytes = self.main_bytes.saturating_add(weight as usize);
         } else {
             self.small.push_back((slot, seq));
-            self.small_bytes = self.small_bytes.saturating_add(weight);
+            self.small_bytes = self.small_bytes.saturating_add(weight as usize);
         }
         self.map.insert(
             slot,
@@ -737,11 +751,12 @@ impl ShardState {
                 scope,
                 view: weighed.view,
                 weight,
-                size: weighed.size,
-                retained: weighed.retained,
+                size: saturate_u32(weighed.size),
+                retained: saturate_u32(weighed.retained),
                 freq: AtomicU8::new(0),
                 seq,
                 main,
+                touched: AtomicU8::new(crate::cache_governor::idle_epoch()),
             },
         );
         self.compact_queues(false);
@@ -789,7 +804,7 @@ impl ShardState {
                 if policy == EvictionPolicy::S3Fifo && *entry.freq.get_mut() > 0 {
                     *entry.freq.get_mut() = 0;
                     entry.main = true;
-                    let weight = entry.weight;
+                    let weight = entry.weight as usize;
                     self.small_bytes = self.small_bytes.saturating_sub(weight);
                     self.main_bytes = self.main_bytes.saturating_add(weight);
                     self.main.push_back((slot, seq));
@@ -879,9 +894,14 @@ impl ShardState {
 pub struct NodeViewCache {
     shards: Box<[Shard]>,
     shard_mask: u64,
-    capacity_bytes: usize,
+    /// Byte ceiling now (3.8: the elastic cache budget moves it, see
+    /// [`Self::set_capacity`]).
+    capacity_bytes: AtomicUsize,
     policy: EvictionPolicy,
     hasher: SlotBuildHasher,
+    /// Highest generation per `(namespace, flushed-corpus domain)` seen by
+    /// the last [`Self::sweep_dead_generations`] (3.8).
+    generation_heads: Mutex<HashMap<(Arc<str>, bool), u64>>,
 }
 
 impl std::fmt::Debug for NodeViewCache {
@@ -889,7 +909,7 @@ impl std::fmt::Debug for NodeViewCache {
         f.debug_struct("NodeViewCache")
             .field("entries", &self.entries())
             .field("used_bytes", &self.used_bytes())
-            .field("capacity_bytes", &self.capacity_bytes)
+            .field("capacity_bytes", &self.capacity_bytes())
             .field("shards", &self.shards.len())
             .field("policy", &self.policy)
             .field("hits", &self.hits())
@@ -919,9 +939,10 @@ impl NodeViewCache {
         Self {
             shards,
             shard_mask: count as u64 - 1,
-            capacity_bytes,
+            capacity_bytes: AtomicUsize::new(capacity_bytes),
             policy,
             hasher: SlotBuildHasher::default(),
+            generation_heads: Mutex::new(HashMap::new()),
         }
     }
 
@@ -949,7 +970,176 @@ impl NodeViewCache {
     }
 
     pub fn capacity_bytes(&self) -> usize {
-        self.capacity_bytes
+        self.capacity_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Move the byte ceiling to `capacity_bytes` (3.8, the elastic cache
+    /// budget): each shard gets its equal part and evicts down to it by
+    /// the cache's policy at once. The shard count stays the one chosen at
+    /// construction. Returns the bytes evicted.
+    pub fn set_capacity(&self, capacity_bytes: usize) -> usize {
+        let count = self.shards.len();
+        let base = capacity_bytes / count;
+        let extra = capacity_bytes % count;
+        self.capacity_bytes.store(capacity_bytes, Ordering::Relaxed);
+        let mut evicted = 0usize;
+        for (index, shard) in self.shards.iter().enumerate() {
+            let capacity = base + usize::from(index < extra);
+            let mut state = Self::write(shard);
+            state.capacity_bytes = capacity;
+            let before = state.used_bytes();
+            while state.used_bytes() > capacity {
+                if !state.evict_one(self.policy, &shard.stats) {
+                    break;
+                }
+            }
+            evicted = evicted.saturating_add(before.saturating_sub(state.used_bytes()));
+            state.shrink_if_sparse();
+        }
+        evicted
+    }
+
+    /// Evict about `bytes` by the cache's policy and keep the ceiling
+    /// (3.8, partial reclaim under memory pressure). Returns the bytes
+    /// evicted.
+    pub fn shed(&self, bytes: usize) -> usize {
+        let count = self.shards.len();
+        let share = bytes.div_ceil(count);
+        let mut evicted = 0usize;
+        for shard in self.shards.iter() {
+            let mut state = Self::write(shard);
+            let before = state.used_bytes();
+            let keep = before.saturating_sub(share);
+            while state.used_bytes() > keep {
+                if !state.evict_one(self.policy, &shard.stats) {
+                    break;
+                }
+            }
+            evicted = evicted.saturating_add(before.saturating_sub(state.used_bytes()));
+            state.compact_queues(false);
+            state.shrink_if_sparse();
+        }
+        evicted
+    }
+
+    /// Evict the views no statement read or inserted for at least
+    /// [`crate::cache_governor::IDLE_AGE_SWEEPS`] idle sweeps (3.8, idle
+    /// ageing), oldest queue position first, while the cache holds more
+    /// than `floor_bytes`. Returns `(entries, bytes)` evicted.
+    pub fn evict_idle(&self, floor_bytes: usize) -> (usize, usize) {
+        let floor = floor_bytes / self.shards.len();
+        let now = crate::cache_governor::idle_epoch();
+        let (mut entries, mut bytes) = (0usize, 0usize);
+        for shard in self.shards.iter() {
+            let mut state = Self::write(shard);
+            if state.used_bytes() <= floor {
+                continue;
+            }
+            let state = &mut *state;
+            let map = &state.map;
+            let idle: Vec<SlotKey> = state
+                .small
+                .iter()
+                .chain(state.main.iter())
+                .filter(|(slot, seq)| {
+                    map.get(slot).is_some_and(|entry| {
+                        entry.seq == *seq
+                            && crate::cache_governor::is_idle(
+                                now,
+                                entry.touched.load(Ordering::Relaxed),
+                            )
+                    })
+                })
+                .map(|(slot, _)| *slot)
+                .collect();
+            for slot in idle {
+                if state.used_bytes() <= floor {
+                    break;
+                }
+                if let Some(entry) = state.remove(&slot) {
+                    entries += 1;
+                    bytes = bytes.saturating_add(entry.weight as usize);
+                }
+            }
+            state.compact_queues(false);
+            state.shrink_if_sparse();
+        }
+        (entries, bytes)
+    }
+
+    /// Drop the views of superseded node-data generations (3.8). A view's
+    /// key carries the logical node generation of the snapshot that read
+    /// it, and a node commit moves every later snapshot of the namespace to
+    /// a higher one, so after a write the older views can only serve
+    /// snapshots that were already open. Each sweep removes the views
+    /// whose generation is below the highest generation the previous sweep
+    /// saw for the same namespace (writer and flushed-corpus generations
+    /// separately): a snapshot of the older generation that is still open
+    /// one sweep interval later only re-reads those views. Returns
+    /// `(entries, bytes)` removed.
+    pub fn sweep_dead_generations(&self) -> (usize, usize) {
+        let previous = std::mem::take(
+            &mut *self
+                .generation_heads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut names: HashMap<Arc<str>, usize> = HashMap::new();
+        let mut by_name: Vec<Arc<str>> = Vec::new();
+        let mut limits: Vec<[Option<u64>; 2]> = Vec::new();
+        let mut heads: HashMap<(usize, bool), u64> = HashMap::new();
+        let (mut entries, mut bytes) = (0usize, 0usize);
+        for shard in self.shards.iter() {
+            let mut state = Self::write(shard);
+            let state = &mut *state;
+            // Scope pointers are stable only while this shard's entries
+            // keep them alive, so the pointer memo is per shard.
+            let mut by_scope: HashMap<usize, usize> = HashMap::new();
+            let (mut freed_small, mut freed_main) = (0usize, 0usize);
+            state.map.retain(|slot, entry| {
+                let pointer = Arc::as_ptr(&entry.scope.0) as usize;
+                let index = *by_scope.entry(pointer).or_insert_with(|| {
+                    let name = entry.scope.0.namespace.clone();
+                    *names.entry(name.clone()).or_insert_with(|| {
+                        by_name.push(name.clone());
+                        limits.push([
+                            previous.get(&(name.clone(), false)).copied(),
+                            previous.get(&(name, true)).copied(),
+                        ]);
+                        by_name.len() - 1
+                    })
+                });
+                let persisted = slot.generation & PERSISTED_GENERATION_DOMAIN != 0;
+                let head = heads.entry((index, persisted)).or_insert(slot.generation);
+                *head = (*head).max(slot.generation);
+                let dead = limits[index][usize::from(persisted)]
+                    .is_some_and(|limit| slot.generation < limit);
+                if dead {
+                    if entry.main {
+                        freed_main = freed_main.saturating_add(entry.weight as usize);
+                    } else {
+                        freed_small = freed_small.saturating_add(entry.weight as usize);
+                    }
+                    entries += 1;
+                    bytes = bytes.saturating_add(entry.weight as usize);
+                }
+                !dead
+            });
+            state.small_bytes = state.small_bytes.saturating_sub(freed_small);
+            state.main_bytes = state.main_bytes.saturating_sub(freed_main);
+            if freed_small > 0 || freed_main > 0 {
+                state.compact_queues(false);
+                state.shrink_if_sparse();
+            }
+        }
+        let mut kept = self
+            .generation_heads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for ((index, persisted), head) in heads {
+            kept.insert((by_name[index].clone(), persisted), head);
+        }
+        (entries, bytes)
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -1007,6 +1197,7 @@ impl NodeViewCache {
     ) -> Option<WeighedView> {
         match state.map.get(slot) {
             Some(entry) if entry.scope.same(&key.scope) => {
+                crate::cache_governor::touch(&entry.touched);
                 if self.policy == EvictionPolicy::S3Fifo {
                     let freq = entry.freq.load(Ordering::Relaxed);
                     if freq < MAX_FREQ {
@@ -1016,8 +1207,8 @@ impl NodeViewCache {
                 }
                 Some(WeighedView {
                     view: entry.view.clone(),
-                    size: entry.size,
-                    retained: entry.retained,
+                    size: entry.size as usize,
+                    retained: entry.retained as usize,
                 })
             }
             _ => None,
@@ -1159,7 +1350,7 @@ impl NodeViewCache {
     /// churn costs a weight computation, two map updates and an eviction
     /// per node and serves no hit the shared L2 would not serve as well.
     pub fn insert_without_eviction(&self, key: NodeCacheKey, view: CachedNodeView) {
-        if self.capacity_bytes == 0 {
+        if self.capacity_bytes() == 0 {
             return;
         }
         self.insert_weighed_without_eviction(key, WeighedView::new(view));
@@ -1167,7 +1358,7 @@ impl NodeViewCache {
 
     /// [`Self::insert_without_eviction`] of a view already weighed.
     pub fn insert_weighed_without_eviction(&self, key: NodeCacheKey, view: WeighedView) {
-        if self.capacity_bytes == 0 {
+        if self.capacity_bytes() == 0 {
             return;
         }
         let slot = key.slot();
@@ -1203,9 +1394,9 @@ impl NodeViewCache {
                     return true;
                 }
                 if entry.main {
-                    freed_main = freed_main.saturating_add(entry.weight);
+                    freed_main = freed_main.saturating_add(entry.weight as usize);
                 } else {
-                    freed_small = freed_small.saturating_add(entry.weight);
+                    freed_small = freed_small.saturating_add(entry.weight as usize);
                 }
                 false
             });
@@ -1254,13 +1445,22 @@ impl NodeViewCache {
             let state = &mut *Self::write(shard);
             state.compact_queues(true);
             out.0 += state.map.capacity();
-            out.1 += state.map.values().map(|entry| entry.weight).sum::<usize>();
+            out.1 += state
+                .map
+                .values()
+                .map(|entry| entry.weight as usize)
+                .sum::<usize>();
             out.2 += state.used_bytes();
             out.3 += state.small.len() + state.main.len();
             out.4 += state.map.len();
         }
         out
     }
+}
+
+#[inline]
+fn saturate_u32(bytes: usize) -> u32 {
+    u32::try_from(bytes).unwrap_or(u32::MAX)
 }
 
 /// Budget weight of one cache entry: the view estimate plus the key's own
@@ -1279,73 +1479,43 @@ fn weighed_entry_weight(key: &NodeCacheKey, view: &WeighedView) -> usize {
 }
 
 fn key_weight(key: &NodeCacheKey, view_size: usize) -> usize {
-    const INDEX_OVERHEAD_BYTES: usize = 256;
+    // 3.8: the layout the shard really keeps per entry, instead of a
+    // flat 256-byte allowance on top of payload estimates.
+    //
+    // The map slot: the key and the entry (the view's inline part, its
+    // weights and queue state) plus one control byte, times two: a hash
+    // table keeps at most 7/8 of its buckets full and doubles when it grows,
+    // so between 8/7 and 16/7 buckets per entry.
+    let slot = std::mem::size_of::<(SlotKey, Entry)>().saturating_add(1);
+    // One probation/main queue pair (deques double too), one ghost hash in
+    // the ghost deque and the ghost set.
+    let queues = std::mem::size_of::<(SlotKey, u64)>()
+        .saturating_mul(2)
+        .saturating_add(std::mem::size_of::<u64>().saturating_mul(4));
+    // The entry keeps the key's scope (namespace, label, hash) alive. A
+    // scope is shared by the keys of one snapshot but charged per entry:
+    // that overcount bounds adversarial multi-tenant churn where every
+    // entry arrives with its own, long namespace allocation.
+    let scope = std::mem::size_of::<ScopeInner>()
+        .saturating_add(2 * std::mem::size_of::<usize>())
+        .saturating_add(key.label().len())
+        .saturating_add(key.namespace().len());
     view_size
-        // The entry keeps the key's scope (namespace, label, hash) alive; a
-        // scope is shared by the keys of one snapshot, charged per entry.
-        .saturating_add(key.label().len().saturating_mul(2))
-        .saturating_add(key.namespace().len())
-        .saturating_add(std::mem::size_of::<ScopeInner>())
-        // The map slot (key + entry), one queue pair and one ghost hash.
-        .saturating_add(std::mem::size_of::<SlotKey>().saturating_mul(2))
-        .saturating_add(std::mem::size_of::<Entry>())
-        .saturating_add(std::mem::size_of::<(SlotKey, u64)>())
-        .saturating_add(std::mem::size_of::<u64>().saturating_mul(3))
-        // Load-factor slack and allocator headers. Deliberately higher than
-        // payload-only estimates.
-        .saturating_add(INDEX_OVERHEAD_BYTES)
+        .saturating_add(slot.saturating_mul(2))
+        .saturating_add(queues)
+        .saturating_add(scope)
 }
 
-/// Conservative size estimate for a [`CachedNodeView`]. Counts labels +
-/// property names and recursively-owned property values.
+/// Heap a cached view holds outside its entry (whose inline part, the
+/// [`NodeView`] or the absence, the map slot already counts): its
+/// properties ([`crate::node_properties::NodeProperties::heap_bytes`]) and,
+/// when not interned, its label set. A cached absence holds nothing more.
 fn approx_size(view: &CachedNodeView) -> usize {
-    const BTREE_ENTRY_OVERHEAD: usize = 96;
     match view {
-        None => 32, // overhead allowance for cached-miss
-        Some(v) => {
-            let labels = v.labels.iter().fold(0usize, |sum, label| {
-                sum.saturating_add(label.capacity())
-                    .saturating_add(BTREE_ENTRY_OVERHEAD)
-            });
-            let properties = v.properties.iter().fold(0usize, |sum, (key, value)| {
-                sum.saturating_add(key.capacity())
-                    .saturating_add(value_deep_size(value))
-                    .saturating_add(BTREE_ENTRY_OVERHEAD)
-            });
-            std::mem::size_of::<NodeView>()
-                .saturating_add(labels)
-                .saturating_add(properties)
-                .saturating_add(128)
-        }
+        None => 0,
+        Some(v) => crate::mem_estimate::label_handle_bytes(&v.labels)
+            .saturating_add(v.properties.heap_bytes()),
     }
-}
-
-fn value_deep_size(value: &Value) -> usize {
-    const BTREE_ENTRY_OVERHEAD: usize = 96;
-    let owned = match value {
-        Value::Null
-        | Value::Bool(_)
-        | Value::I64(_)
-        | Value::F64(_)
-        | Value::Date(_)
-        | Value::DateTime(_) => 0,
-        Value::Str(value) => value.capacity(),
-        Value::Bytes(value) => value.capacity(),
-        Value::Vec(value) => value.capacity().saturating_mul(std::mem::size_of::<f32>()),
-        Value::VecI8 { codes, .. } => codes.capacity().saturating_mul(std::mem::size_of::<i8>()),
-        Value::List(values) => values
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Value>())
-            .saturating_add(values.iter().fold(0usize, |sum, value| {
-                sum.saturating_add(value_deep_size(value))
-            })),
-        Value::Map(values) => values.iter().fold(0usize, |sum, (key, value)| {
-            sum.saturating_add(key.capacity())
-                .saturating_add(value_deep_size(value))
-                .saturating_add(BTREE_ENTRY_OVERHEAD)
-        }),
-    };
-    std::mem::size_of::<Value>().saturating_add(owned)
 }
 
 #[cfg(test)]
@@ -1376,6 +1546,28 @@ mod tests {
     }
 
     const NS: &str = "tenants/acme";
+
+    #[test]
+    fn entry_sizes_saturate_at_32_bits() {
+        assert_eq!(saturate_u32(17), 17);
+        assert_eq!(saturate_u32(u32::MAX as usize), u32::MAX);
+        assert_eq!(saturate_u32(usize::MAX), u32::MAX);
+    }
+
+    /// 3.8: a cached view is weighed by what it holds outside its
+    /// entry: an interned label set adds nothing, a cached absence nothing,
+    /// and a property map its vector, Arc block and values.
+    #[test]
+    fn view_weight_counts_the_compact_layout() {
+        assert_eq!(approx_size(&None), 0);
+        let view = make_view("Alice");
+        assert!(view.labels.is_interned());
+        let size = approx_size(&Some(view.clone()));
+        assert_eq!(size, view.properties.heap_bytes());
+        // One entry of 48 bytes plus the Arc block plus a 5-byte string:
+        // far below the 3.7 estimate (96 bytes per property and label).
+        assert!(size < 200, "{size}");
+    }
 
     #[test]
     fn miss_returns_none_increments_misses() {
@@ -1419,6 +1611,103 @@ mod tests {
         assert!(c.used_bytes() <= c.capacity_bytes());
     }
 
+    /// 3.8: the elastic cache budget moves the ceiling; a lower one evicts
+    /// down at once, a higher one admits more, and a shed keeps the ceiling.
+    #[test]
+    fn set_capacity_evicts_down_at_once_and_shed_keeps_the_ceiling() {
+        let c = NodeViewCache::new(1024 * 1024);
+        for i in 0..=255u8 {
+            c.insert(
+                NodeCacheKey::new(NS, 1, "Person", nid(i)),
+                Some(make_view("Alice")),
+            );
+        }
+        let full = c.used_bytes();
+        assert!(full > 64 * 1024, "{full}");
+        let evicted = c.set_capacity(64 * 1024);
+        assert_eq!(c.capacity_bytes(), 64 * 1024);
+        assert!(c.used_bytes() <= 64 * 1024);
+        assert_eq!(evicted, full - c.used_bytes());
+        c.set_capacity(2 * 1024 * 1024);
+        for i in 0..=255u8 {
+            c.insert(
+                NodeCacheKey::new(NS, 2, "Person", nid(i)),
+                Some(make_view("Bob")),
+            );
+        }
+        assert!(c.used_bytes() > 64 * 1024);
+        let before = c.used_bytes();
+        let released = c.shed(before / 2);
+        assert!(released >= before / 2 - 4096, "{released} of {before}");
+        assert_eq!(c.capacity_bytes(), 2 * 1024 * 1024);
+        let (_, recomputed, accounted, _, entries) = c.audit();
+        assert_eq!(recomputed, accounted);
+        assert_eq!(accounted, c.used_bytes());
+        assert!(entries > 0);
+    }
+
+    /// 3.8 (memory verdict, missed 3): a sweep drops the views whose
+    /// generation is below the highest one the previous sweep saw for the
+    /// same namespace and domain, never the newest generation, another
+    /// namespace's views, or flushed-corpus views by a writer generation.
+    #[test]
+    fn superseded_generations_are_dropped_one_sweep_after_a_newer_one_appears() {
+        let c = NodeViewCache::new(4 * 1024 * 1024);
+        let other = "tenants/other";
+        let persisted = PERSISTED_GENERATION_DOMAIN | 3;
+        for i in 0..16u8 {
+            c.insert(
+                NodeCacheKey::new(NS, 5, "Person", nid(i)),
+                Some(make_view("a")),
+            );
+            c.insert(
+                NodeCacheKey::new(other, 1, "Person", nid(i)),
+                Some(make_view("b")),
+            );
+            c.insert(
+                NodeCacheKey::new(NS, persisted, "Person", nid(i)),
+                Some(make_view("c")),
+            );
+        }
+        // The first sweep only records the heads.
+        assert_eq!(c.sweep_dead_generations(), (0, 0));
+        // A node commit: generation 6 appears for NS, and a new flushed
+        // corpus for NS (a higher persisted id).
+        for i in 0..4u8 {
+            c.insert(
+                NodeCacheKey::new(NS, 6, "Person", nid(i)),
+                Some(make_view("a2")),
+            );
+            c.insert(
+                NodeCacheKey::new(NS, persisted + 1, "Movie", nid(i)),
+                Some(make_view("c2")),
+            );
+        }
+        // Heads of the previous sweep were 5 and `persisted`: nothing is
+        // below them yet.
+        assert_eq!(c.sweep_dead_generations().0, 0);
+        let used = c.used_bytes();
+        // Now the heads are 6 and `persisted + 1`.
+        let (entries, bytes) = c.sweep_dead_generations();
+        assert_eq!(entries, 32, "16 views of generation 5 and 16 flushed ones");
+        assert_eq!(c.used_bytes(), used - bytes);
+        for i in 0..16u8 {
+            assert!(c.get(&NodeCacheKey::new(NS, 5, "Person", nid(i))).is_none());
+            assert!(c
+                .get(&NodeCacheKey::new(other, 1, "Person", nid(i)))
+                .is_some());
+        }
+        for i in 0..4u8 {
+            assert!(c.get(&NodeCacheKey::new(NS, 6, "Person", nid(i))).is_some());
+            assert!(c
+                .get(&NodeCacheKey::new(NS, persisted + 1, "Movie", nid(i)))
+                .is_some());
+        }
+        let (_, recomputed, accounted, queued, entries_left) = c.audit();
+        assert_eq!(recomputed, accounted);
+        assert_eq!(queued, entries_left);
+    }
+
     #[test]
     fn negative_cache_returns_inner_none_on_hit() {
         // Cache a negative (key resolved to "absent"). The L2 hit must
@@ -1455,7 +1744,9 @@ mod tests {
         let c = NodeViewCache::new(4 * 1024);
         let k = NodeCacheKey::new(NS, 1, "Document", nid(1));
         let mut view = make_view("large");
-        Arc::make_mut(&mut view.properties).insert("embedding".into(), Value::Vec(vec![0.5; 2048]));
+        view.properties
+            .make_mut()
+            .insert("embedding".into(), Value::Vec(vec![0.5; 2048]));
 
         c.insert(k.clone(), Some(view));
 
@@ -1479,7 +1770,8 @@ mod tests {
         let padded_view = || {
             let mut view = make_view("padding-padding-padding-padding-padding");
             for i in 0..8 {
-                Arc::make_mut(&mut view.properties)
+                view.properties
+                    .make_mut()
                     .insert(format!("k_{i}"), Value::Str("v".repeat(32)));
             }
             view

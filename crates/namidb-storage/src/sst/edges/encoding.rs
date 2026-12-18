@@ -398,24 +398,33 @@ fn read_partner_block_impl(
 }
 
 fn edge_decode_limit_bytes() -> Result<usize> {
+    // 3.8: read once per process. This runs for every partner block an
+    // edge lookup decodes, and `std::env::var` takes the process environment
+    // lock and allocates (about 1% of a warm LDBC ic11). No test sets the
+    // variable at run time.
+    static LIMIT: std::sync::OnceLock<std::result::Result<usize, String>> =
+        std::sync::OnceLock::new();
+    LIMIT
+        .get_or_init(edge_decode_limit_from_env)
+        .clone()
+        .map_err(Error::invariant)
+}
+
+fn edge_decode_limit_from_env() -> std::result::Result<usize, String> {
     match std::env::var(EDGE_DECODE_MAX_BYTES_ENV) {
         Ok(raw) => {
             let value = raw.trim().parse::<usize>().map_err(|error| {
-                Error::invariant(format!(
-                    "{EDGE_DECODE_MAX_BYTES_ENV} must be an exact positive byte count: {error}"
-                ))
+                format!("{EDGE_DECODE_MAX_BYTES_ENV} must be an exact positive byte count: {error}")
             })?;
             if value < 16 {
-                return Err(Error::invariant(format!(
-                    "{EDGE_DECODE_MAX_BYTES_ENV} must be at least 16"
-                )));
+                return Err(format!("{EDGE_DECODE_MAX_BYTES_ENV} must be at least 16"));
             }
             Ok(value)
         }
         Err(std::env::VarError::NotPresent) => Ok(DEFAULT_EDGE_DECODE_MAX_BYTES),
-        Err(std::env::VarError::NotUnicode(_)) => Err(Error::invariant(format!(
-            "{EDGE_DECODE_MAX_BYTES_ENV} is not valid UTF-8"
-        ))),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{EDGE_DECODE_MAX_BYTES_ENV} is not valid UTF-8"))
+        }
     }
 }
 
@@ -574,6 +583,24 @@ fn combine_top_bot(top: u64, bot: u64) -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_decode_limit_is_read_once() {
+        // 3.8: the limit is cached for the process. Tests never set
+        // the variable, so it is the default every time.
+        if std::env::var_os(EDGE_DECODE_MAX_BYTES_ENV).is_none() {
+            assert_eq!(
+                edge_decode_limit_from_env(),
+                Ok(DEFAULT_EDGE_DECODE_MAX_BYTES)
+            );
+            for _ in 0..3 {
+                assert_eq!(
+                    edge_decode_limit_bytes().unwrap(),
+                    DEFAULT_EDGE_DECODE_MAX_BYTES
+                );
+            }
+        }
+    }
 
     // ── varint ─────────────────────────────────────────────────────────
 

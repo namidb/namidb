@@ -151,8 +151,8 @@ impl SearchFlushManifestUpdate {
             }
             let appended = |old: usize, new: usize, max: usize| new >= old && new - old <= max;
             // The flush's own event, which it either gave a segment or
-            // proved empty. Its proven-empty list may have been merged (3.7
-            // S7), so it is compared with the base's as a set of events: the
+            // proved empty. Its proven-empty list may have been merged (3.7),
+            // so it is compared with the base's as a set of events: the
             // same events below the base's frontier, plus at most this one.
             let event = SearchEventRange::new(
                 before.next_event_seq,
@@ -853,15 +853,15 @@ fn update_classifier_digest(
     }
 }
 
-fn filter_payload(
-    properties: &BTreeMap<String, Value>,
+fn filter_payload<P: namidb_core::prop_map::PropLookup<Value> + ?Sized>(
+    properties: &P,
     filters: &[String],
 ) -> BTreeMap<String, SearchFilterValue> {
     filters
         .iter()
         .filter_map(|property| {
             properties
-                .get(property)
+                .lookup(property)
                 .and_then(SearchFilterValue::from_value)
                 .map(|value| (property.clone(), value))
         })
@@ -869,17 +869,17 @@ fn filter_payload(
 }
 
 #[cfg(feature = "vector-index")]
-fn vector_payload(
+fn vector_payload<P: namidb_core::prop_map::PropLookup<Value> + ?Sized>(
     descriptor: &VectorIndexDescriptor,
     filters: &[String],
     carries_label: bool,
-    properties: &BTreeMap<String, Value>,
+    properties: &P,
 ) -> Option<VectorV6Payload> {
     if !carries_label {
         return None;
     }
     let vector = properties
-        .get(&descriptor.property)?
+        .lookup(&descriptor.property)?
         .embedding_f32(descriptor.dim as usize)?
         .into_owned();
     if vector.len() != descriptor.dim as usize || vector.iter().any(|value| !value.is_finite()) {
@@ -902,11 +902,11 @@ fn vector_payload(
 }
 
 #[cfg(feature = "text-index")]
-fn text_payload(
+fn text_payload<P: namidb_core::prop_map::PropLookup<Value> + ?Sized>(
     descriptor: &TextIndexDescriptor,
     filters: &[String],
     carries_label: bool,
-    properties: &BTreeMap<String, Value>,
+    properties: &P,
 ) -> Option<TextV4Payload> {
     if !carries_label {
         return None;
@@ -914,7 +914,7 @@ fn text_payload(
     let parts = descriptor
         .properties
         .iter()
-        .filter_map(|property| match properties.get(property) {
+        .filter_map(|property| match properties.lookup(property) {
             Some(Value::Str(value)) => Some(value.as_str()),
             _ => None,
         })
@@ -1309,7 +1309,7 @@ fn finish_state(
     plan: &mut SearchFlushPlan,
 ) -> Result<()> {
     state.next_event_seq = event.end;
-    // 3.7 S7: adjacent proven-empty ranges say exactly what their union
+    // 3.7: adjacent proven-empty ranges say exactly what their union
     // says; merge them before the barrier below binds the state.
     crate::manifest_slim::merge_if_enabled(&mut state.proven_empty_event_ranges);
     state.coverage.push(SearchCoverage {

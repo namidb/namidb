@@ -162,6 +162,20 @@ impl Indexer {
         self.shards.iter().for_each(|shard| shard.write().clear());
     }
 
+    /// namidb patch: entries held and estimated heap bytes of the shard
+    /// tables (allocated capacity, one control byte per bucket, buckets at
+    /// most 7/8 full).
+    pub fn usage(&self) -> crate::engine::IndexUsage {
+        let bucket = std::mem::size_of::<(u64, Index)>() + 1;
+        let mut usage = crate::engine::IndexUsage::default();
+        for shard in self.shards.iter() {
+            let shard = shard.read();
+            usage.entries += shard.len();
+            usage.heap_bytes += shard.capacity().saturating_mul(bucket).saturating_mul(8) / 7;
+        }
+        usage
+    }
+
     #[inline(always)]
     fn shard(&self, hash: u64) -> usize {
         hash as usize % self.shards.len()

@@ -16,10 +16,10 @@ members = [
     "crates/namidb-bolt",
 ]
 # Vendored dependency patched through [patch.crates-io]; not a member.
-exclude = ["crates/vendor/foyer-storage"]
+exclude = ["crates/vendor/foyer-storage", "crates/vendor/foyer-memory"]
 
 [workspace.package]
-version = "3.7.0"
+version = "3.8.0"
 edition = "2021"
 rust-version = "1.91"
 license = "BUSL-1.1"
@@ -60,7 +60,7 @@ foyer = "0.22"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth", "raw_value"] }
 bincode = "1.3"
 prost = "0.13"
 
@@ -127,13 +127,13 @@ tower = { version = "0.5", features = ["limit"] }
 tower-http = { version = "0.6", features = ["trace", "cors", "timeout"] }
 
 # Local workspace crates
-namidb-core = { path = "crates/namidb-core", version = "3.7.0" }
-namidb-storage = { path = "crates/namidb-storage", version = "3.7.0" }
-namidb-markdown = { path = "crates/namidb-markdown", version = "3.7.0" }
-namidb-graph = { path = "crates/namidb-graph", version = "3.7.0" }
-namidb-ann = { path = "crates/namidb-ann", version = "3.7.0" }
-namidb-query = { path = "crates/namidb-query", version = "3.7.0" }
-namidb-bolt = { path = "crates/namidb-bolt", version = "3.7.0" }
+namidb-core = { path = "crates/namidb-core", version = "3.8.0" }
+namidb-storage = { path = "crates/namidb-storage", version = "3.8.0" }
+namidb-markdown = { path = "crates/namidb-markdown", version = "3.8.0" }
+namidb-graph = { path = "crates/namidb-graph", version = "3.8.0" }
+namidb-ann = { path = "crates/namidb-ann", version = "3.8.0" }
+namidb-query = { path = "crates/namidb-query", version = "3.8.0" }
+namidb-bolt = { path = "crates/namidb-bolt", version = "3.8.0" }
 
 [profile.release]
 opt-level = 3
@@ -156,8 +156,14 @@ debug = false
 opt-level = 1
 
 # foyer-storage 0.22.6 with one fix: a failed NVMe device write no longer
-# panics the flusher (and, with `panic = "abort"`, the server). See
+# panics the flusher (and, with `panic = "abort"`, the server), and (3.8) a
+# read-only accessor for the size of its in-memory index and submissions in
+# sequence order (a restart no longer drops device entries). See
 # crates/vendor/foyer-storage/Cargo.toml.
 [patch.crates-io]
 foyer-storage = { path = "crates/vendor/foyer-storage" }
+# foyer-memory 0.22.6 with one fix: a cache miss no longer holds the inflight
+# lock while it spawns its fetch, which deadlocked a thread on itself when the
+# runtime was shutting down. See crates/vendor/foyer-memory/Cargo.toml.
+foyer-memory = { path = "crates/vendor/foyer-memory" }
 

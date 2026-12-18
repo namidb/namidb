@@ -1,4 +1,4 @@
-//! Slimmer manifest bodies with no format change (3.7, S7).
+//! Slimmer manifest bodies with no format change (3.7.
 //!
 //! Every commit writes a whole manifest body, so whatever a body carries
 //! that no reader needs is paid once per commit, for as long as the restore

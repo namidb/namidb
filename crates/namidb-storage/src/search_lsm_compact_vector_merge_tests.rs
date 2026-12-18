@@ -342,6 +342,9 @@ fn policy(force_base: bool) -> SearchCompactionPolicy {
         force_base,
         vector_base_delta_rows: u64::MAX,
         vector_base_max_input_bytes: u64::MAX,
+        vector_base_growth_percent: 0,
+        vector_base_max_delta_rows: Some(u64::MAX),
+        write_pressure: false,
     }
 }
 
@@ -667,17 +670,23 @@ async fn segment_merged_base_equals_the_node_scan_base() {
 struct VectorBaseEnv {
     delta_rows: Option<std::ffi::OsString>,
     max_input_bytes: Option<std::ffi::OsString>,
+    growth_percent: Option<std::ffi::OsString>,
 }
 
 impl VectorBaseEnv {
     const DELTA_ROWS: &'static str = "NAMIDB_SEARCH_LSM_VECTOR_BASE_DELTA_ROWS";
     const MAX_INPUT_BYTES: &'static str = "NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_INPUT_BYTES";
+    /// The 3.8 growth rule would hold a small delta back from a large base:
+    /// these tests pin the fixed row bound (`0` = the 3.7 rule).
+    const GROWTH_PERCENT: &'static str = "NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT";
 
     fn set(delta_rows: u64, max_input_bytes: u64) -> Self {
         let restore = Self {
             delta_rows: std::env::var_os(Self::DELTA_ROWS),
             max_input_bytes: std::env::var_os(Self::MAX_INPUT_BYTES),
+            growth_percent: std::env::var_os(Self::GROWTH_PERCENT),
         };
+        std::env::set_var(Self::GROWTH_PERCENT, "0");
         std::env::set_var(Self::DELTA_ROWS, delta_rows.to_string());
         std::env::set_var(Self::MAX_INPUT_BYTES, max_input_bytes.to_string());
         restore
@@ -689,6 +698,7 @@ impl Drop for VectorBaseEnv {
         for (name, value) in [
             (Self::DELTA_ROWS, self.delta_rows.take()),
             (Self::MAX_INPUT_BYTES, self.max_input_bytes.take()),
+            (Self::GROWTH_PERCENT, self.growth_percent.take()),
         ] {
             match value {
                 Some(value) => std::env::set_var(name, value),

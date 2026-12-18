@@ -21,7 +21,6 @@ use namidb_query::{
     Row, WriteOutcome,
 };
 use namidb_storage::{PinnedSnapshot, WriterSession};
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -38,40 +37,27 @@ use crate::AppState;
 /// persistence is degraded (spool disk full/unwritable — the flush cannot
 /// drain the memtable). Distinct from `writer_busy_error`: this one is not
 /// resolved by retrying, so it carries the operator-facing reason. Mirrors
-/// HTTP's 507.
+/// HTTP's 507. 3.8: `[storage_degraded]`, a DatabaseError (it was a
+/// TransientError, which drivers retry on their own).
 fn persistence_degraded_error(reason: &str) -> BackendError {
-    BackendError::Storage(format!("namespace degraded: {reason}"))
+    crate::refusal::Refusal::new("storage_degraded", format!("namespace degraded: {reason}"))
+        .into_bolt()
 }
 
-/// The uniform transient failure for a foreground writer-lock timeout.
+/// The uniform transient failure for a foreground writer-lock timeout
+/// (`[writer_busy] ...; retry after N ms`).
 fn writer_busy_error() -> BackendError {
-    BackendError::Storage(
-        "writer is busy: could not acquire the write lock within the configured bound; retry"
-            .into(),
-    )
+    crate::writer_busy_refusal().into_bolt()
 }
 
 fn memory_pressure_error(pressure: crate::memory::MemoryPressure) -> BackendError {
-    let projected = pressure
-        .resident_bytes
-        .saturating_add(pressure.requested_headroom_bytes);
-    BackendError::Storage(if pressure.requested_headroom_bytes == 0 {
-        format!(
-            "process memory pressure: resident {} bytes reached configured maximum {} bytes; \
-             reconstructible caches were reclaimed, retry after memory falls",
-            pressure.resident_bytes, pressure.max_bytes
-        )
-    } else {
-        format!(
-            "process memory pressure: resident {} bytes plus {} bytes of projected request \
-             headroom would reach {} bytes, at or above configured maximum {} bytes; split the \
-             request or retry after memory falls",
-            pressure.resident_bytes,
-            pressure.requested_headroom_bytes,
-            projected,
-            pressure.max_bytes
-        )
-    })
+    crate::memory_pressure_refusal(pressure).into_bolt()
+}
+
+/// 3.8: the `[overloaded]` failure of a read the admission queue turned
+/// away, with a `retry after N ms` from the queue's drain rate.
+fn admission_exhausted_error(gate: &str) -> BackendError {
+    crate::admission_exhausted_refusal(gate).into_bolt()
 }
 
 struct RunObservation {
@@ -315,6 +301,22 @@ impl ServerBackend {
                 result: Err(persistence_degraded_error(&reason)),
             };
         }
+        // The flush before the DDL runs without the writer,
+        // one off-lock flush build of the namespace at a time.
+        let may_create = crate::vector_index_ddl_creates(
+            &self.state.snapshot.load().arc().manifest().manifest,
+            cvi,
+        );
+        let slot = crate::search_ddl_flush_slot(&self.state.compaction_scheduler, may_create).await;
+        let Some(writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(writer_busy_error()),
+            };
+        };
+        let creates = crate::vector_index_ddl_creates(&writer.snapshot().manifest().manifest, cvi);
+        let preflush = crate::begin_flush_before_search_index_ddl(writer, creates, slot).await;
         let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
             return RunObservation {
                 kind: Some(QueryKind::Write),
@@ -322,7 +324,9 @@ impl ServerBackend {
                 result: Err(writer_busy_error()),
             };
         };
-        let result = crate::apply_create_vector_index(&mut writer, &self.state.snapshot, cvi).await;
+        let result =
+            crate::apply_create_vector_index(&mut writer, &self.state.snapshot, cvi, preflush)
+                .await;
         if let Err(e) = &result {
             // Reopen a fenced/poisoned session in place under the held lock
             // (no-op for user errors like a duplicate index name).
@@ -336,6 +340,9 @@ impl ServerBackend {
             .await;
         }
         drop(writer);
+        if result.is_ok() {
+            self.schedule_new_search_index_build();
+        }
         let elapsed = started.elapsed();
         match result {
             Ok(_) => RunObservation {
@@ -368,6 +375,33 @@ impl ServerBackend {
                 }
             }
         }
+    }
+
+    /// The registry incarnation a maintenance task started for this session
+    /// belongs to: `Some(None)` single-tenant, where there
+    /// is none, and `None` when the incarnation was evicted (start nothing).
+    fn build_owner(&self) -> Option<Option<Arc<crate::registry::NamespaceState>>> {
+        match &self.state.incarnation {
+            None => Some(None),
+            Some(incarnation) => incarnation.upgrade().map(Some),
+        }
+    }
+
+    /// 3.8: schedule the base build of an index this session created.
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    fn schedule_new_search_index_build(&self) {
+        let Some(owner) = self.build_owner() else {
+            return;
+        };
+        crate::maintenance::schedule_new_search_index_build(
+            &self.state.compaction_scheduler,
+            &self.state.writer,
+            &self.state.snapshot,
+            &self.state.writer_health,
+            &self.state.namespace,
+            &self.state.metrics,
+            owner.as_deref(),
+        );
     }
 
     /// Bolt shape for `CREATE FULLTEXT INDEX` (mirrors `run_create_vector_index`).
@@ -409,6 +443,22 @@ impl ServerBackend {
                 result: Err(persistence_degraded_error(&reason)),
             };
         }
+        // The flush before the DDL runs without the writer,
+        // one off-lock flush build of the namespace at a time.
+        let may_create = crate::text_index_ddl_creates(
+            &self.state.snapshot.load().arc().manifest().manifest,
+            cfi,
+        );
+        let slot = crate::search_ddl_flush_slot(&self.state.compaction_scheduler, may_create).await;
+        let Some(writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(writer_busy_error()),
+            };
+        };
+        let creates = crate::text_index_ddl_creates(&writer.snapshot().manifest().manifest, cfi);
+        let preflush = crate::begin_flush_before_search_index_ddl(writer, creates, slot).await;
         let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
             return RunObservation {
                 kind: Some(QueryKind::Write),
@@ -417,8 +467,25 @@ impl ServerBackend {
             };
         };
         let result =
-            crate::apply_create_fulltext_index(&mut writer, &self.state.snapshot, cfi).await;
+            crate::apply_create_fulltext_index(&mut writer, &self.state.snapshot, cfi, preflush)
+                .await;
+        if let Err(e) = &result {
+            // Reopen a fenced/poisoned session in place under the held lock
+            // (no-op for user errors like a duplicate index name), as the
+            // vector DDL does.
+            crate::recovery::recover_writer_if_needed(
+                &mut writer,
+                &self.state.snapshot,
+                &self.state.writer_health,
+                &self.state.namespace,
+                e,
+            )
+            .await;
+        }
         drop(writer);
+        if result.is_ok() {
+            self.schedule_new_search_index_build();
+        }
         let elapsed = started.elapsed();
         match result {
             Ok(_) => RunObservation {
@@ -601,6 +668,114 @@ impl ServerBackend {
             .await;
         }
         drop(writer);
+        let elapsed = started.elapsed();
+        match result {
+            Ok(_) => RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed,
+                result: Ok(RunOutcome {
+                    fields: vec![],
+                    rows: vec![],
+                    statement_type: StatementType::Schema,
+                    counters: BTreeMap::new(),
+                    retained: None,
+                }),
+            },
+            Err(e) => {
+                let is_user = matches!(
+                    &e,
+                    namidb_storage::Error::Precondition(_) | namidb_storage::Error::Invariant(_)
+                );
+                let err = if is_user {
+                    BackendError::Semantic(e.to_string())
+                } else {
+                    map_storage_err(e)
+                };
+                RunObservation {
+                    kind: Some(QueryKind::Write),
+                    elapsed,
+                    result: Err(err),
+                }
+            }
+        }
+    }
+
+    /// Bolt shape for `ALTER FULLTEXT INDEX` (3.8; mirrors
+    /// `run_drop_fulltext_index`).
+    #[cfg(feature = "text-index")]
+    async fn run_alter_fulltext_index(
+        &self,
+        afi: &namidb_query::parser::ast::AlterFulltextIndexClause,
+        started: std::time::Instant,
+    ) -> RunObservation {
+        if let Some(err) = self.write_forbidden() {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(err),
+            };
+        }
+        let op = crate::authz::SchemaOp::AlterFulltextIndex {
+            name: &afi.name.name,
+            analyzer: afi.analyzer.map_or("", |analyzer| analyzer.as_str()),
+        };
+        if let Err(denied) = self
+            .state
+            .authz
+            .check_schema(&self.principal(), &self.state.namespace, op)
+            .await
+        {
+            return RunObservation {
+                kind: None,
+                elapsed: started.elapsed(),
+                result: Err(BackendError::Forbidden(denied.to_string())),
+            };
+        }
+        if let Some(reason) = self.state.writer_health.persistence_degraded_reason() {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(persistence_degraded_error(&reason)),
+            };
+        }
+        let Some(mut writer) = self.state.lock_writer_bounded(WriterLockKind::Bolt).await else {
+            return RunObservation {
+                kind: Some(QueryKind::Write),
+                elapsed: started.elapsed(),
+                result: Err(writer_busy_error()),
+            };
+        };
+        let result = crate::apply_alter_fulltext_index(
+            &mut writer,
+            &self.state.snapshot,
+            &self.state.namespace,
+            afi,
+        )
+        .await;
+        if let Err(e) = &result {
+            // Reopen a fenced/poisoned session in place under the held lock
+            // (no-op for user errors like a duplicate index name).
+            crate::recovery::recover_writer_if_needed(
+                &mut writer,
+                &self.state.snapshot,
+                &self.state.writer_health,
+                &self.state.namespace,
+                e,
+            )
+            .await;
+        }
+        drop(writer);
+        if let Ok((_, namidb_storage::TextAnalyzerChange::Pending)) = &result {
+            // Start the rebuild now rather than at the next maintenance tick.
+            let _ = crate::maintenance::maybe_start_text_reanalysis(
+                &self.state.compaction_scheduler,
+                &self.state.writer,
+                &self.state.snapshot,
+                &self.state.writer_health,
+                &self.state.namespace,
+                None,
+            );
+        }
         let elapsed = started.elapsed();
         match result {
             Ok(_) => RunObservation {
@@ -863,17 +1038,20 @@ impl ServerBackend {
             Ok(_) => {
                 // Materialize the new index on already-flushed SSTs now
                 // instead of waiting for the periodic tick — same rationale
-                // as the HTTP DDL path (item 38).
-                let _ = crate::maintenance::request_compaction(
-                    &self.state.compaction_scheduler,
-                    crate::metrics::CompactionTrigger::Ddl,
-                    &self.state.writer,
-                    &self.state.snapshot,
-                    &self.state.writer_health,
-                    &self.state.namespace,
-                    &self.state.metrics,
-                    None,
-                );
+                // as the HTTP DDL path. The worker belongs to the
+                // incarnation this view serves.
+                if let Some(owner) = self.build_owner() {
+                    let _ = crate::maintenance::request_owned_compaction(
+                        &self.state.compaction_scheduler,
+                        crate::metrics::CompactionTrigger::Ddl,
+                        &self.state.writer,
+                        &self.state.snapshot,
+                        &self.state.writer_health,
+                        &self.state.namespace,
+                        &self.state.metrics,
+                        owner.as_deref(),
+                    );
+                }
                 RunObservation {
                     kind: Some(QueryKind::Write),
                     elapsed,
@@ -992,6 +1170,12 @@ impl ServerBackend {
             return self.run_drop_fulltext_index(dfi, started).await;
         }
 
+        // 3.8: `ALTER FULLTEXT INDEX`: schema DDL, intercept pre-plan.
+        #[cfg(feature = "text-index")]
+        if let Some(afi) = parsed.as_alter_fulltext_index() {
+            return self.run_alter_fulltext_index(afi, started).await;
+        }
+
         // `CREATE CONSTRAINT` / `CREATE INDEX`: schema DDL, intercept pre-plan.
         if let Some(c) = parsed.as_create_constraint() {
             let properties: Vec<String> = c.properties.iter().map(|p| p.name.clone()).collect();
@@ -1034,7 +1218,11 @@ impl ServerBackend {
             let manifest = &owned.manifest().manifest;
             let rows = match c.kind {
                 ShowKind::Constraints => namidb_query::show_constraints_rows(&manifest.schema),
-                ShowKind::Indexes => namidb_query::show_indexes_rows(manifest),
+                ShowKind::Indexes => crate::show_indexes_rows_live(
+                    manifest,
+                    &self.state.compaction_scheduler,
+                    &self.state.namespace,
+                ),
             };
             return RunObservation {
                 kind: Some(QueryKind::Read),
@@ -1055,8 +1243,15 @@ impl ServerBackend {
         let plan = match self
             .state
             .statement_cache
-            .plan(cypher, &parsed, owned.manifest().manifest.version, &catalog)
-            .map_err(map_lower_err)
+            .plan_admitted(
+                cypher,
+                &parsed,
+                owned.manifest().manifest.version,
+                &catalog,
+                &self.state.memory,
+            )
+            .await
+            .map_err(map_plan_failure)
         {
             Ok(p) => p,
             Err(e) => {
@@ -1154,7 +1349,7 @@ impl ServerBackend {
                     result: Err(writer_busy_error()),
                 };
             };
-            // 3.6 r3-write: on its way to the group until it registers or
+            // 3.6: on its way to the group until it registers or
             // fails.
             let arrival = self.state.group_commit.as_ref().map(|group| group.arrive());
 
@@ -1242,7 +1437,7 @@ impl ServerBackend {
                 )
                 .await;
             }
-            // 3.6 r3-write (FIELD2-9): one deadline for every attempt of the
+            // 3.6: one deadline for every attempt of the
             // statement; the inline group commit above is not its time.
             let run_deadline = crate::concurrent_write::after_inline_commit(
                 run_deadline,
@@ -1263,7 +1458,7 @@ impl ServerBackend {
             // statement cannot keep other connections (and `RETURN 1`) from
             // being polled. It owns the writer while it runs and hands it
             // back; a disconnect raises its cancel flag so it stops at its
-            // next cooperative check. 3.6 review (SRV-4): an object-store
+            // next cooperative check. 3.6: an object-store
             // read in flight is not such a check, so after
             // `NAMIDB_BOLT_CANCEL_GRACE_MS` the apply drops its staging
             // future (the 3.5.5 behaviour, which `0` restores at once) and
@@ -1489,13 +1684,17 @@ impl ServerBackend {
             // the slot and the execution headroom share it, and the read
             // timeout counts from the RUN's arrival.
             let request = crate::RequestAdmission::current_or_now(self.admission_window());
+            // 3.8: the window never outlasts half the RUN's own limit,
+            // and a read admitted with almost nothing left is refused as
+            // `[overloaded]` rather than timed out (`admit_read`).
             let admission = tokio::select! {
-                admission = crate::acquire_read_admission_for_statement(
+                admission = crate::admit_read(
                     &plan,
                     Some(crate::short_reads::statement_key(cypher)),
                     self.state.query_gate.as_ref(),
                     Some(&self.state.memory),
-                    request.deadline,
+                    &request,
+                    timeouts.query,
                     Some(&catalog),
                 ) => admission,
                 _ = cancellation.cancelled() => {
@@ -1505,14 +1704,12 @@ impl ServerBackend {
             // Shared with the isolated thread, so a RESET or a disconnect
             // releases the gates only once the query has really stopped.
             let admission = std::sync::Arc::new(match admission {
-                Ok(admission) => admission,
+                Ok((admission, _admitted_at)) => admission,
                 Err(crate::AdmissionRefused::Queue(gate)) => {
                     return RunObservation {
                         kind: Some(QueryKind::Read),
                         elapsed: started.elapsed(),
-                        result: Err(BackendError::Storage(crate::admission_exhausted_message(
-                            gate,
-                        ))),
+                        result: Err(admission_exhausted_error(gate)),
                     };
                 }
                 Err(crate::AdmissionRefused::Memory(pressure)) => {
@@ -1533,12 +1730,18 @@ impl ServerBackend {
                 Some(newer) => {
                     let manifest = &newer.snapshot().manifest().manifest;
                     let catalog = self.state.catalog_for(manifest);
-                    match self.state.statement_cache.plan(
-                        cypher,
-                        &parsed,
-                        manifest.version,
-                        &catalog,
-                    ) {
+                    match self
+                        .state
+                        .statement_cache
+                        .plan_admitted(
+                            cypher,
+                            &parsed,
+                            manifest.version,
+                            &catalog,
+                            &self.state.memory,
+                        )
+                        .await
+                    {
                         // A re-planned read is authorized again (see the
                         // HTTP `run_cypher`).
                         Ok(replanned)
@@ -1565,29 +1768,30 @@ impl ServerBackend {
             // dropping it cancels the query mid-operator.
             let plan = std::sync::Arc::new(plan);
             let hints = namidb_query::AutoIndexHints::new();
-            let read = crate::isolate::run_read_isolated({
-                let plan = std::sync::Arc::clone(&plan);
-                let budget = budget.clone();
-                let deadline = request.query_deadline(timeouts.query);
-                let row_cap = self.state.query_row_cap();
-                let admission = std::sync::Arc::clone(&admission);
-                let hints = hints.clone();
-                let target = self.state.auto_index_target();
-                async move {
-                    let _admission = admission;
-                    let snap = owned.borrow();
-                    let rows = namidb_query::with_auto_index_hints(
-                        hints.clone(),
-                        namidb_query::with_query_memory(
-                            budget,
-                            execute_with_limits(&plan, &snap, &params, deadline, row_cap),
-                        ),
-                    )
-                    .await;
-                    crate::auto_index::offer(&target, hints.take());
-                    rows
-                }
-            });
+            let read =
+                crate::isolate::run_read_isolated_until(request.query_deadline(timeouts.query), {
+                    let plan = std::sync::Arc::clone(&plan);
+                    let budget = budget.clone();
+                    let deadline = request.query_deadline(timeouts.query);
+                    let row_cap = self.state.query_row_cap();
+                    let admission = std::sync::Arc::clone(&admission);
+                    let hints = hints.clone();
+                    let target = self.state.auto_index_target();
+                    async move {
+                        let _admission = admission;
+                        let snap = owned.borrow();
+                        let rows = namidb_query::with_auto_index_hints(
+                            hints.clone(),
+                            namidb_query::with_query_memory(
+                                budget,
+                                execute_with_limits(&plan, &snap, &params, deadline, row_cap),
+                            ),
+                        )
+                        .await;
+                        crate::auto_index::offer(&target, hints.take());
+                        rows
+                    }
+                });
             tokio::pin!(read);
             let rows = tokio::select! {
                 rows = &mut read => rows,
@@ -1673,10 +1877,7 @@ impl ServerBackend {
                 match result {
                     Ok(read) => read,
                     Err(itx::OuterError::Refused(crate::AdmissionRefused::Queue(gate))) => {
-                        return fail(
-                            write,
-                            BackendError::Storage(crate::admission_exhausted_message(gate)),
-                        )
+                        return fail(write, admission_exhausted_error(gate))
                     }
                     Err(itx::OuterError::Refused(crate::AdmissionRefused::Memory(pressure))) => {
                         return fail(write, memory_pressure_error(pressure))
@@ -1703,7 +1904,7 @@ impl ServerBackend {
                 // The shared write section: lock, stage, commit (grouped or
                 // inline), recover; on its own task so a disconnect cannot
                 // cut a commit in flight.
-                let section = tokio::spawn(crate::run_write_section(
+                let section = crate::spawn_write_section(crate::run_write_section(
                     state.clone(),
                     plan,
                     params,
@@ -1835,6 +2036,16 @@ impl ServerBackend {
                 )),
             };
         }
+        #[cfg(feature = "text-index")]
+        if parsed.as_alter_fulltext_index().is_some() {
+            return RunObservation {
+                kind: None,
+                elapsed: started.elapsed(),
+                result: Err(BackendError::Unsupported(
+                    "ALTER FULLTEXT INDEX cannot run inside a transaction".into(),
+                )),
+            };
+        }
         if parsed.as_drop_constraint().is_some() {
             return RunObservation {
                 kind: None,
@@ -1858,8 +2069,15 @@ impl ServerBackend {
         let plan = match self
             .state
             .statement_cache
-            .plan(cypher, &parsed, owned.manifest().manifest.version, &catalog)
-            .map_err(map_lower_err)
+            .plan_admitted(
+                cypher,
+                &parsed,
+                owned.manifest().manifest.version,
+                &catalog,
+                &self.state.memory,
+            )
+            .await
+            .map_err(map_plan_failure)
         {
             Ok(p) => p,
             Err(e) => {
@@ -1945,7 +2163,7 @@ impl ServerBackend {
             // 3.6 c-bolt: the apply runs off the connection's task, owning the
             // transaction while it runs, so the connection keeps reading: a
             // RESET or EOF raises the cancel flag at once and the apply stops
-            // at its next cooperative check (after the SRV-4 grace its
+            // at its next cooperative check (after the grace its
             // staging is dropped). Inline, a CPU-bound apply kept the writer
             // until it ended or hit its deadline.
             let home = TxHome::new(slot.take().expect("checked above"));
@@ -2084,9 +2302,7 @@ impl ServerBackend {
                     return RunObservation {
                         kind: Some(QueryKind::Read),
                         elapsed: started.elapsed(),
-                        result: Err(BackendError::Storage(crate::admission_exhausted_message(
-                            gate,
-                        ))),
+                        result: Err(admission_exhausted_error(gate)),
                     };
                 }
             };
@@ -2176,7 +2392,7 @@ impl ServerBackend {
         // memory headroom; RESET or a disconnect ends the wait.
         let request = self.take_run_admission();
         let admitted = tokio::select! {
-            admitted = self.state.memory.admit_query_until(Some(request.deadline)) => admitted,
+            admitted = request.scope(self.state.memory.admit_query_until(Some(request.deadline))) => admitted,
             _ = cancellation.cancelled() => {
                 let obs = disconnected_observation(admission_started, None);
                 self.state.metrics.observe_query(
@@ -2219,36 +2435,39 @@ impl ServerBackend {
             &self.state.namespace,
             cypher,
         );
-        // 3.6 gate r3 (v3-F2): what a replica read was admitted against.
+        // 3.6: what a replica read was admitted against.
         let ticket = std::sync::OnceLock::new();
         let repin = crate::replica_answer::RepinSlot::default();
-        let mut obs = namidb_storage::cancel::with_cancel_flag(
-            registered.cancel_flag(),
-            // 3.6 c-int2: boxed, so the RUN future (and every caller's
-            // frame that moves it) stays a pointer, not the whole statement
-            // state: the merged 3.6 statement path overflowed a 2 MiB stack.
-            // 3.7 o-replica: with the slot a replica read records the
-            // snapshot it moves to once it has its read slot.
-            request.scope(repin.scope(Box::pin(self.run_query(
-                cypher,
-                params,
-                &cancellation,
-                timeouts,
-                &ticket,
-            )))),
-        )
-        .await;
+        let mut obs = registered
+            .scope(namidb_storage::cancel::with_cancel_flag(
+                registered.cancel_flag(),
+                // 3.6 c-int2: boxed, so the RUN future (and every caller's
+                // frame that moves it) stays a pointer, not the whole statement
+                // state: the merged 3.6 statement path overflowed a 2 MiB stack.
+                // 3.7 o-replica: with the slot a replica read records the
+                // snapshot it moves to once it has its read slot.
+                request.scope(repin.scope(Box::pin(self.run_query(
+                    cypher,
+                    params,
+                    &cancellation,
+                    timeouts,
+                    &ticket,
+                )))),
+            ))
+            .await;
+        let trace = registered.trace();
         drop(registered);
         if let (Some(link), Some(ticket)) = (&self.state.replica, ticket.get()) {
             let ticket = repin.ticket(ticket);
             obs.result = crate::replica_answer::answer_bolt(obs.result, link, &ticket);
         }
-        self.state.metrics.observe_query(
+        self.state.metrics.observe_query_traced(
             Protocol::Bolt,
             obs.kind,
             obs.result.is_ok(),
             obs.elapsed,
             cypher,
+            Some(&trace),
         );
         obs.result
     }
@@ -2299,13 +2518,15 @@ impl ServerBackend {
             Box::pin(self.run_query_in_tx(cypher, params, &cancellation)),
         )
         .await;
+        let trace = registered.trace();
         drop(registered);
-        self.state.metrics.observe_query(
+        self.state.metrics.observe_query_traced(
             Protocol::Bolt,
             obs.kind,
             obs.result.is_ok(),
             obs.elapsed,
             cypher,
+            Some(&trace),
         );
         obs.result
     }
@@ -2328,7 +2549,7 @@ impl Backend for ServerBackend {
             .try_lock()
             .map(|slot| slot.is_some())
             .unwrap_or(true);
-        let request =
+        let mut request =
             (!in_tx).then(|| crate::RequestAdmission::starting_now(self.admission_window()));
         let reservation = self
             .state
@@ -2336,6 +2557,9 @@ impl Backend for ServerBackend {
             .reserve_query_headroom_until(projected, request.map(|r| r.deadline))
             .await
             .map_err(memory_pressure_error)?;
+        if let Some(request) = request.as_mut() {
+            request.idle_grant = reservation.holds_idle_grant();
+        }
         *self
             .pending_admission
             .lock()
@@ -2458,11 +2682,15 @@ impl Backend for ServerBackend {
         // to write, it waits for memtable and L0 room first, like
         // any data write: an explicit transaction admitted past the L0 hard
         // bound would add L0 SSTs the bound exists to stop.
-        let Some(writer) = self
+        //
+        // BEGIN registers no query: the admission wait's `Parked` guard then
+        // brings a `Foreground` of its own, so a waiting BEGIN neither counts
+        // nor cancels another running statement's count.
+        let writer = self
             .state
             .lock_writer_owned_for_write(WriterLockKind::BoltTransaction)
-            .await
-        else {
+            .await;
+        let Some(writer) = writer else {
             return Err(writer_busy_error());
         };
         // Grouped auto-commit writes may have staged rows and released the
@@ -2641,7 +2869,7 @@ impl Backend for ServerBackend {
                 .await
                 .map_err(crate::replica::Refusal::into_bolt);
         }
-        // 3.6 c-write (SRV-8): unless its writer claim is still pending.
+        // 3.6: unless its writer claim is still pending.
         crate::version_token::await_bookmarks(
             &self.state.namespace,
             bookmarks,
@@ -2764,7 +2992,7 @@ fn show_run_outcome(rows: Vec<Row>, fields: Vec<String>) -> RunOutcome {
 /// returning, so the client sees a retryable storage error and the retry
 /// lands on a reopened session.
 fn map_storage_err(e: namidb_storage::Error) -> BackendError {
-    // 3.6 S1: except a commit whose outcome is unknown: it may already be
+    // 3.6: except a commit whose outcome is unknown: it may already be
     // durable, so it must not carry the class drivers retry automatically.
     if e.is_commit_outcome_unknown() {
         return BackendError::Other(format!("{e}"));
@@ -2772,10 +3000,21 @@ fn map_storage_err(e: namidb_storage::Error) -> BackendError {
     BackendError::Storage(format!("{e}"))
 }
 
+/// 3.8: a statement that was not planned: the planner's error, or the
+/// planning admission's refusal.
+fn map_plan_failure(failure: crate::statement_cache::PlanFailure) -> BackendError {
+    match failure {
+        crate::statement_cache::PlanFailure::Lower(e) => map_lower_err(e),
+        crate::statement_cache::PlanFailure::Refused(refusal) => refusal.into_bolt(),
+    }
+}
+
 fn map_lower_err(e: LowerError) -> BackendError {
     use namidb_query::LowerErrorKind;
     match e.kind {
         LowerErrorKind::UnsupportedFeature => BackendError::Unsupported(e.message),
+        // The plan alone is past the query memory budget (deterministic).
+        LowerErrorKind::PlanMemoryLimit => BackendError::ResourceLimit(e.message),
         _ => BackendError::Semantic(e.message),
     }
 }
@@ -2857,55 +3096,21 @@ pub(crate) fn map_exec_err_ref(e: &ExecError) -> BackendError {
         // A constraint violation has its own Neo4j error class so drivers
         // can distinguish it from an ordinary evaluation error.
         ExecError::Constraint(m) => BackendError::Constraint(m.clone()),
-        // Deterministic budgets get their own ClientError classes: a driver
-        // must be able to tell "this query is too expensive" from "this
-        // query is malformed" without string-matching the message, and must
-        // NOT auto-retry either (a re-run exceeds the same budget again).
-        // A deadline that fired inside a storage read is the same timeout:
-        // not the transient storage class, which drivers would retry.
-        ExecError::Timeout | ExecError::Storage(namidb_storage::Error::Timeout) => {
-            BackendError::Timeout("query exceeded the configured timeout".into())
+        // A structural runtime mismatch stays an argument error on Bolt.
+        ExecError::Runtime(m) if m != crate::GROUP_ROWS_DROPPED => {
+            BackendError::Eval(format!("runtime: {m}"))
         }
-        // Transient: drivers retry, and the index serves once online.
-        ExecError::IndexBuilding(message) => BackendError::Storage(message.clone()),
-        ExecError::Cancelled | ExecError::Storage(namidb_storage::Error::Cancelled) => {
-            BackendError::Cancelled("query cancelled by administrator".into())
-        }
-        ExecError::RowCap(cap) => {
-            BackendError::ResourceLimit(format!("query exceeded the configured row cap of {cap}"))
-        }
-        // Working-memory budget (#203): the query's own budget is a
-        // deterministic ClientError like the row cap; a full shared pool or
-        // the process ceiling stays TransientError, exactly like admission's
-        // memory pressure, so drivers retry it.
-        ExecError::MemoryLimit(exceeded) if exceeded.is_transient() => {
-            BackendError::Storage(exceeded.to_string())
-        }
-        ExecError::MemoryLimit(exceeded) => BackendError::ResourceLimit(exceeded.to_string()),
-        // 3.6 S1: a commit whose outcome is unknown (it may already be
-        // durable) is never the auto-retried TransientError class.
-        ExecError::Storage(err) if err.is_commit_outcome_unknown() => {
-            BackendError::Other(format!("storage: {err}"))
-        }
-        ExecError::Storage(err) => match err {
-            // Deterministic search result caps: same query, same outcome —
-            // ClientError, not the auto-retried TransientError bucket.
-            namidb_storage::Error::SearchResultLimitExceeded { .. }
-            | namidb_storage::Error::SearchDocumentLimitExceeded { .. }
-            | namidb_storage::Error::RelationshipLimit { .. } => {
-                BackendError::ResourceLimit(format!("storage: {err}"))
-            }
-            // Genuinely transient conditions (cache/workspace pressure,
-            // backend unavailability) stay TransientError so official
-            // drivers auto-retry them.
-            other => BackendError::Storage(format!("storage: {other}")),
-        },
-        ExecError::Eval(err) => BackendError::Eval(err.to_string()),
-        // Rows the writer dropped before any commit were not applied: a
-        // TransientError, so drivers retry the write instead of treating it
-        // as a client bug.
-        ExecError::Runtime(m) if m == crate::GROUP_ROWS_DROPPED => BackendError::Storage(m.clone()),
-        ExecError::Runtime(m) => BackendError::Eval(format!("runtime: {m}")),
+        // 3.8: everything else follows the refusal contract, the same
+        // codes as HTTP (`crate::refusal::CONTRACT`): deterministic budgets
+        // are ClientError classes drivers do not retry (row cap, memory
+        // budget, search caps, `[query_too_expensive]`,
+        // `[search_workspace_capacity]`); a deadline is TransactionTimedOut,
+        // unless it passed in a queue (`[overloaded]`) or on a running
+        // warm-up build (`[warming]`); only conditions a retry can outlast
+        // keep the TransientError class, with `retry after N ms`; a commit
+        // whose outcome is unknown, corruption, an invariant or an index
+        // larger than its cache are DatabaseError.
+        _ => crate::refusal::exec_refusal(e, &crate::refusal::ExecContext::current()).into_bolt(),
     }
 }
 
@@ -3132,7 +3337,7 @@ impl Backend for MultiTenantBackend {
         }
         // A primary never waits; the namespace is not opened just to count.
         let namespace = db.unwrap_or(self.shared.default_namespace.as_str());
-        // 3.6 c-write (SRV-8): bookmarks naming this namespace open it (the
+        // 3.6: bookmarks naming this namespace open it (the
         // statement that follows would) so a pending claim is waited for.
         if namidb_bolt::Bookmark::min_version_for(bookmarks, namespace).is_some() {
             if let Ok(delegate) = self.delegate_for(db).await {
@@ -3416,7 +3621,8 @@ async fn serve_tenancy(
     )?;
     // `Duration::ZERO` disables the per-transaction idle timeout.
     let tx_idle_timeout = (!tx_timeout.is_zero()).then_some(tx_timeout);
-    let listener = TcpListener::bind(listen).await?;
+    // 3.8: the same deep accept backlog as the HTTP listener.
+    let listener = crate::bind_listener(listen)?;
     info!(addr = %listen, "namidb bolt listening");
     // The HELLO `server` agent must look like a Neo4j build or the
     // official drivers (and GUIs built on them: gdotv, Neo4j Browser,
@@ -3960,7 +4166,14 @@ mod tests {
     fn dropped_group_rows_map_to_a_transient_bolt_error() {
         let err = map_exec_err_ref(&ExecError::Runtime(crate::GROUP_ROWS_DROPPED.into()));
         assert_eq!(err.code(), "Neo.TransientError.General.DatabaseUnavailable");
-        assert_eq!(err.message(), crate::GROUP_ROWS_DROPPED);
+        // 3.8: tagged with its code and the retry advice.
+        assert_eq!(
+            err.message(),
+            format!(
+                "[write_rolled_back] {}; retry after 1000 ms",
+                crate::GROUP_ROWS_DROPPED
+            )
+        );
     }
 
     /// A Bolt state under group commit with a 10 s write deadline and its
@@ -4170,6 +4383,50 @@ mod tests {
             .await
             .unwrap();
         backend.commit_tx().await.unwrap();
+    }
+
+    /// A BEGIN waiting for the writer takes a
+    /// `Parked` guard. It must not cancel the foreground count of another
+    /// statement that is running, so maintenance keeps yielding to that
+    /// statement while the BEGIN waits. (The counters are process-global:
+    /// other tests can only add to the foreground side, never make this
+    /// assertion fail.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_bolt_begin_does_not_cancel_a_running_statement() {
+        let (store, paths) = namidb_storage::parse_uri("memory://bolt-begin-parked").unwrap();
+        let writer = namidb_storage::WriterSession::open(store, paths)
+            .await
+            .unwrap();
+        let state = AppState::new(writer, None, "bolt-begin-parked".into())
+            .with_writer_lock_timeout(std::time::Duration::from_secs(20));
+        let backend = ServerBackend::new(state.clone(), Arc::new(std::sync::Mutex::new(None)));
+        // Another connection holds the writer, so BEGIN parks on admission.
+        let held = state.writer.lock().await;
+        let parked_before = namidb_storage::background::parked_statements();
+        let begin = tokio::spawn(async move {
+            let result = backend.begin_tx().await;
+            (backend, result)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while namidb_storage::background::parked_statements() <= parked_before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "BEGIN never parked on write admission"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // A read statement runs now.
+        let statement = namidb_storage::background::Foreground::new();
+        assert!(
+            namidb_storage::background::foreground_active(),
+            "a parked BEGIN cancelled a running statement: maintenance would run \
+             unthrottled beside it"
+        );
+        drop(statement);
+        drop(held);
+        let (backend, result) = begin.await.unwrap();
+        result.expect("BEGIN runs once the writer is free");
+        backend.rollback_tx().await.unwrap();
     }
 
     #[tokio::test]
@@ -4702,7 +4959,7 @@ mod tests {
         );
 
         cancellation.cancel();
-        // 3.6 review (SRV-4): the blocked object-store read is never
+        // 3.6: the blocked object-store read is never
         // released here. After the grace period the apply drops it (3.5.5
         // behaviour) and the writer comes back for the rollback.
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
@@ -4812,7 +5069,7 @@ mod tests {
         );
     }
 
-    /// 3.6 review (SRV-5): a Bolt statement on a multi-tenant view keeps
+    /// 3.6: a Bolt statement on a multi-tenant view keeps
     /// the view (and its writer handle) after the registry retired that
     /// incarnation. Its next writer acquisition (an auto-commit write, or
     /// the next batch of `CALL { … } IN TRANSACTIONS`) must be refused,

@@ -45,8 +45,9 @@ unicode-normalization = { workspace = true }
 uuid = { workspace = true }
 xxhash-rust = { workspace = true }
 
-# `malloc_trim` for the resident-memory probe (glibc only).
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# `malloc_trim` for the resident-memory probe (glibc only), and the coarse
+# monotonic clock of the cooperative probe (any Linux libc).
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
 
 [dev-dependencies]

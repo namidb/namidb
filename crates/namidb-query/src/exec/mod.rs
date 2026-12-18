@@ -8,7 +8,8 @@
 
 pub mod apply_join; // 3.7
 pub mod auto_index;
-// 3.7: columnar expand-to-aggregate.
+pub mod batched_list; // 3.8
+                      // 3.7: columnar expand-to-aggregate.
 pub mod col_agg;
 // 3.6 fmw: concurrent write statements.
 pub mod concurrent;
@@ -17,11 +18,14 @@ pub(crate) mod edge_row_batch; // 3.6 c-edges
 pub mod endpoint_prefilter; // 3.7
 pub mod expr;
 pub mod factor;
+pub mod fast_keys; // 3.8
 pub mod fusion;
 pub mod graph_routes;
 pub mod id_chain; // 3.7
 pub(crate) mod id_hash; // 3.7
+pub mod id_lists; // 3.8
 pub mod id_pipe; // 3.7
+pub mod late_bind; // 3.8
 pub mod late_expand; // 3.7
 pub mod late_topn;
 pub mod leapfrog;
@@ -49,18 +53,20 @@ pub mod subquery_memo; // 3.7
 pub mod procedure_writes;
 pub mod rel_index;
 pub(crate) mod rel_page;
+pub mod rel_prefilter; // 3.8
 pub mod routing_cache; // 3.7
 pub mod row;
 pub mod show;
 pub mod spatial;
 pub mod temporal;
 pub mod text_scoring;
+pub mod traversal_shapes; // 3.8
 pub mod traversal_work;
 pub mod value;
 pub(crate) mod value_type; // 3.7
 pub mod vector_routes;
 pub mod walker;
-pub mod write_key_batch; // 3.6 gate r3 (FIELD2-2, F5)
+pub mod write_key_batch; // 3.6
 pub(crate) mod write_preseed;
 pub mod writer;
 
@@ -78,7 +84,8 @@ pub use memory::{
 };
 pub use row::Row;
 pub use show::{
-    show_constraints_rows, show_indexes_columns, show_indexes_rows, show_schema_columns,
+    show_constraints_rows, show_indexes_columns, show_indexes_rows, show_indexes_rows_with,
+    show_schema_columns, text_analyzer_state,
 };
 pub use spatial::CypherPoint;
 pub use temporal::CypherDuration;
@@ -93,6 +100,12 @@ pub use walker::{
     set_filter_membership_carry_for_tests, set_filter_membership_seek_cap_for_tests,
     set_filter_membership_seek_enabled, set_filter_membership_seek_population_divisor,
     set_vector_member_scan_enabled, vector_member_scans, ExecError, FilterMembershipCarries,
+};
+// 3.8: background filter-set builds and the open-time partitions.
+pub use walker::{
+    filter_membership_builds, filter_membership_builds_pending, filter_partition_warm,
+    set_filter_membership_builds_for_tests, set_filter_membership_queue_for_tests,
+    warm_filter_partitions, FilterMembershipBuilds, FilterPartitionWarm, WarmFilterSets,
 };
 // 3.6 l
 pub use walker::{

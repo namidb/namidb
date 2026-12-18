@@ -55,7 +55,7 @@ pub(crate) async fn preseed_create_unique_keys(
     }
     for (label, property, expr) in work {
         let mut values = Vec::with_capacity(rows.len());
-        // 3.6 c-write (stress-4): integer, float, boolean, date and bytes
+        // 3.6: integer, float, boolean, date and bytes
         // keys are seeded too, through the any-type point seed.
         let mut others: Vec<Vec<namidb_core::Value>> = Vec::new();
         for row in rows {

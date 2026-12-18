@@ -112,6 +112,14 @@ pub struct JanitorReport {
     /// `last_modified` falls within `min_age`. These are the candidates
     /// the operator should re-evaluate on the next sweep.
     pub skipped_too_young: usize,
+    /// Unreferenced `sst/` objects kept because a compaction step was in
+    /// flight beside this pass and they are younger than it
+    /// ([`SweepOptions::in_flight`]): a running step's outputs, not yet
+    /// installed. Not counted in `skipped_too_young`.
+    pub skipped_in_flight: usize,
+    /// Basis versions of compaction steps in flight beside this pass that
+    /// it kept below its horizon ([`SweepOptions::in_flight`]).
+    pub in_flight_versions_kept: usize,
     /// Superseded manifest snapshots (`manifest/v{N}.json` strictly below the
     /// retention horizon) reclaimable this sweep. Like `orphans_found`, this is
     /// the candidate count and is populated in dry-run too; the bodies are
@@ -168,6 +176,14 @@ pub struct JanitorReport {
     /// sweep's horizon: nothing was deleted this pass; the next tick
     /// recomputes with the lease in view.
     pub aborted_by_pin: bool,
+    /// `true` when the pass stopped at its budget
+    /// ([`SweepOptions::deadline`]) with deletions still to do, or (with a
+    /// deadline) left retired manifest versions unloaded
+    /// ([`SweepOptions::max_retired_versions`], or the middle of its budget).
+    /// Everything it did delete was reclaimable; the rest is left for the
+    /// next pass, which lists again. The store accounting of such a pass is
+    /// partial.
+    pub stopped_by_budget: bool,
     /// Unreachable SST, side-car and WAL objects kept only because a restore
     /// point window lease ([`crate::restore_point`]) covers their write time:
     /// a manifest version inside the window may reference them. This is the
@@ -296,6 +312,7 @@ pub struct JanitorReport {
 ///   `retained` (a manifest version at or above the horizon),
 ///   `window_floor` (a manifest body at or above the window floor),
 ///   `point_pinned`, `advisory` (a pointer at or above `current.json`'s),
+///   `in_flight` (younger than a compaction step running beside the pass),
 ///   `honoured` (an unexpired pin lease), `undecodable`, `live_job`,
 ///   `current` (a memtable snapshot current recovery uses), `unrecognised`;
 /// - reclaim: `orphan` (never referenced by a version this pass loaded),
@@ -447,6 +464,89 @@ pub struct SweepOptions {
     /// SSTs outside the live set, through a mark that waits out
     /// [`ThinOptions::grace`]. `None` (the default) thins nothing.
     pub thin: Option<ThinOptions>,
+    /// Stop deleting once this instant has passed (checked after every
+    /// deletion), leaving the rest for the next pass (a
+    /// sweep that runs between two compaction passes holds the maintenance
+    /// gate, so its hold must be bounded). Stopping early is always safe:
+    /// it only deletes less. `None` runs the pass to the end.
+    pub deadline: Option<std::time::Instant>,
+    /// Load at most this many retired manifest versions for the superseded
+    /// fast path, the oldest first (`0` = all). With a `deadline`, no load
+    /// starts past the middle of the budget either. What only the versions left
+    /// out reference waits for a later pass, which loads them; a retired
+    /// body that was not loaded is not reclaimed by this pass (it waits out
+    /// `min_age`, as before). Fewer loads only ever delete less.
+    pub max_retired_versions: usize,
+    /// The pass runs beside compaction steps of this process that may be
+    /// between reading their inputs and installing their outputs (see
+    /// [`InFlightSteps`]). `None`: the caller excludes every such step for
+    /// the whole pass (it holds the maintenance gate), as before 3.8.
+    pub in_flight: Option<InFlightSteps>,
+}
+
+/// How many step basis versions [`InFlightSteps`] carries. A caller with
+/// more steps in flight lowers [`SweepOptions::retention_horizon`] to the
+/// basis of each one that does not fit, which keeps every version from it
+/// to current (always safe, only slower).
+pub const IN_FLIGHT_VERSIONS_MAX: usize = 8;
+
+/// What a sweep that runs beside compaction steps keeps for them
+/// ([`SweepOptions::in_flight`]).
+///
+/// The invariant (nothing a running or about-to-commit step reads or writes
+/// is deleted):
+///
+/// - **Inputs.** A step reads only objects its basis manifest references.
+///   Every basis version of a step in flight is kept like a point lease, but
+///   in the live set: whatever it references stays, its manifest body stays,
+///   and a basis version whose body is missing aborts the pass (nothing is
+///   deleted). A step that takes its basis after the caller read the steps
+///   takes it at or above the horizon, which the dense live set covers.
+/// - **Outputs.** A step uploads only after it registered, so every
+///   unreferenced `sst/` object younger than [`Self::min_age`] (the age of
+///   the oldest step in flight when the pass fixed its clock, plus a margin
+///   for clock skew) is kept, and is no thinning candidate. A step that
+///   registers after the caller read the steps uploads after the pass's
+///   clock, younger than the margin.
+/// - **Index builds.** `build/` objects are left alone: a running build
+///   writes chunks and checkpoints there from inside a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InFlightSteps {
+    /// Unreferenced `sst/` objects younger than this are kept.
+    pub min_age: std::time::Duration,
+    versions: [u64; IN_FLIGHT_VERSIONS_MAX],
+    len: u8,
+}
+
+impl InFlightSteps {
+    /// No basis version yet; outputs younger than `min_age` are kept.
+    pub fn new(min_age: std::time::Duration) -> Self {
+        Self {
+            min_age,
+            versions: [0; IN_FLIGHT_VERSIONS_MAX],
+            len: 0,
+        }
+    }
+
+    /// Keep the closure of `version`. `false` when the set is full (the
+    /// caller must then keep it another way, see [`IN_FLIGHT_VERSIONS_MAX`]).
+    pub fn keep_version(&mut self, version: u64) -> bool {
+        if self.versions().contains(&version) {
+            return true;
+        }
+        let len = usize::from(self.len);
+        if len == IN_FLIGHT_VERSIONS_MAX {
+            return false;
+        }
+        self.versions[len] = version;
+        self.len += 1;
+        true
+    }
+
+    /// The basis versions kept.
+    pub fn versions(&self) -> &[u64] {
+        &self.versions[..usize::from(self.len)]
+    }
 }
 
 /// Default for [`SweepOptions::pin_recheck_every`].
@@ -536,6 +636,110 @@ impl SweepOptions {
             now: None,
             pin_recheck_every: DEFAULT_PIN_RECHECK_EVERY,
             thin: None,
+            deadline: None,
+            max_retired_versions: 0,
+            in_flight: None,
+        }
+    }
+}
+
+/// Most deletions one concurrent batch runs when the pass has a deadline.
+const DEADLINE_DELETE_BATCH: usize = 16;
+
+/// Deletions a pass has decided on and not run yet (3.8).
+/// A pass without a deadline runs each one as it is decided, one store
+/// round trip after the other, as before. A pass with a deadline (a sweep
+/// between two compaction passes) runs up to [`DEADLINE_DELETE_BATCH`] at
+/// once, never past the next pin re-check, so its budget goes on deleting
+/// rather than on waiting for one round trip after the other: measured one
+/// at a time against a store 30 ms away, a 5 s budget deleted 30-70 objects.
+#[derive(Default)]
+struct QueuedDeletes {
+    paths: Vec<object_store::path::Path>,
+}
+
+/// Run the queued SST deletions ([`QueuedDeletes::run`]) and count them.
+/// `true` means the pass stops here (its deadline, or a pin re-check).
+async fn run_sst_deletes(
+    queued: &mut QueuedDeletes,
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    report: &mut JanitorReport,
+    recheck: &mut PinRecheck<'_>,
+) -> Result<bool> {
+    let deleted = queued.run(store, false).await?;
+    for location in &deleted {
+        // 3.6: this process must not keep answering for an object it
+        // deleted (its cached HEAD and remembered upload body).
+        crate::range_cache::forget_create_only_head(store, location);
+    }
+    report.orphans_deleted += deleted.len();
+    recheck.after_deletes(deleted.len(), report).await
+}
+
+impl QueuedDeletes {
+    /// Whether the queued deletions must run before anything else is
+    /// decided: one without a deadline, otherwise as many as fit before the
+    /// next pin re-check, at most [`DEADLINE_DELETE_BATCH`].
+    fn full(&self, recheck: &PinRecheck<'_>) -> bool {
+        let limit = if recheck.deadline.is_some() {
+            recheck.deletes_until_check()
+        } else {
+            1
+        };
+        self.paths.len() >= limit
+    }
+
+    /// Run the queued deletions (concurrently) and empty the queue. A
+    /// `NotFound` counts as deleted when `missing_ok`. Returns what was
+    /// deleted; the first other failure fails the pass, as one sequential
+    /// deletion did.
+    async fn run(
+        &mut self,
+        store: &std::sync::Arc<dyn object_store::ObjectStore>,
+        missing_ok: bool,
+    ) -> Result<Vec<object_store::path::Path>> {
+        use futures::StreamExt;
+        let batch = std::mem::take(&mut self.paths);
+        if batch.len() <= 1 {
+            let mut deleted = Vec::with_capacity(batch.len());
+            for location in batch {
+                match store.delete(&location).await {
+                    Ok(()) => deleted.push(location),
+                    Err(object_store::Error::NotFound { .. }) if missing_ok => {
+                        deleted.push(location)
+                    }
+                    Err(other) => return Err(Error::ObjectStore(other)),
+                }
+            }
+            return Ok(deleted);
+        }
+        let deleting = std::sync::Arc::clone(store);
+        let results: Vec<(object_store::path::Path, object_store::Result<()>)> =
+            futures::stream::iter(batch)
+                .map(move |location| {
+                    let store = std::sync::Arc::clone(&deleting);
+                    async move {
+                        let result = store.delete(&location).await;
+                        (location, result)
+                    }
+                })
+                .buffer_unordered(DEADLINE_DELETE_BATCH)
+                .collect()
+                .await;
+        let mut deleted = Vec::with_capacity(results.len());
+        let mut failed = None;
+        for (location, result) in results {
+            match result {
+                Ok(()) => deleted.push(location),
+                Err(object_store::Error::NotFound { .. }) if missing_ok => deleted.push(location),
+                Err(other) => {
+                    failed.get_or_insert(other);
+                }
+            }
+        }
+        match failed {
+            Some(error) => Err(Error::ObjectStore(error)),
+            None => Ok(deleted),
         }
     }
 }
@@ -549,6 +753,8 @@ struct PinRecheck<'a> {
     horizon: u64,
     every: usize,
     since_last: usize,
+    /// [`SweepOptions::deadline`] (only when the pass deletes).
+    deadline: Option<std::time::Instant>,
 }
 
 impl PinRecheck<'_> {
@@ -561,6 +767,16 @@ impl PinRecheck<'_> {
     /// How many more deletions may run before the next re-check is due
     /// (`usize::MAX` when re-checks are off).
     fn deletes_until_check(&self) -> usize {
+        if self.deadline.is_some() {
+            // Batches stay small enough to stop near the deadline.
+            return if self.every == 0 {
+                DEADLINE_DELETE_BATCH
+            } else {
+                self.every
+                    .saturating_sub(self.since_last)
+                    .clamp(1, DEADLINE_DELETE_BATCH)
+            };
+        }
         if self.every == 0 {
             usize::MAX
         } else {
@@ -569,8 +785,17 @@ impl PinRecheck<'_> {
     }
 
     /// Count `n` deletions (a batch that ran concurrently); re-list the
-    /// leases when the count reached `every`.
+    /// leases when the count reached `every`. `true` also when the pass's
+    /// deadline has passed: the pass stops there.
     async fn after_deletes(&mut self, n: usize, report: &mut JanitorReport) -> Result<bool> {
+        if n > 0
+            && self
+                .deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            report.stopped_by_budget = true;
+            return Ok(true);
+        }
         if self.every == 0 || n == 0 {
             return Ok(false);
         }
@@ -922,6 +1147,7 @@ pub async fn sweep_orphans_with(
     let current = manifest_store.load_current().await?;
     let current_version = current.manifest.version;
 
+    let pass_start = std::time::Instant::now();
     let store = manifest_store.store().clone();
     let paths = manifest_store.paths();
     let mut report = JanitorReport::default();
@@ -1027,6 +1253,22 @@ pub async fn sweep_orphans_with(
         Err(other) => return Err(Error::ObjectStore(other)),
     };
 
+    // Basis versions of the compaction steps running beside this pass
+    // (`SweepOptions::in_flight`): kept like point leases (body included),
+    // but in the live set, and one that is missing aborts the pass.
+    let step_versions: std::collections::BTreeSet<u64> = opts
+        .in_flight
+        .map(|steps| {
+            steps
+                .versions()
+                .iter()
+                .copied()
+                .filter(|version| *version < current_version)
+                .collect()
+        })
+        .unwrap_or_default();
+    point_versions.extend(step_versions.iter().copied());
+
     // The horizon is the oldest manifest version any live reader is pinned
     // to: the in-process reader horizon (RFC-027) unioned with every
     // unexpired pin lease. Clamp defensively to the current version.
@@ -1083,6 +1325,34 @@ pub async fn sweep_orphans_with(
     };
     live.mark(&current.manifest);
     report.live_versions_loaded += 1;
+    // 3.8: a manifest body above the current pointer is a commit whose
+    // pointer is not created yet: a body-acknowledged commit (acknowledged,
+    // its pointer owed or left to the next claim's repair, see
+    // `crate::commit_ack`) or one whose pointer CAS is in flight. Whatever
+    // their age, everything such a body references is kept, so the repair
+    // that publishes it never finds its WAL segment swept. Bodies above
+    // current are transient (the next commit or claim publishes or deletes
+    // them), so this costs nothing in steady state.
+    for &version in body_modified.keys().filter(|v| **v > current_version) {
+        let path = paths.manifest_version(version);
+        let body = match store.get(&path).await {
+            Ok(got) => got.bytes().await.map_err(Error::ObjectStore)?,
+            // Deleted by a claim's repair since the listing.
+            Err(object_store::Error::NotFound { .. }) => continue,
+            Err(error) => return Err(Error::ObjectStore(error)),
+        };
+        match serde_json::from_slice::<crate::manifest::Manifest>(&body) {
+            Ok(unpublished) => {
+                debug!(
+                    version,
+                    "keeping what an unpublished manifest body references"
+                );
+                live.mark(&unpublished);
+            }
+            // Not a manifest: no protocol writer made it, nothing to keep.
+            Err(error) => debug!(version, error = %error, "unparsable manifest body above current"),
+        }
+    }
     for_each_manifest_version(
         manifest_store,
         horizon..current_version,
@@ -1097,7 +1367,7 @@ pub async fn sweep_orphans_with(
             // itself). It references nothing we could keep alive, so skip
             // it; a missing version at or above the strict floor is a real
             // inconsistency and still aborts the sweep.
-            None if version < strict_floor => {
+            None if version < strict_floor && !step_versions.contains(&version) => {
                 debug!(
                     version,
                     "pin-retained manifest version already reclaimed; skipping"
@@ -1139,10 +1409,20 @@ pub async fn sweep_orphans_with(
                     }
                     report.live_versions_loaded += 1;
                 }
+                // A compaction step is reading this version: its body must
+                // still be there, or the pass cannot know what it reads.
+                None if step_versions.contains(&version) => {
+                    return Err(Error::invariant(format!(
+                        "manifest version {version} of a compaction step in flight is missing"
+                    )));
+                }
                 None => debug!(
                     version,
                     "point/window-pinned manifest version already reclaimed; skipping"
                 ),
+            }
+            if step_versions.contains(&version) {
+                report.in_flight_versions_kept += 1;
             }
             Ok(())
         },
@@ -1223,7 +1503,7 @@ pub async fn sweep_orphans_with(
     // `superseded_min_age` ago. A successor that is already gone was itself
     // retired, so it committed even earlier.
     let superseded_cutoff = now - chrono::Duration::seconds(superseded_secs);
-    let fast_versions: Vec<u64> = body_modified
+    let fast_candidates: Vec<u64> = body_modified
         .keys()
         .copied()
         .filter(|version| *version < body_floor && !point_versions.contains(version))
@@ -1232,12 +1512,34 @@ pub async fn sweep_orphans_with(
             None => version + 1 < body_floor,
         })
         .collect();
+    // The oldest first (`body_modified` is ordered by version).
+    let fast_versions =
+        &fast_candidates[..fast_candidates
+            .len()
+            .min(if opts.max_retired_versions == 0 {
+                usize::MAX
+            } else {
+                opts.max_retired_versions
+            })];
+    // A pass with a deadline starts no further load past the middle of its
+    // budget, so the other half is left for deleting what it found.
+    let load_by = opts
+        .deadline
+        .map(|deadline| pass_start + deadline.saturating_duration_since(pass_start) / 2);
+    let mut versions_visited = 0usize;
     let mut superseded = ObjectSet::default();
     let mut fast_retired: HashSet<u64> = HashSet::new();
     for_each_manifest_version(
         manifest_store,
-        fast_versions.iter().copied(),
+        // The oldest one always loads, so every pass makes progress.
+        fast_versions
+            .iter()
+            .copied()
+            .enumerate()
+            .take_while(|(i, _)| *i == 0 || load_by.is_none_or(|by| std::time::Instant::now() < by))
+            .map(|(_, version)| version),
         |version, manifest| {
+            versions_visited += 1;
             if let Some(manifest) = manifest {
                 superseded.mark_outside(manifest, &live, &window_set);
                 fast_retired.insert(version);
@@ -1247,6 +1549,11 @@ pub async fn sweep_orphans_with(
         },
     )
     .await?;
+    // Retired versions left for a later pass: with a deadline, that pass
+    // comes at the next tick (see `JanitorReport::stopped_by_budget`).
+    if delete && opts.deadline.is_some() && versions_visited < fast_candidates.len() {
+        report.stopped_by_budget = true;
+    }
 
     let ns_prefix = paths.namespace_prefix();
     let ns_prefix_str = ns_prefix.as_ref();
@@ -1255,7 +1562,11 @@ pub async fn sweep_orphans_with(
     // Thinning runs only inside a restore point window: without one, history
     // outside the live set is not kept at all. Its write-time bound is the
     // window's own (`window_keep_since`), in exact mode too.
-    let thin = opts.thin.filter(|_| window.is_some());
+    // Not beside compaction steps: a running step's outputs are no
+    // candidates, and the marks are left to a pass that excludes steps.
+    let thin = opts
+        .thin
+        .filter(|_| window.is_some() && opts.in_flight.is_none());
     let thin_since = window.map(|w| {
         chrono::Duration::from_std(min_age)
             .ok()
@@ -1289,15 +1600,33 @@ pub async fn sweep_orphans_with(
         horizon,
         every: if delete { opts.pin_recheck_every } else { 0 },
         since_last: 0,
+        deadline: opts.deadline.filter(|_| delete),
     };
 
     // How one unreferenced object is classified.
     enum Verdict {
         Retain,
         TooYoung,
+        InFlight,
         Reclaim { superseded: bool },
     }
-    let classify = |last_modified: chrono::DateTime<Utc>, superseded: bool| {
+    // Rounded up: an object exactly as old as the oldest step is kept.
+    let in_flight_secs = opts.in_flight.map(|steps| {
+        let secs = steps.min_age.as_secs();
+        i64::try_from(secs).unwrap_or(i64::MAX).saturating_add(1)
+    });
+    // `step_output`: an `sst/` object, the only family a compaction step
+    // writes outside `build/`.
+    let classify = |last_modified: chrono::DateTime<Utc>, superseded: bool, step_output: bool| {
+        // A running step's output: never referenced by a version this pass
+        // loaded (an input it reads is in the live set), and written after
+        // the oldest step in flight started.
+        if step_output
+            && !superseded
+            && in_flight_secs.is_some_and(|secs| (now - last_modified).num_seconds() < secs)
+        {
+            return Verdict::InFlight;
+        }
         if window_keep_since.is_some_and(|since| last_modified >= since) {
             return Verdict::Retain;
         }
@@ -1324,6 +1653,7 @@ pub async fn sweep_orphans_with(
     let mut pending_pidx: Vec<(String, &'static str, &'static str, u64)> = Vec::new();
     // Thinning candidates before the sibling rule is settled.
     let mut thin_pending: Vec<ThinCandidate> = Vec::new();
+    let mut queued = QueuedDeletes::default();
     let mut sst_objects = store.list(Some(&sst_root));
     while let Some(meta) = sst_objects.try_next().await.map_err(Error::ObjectStore)? {
         report.store_sst_bytes = report.store_sst_bytes.saturating_add(meta.size);
@@ -1433,7 +1763,11 @@ pub async fn sweep_orphans_with(
             }
             continue;
         }
-        match classify(meta.last_modified, superseded.paths.contains(relative)) {
+        match classify(
+            meta.last_modified,
+            superseded.paths.contains(relative),
+            true,
+        ) {
             Verdict::Retain => {
                 report.restore_window_retained += 1;
                 report.restore_window_bytes = report.restore_window_bytes.saturating_add(meta.size);
@@ -1445,6 +1779,11 @@ pub async fn sweep_orphans_with(
                 report.skipped_too_young += 1;
                 debug!(path = %absolute, "orphan candidate too young, deferring");
                 tally(&mut report, KEEP, "too_young");
+                continue;
+            }
+            Verdict::InFlight => {
+                report.skipped_in_flight += 1;
+                tally(&mut report, KEEP, "in_flight");
                 continue;
             }
             Verdict::Reclaim { superseded } => {
@@ -1464,19 +1803,19 @@ pub async fn sweep_orphans_with(
         report.orphans_found += 1;
         report.bytes_freed = report.bytes_freed.saturating_add(meta.size);
         if delete {
-            store
-                .delete(&meta.location)
-                .await
-                .map_err(Error::ObjectStore)?;
-            // 3.6: this process must not keep answering for an object it
-            // deleted (its cached HEAD and remembered upload body).
-            crate::range_cache::forget_create_only_head(&store, &meta.location);
-            report.orphans_deleted += 1;
-            if recheck.after_delete(&mut report).await? {
+            queued.paths.push(meta.location.clone());
+            if queued.full(&recheck)
+                && run_sst_deletes(&mut queued, &store, &mut report, &mut recheck).await?
+            {
                 settle_pidx(&mut report, &sst_bins, pending_pidx);
                 return Ok(report);
             }
         }
+    }
+    // What is still queued goes before anything later in the pass.
+    if run_sst_deletes(&mut queued, &store, &mut report, &mut recheck).await? {
+        settle_pidx(&mut report, &sst_bins, pending_pidx);
+        return Ok(report);
     }
     settle_pidx(&mut report, &sst_bins, std::mem::take(&mut pending_pidx));
 
@@ -1557,14 +1896,14 @@ pub async fn sweep_orphans_with(
             report.tally("wal", KEEP, "live", meta.size);
             continue;
         }
-        match classify(meta.last_modified, superseded.wal.contains(&seq)) {
+        match classify(meta.last_modified, superseded.wal.contains(&seq), false) {
             Verdict::Retain => {
                 report.restore_window_retained += 1;
                 report.restore_window_bytes = report.restore_window_bytes.saturating_add(meta.size);
                 report.tally("wal", KEEP, "restore_window", meta.size);
                 continue;
             }
-            Verdict::TooYoung => {
+            Verdict::TooYoung | Verdict::InFlight => {
                 report.skipped_too_young += 1;
                 debug!(path = %meta.location, "dead WAL segment too young, deferring");
                 report.tally("wal", KEEP, "too_young", meta.size);
@@ -1584,14 +1923,19 @@ pub async fn sweep_orphans_with(
         report.wal_segments_reclaimed += 1;
         report.wal_bytes_freed = report.wal_bytes_freed.saturating_add(meta.size);
         if delete {
-            store
-                .delete(&meta.location)
-                .await
-                .map_err(Error::ObjectStore)?;
-            if recheck.after_delete(&mut report).await? {
-                return Ok(report);
+            queued.paths.push(meta.location.clone());
+            if queued.full(&recheck) {
+                let deleted = queued.run(&store, false).await?;
+                if recheck.after_deletes(deleted.len(), &mut report).await? {
+                    return Ok(report);
+                }
             }
         }
+    }
+    // Every dead segment goes before the manifest bodies below.
+    let deleted = queued.run(&store, false).await?;
+    if recheck.after_deletes(deleted.len(), &mut report).await? {
+        return Ok(report);
     }
 
     // Reclaim superseded manifest snapshots, after the objects they named.
@@ -1664,28 +2008,35 @@ pub async fn sweep_orphans_with(
             report.manifest_bytes_freed = report.manifest_bytes_freed.saturating_add(meta.size);
         }
         if delete {
-            match store.delete(&meta.location).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(other) => return Err(Error::ObjectStore(other)),
-            }
-            if recheck.after_delete(&mut report).await? {
-                return Ok(report);
+            queued.paths.push(meta.location.clone());
+            if queued.full(&recheck) {
+                let deleted = queued.run(&store, true).await?;
+                if recheck.after_deletes(deleted.len(), &mut report).await? {
+                    return Ok(report);
+                }
             }
         }
     }
+    let deleted = queued.run(&store, true).await?;
+    if recheck.after_deletes(deleted.len(), &mut report).await? {
+        return Ok(report);
+    }
 
-    if sweep_build_jobs(
-        store.as_ref(),
-        paths,
-        &current.manifest,
-        &build_leases,
-        now,
-        min_age_secs,
-        delete,
-        &mut report,
-        &mut recheck,
-    )
-    .await?
+    // Beside compaction steps, `build/` is left alone: a running build
+    // writes its chunks and checkpoints from inside a step.
+    if opts.in_flight.is_none()
+        && sweep_build_jobs(
+            store.as_ref(),
+            paths,
+            &current.manifest,
+            &build_leases,
+            now,
+            min_age_secs,
+            delete,
+            &mut report,
+            &mut recheck,
+        )
+        .await?
     {
         return Ok(report);
     }
@@ -3113,6 +3464,8 @@ mod tests {
     struct AgedStore {
         inner: Arc<dyn ObjectStore>,
         age: chrono::Duration,
+        /// Age only objects whose path contains this; `None` ages all.
+        only: Option<&'static str>,
     }
 
     impl std::fmt::Display for AgedStore {
@@ -3155,11 +3508,14 @@ mod tests {
         {
             use futures::StreamExt;
             let age = self.age;
+            let only = self.only;
             self.inner
                 .list(prefix)
                 .map(move |meta| {
                     meta.map(|mut meta| {
-                        meta.last_modified -= age;
+                        if only.is_none_or(|part| meta.location.as_ref().contains(part)) {
+                            meta.last_modified -= age;
+                        }
                         meta
                     })
                 })
@@ -3207,6 +3563,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(AgedStore {
             inner: make_store(),
             age: chrono::Duration::hours(2),
+            only: None,
         });
         let paths = make_paths("janitor-superseded");
         let ms = ManifestStore::new(store.clone(), paths.clone());
@@ -3341,6 +3698,7 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(AgedStore {
             inner: make_store(),
             age: chrono::Duration::hours(2),
+            only: None,
         });
         let paths = make_paths("janitor-exact-window");
         let ms = ManifestStore::new(store.clone(), paths.clone());
@@ -3620,6 +3978,169 @@ mod tests {
         }
     }
 
+    /// A sweep beside compaction steps ([`SweepOptions::in_flight`]) keeps
+    /// what they read and write: the closure of every step's basis version
+    /// (below the horizon, otherwise superseded) and its manifest body, every
+    /// `sst/` object younger than the oldest step (an upload not installed
+    /// yet), and every `build/` object. A true orphan older than the steps
+    /// still goes. Once no step is in flight, the next sweep reclaims what
+    /// they kept. A basis version whose body is missing aborts the pass
+    /// before anything is deleted.
+    #[tokio::test]
+    async fn a_sweep_beside_compaction_steps_keeps_what_they_read_and_write() {
+        let store: Arc<dyn ObjectStore> = Arc::new(AgedStore {
+            inner: make_store(),
+            age: chrono::Duration::hours(2),
+            only: Some("planted-"),
+        });
+        let paths = make_paths("janitor-beside-steps");
+        let ms = ManifestStore::new(store.clone(), paths.clone());
+        let abs = |rel: &str| {
+            object_store::path::Path::from(format!("{}/{}", paths.namespace_prefix().as_ref(), rel))
+        };
+
+        // Two L0 bodies, the basis a step read; then a compaction merges
+        // them away, so nothing at or above the horizon references them.
+        let (mut session, _) = session_with_commits(&store, &paths, &["A", "B"]).await;
+        session.flush(person_schema()).await.unwrap();
+        session
+            .upsert_node("Person", sorted_node_id(3), &node_record("C"))
+            .unwrap();
+        session.commit_batch().await.unwrap();
+        session.flush(person_schema()).await.unwrap();
+        let basis = ms.load_current().await.unwrap().manifest;
+        let inputs: Vec<String> = basis
+            .ssts
+            .iter()
+            .flat_map(descriptor_object_paths)
+            .collect();
+        assert!(inputs.len() >= 2);
+        session.compact_l0(&person_schema()).await.unwrap();
+        let current = ms.load_current().await.unwrap().manifest;
+        assert!(inputs
+            .iter()
+            .all(|rel| !manifest_object_paths(&current).contains(rel)));
+
+        // A step's upload, not installed yet; a true orphan (two hours old);
+        // a resumable build's chunk.
+        let output = paths.sst_object(1, "step-output.parquet");
+        let orphan = paths.sst_object(0, "planted-orphan.parquet");
+        let chunk = paths.build_chunk("planted-job", "chunk-0");
+        for path in [&output, &orphan, &chunk] {
+            store
+                .put(path, PutPayload::from(Bytes::from_static(b"body")))
+                .await
+                .unwrap();
+        }
+
+        // The tightest guards: anything unprotected is reclaimable now.
+        let opts = SweepOptions {
+            superseded_min_age: Duration::ZERO,
+            ..SweepOptions::new(u64::MAX, Duration::ZERO, 4, true)
+        };
+        let unprotected = sweep_orphans_with(
+            &ms,
+            SweepOptions {
+                delete: false,
+                ..opts
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            unprotected.superseded_reclaimed >= inputs.len()
+                && unprotected.orphans_found >= inputs.len() + 2
+                && unprotected.build_objects_reclaimed >= 1,
+            "without the steps every one of them is reclaimable: {unprotected:?}"
+        );
+
+        // Beside one step whose basis is the pre-compaction version and
+        // which started ten minutes ago.
+        let mut steps = InFlightSteps::new(Duration::from_secs(600));
+        assert!(steps.keep_version(basis.version));
+        assert!(steps.keep_version(basis.version), "the same version twice");
+        assert_eq!(steps.versions(), &[basis.version]);
+        let beside = sweep_orphans_with(
+            &ms,
+            SweepOptions {
+                in_flight: Some(steps),
+                ..opts
+            },
+        )
+        .await
+        .unwrap();
+        for rel in &inputs {
+            assert!(
+                store.head(&abs(rel)).await.is_ok(),
+                "{rel}, read by a step in flight, was deleted: {beside:?}"
+            );
+        }
+        assert!(store
+            .head(&paths.manifest_version(basis.version))
+            .await
+            .is_ok());
+        assert!(
+            store.head(&output).await.is_ok(),
+            "a step's upload was deleted"
+        );
+        assert!(
+            store.head(&chunk).await.is_ok(),
+            "a build object was deleted"
+        );
+        assert!(
+            store.head(&orphan).await.is_err(),
+            "a true orphan older than every step must go: {beside:?}"
+        );
+        assert_eq!(beside.in_flight_versions_kept, 1, "{beside:?}");
+        assert!(beside.skipped_in_flight >= 1, "{beside:?}");
+        assert!(beside
+            .classes
+            .iter()
+            .any(|class| class.reason == "in_flight" && class.objects >= 1));
+
+        // A basis version whose body is gone: the pass cannot know what the
+        // step reads, so it deletes nothing.
+        let orphan2 = paths.sst_object(0, "planted-orphan-2.parquet");
+        store
+            .put(&orphan2, PutPayload::from(Bytes::from_static(b"body")))
+            .await
+            .unwrap();
+        let mut gone = None;
+        for version in (0..basis.version).rev() {
+            if store.head(&paths.manifest_version(version)).await.is_err() {
+                gone = Some(version);
+                break;
+            }
+        }
+        let gone = gone.expect("an older body was reclaimed");
+        let mut missing = InFlightSteps::new(Duration::from_secs(600));
+        missing.keep_version(gone);
+        let refused = sweep_orphans_with(
+            &ms,
+            SweepOptions {
+                in_flight: Some(missing),
+                ..opts
+            },
+        )
+        .await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(store.head(&orphan2).await.is_ok());
+
+        // The steps have ended: what they kept goes.
+        let after = sweep_orphans_with(&ms, opts).await.unwrap();
+        for rel in &inputs {
+            assert!(
+                store.head(&abs(rel)).await.is_err(),
+                "{rel} must be reclaimed once no step reads it: {after:?}"
+            );
+        }
+        for path in [&output, &chunk, &orphan2] {
+            assert!(store.head(path).await.is_err(), "{path}: {after:?}");
+        }
+        let rows = session.snapshot().scan_label("Person").await.unwrap();
+        assert_eq!(rows.len(), 3);
+    }
+
     /// Plant `n` unreferenced SST objects (orphans of failed uploads).
     async fn plant_orphans(store: &Arc<dyn ObjectStore>, paths: &NamespacePaths, n: usize) {
         for i in 0..n {
@@ -3657,6 +4178,459 @@ mod tests {
             })
             .unwrap(),
         )
+    }
+
+    /// A pass with a deadline stops deleting once it has
+    /// passed, deletes only what it would have deleted anyway, and later
+    /// passes reclaim the rest. Nothing live is deleted and no row is lost.
+    #[tokio::test]
+    async fn a_pass_stops_at_its_deadline_and_the_next_one_resumes() {
+        let inner = make_store();
+        let paths = make_paths("janitor-deadline");
+        let (mut session, _) = session_with_commits(&inner, &paths, &["Ada", "Bob", "Cy"]).await;
+        session.flush(person_schema()).await.unwrap();
+        let live = manifest_object_paths(session.current_manifest());
+        drop(session);
+        plant_orphans(&inner, &paths, 25).await;
+        let ms = ManifestStore::new(inner.clone(), paths.clone());
+        let options = SweepOptions {
+            // Already passed: the pass stops after its first batch of
+            // deletions.
+            deadline: Some(std::time::Instant::now()),
+            ..SweepOptions::new(u64::MAX, Duration::ZERO, 4, true)
+        };
+        let first = sweep_orphans_with(&ms, options).await.unwrap();
+        assert!(first.stopped_by_budget, "{first:?}");
+        assert!(!first.aborted_by_pin, "{first:?}");
+        assert_eq!(first.orphans_deleted, DEADLINE_DELETE_BATCH, "{first:?}");
+        assert_eq!(
+            orphans_left(&inner, &paths).await,
+            25 - DEADLINE_DELETE_BATCH
+        );
+        // Each further pass makes progress; the last one is not stopped.
+        let mut passes = 1;
+        loop {
+            let report = sweep_orphans_with(
+                &ms,
+                SweepOptions {
+                    deadline: Some(std::time::Instant::now()),
+                    ..options
+                },
+            )
+            .await
+            .unwrap();
+            passes += 1;
+            assert!(passes < 200, "the passes make no progress");
+            if !report.stopped_by_budget {
+                break;
+            }
+        }
+        assert_eq!(orphans_left(&inner, &paths).await, 0);
+        let listed: HashSet<String> = inner
+            .list(Some(&paths.namespace_prefix()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(|meta| meta.location.as_ref().to_string())
+            .collect();
+        let prefix = paths.namespace_prefix();
+        for rel in &live {
+            assert!(
+                listed.contains(&format!("{}/{rel}", prefix.as_ref())),
+                "live object {rel} was deleted"
+            );
+        }
+        let reopened = WriterSession::open(inner.clone(), paths.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .snapshot()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            3,
+            "every row survives"
+        );
+        // A pass without a deadline is unchanged: no budget stop.
+        let full = sweep_orphans_with(&ms, SweepOptions::new(u64::MAX, Duration::ZERO, 4, true))
+            .await
+            .unwrap();
+        assert!(!full.stopped_by_budget, "{full:?}");
+    }
+
+    /// Delegating store that delays every deletion and every manifest body
+    /// GET, and counts how many deletions run at once.
+    #[derive(Debug)]
+    struct SlowStore {
+        inner: Arc<dyn ObjectStore>,
+        delete_delay: Duration,
+        manifest_get_delay: Duration,
+        deletes_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        most_deletes_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SlowStore {
+        fn new(inner: Arc<dyn ObjectStore>, delete_delay: Duration, get_delay: Duration) -> Self {
+            Self {
+                inner,
+                delete_delay,
+                manifest_get_delay: get_delay,
+                deletes_in_flight: Default::default(),
+                most_deletes_in_flight: Default::default(),
+            }
+        }
+    }
+
+    impl std::fmt::Display for SlowStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "SlowStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if location.as_ref().contains("/manifest/v") {
+                tokio::time::sleep(self.manifest_get_delay).await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            use futures::StreamExt;
+            use std::sync::atomic::Ordering;
+            let inner = self.inner.clone();
+            let delay = self.delete_delay;
+            let in_flight = self.deletes_in_flight.clone();
+            let most = self.most_deletes_in_flight.clone();
+            locations
+                .then(move |location| {
+                    let inner = inner.clone();
+                    let in_flight = in_flight.clone();
+                    let most = most.clone();
+                    async move {
+                        let location = location?;
+                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(delay).await;
+                        let result = inner.delete(&location).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        result.map(|()| location)
+                    }
+                })
+                .boxed()
+        }
+    }
+
+    /// Every object `live` names is still in the store, and the namespace
+    /// reopens with `rows` Person rows.
+    async fn assert_nothing_live_lost(
+        store: &Arc<dyn ObjectStore>,
+        paths: &NamespacePaths,
+        live: &HashSet<String>,
+        rows: usize,
+    ) {
+        let listed: HashSet<String> = store
+            .list(Some(&paths.namespace_prefix()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(|meta| meta.location.as_ref().to_string())
+            .collect();
+        let prefix = paths.namespace_prefix();
+        for rel in live {
+            assert!(
+                listed.contains(&format!("{}/{rel}", prefix.as_ref())),
+                "live object {rel} was deleted"
+            );
+        }
+        let reopened = WriterSession::open(store.clone(), paths.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .snapshot()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            rows,
+            "every row survives"
+        );
+    }
+
+    /// Measured: one deletion at a time against a store
+    /// 30 ms away, a sweep's 5 s budget between two compaction passes
+    /// deleted 30-70 objects, so it never caught up under load. A pass with
+    /// a deadline runs its deletions in concurrent batches (at most
+    /// `DEADLINE_DELETE_BATCH`); one without a deadline still deletes one
+    /// object at a time. Both delete exactly the same objects, and no live
+    /// object or row is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_with_a_deadline_deletes_in_concurrent_batches() {
+        let mut reports = Vec::new();
+        for deadline in [None, Some(Duration::from_secs(120))] {
+            let inner = make_store();
+            let paths = make_paths("janitor-batches");
+            let (mut session, _) =
+                session_with_commits(&inner, &paths, &["Ada", "Bob", "Cy"]).await;
+            session.flush(person_schema()).await.unwrap();
+            let live = manifest_object_paths(session.current_manifest());
+            drop(session);
+            plant_orphans(&inner, &paths, 40).await;
+            let slow = Arc::new(SlowStore::new(
+                inner.clone(),
+                Duration::from_millis(20),
+                Duration::ZERO,
+            ));
+            let slow_store: Arc<dyn ObjectStore> = slow.clone();
+            let ms = ManifestStore::new(slow_store, paths.clone());
+            let report = sweep_orphans_with(
+                &ms,
+                SweepOptions {
+                    deadline: deadline.map(|budget| std::time::Instant::now() + budget),
+                    ..SweepOptions::new(u64::MAX, Duration::ZERO, 4, true)
+                },
+            )
+            .await
+            .unwrap();
+            assert!(!report.stopped_by_budget, "{report:?}");
+            assert_eq!(orphans_left(&inner, &paths).await, 0, "{report:?}");
+            let most = slow
+                .most_deletes_in_flight
+                .load(std::sync::atomic::Ordering::SeqCst);
+            match deadline {
+                None => assert_eq!(most, 1, "a pass without a deadline deletes one at a time"),
+                Some(_) => assert!(
+                    (2..=DEADLINE_DELETE_BATCH).contains(&most),
+                    "a pass with a deadline runs {most} deletions at once"
+                ),
+            }
+            assert_nothing_live_lost(&inner, &paths, &live, 3).await;
+            reports.push(report);
+        }
+        assert_eq!(reports[0].orphans_deleted, reports[1].orphans_deleted);
+        assert_eq!(
+            reports[0].wal_segments_reclaimed,
+            reports[1].wal_segments_reclaimed
+        );
+        assert_eq!(
+            reports[0].manifest_snapshots_reclaimed,
+            reports[1].manifest_snapshots_reclaimed
+        );
+        assert_eq!(reports[0].bytes_freed, reports[1].bytes_freed);
+    }
+
+    /// A pass with a deadline starts no retired-manifest
+    /// load past the middle of its budget (the oldest always loads), says
+    /// so with `stopped_by_budget`, and the passes after it load the rest.
+    /// No live object or row is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_with_a_deadline_stops_loading_retired_versions_at_half_its_budget() {
+        let inner = make_store();
+        let paths = make_paths("janitor-load-budget");
+        let names: Vec<String> = (0..48).map(|i| format!("p{i}")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (mut session, _) = session_with_commits(&inner, &paths, &name_refs).await;
+        session.flush(person_schema()).await.unwrap();
+        let live = manifest_object_paths(session.current_manifest());
+        drop(session);
+        // Only the superseded fast path may reclaim anything here.
+        let options = SweepOptions {
+            superseded_min_age: Duration::ZERO,
+            ..SweepOptions::new(u64::MAX, Duration::from_secs(3600), 4, true)
+        };
+        let plain = ManifestStore::new(inner.clone(), paths.clone());
+        let would = sweep_orphans_with(
+            &plain,
+            SweepOptions {
+                delete: false,
+                ..options
+            },
+        )
+        .await
+        .unwrap();
+        assert!(would.retired_versions_loaded >= 40, "{would:?}");
+
+        // Every manifest body GET takes 100 ms; 8 load at once.
+        let slow: Arc<dyn ObjectStore> = Arc::new(SlowStore::new(
+            inner.clone(),
+            Duration::ZERO,
+            Duration::from_millis(100),
+        ));
+        let ms = ManifestStore::new(slow, paths.clone());
+        let budget = Duration::from_millis(400);
+        let first = sweep_orphans_with(
+            &ms,
+            SweepOptions {
+                deadline: Some(std::time::Instant::now() + budget),
+                ..options
+            },
+        )
+        .await
+        .unwrap();
+        assert!(first.retired_versions_loaded >= 1, "{first:?}");
+        assert!(
+            first.retired_versions_loaded < would.retired_versions_loaded,
+            "{first:?}"
+        );
+        assert!(first.stopped_by_budget, "{first:?}");
+        let mut loaded = first.retired_versions_loaded;
+        let mut passes = 1;
+        loop {
+            let report = sweep_orphans_with(
+                &ms,
+                SweepOptions {
+                    deadline: Some(std::time::Instant::now() + budget),
+                    ..options
+                },
+            )
+            .await
+            .unwrap();
+            passes += 1;
+            assert!(passes < 100, "the passes make no progress");
+            loaded += report.retired_versions_loaded;
+            if !report.stopped_by_budget {
+                break;
+            }
+        }
+        assert!(loaded >= would.retired_versions_loaded, "loaded {loaded}");
+        let after = sweep_orphans_with(
+            &plain,
+            SweepOptions {
+                delete: false,
+                ..options
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(after.retired_versions_loaded, 0, "{after:?}");
+        assert_nothing_live_lost(&inner, &paths, &live, 48).await;
+    }
+
+    /// A pass loads at most `max_retired_versions` retired
+    /// manifests, the oldest first, and reclaims only what those prove
+    /// superseded; later passes load the next ones. No row is lost.
+    #[tokio::test]
+    async fn a_pass_loads_at_most_its_retired_version_budget() {
+        let inner = make_store();
+        let paths = make_paths("janitor-retired-budget");
+        let (mut session, _) =
+            session_with_commits(&inner, &paths, &["Ada", "Bob", "Cy", "Dee"]).await;
+        session.flush(person_schema()).await.unwrap();
+        let live = manifest_object_paths(session.current_manifest());
+        drop(session);
+        let ms = ManifestStore::new(inner.clone(), paths.clone());
+        // Only the superseded fast path may reclaim anything here.
+        let options = SweepOptions {
+            superseded_min_age: Duration::ZERO,
+            max_retired_versions: 1,
+            ..SweepOptions::new(u64::MAX, Duration::from_secs(3600), 4, true)
+        };
+        let unlimited = SweepOptions {
+            delete: false,
+            max_retired_versions: 0,
+            ..options
+        };
+        let would = sweep_orphans_with(&ms, unlimited).await.unwrap();
+        assert!(would.retired_versions_loaded > 1, "{would:?}");
+        let first = sweep_orphans_with(&ms, options).await.unwrap();
+        assert_eq!(first.retired_versions_loaded, 1, "{first:?}");
+        let mut passes = 1;
+        loop {
+            let report = sweep_orphans_with(&ms, options).await.unwrap();
+            passes += 1;
+            assert!(passes < 50, "the passes make no progress");
+            if report.retired_versions_loaded == 0 {
+                break;
+            }
+        }
+        let after = sweep_orphans_with(&ms, unlimited).await.unwrap();
+        assert_eq!(after.retired_versions_loaded, 0, "{after:?}");
+        let listed: HashSet<String> = inner
+            .list(Some(&paths.namespace_prefix()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(|meta| meta.location.as_ref().to_string())
+            .collect();
+        let prefix = paths.namespace_prefix();
+        for rel in &live {
+            assert!(
+                listed.contains(&format!("{}/{rel}", prefix.as_ref())),
+                "live object {rel} was deleted"
+            );
+        }
+        let reopened = WriterSession::open(inner.clone(), paths.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .snapshot()
+                .scan_label("Person")
+                .await
+                .unwrap()
+                .len(),
+            4,
+            "every row survives"
+        );
     }
 
     /// G4: a backup (Point lease below the horizon) that starts while a long

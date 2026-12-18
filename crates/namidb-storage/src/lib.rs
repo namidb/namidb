@@ -18,20 +18,22 @@ pub mod background;
 pub mod backup;
 pub mod cache;
 pub mod cache_budget;
+pub mod cache_governor; // 3.8 elastic cache budget
 pub mod cache_tiers; // 3.7 per-tier cache metrics
 pub mod cancel;
 pub mod clock_probe;
 pub mod cold_path; // 3.6 fcold
+pub mod commit_ack; // 3.8
 pub mod compact;
 // 3.6 fmw
 pub mod concurrent;
-pub mod deferred_counters; // 3.6 c-write
+pub mod deferred_counters; // 3.6
 pub mod deferred_drop;
 pub mod edge_property_pages; // 3.7
 pub mod error;
 pub mod fence;
 pub mod flush;
-pub mod flush_pool; // 3.7 S2
+pub mod flush_pool; // 3.7
                     // 3.6 p2
 pub mod follower;
 pub mod format;
@@ -43,11 +45,14 @@ pub mod label_set; // 3.7 q5-shared
 pub mod load;
 pub mod local;
 pub mod manifest;
-pub mod manifest_slim; // 3.7 S7
+pub mod manifest_slim; // 3.7
 pub mod mem_estimate;
 pub mod memtable;
-pub mod ndv_fold; // 3.6 c-write
+pub mod ndv_fold; // 3.6
 pub mod node_cache;
+pub(crate) mod node_key_budget; // 3.8
+pub mod node_properties; // 3.8
+pub mod op_timing; // 3.8
 pub mod parallel_edges;
 pub mod parallel_meta; // 3.6 c-edges
 pub mod parquet_loader;
@@ -59,7 +64,7 @@ pub mod read;
 pub mod reader;
 pub mod recovery;
 pub mod rel_index;
-pub mod replica_liveness; // 3.6 gate r3 (v3-F2)
+pub mod replica_liveness; // 3.6
 pub mod replica_store; // 3.6 c-replica
 pub mod restore_point;
 pub mod route_telemetry;
@@ -71,6 +76,7 @@ pub mod search_workspace;
 pub mod sidecar_fanout;
 pub(crate) mod spooled_object;
 pub mod sst;
+pub mod statement_waits; // 3.8 per-statement waits
 pub mod store_keepalive; // 3.6 fcold
 pub mod store_limit;
 #[cfg(test)]
@@ -88,7 +94,8 @@ pub(crate) mod vector_tail;
 pub mod wal;
 // 3.6 p
 pub mod warm;
-// 3.6 t1
+pub mod warm_status; // 3.8
+                     // 3.6 t1
 pub mod search_query_telemetry;
 // 3.6 r
 pub mod row_route;
@@ -107,7 +114,7 @@ pub mod search_tiers;
     allow(dead_code)
 )]
 pub mod search_build;
-// 3.6 gate 3 (C2)
+// 3.6
 #[cfg_attr(
     not(any(feature = "vector-index", feature = "text-index")),
     allow(dead_code)
@@ -128,17 +135,19 @@ pub use cache::{
     DEFAULT_SST_CACHE_BUDGET_MIB,
 };
 pub use cache_budget::{
-    cache_max_bytes, default_cache_max_bytes, search_index_cache_max_bytes,
-    set_memory_ceiling_bytes, shared_cache_capacities, shared_cache_capacity_bytes,
-    shared_cache_usage_bytes, validate_cache_configuration, CacheCapacities,
-    DEFAULT_CACHE_MAX_BYTES,
+    cache_max_bytes, default_cache_max_bytes, replica_process, search_index_cache_max_bytes,
+    set_memory_ceiling_bytes, set_replica_process, shared_cache_capacities,
+    shared_cache_capacity_bytes, shared_cache_usage_bytes, validate_cache_configuration,
+    CacheCapacities, CacheTierFloor, DEFAULT_CACHE_MAX_BYTES,
 };
+pub use cache_governor::{cache_governor_stats, CacheGovernorStats, ElasticTier};
 pub use cache_tiers::{cache_tiers, CacheTierStats, TierBudget};
 #[cfg(feature = "text-index")]
 pub use compact::PreparedTextReanalysis;
 pub use compact::{
-    compact_l0_to_l1, compaction_due, install_prepared, prepare_compaction, CompactionBasis,
-    CompactionOutcome, NodeLayoutMigration, PreparedCompaction,
+    compact_l0_to_l1, compaction_due, install_prepared, prepare_compaction,
+    validate_search_lsm_env, CompactionBasis, CompactionOutcome, NodeLayoutMigration,
+    PreparedCompaction,
 };
 pub use error::{Error, Result};
 pub use fence::{Epoch, WriterFence};
@@ -152,14 +161,15 @@ pub use ingest::DropConstraintTarget;
 pub use ingest::{
     clear_shared_caches, prune_shared_caches, AutoIndexOutcome, BackgroundFlush,
     BackgroundFlushInstall, BuiltBackgroundFlush, CommitOutcome, HintedDdlOutcome,
-    PropertyTypeHint, SessionCaches, StageMark, StagedValue, WriterSession,
+    PropertyTypeHint, SessionCaches, StageMark, StagedValue, StoredValueReport, TextAnalyzerChange,
+    WriterSession,
 };
 // 3.6 fw1: commit pipeline and unique point seeds.
 pub use ingest::{
     group_commit_pipeline_enabled, pipeline_failures, pipelined_commits,
     records_staged_during_commit_io, unique_point_seed_enabled, unique_point_seeds, CommitWait,
 };
-// 3.6 c-write: any-type unique point seeds and the staging backlog bound.
+// 3.6: any-type unique point seeds and the staging backlog bound.
 pub use ingest::{
     set_staging_during_commit_cap_for_tests, staged_during_commit_bytes, staging_backlog_refusals,
     staging_during_commit_cap_bytes, staging_during_commit_total_cap_bytes,
@@ -173,7 +183,7 @@ pub use ingest::{
 pub use unique_index::{
     unique_complete_maps_kept, unique_deferred_resets, unique_keep_complete_max_bytes,
 };
-// 3.6 cf-writes: staging-cap test hook and counters.
+// 3.6: staging-cap test hook and counters.
 pub use ingest::{
     flush_parallel_seq_tolerated, set_staging_during_commit_total_cap_for_tests,
     staging_request_exemptions,
@@ -196,9 +206,9 @@ pub use ingest::flush_rows_in_flight_bytes;
 pub use ingest::ForkOutcome;
 pub use janitor::{
     descriptor_mandatory_paths, descriptor_object_paths, manifest_object_paths, sweep_orphans,
-    sweep_orphans_with, JanitorReport, SweepClass, SweepOptions, ThinMark, ThinOptions,
-    DEFAULT_MAX_THIN_DELETES, DEFAULT_PIN_RECHECK_EVERY, DEFAULT_SUPERSEDED_MIN_AGE,
-    DEFAULT_THIN_GRACE, MIN_THIN_GRACE, THIN_MARK_RULE,
+    sweep_orphans_with, InFlightSteps, JanitorReport, SweepClass, SweepOptions, ThinMark,
+    ThinOptions, DEFAULT_MAX_THIN_DELETES, DEFAULT_PIN_RECHECK_EVERY, DEFAULT_SUPERSEDED_MIN_AGE,
+    DEFAULT_THIN_GRACE, IN_FLIGHT_VERSIONS_MAX, MIN_THIN_GRACE, THIN_MARK_RULE,
 };
 pub use local::LocalFileObjectStore;
 pub use manifest::{
@@ -233,10 +243,15 @@ pub use read::{
     set_csr_fast_partners_for_tests, NeighbourIds,
 };
 pub use read::{
-    equality_sidecar_probe_stats, property_index_population, EdgeListView, EdgeScanCursor,
-    EdgeView, IndexedNodeFilter, LabelSet, NodeDataIdentity, NodeDataLineage, NodeScanCursor,
-    NodeSstSpan, NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary, Snapshot, SnapshotCell,
-    VersionPin, PREFETCH_NODE_SST_LIMIT,
+    equality_label_prefilter_stats, set_equality_label_prefilter_for_tests,
+    set_equality_label_prefilter_paged_for_tests, snapshot_bloom_memo_stats,
+    EqualityLabelPrefilterStats,
+};
+pub use read::{
+    equality_sidecar_probe_stats, property_index_population, EdgeListView, EdgeProjection,
+    EdgeScanCursor, EdgeView, IndexedNodeFilter, LabelSet, NodeDataIdentity, NodeDataLineage,
+    NodeScanCursor, NodeSstSpan, NodeView, OwnedSnapshot, PinnedSnapshot, PrefetchSummary,
+    Snapshot, SnapshotCell, VersionPin, PREFETCH_NODE_SST_LIMIT,
 };
 // 3.6 l
 pub use read::{

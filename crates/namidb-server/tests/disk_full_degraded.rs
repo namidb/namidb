@@ -149,6 +149,18 @@ async fn disk_full_degrades_to_read_only_and_self_heals() {
         health_body.contains("flush failed on local persistence"),
         "health must carry the reason: {health_body}"
     );
+    // 3.8: and the failing flushes (how many, since when, the last error).
+    let health_json: serde_json::Value = serde_json::from_str(&health_body).unwrap();
+    assert_eq!(
+        health_json["flush"]["consecutive_failures"], 1,
+        "health must report the failing flush: {health_body}"
+    );
+    assert!(
+        health_json["flush"]["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty()),
+        "{health_body}"
+    );
 
     // Disk recovers: the retry clears the state without a restart.
     let spool = tempfile::tempdir().unwrap();
@@ -169,4 +181,9 @@ async fn disk_full_degrades_to_read_only_and_self_heals() {
         .await
         .unwrap();
     assert_eq!(health.status().as_u16(), 200, "health must clear");
+    let health_body = health.text().await.unwrap();
+    assert!(
+        !health_body.contains("consecutive_failures"),
+        "a flush landed: no failure to report: {health_body}"
+    );
 }

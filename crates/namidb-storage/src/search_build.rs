@@ -78,6 +78,12 @@ pub const REMOTE_RUNS_ENV: &str = "NAMIDB_SEARCH_BUILD_REMOTE_RUNS";
 /// `0` keeps vector base builds un-checkpointed (3.6.0 behaviour) while
 /// full-text builds still checkpoint.
 pub const VECTOR_CHECKPOINT_ENV: &str = "NAMIDB_VECTOR_BUILD_CHECKPOINT";
+/// Estimated bytes of member payload (the indexed label's rows) below which
+/// a base build writes no checkpoint at all: no basis lease, no run or
+/// document uploads, local runs only, as in 3.5.4 (3.8). A stop during
+/// such a build restarts it from scratch, which costs at most a few minutes.
+/// `0` checkpoints every build (3.7 behaviour).
+pub const CHECKPOINT_MIN_BYTES_ENV: &str = "NAMIDB_SEARCH_BUILD_CHECKPOINT_MIN_BYTES";
 /// `0` disables the background sweep of dead build jobs after a namespace
 /// opens (the periodic janitor still reclaims them after its `min_age`).
 pub const OPEN_SWEEP_ENV: &str = "NAMIDB_SEARCH_BUILD_OPEN_SWEEP";
@@ -91,6 +97,7 @@ const DEFAULT_CHECKPOINT_SECS: u64 = 180;
 const DEFAULT_CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_TTL_SECS: u64 = 72 * 3600;
 const DEFAULT_MAX_RESUMES: u32 = 5;
+const DEFAULT_CHECKPOINT_MIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Checkpoint body format this build writes and reads.
 pub const CHECKPOINT_FORMAT: u32 = 1;
 
@@ -102,6 +109,9 @@ pub struct BuildCheckpointConfig {
     pub ttl: Duration,
     pub max_resumes: u32,
     pub remote_runs: bool,
+    /// Builds whose estimated member payload is below this many bytes do
+    /// not checkpoint ([`CHECKPOINT_MIN_BYTES_ENV`]; `0`: every build does).
+    pub min_member_bytes: u64,
     /// Test hook: also due after this many node ids were observed since the
     /// previous checkpoint. Never read from the environment.
     pub every_ids: Option<u64>,
@@ -241,12 +251,18 @@ impl BuildCheckpointConfig {
                 .as_deref(),
             Ok("0" | "false" | "off" | "no")
         );
+        let min_member_bytes = env_u64(
+            &lookup,
+            CHECKPOINT_MIN_BYTES_ENV,
+            DEFAULT_CHECKPOINT_MIN_BYTES,
+        )?;
         Ok(Some(Self {
             interval: Duration::from_secs(secs),
             bytes,
             ttl: Duration::from_secs(ttl),
             max_resumes,
             remote_runs,
+            min_member_bytes,
             every_ids: None,
             stop_after: None,
         }))
@@ -440,8 +456,9 @@ impl BuildCheckpoint {
     /// Whether the job can still install into `manifest`: the generation it
     /// rebuilds is unchanged (id, published signature, status) and still
     /// starts with the segments the new base replaces, and (for a
-    /// re-analysis) the index still uses the pre-folding analyzer. A dropped,
-    /// re-created, migrated or filter-re-signed index fails this.
+    /// re-analysis) the index still waits for one (a legacy analyzer, or an
+    /// `ALTER`'s pending one). A dropped, re-created, migrated or
+    /// filter-re-signed index fails this.
     pub fn applies_to(&self, manifest: &crate::manifest::Manifest) -> bool {
         if self.kind == BuildKind::VectorBase {
             if !manifest
@@ -459,7 +476,7 @@ impl BuildCheckpoint {
             else {
                 return false;
             };
-            if self.kind == BuildKind::TextReanalysis && !descriptor.is_legacy_analyzer() {
+            if self.kind == BuildKind::TextReanalysis && !descriptor.needs_reanalysis() {
                 return false;
             }
         }

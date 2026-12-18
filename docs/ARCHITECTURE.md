@@ -250,6 +250,87 @@ is_deepest = target ≥ deepest_present
 
 L0s always drain into L1. A merge **cascades** into the next deeper occupied level only when the accumulated bytes exceed a level's budget, so large base levels are rewritten rarely — this is what bounds write amplification while read amplification stays ≈ the number of levels. A brand-new bucket lands its first SST in L1 and cascades only on a later sweep once a shallow level overflows. The output at `target_level` is the bucket's **deepest occupied level** iff `is_deepest`, which gates all garbage collection below. `needs_compaction()` (`CompactionBasis`) is a metadata-only mirror (`any_bucket_plans`) that runs `plan_bucket_merge` over the manifest with no object-store I/O, so an idle maintenance tick skips the expensive phase; only `Nodes`, `EdgesFwd`, `EdgesInv` buckets are planned (vector/text SSTs are rebuilt, not merged).
 
+### Sustained ingest: the L0 cap, write pressure and concurrent merges
+
+A merge's memory grows with its inputs, so a bucket holding more than
+`NAMIDB_COMPACTION_MAX_L0_INPUTS` (default 32) L0s is not merged whole: the
+pass takes a run of that many L0s, consecutive in LSN order, and writes their
+merge back to L0 (a *tiered* step). Under a sustained load the bucket never
+gets back under the cap, and in 3.7 every pass tiered the cheapest run again,
+leaving one large output in L0 per pass while the oldest flushes stayed.
+Since 3.8, with `NAMIDB_COMPACTION_TIERED_DRAIN=1` (off by default), once L0
+holds such an output (an L0 of at least half the cap times the median L0, in
+bytes or in LSN span), the next passes instead merge the oldest run into the
+levels with the ordinary cascade until that output went down, so at most one
+tiered output stays in L0 (`oldest_l0_run_to_drain`). It is off by default
+because once flushes outgrow the shallow level budgets, each drain cascades
+into the deepest level and rewrites the base for a few L0s.
+Every L0 left behind is newer than every input, so last-writer-wins and
+tombstone GC at the deepest level stay exact; such a plan has
+`covers_all_l0 = false` and is never used to rebuild a search index from its
+winners (it is not the whole corpus).
+
+Since 3.8, with `NAMIDB_COMPACTION_KEY_RANGE_PARTITIONS=1` (off by default),
+a merge may go by key range instead (`key_range_plan`). Node ids are UUIDv7,
+so under ingest new keys land past every stored key, and a whole-level
+rewrite mostly copies rows that did not change. The plan takes the L0s (all
+of them, or above the cap the oldest run) and every level SST whose key
+range overlaps theirs, widening the range with each SST it takes until no
+SST outside overlaps it. The output then shares no key with any SST left
+out, so it is written at the bucket's deepest level beside them and may drop
+tombstones (`is_deepest`). Neighbours at that level coalesce while they hold
+no more than what is merged and the result stays under
+`NAMIDB_COMPACTION_PARTITION_BYTES` (default 256 MiB), so SST sizes grow by
+doubling. Levels then hold several SSTs with disjoint key ranges, which
+`DescriptorIndex` already searches per level (3.7 too, and the 3.7 planner
+merges them back into one SST per level), so no storage format version
+changes. The key-range plan is taken only where it rewrites fewer level
+bytes than the leveled-lite plan (on a tie the leveled-lite plan wins, so
+random keys keep the geometric level growth), and above the L0 cap only
+where it rewrites no more level bytes than the run holds. It never covers the
+whole bucket unless it took every SST (`whole_bucket`), so no search index is
+rebuilt from its winners. Counted as `key_range_merge` in
+`namidb_compaction_bounded_total`.
+
+Writes stop at `NAMIDB_WRITE_HARD_STALL_L0` L0s in a bucket. When the
+published state is at the soft stall (`write_stall_l0`, or half the hard bound
+without one), the server's pass runs the Nodes and edge merges before the
+search base builds: first only the first base of a Building generation (an
+index a user just created), then the merges, then the remaining base work
+(`NAMIDB_COMPACTION_WRITE_PRESSURE_FIRST=0` keeps the 3.7 order). The basis is
+marked `under_write_pressure`: opportunistic vector rebuilds (the row bound,
+the idle rule, layout and RaBitQ upgrades) are not planned, and a generation
+whose flushes the stall stopped is not taken for idle. Repairs, Building
+activations, the segment cap and the flat-tail cap
+(`NAMIDB_SEARCH_LSM_VECTOR_BASE_MAX_DELTA_ROWS`) still plan. Outside pressure
+a vector rebuild is due at the larger of the fixed row bound (32,768) and
+`NAMIDB_SEARCH_LSM_VECTOR_BASE_GROWTH_PERCENT` (default 25) of the base,
+within that cap, so the base grows geometrically between rebuilds until the
+cap decides. Every query scans the flat tail exactly, from the resident codes
+and decoded rows (`NAMIDB_VECTOR_CODE_CACHE_BYTES`,
+`NAMIDB_VECTOR_DELTA_EXACT_CACHE_BYTES`) while they hold it and from pages
+past them, so an unset cap is derived per index from those budgets at its
+dimension: 75 % of the rows they hold, never below 32,768 nor above 131,072
+(32,768 at 768 and 1,024 dimensions with the defaults, 131,072 at 128). A
+session that installs a manifest without a vector segment (merged away)
+drops that segment's resident codes and rows at once, and the caches refuse
+it for two minutes to a query still reading the older manifest. Above cap x 4
+base rows a rebuild comes every cap rows, so the total rebuild work of a long
+load grows with the square of its size; making it linear with a bounded
+query cost needs a clustered tier for the tail, a format change 3.8 does not
+make.
+
+Inside one prepare, every node and edge bucket merge is independent, so up to
+`NAMIDB_COMPACTION_BUCKET_CONCURRENCY` (default the build slots, at most 4)
+run at once, and each bucket fetches its input bodies up to
+`NAMIDB_COMPACTION_FETCH_CONCURRENCY` (default 8) at once. Outcomes are folded
+in plan order. Maintenance threads still take build slots and pass the memory
+gate at every pace point. A statement waiting for the writer or for memtable
+or L0 room is *parked* and no longer holds maintenance at the foreground duty
+cycle, and while statements do run, the duty in force is the configured one
+or the CPU they leave idle (less a 10% margin), whichever is higher
+(`NAMIDB_INDEX_BUILD_DUTY_ADAPTIVE=0` keeps the fixed duty).
+
 ### Tombstone GC and index-rebuild authority
 
 A **tombstone** (a delete marker row) or a superseded version may be physically dropped only when no un-merged deeper level can still hold a live row it shadows. The rule (`prepare_leveled`) is:
@@ -267,6 +348,46 @@ The same `gc` predicate gates **index rebuilds**. A Vamana vector graph or BM25 
 A sweep is split so the single writer lock is held only for the cheap manifest CAS. `WriterSession::compaction_basis()` (`ingest.rs`) clones a `CompactionBasis{ manifest_store, fence, base }` under the lock (two Arc-backed clones plus a manifest clone). `CompactionBasis::prepare` → `prepare_leveled` then runs **off-lock**: it plans every bucket, maps local file-store inputs directly, streams every remote input — including individually small L0 objects — into an anonymous file, forces writeback with `sync_data`, and mmaps it, performs the k-way merges and any required vector/text index rebuilds on the blocking pool (`run_cpu` via `spawn_blocking`), and PUTs every output body, bloom, and sidecar at immutable UUID-v7-derived paths (`{uuid.simple}-{tag}-{scope}.{parquet|csr|vg|ft}`). Node Parquet output follows the same synchronised spool-then-mmap path and exact-record values remain synchronised and spooled through upload, so the corpus-sized node input/output byte streams are file-backed rather than heap-resident (an actually stale vector/text generation still requires its rebuild members in memory). Spool placement is controlled by `NAMIDB_SPOOL_DIR` (disk-backed `/var/tmp` on bare Unix deployments; `/var/tmp/namidb-spool` in the official image). An embedder can override it process-wide with `set_default_spool_dir`; the Python client does so with `<root>/.namidb-spool` for `file://` URIs, and also runs compaction inline from `flush()` past an L0 trigger and sweeps after every applied pass, since it has no maintenance loop. A full-backlog node pass temporarily needs `sum(inputs) + parquet_output + exact_record_output` on that filesystem — roughly three times the compacted live bytes, plus superseded-version headroom. The result `PreparedCompaction{ new_descs, removed_ids, bloom_count, base_version }` references no manifest.
 
 `install_prepared` re-takes the lock only to fold the plan into the manifest **current at commit time** (which may have advanced) and run the fence-checked CAS. It asserts the epoch is still alive, then verifies **every** `removed_id` is still referenced by `current` (writes and flushes only ADD SSTs, so a missing input means another compaction already merged it away); a missing input aborts with `Error::Precondition`, leaving the manifest untouched. Otherwise it builds `next = current.next_version(writer_id)`, retains SSTs not in `removed_set`, extends with `new_descs`, and commits. A flush that interleaved during the prepare simply contributed new L0 SSTs that survive into `next` and merge on a later sweep — and any index rebuilt by this prepare is older than that L0, so the LSN freshness gate already routes those reads to the flat scan. An **abandoned prepare is safe by construction**: its outputs are unreferenced UUID-named garbage that the orphan sweep reclaims once past `min_age`.
+
+Search-index base builds are compactions too. Since 3.8 a `CREATE FULLTEXT
+INDEX` / `CREATE VECTOR INDEX` flushes the memtable first (so the new index's
+Building generation starts with the DDL and its first base covers every row),
+then requests compaction. A busy worker (a Nodes merge after a bulk load) does
+not delay that first base: a first-build lane per namespace runs a base-only
+pass restricted to Building generations beside it. The worker's base passes
+and the lane share one in-flight set of indexes (`search_in_flight` in the
+server's `CompactionScheduler`); a pass protects, plans and registers its
+bases under one lock of that set, so the two never build the same base, and
+the delta passes leave the in-flight prefixes alone. The lane's install is an
+ordinary search install; a Nodes merge prepared before the activation fails
+its generation check at install and is redone by the worker's next pass.
+
+The full-text base scan decides membership from the raw label column before
+it decodes a row (non-members only feed the winner digest), tokenizes each
+member once, and fetches the Nodes SST bodies up to
+`NAMIDB_SEARCH_BASE_FETCH_CONCURRENCY` at once. The external FT4 builder's
+sort buffer holds each distinct term once with its records' bodies; a spill
+sorts the terms and writes each term's records in their order, the same run
+bytes a one-by-one sort wrote, so the artifact is unchanged.
+
+A vector base (V5, built externally from a NodeId-sorted spool) is a tree
+built depth first: a node is numbered before its children and each leaf
+appends its blocks in visit order, so a child's subtree is one contiguous run
+of node numbers, page numbers, artifact bytes and RaBitQ section bytes. Since
+3.8 the first node with children hands its children to up to
+`NAMIDB_VECTOR_BUILD_THREADS` threads (default the build slots, at most 8, and
+at most what `NAMIDB_INDEX_BUILD_MEMORY_BYTES` funds per thread). Each builds
+its subtrees into scratch files of its own, numbered from zero, and the
+caller appends them in child order with their numbers and offsets moved by
+where the run starts. Above that fork, the k-means steps of the large splits
+(training assignments and the nearest centroid of every row) run per row on
+the same threads and are put together in row order, while sums stay serial.
+The artifact is byte-identical to the serial build for any thread count. Each
+parallel stage takes only build slots that are free when it starts, and the
+helper threads pace like any maintenance thread. The serial path also does
+less I/O: the collector's spool is the root partition when no row is dropped,
+partitions are written and read through 64 KiB buffers, and the hash-sampled
+passes decode only the rows that enter the sample.
 
 ### The k-way streaming merge
 
@@ -318,6 +439,30 @@ duplicate/non-unique postings to a set, so 1.5M distinct keys do not allocate
 `MERGE`/correlated `MATCH` remain O(1) or O(matches) after one population while
 retaining exact residual confirmation.
 
+Equality sidecars are per property across every label, so a labelled lookup
+(`MATCH (p:Person {id: $k})` when `Event` nodes also carry `id`) is posted
+the other labels' nodes too. Since 3.8 the lookup first asks the label ids
+of the per-SST label sidecars (`(LabelId, NodeId)` trees) that are resident
+in memory which candidates hold the label, and confirms by their records
+only the rest. An SST whose label ids are not resident keeps its candidates
+and has the label loaded in the background: reading the sidecar in the
+request path costs more dependent round trips on a cold store than
+confirming the other labels' records, which share the record pages the
+batch reads anyway (`NAMIDB_EQUALITY_LABEL_PREFILTER_PAGED=1` reads it). A candidate is dropped only when no SST that posted it holds
+it under the label and the memtable has no entry for it; a missing,
+unreadable or legacy sidecar keeps every candidate, so the answer is the
+exact one in every case and the prefilter only saves reads
+(`NAMIDB_EQUALITY_LABEL_PREFILTER=0` turns it off). A lookup with a single
+candidate skips the prefilter and confirms that record, as 3.7 did: for a
+point lookup whose candidate carries the label it could only add work. The remaining candidates
+of one lookup are confirmed in one batched record read
+(`NAMIDB_EQUALITY_CONFIRM_BATCH`, `0` = one batch; 3.7 read 256 at a time,
+one batch after the other), and a write statement whose two endpoint
+`MATCH`es look up the same label and property
+(`UNWIND $rows AS r MATCH (a:L {k: r.s}) MATCH (b:L {k: r.d}) CREATE ...`)
+resolves both endpoint key lists, String and non-String, in one batched
+lookup (`NAMIDB_SIBLING_LOOKUP_MERGE=0` resolves them one after the other).
+
 ### Ranged reads and pushdown (RFC-003/011/013/015)
 
 `RangedMode` (`read.rs:229`) is `Auto` or `Force(bool)`; `Auto` issues a full-body GET when `desc.size_bytes < ranged_threshold_bytes` (default `DEFAULT_RANGED_THRESHOLD_BYTES = 16 MiB`) and a ranged GET otherwise — full-body wins when RTT dominates transfer (small SSTs), ranged wins when transfer dominates (large SSTs). A cold ranged lookup fetches footer + Parquet page index + only the column pages of the straddling row group (~50–100 KB / 3–4 round trips vs a whole-body GET). Row-group pruning (`row_groups_for_keys`, `sst/nodes.rs:714`) exploits the writer's strict-ascending `node_id` (default row group = `128 Ki` rows): for a sorted probe set it uses `partition_point` against each group's `min_bytes/max_bytes` stats to admit only groups that can contain a key. Predicate pushdown (`scan_with_predicates_and_projection`, `sst/nodes.rs:474`) synthesises per-column stats and skips any row group where `eval_row_group == Absent`; surviving rows still get a per-row three-valued-logic recheck because pruning is conservative. Projection pushdown builds a `ProjectionMask::leaves` over the requested property columns plus the six engine leaves (`node_id`, `tombstone`, `lsn`, `__schema_version`, `__overflow_json`, `__labels`); an **empty projection** (`Some(&[])`) reads engine columns only and additionally skips the per-row `serde_json` overflow parse — the id-only fast path.
@@ -346,7 +491,7 @@ query after eviction are outside that residency gauge.
 | `NodeViewCache` (RFC-019) | up to 64 `RwLock` shards, each a `HashMap<SlotKey,Entry>` (fixed-width key: precomputed `(namespace, label)` hash, generation, node id; the entry keeps the exact scope) + two `(slot, seq)` queues + ghost hashes | `NAMIDB_CACHE_MAX_BYTES`/4, reserved (`NAMIDB_NODE_CACHE_BUDGET_MIB` makes it a proportional request) | S3-FIFO: probation queue (10%), main queue with up to three reinsertions, ghost readmission; `NAMIDB_NODE_CACHE_EVICTION=fifo` for insertion order |
 | `AdjacencyCache` (RFC-018) | `Mutex<HashMap<AdjacencyKey,Arc<EdgeAdjacency>>>`, keyed by the edge SST set | max(512 MiB, `NAMIDB_CACHE_MAX_BYTES`/4), scaled (`NAMIDB_ADJACENCY_..`) | least recently used; a newer SST set of the same type supersedes |
 
-`lookup_node` is a 3-tier lookup: **L1** per-snapshot `Mutex<HashMap<(String,NodeId),Option<NodeView>>>`; **L2** the shared `NodeViewCache` (promoted into L1 on hit); **L3** the SST walk (inserted into both). The `NodeViewCache` caches negatives (`None` = absent/tombstoned) because the compatibility-named `manifest_version` field in its key carries the logical node generation. A node mutation mints a fresh generation; an edge-only commit or node flush does not. Its eviction is S3-FIFO per shard: a view enters a probation queue holding a tenth of the shard's bytes; one not hit again before it reaches the head is evicted and its key hash remembered as a ghost, one that was hit moves to the main queue, and a miss on a ghost key is admitted straight to the main queue; the main queue evicts in insertion order but reinserts an entry once per banked hit (at most three). Queues hold `(slot, seq)` pairs cleaned lazily (a pair whose `seq` no longer matches is skipped, and stale pairs are compacted once they outnumber live entries). A hit takes the shard's read lock and bumps an atomic frequency. The key's namespace and label are hashed once per snapshot and label (`NodeKeyScopes`); equality still compares the strings, so a hash collision only shares a slot, never an answer. The `AdjacencyCache` materialises, per `(edge_type, direction)`, a CSR of five parallel arrays — `keys: Vec<NodeId>`, `offsets: Vec<u32>`, `partners: Vec<NodeId>`, `lsns: Vec<u64>`, `tombstones: Vec<bool>` — where `partners[offsets[i]..offsets[i+1]]` are key i's edges; `lookup` is O(log K) binary search + O(deg). `build_adjacency` folds every scope SST through a `BTreeMap<([u8;16],[u8;16]),(u64,bool)>` (last-LSN-wins), costing O(E log E) once per version; `get_or_build` runs the build outside the lock and discards the loser of a build race.
+`lookup_node` is a 3-tier lookup: **L1** per-snapshot `Mutex<HashMap<(String,NodeId),Option<NodeView>>>`; **L2** the shared `NodeViewCache` (promoted into L1 on hit); **L3** the SST walk (inserted into both). The `NodeViewCache` caches negatives (`None` = absent/tombstoned) because the compatibility-named `manifest_version` field in its key carries the logical node generation. A node mutation mints a fresh generation; an edge-only commit or node flush does not. Its eviction is S3-FIFO per shard: a view enters a probation queue holding a tenth of the shard's bytes; one not hit again before it reaches the head is evicted and its key hash remembered as a ghost, one that was hit moves to the main queue, and a miss on a ghost key is admitted straight to the main queue; the main queue evicts in insertion order but reinserts an entry once per banked hit (at most three). Queues hold `(slot, seq)` pairs cleaned lazily (a pair whose `seq` no longer matches is skipped, and stale pairs are compacted once they outnumber live entries). A hit takes the shard's read lock and bumps an atomic frequency. The key's namespace and label are hashed once per snapshot and label (`NodeKeyScopes`); equality still compares the strings, so a hash collision only shares a slot, never an answer. Since 3.8 a view's properties are a `NodeProperties`: one reference-counted vector of `(PropKey, Value)` entries sorted by key and trimmed to its length, the keys from the process-wide property-name interner of `namidb_core::prop_map` (shared with the query's `NodeProps`, so building a query value copies a key pointer), instead of an `Arc<BTreeMap<String, Value>>` with a `String` per key and an eleven-slot B-tree leaf; each entry is weighed by that layout (the map slot, its queue and ghost share, the scope, the vector, the values' heap, nothing for an interned label set) rather than by a 96-byte allowance per property and label plus a flat 256 bytes, and `namidb_node_view_cache_entries` reports the entry count. The `AdjacencyCache` materialises, per `(edge_type, direction)`, a CSR of five parallel arrays — `keys: Vec<NodeId>`, `offsets: Vec<u32>`, `partners: Vec<NodeId>`, `lsns: Vec<u64>`, `tombstones: Vec<bool>` — where `partners[offsets[i]..offsets[i+1]]` are key i's edges; `lookup` is O(log K) binary search + O(deg). `build_adjacency` folds every scope SST through a `BTreeMap<([u8;16],[u8;16]),(u64,bool)>` (last-LSN-wins), costing O(E log E) once per version; `get_or_build` runs the build outside the lock and discards the loser of a build race.
 
 Vector and text bodies are monolithic in the current format, so a single
 decoded index must fit as one cache entry. They share a pool rather than fixed
@@ -648,7 +793,7 @@ The per-connection state machine (`namidb-bolt/src/state.rs`) walks `Negotiation
 
 ### HTTP surface and DDL interception
 
-`/v0/cypher` parses, then **intercepts schema DDL before planning** — `CREATE/DROP VECTOR INDEX`, `CREATE/DROP FULLTEXT INDEX`, `CREATE CONSTRAINT/INDEX`, and `SHOW` — since these never lower to a `LogicalPlan` (`lib.rs:2043`). DDL is a metadata-only manifest commit that republishes the snapshot; it is gated on the write role and the authz hook, and is rejected inside a Bolt transaction (it cannot be rolled back). Otherwise the handler plans against the published snapshot, and branches on `plan.contains_write()`: writes take the bounded writer lock, run `execute_write_with_deadline`, republish, sample soft backpressure in-lock and sleep *after* releasing; reads borrow the snapshot and run under `execute_with_limits` (per-query deadline + operator row cap). The deadline and the admin cancel flag (`POST /v0/admin/queries/{id}/cancel`) share one task-local (`namidb_storage::cancel`) probed at every operator boundary, inside the storage decode/merge loops, and — through the amortised `DeadlineProbe` in `exec/limits.rs`, one check per 1,024 rows — inside every CPU-only operator loop (cross product, joins, filter, projection, aggregation, `DISTINCT`, top-k, factor materialisation, list expressions); a guarded `ORDER BY` sorts in runs merged with probes, so even a pure cartesian `MATCH (a), (b)` stops within milliseconds of the deadline or cancel. Both run inside `with_query_memory`, a task-local working-memory budget (`exec/memory.rs`, #203) that the process `MemoryGovernor` hands out per statement: `execute_inner_with_routing` charges each operator's output at its boundary (inputs + output at the peak, then only the output stays charged until the parent consumes it; operators that only move rows carry the charge over), growth meters inside `UNWIND`/expand/projection/join/aggregation/`DISTINCT`/sort/`range()` check it mid-flight, every budget reserves from one shared pool, and a growing query re-samples RSS every 16 MiB. The factorised executor settles each operator's arena the same way in `execute_factor_inner_with_routing` and meters its own producers (factor `UNWIND`, expand, hash join, multiway join, the cross-product pre-check, and every materialisation of a set into rows). The HTTP handler charges the JSON body's copies of the result to the same budget before building them; the write sections do so before the commit (`execute_write_checked_with_deadline`), so an over-budget response rolls the write back. Bolt hands the budget to the session with the buffered rows (`RunOutcome::retained`), which drops it when the stream closes. Ordinary public/query routes share a `TimeoutLayer` (`NAMIDB_HTTP_REQUEST_TIMEOUT`, default 120 s), while every route shares one `GlobalConcurrencyLimitLayer` (`NAMIDB_HTTP_MAX_CONCURRENCY`, default 1024) (`lib.rs:476`). Authenticated `/v0/admin/flush` sits outside the timeout: its own process-wide semaphore provides single-flight admission and the global cap bounds waiting callers. `/v0/admin/compact` shares that semaphore and that exclusion; it loops `run_compaction_pass` under the `admin` trigger until a pass reports nothing left to merge (bounded at 128 passes, `truncated` in the summary), which is the post-bulk-load catch-up the incremental scheduler cannot express. Once `memtable.freeze()` drains the writer, `FrozenMemtableRestoreGuard` owns those rows until manifest success; dropping the future on client disconnect restores the memtable synchronously. Backpressure is byte- and L0-based: a committed write whose memtable crosses `memtable_flush_bytes` nudges the flush task via `Notify`; crossing `memtable_stall_bytes` or the L0 high-water mark returns a stall delay applied out-of-lock so throttling hits the request, not the mutex (`after_commit_backpressure`, `lib.rs:344`).
+`/v0/cypher` parses, then **intercepts schema DDL before planning** — `CREATE/DROP VECTOR INDEX`, `CREATE/DROP FULLTEXT INDEX`, `CREATE CONSTRAINT/INDEX`, and `SHOW` — since these never lower to a `LogicalPlan` (`lib.rs:2043`). DDL is a metadata-only manifest commit that republishes the snapshot; it is gated on the write role and the authz hook, and is rejected inside a Bolt transaction (it cannot be rolled back). Otherwise the handler plans against the published snapshot, and branches on `plan.contains_write()`: writes take the bounded writer lock, run `execute_write_with_deadline`, republish, sample soft backpressure in-lock and sleep *after* releasing; reads borrow the snapshot and run under `execute_with_limits` (per-query deadline + operator row cap). The deadline and the admin cancel flag (`POST /v0/admin/queries/{id}/cancel`) share one task-local (`namidb_storage::cancel`) probed at every operator boundary, inside the storage decode/merge loops, and — through the amortised `DeadlineProbe` in `exec/limits.rs`, one check per 1,024 rows — inside every CPU-only operator loop (cross product, joins, filter, projection, aggregation, `DISTINCT`, top-k, factor materialisation, list expressions); a guarded `ORDER BY` sorts in runs merged with probes, so even a pure cartesian `MATCH (a), (b)` stops within milliseconds of the deadline or cancel. Both run inside `with_query_memory`, a task-local working-memory budget (`exec/memory.rs`, #203) that the process `MemoryGovernor` hands out per statement: `execute_inner_with_routing` charges each operator's output at its boundary (inputs + output at the peak, then only the output stays charged until the parent consumes it; operators that only move rows carry the charge over), growth meters inside `UNWIND`/expand/projection/join/aggregation/`DISTINCT`/sort/`range()` check it mid-flight, every budget reserves from one shared pool, and a growing query re-samples RSS every 16 MiB. A node value shared by many rows is charged once (3.8): a node built under a budget carries the budget's node ledger, sizing it the first time charges its heap there, dropping its last reference credits it, and rows, lists and operator states count only the reference; every check adds the ledger (`NAMIDB_NODE_CHARGE=holder` charges every holder, as in 3.7). The factorised executor settles each operator's arena the same way in `execute_factor_inner_with_routing` and meters its own producers (factor `UNWIND`, expand, hash join, multiway join, the cross-product pre-check, and every materialisation of a set into rows). The HTTP handler charges the JSON body's copies of the result to the same budget before building them, counting a shared node once per row since the JSON tree copies it (`estimate_row_vec_bytes_per_holder`); the write sections do so before the commit (`execute_write_checked_with_deadline`), so an over-budget response rolls the write back. Bolt hands the budget to the session with the buffered rows (`RunOutcome::retained`), which drops it when the stream closes. Ordinary public/query routes share a `TimeoutLayer` (`NAMIDB_HTTP_REQUEST_TIMEOUT`, default 120 s), while `/v0/cypher` sits behind one in-flight cap (`NAMIDB_HTTP_MAX_CONCURRENCY`, default 1024; 3.8: a request over it waits at most the admission window, then gets 503 `overloaded`, `gate: http`). The operator routes (`/v0/admin/...`) are outside that cap, behind a waiting cap of their own (`NAMIDB_HTTP_ADMIN_MAX_CONCURRENCY`, default 64), so they answer while Cypher fills it. Authenticated `/v0/admin/flush` sits outside the timeout: its own process-wide semaphore provides single-flight admission and the admin cap bounds waiting callers. `/v0/admin/compact` shares that semaphore and that exclusion; it loops `run_compaction_pass` under the `admin` trigger until a pass reports nothing left to merge (bounded at 128 passes, `truncated` in the summary), which is the post-bulk-load catch-up the incremental scheduler cannot express. Once `memtable.freeze()` drains the writer, `FrozenMemtableRestoreGuard` owns those rows until manifest success; dropping the future on client disconnect restores the memtable synchronously. Backpressure is byte- and L0-based: a committed write whose memtable crosses `memtable_flush_bytes` nudges the flush task via `Notify`; crossing `memtable_stall_bytes` or the L0 high-water mark returns a stall delay applied out-of-lock so throttling hits the request, not the mutex (`after_commit_backpressure`, `lib.rs:344`). A read runs on its own blocking thread unless it is inline (3.7: an anchored read after four fast runs; 3.8: a storage-free statement with at most 64 KiB of parameters after one fast run with parameters of the same power-of-two size, four after a slow one), within at most half the runtime workers (`inline_reads.rs`); `namidb_statement_overhead_seconds{phase}` (`statement_overhead.rs`, 3.8) splits each HTTP read into intake, parse, params, plan, admit, hop, exec and body.
 
 Total-RSS admission is process-wide. `MemoryGovernor` samples on foreground
 Cypher admission and from one 500 ms watchdog. Below 90%, foreground admission

@@ -85,9 +85,10 @@ const AUTO_PROCESS_MEMORY_PERCENT: usize = 80;
 /// Share of the process ceiling that all concurrent queries of one client
 /// may hold together.
 const QUERY_POOL_PERCENT: usize = 75;
-/// Stack size of the runtime threads Cypher statements run on: twice the
-/// usual 8 MiB main-thread stack the calling thread used to give them.
-const QUERY_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+/// Stack size of the runtime threads Cypher statements run on: the server's
+/// (a statement may build a plan up to the parser's depth limit, and every
+/// pass over it recurses once per level).
+const QUERY_THREAD_STACK_BYTES: usize = namidb_query::STATEMENT_THREAD_STACK_BYTES;
 /// How often a thread waiting for a query checks for Ctrl-C.
 const SIGNAL_POLL: Duration = Duration::from_millis(50);
 
@@ -508,6 +509,9 @@ impl Client {
             )?,
         ));
         let (store, paths) = parse_uri(uri)?;
+        // 3.8.0: the shared range cache's default eviction follows the kind
+        // of store the process opened first.
+        namidb_storage::range_cache::note_primary_store_uri(uri);
         if !read_only {
             configure_spool_dir(uri, spool_dir)?;
         }
@@ -1254,7 +1258,7 @@ impl Client {
         let mut prop_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for v in &views {
             for k in v.properties.keys() {
-                prop_keys.insert(k.clone());
+                prop_keys.insert(k.to_string());
             }
         }
         let prop_keys: Vec<String> = prop_keys.into_iter().collect();
@@ -1609,7 +1613,7 @@ impl Client {
                                 let (labels, base) = match stored.remove(&id) {
                                     Some(n) => (
                                         n.labels.iter().cloned().collect(),
-                                        std::sync::Arc::unwrap_or_clone(n.properties),
+                                        BTreeMap::from(n.properties),
                                     ),
                                     None => (Vec::new(), BTreeMap::new()),
                                 };
@@ -2065,6 +2069,7 @@ fn is_schema_ddl(parsed: &Query) -> bool {
         || parsed.as_create_fulltext_index().is_some()
         || parsed.as_drop_vector_index().is_some()
         || parsed.as_drop_fulltext_index().is_some()
+        || parsed.as_alter_fulltext_index().is_some()
         || parsed.as_create_constraint().is_some()
         || parsed.as_drop_constraint().is_some()
         || parsed.as_create_index().is_some()
@@ -2176,6 +2181,38 @@ async fn run_write(
             .drop_text_index(&dfi.name.name, dfi.if_exists)
             .await
             .map_err(map_storage_err)?;
+        return Ok(empty_query_result());
+    }
+    // 3.8: `ALTER FULLTEXT INDEX … SET OPTIONS {analyzer: …}`. The embedded
+    // session runs no background maintenance, so a rebuild the ALTER asks
+    // for runs here, before the call returns.
+    #[cfg(feature = "text-index")]
+    if let Some(afi) = parsed.as_alter_fulltext_index() {
+        let name = afi.name.name.as_str();
+        let current = guard
+            .current_manifest()
+            .text_indexes
+            .iter()
+            .find(|descriptor| descriptor.name == name)
+            .map(|descriptor| descriptor.effective_analyzer())
+            .ok_or_else(|| {
+                map_storage_err(namidb_storage::Error::precondition(format!(
+                    "no text index named `{name}` exists"
+                )))
+            })?;
+        let target = afi
+            .resolve(current)
+            .map_err(|message| map_storage_err(namidb_storage::Error::precondition(message)))?;
+        let (_, change) = guard
+            .alter_text_index_analyzer(name, target)
+            .await
+            .map_err(map_storage_err)?;
+        if change == namidb_storage::TextAnalyzerChange::Pending {
+            guard
+                .reanalyze_text_index_now(name)
+                .await
+                .map_err(map_storage_err)?;
+        }
         return Ok(empty_query_result());
     }
     if let Some(c) = parsed.as_create_constraint() {
@@ -2467,6 +2504,7 @@ fn py_any_to_value(v: &Bound<'_, PyAny>) -> PyResult<Value> {
 }
 
 fn value_to_py(py: Python<'_>, v: &Value) -> PyResult<Py<PyAny>> {
+    let _level = PyNestingLevel::enter()?;
     use pyo3::types::{PyBytes, PyFloat, PyString};
     use pyo3::IntoPy;
     Ok(match v {
@@ -2482,6 +2520,14 @@ fn value_to_py(py: Python<'_>, v: &Value) -> PyResult<Py<PyAny>> {
                 list.append(*x)?;
             }
             list.into_any().unbind()
+        }
+        // A value a release before 3.8 stored nested past the storage decode
+        // cut: read back as the tree it was written as.
+        Value::Stored(stored) => {
+            let value = stored
+                .expand()
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            return value_to_py(py, &value);
         }
         Value::VecI8 { codes, scale } => {
             // Dequantize int8 to floats so Python sees a float vector.
@@ -2630,7 +2676,45 @@ fn py_any_to_runtime_value(v: &Bound<'_, PyAny>) -> PyResult<RuntimeValue> {
     )))
 }
 
+/// Deepest list/map nesting converted to Python objects. The conversion
+/// recurses once per level on the caller's (Python) thread, whose stack is
+/// not ours to size; a value nested deeper (only a release before 3.8 could
+/// store one, and its own reads refused it past about 62 levels) is an
+/// error, never a stack overflow. The server reads such values back.
+const PY_VALUE_MAX_NESTING: usize = 2_000;
+
+std::thread_local! {
+    static PY_VALUE_NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of [`PY_VALUE_MAX_NESTING`], released when dropped.
+struct PyNestingLevel;
+
+impl PyNestingLevel {
+    fn enter() -> PyResult<Self> {
+        let depth = PY_VALUE_NESTING.with(|depth| {
+            depth.set(depth.get() + 1);
+            depth.get()
+        });
+        let level = PyNestingLevel;
+        if depth > PY_VALUE_MAX_NESTING {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "a value nested more than {PY_VALUE_MAX_NESTING} levels deep cannot be \
+                 converted to Python objects; read it through the server"
+            )));
+        }
+        Ok(level)
+    }
+}
+
+impl Drop for PyNestingLevel {
+    fn drop(&mut self) {
+        PY_VALUE_NESTING.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 fn runtime_value_to_py(py: Python<'_>, v: &RuntimeValue) -> PyResult<Py<PyAny>> {
+    let _level = PyNestingLevel::enter()?;
     use pyo3::types::{PyBytes, PyFloat, PyString};
     use pyo3::IntoPy;
     Ok(match v {
@@ -2941,7 +3025,7 @@ fn build_node_views_table(
     for (_, key) in &prop_columns {
         let pylist = PyList::empty_bound(py);
         for v in views {
-            let pyval = match v.properties.get(*key) {
+            let pyval = match v.properties.get(key) {
                 Some(val) => value_to_py(py, val)?,
                 None => py.None(),
             };

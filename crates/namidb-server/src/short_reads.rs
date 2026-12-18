@@ -217,6 +217,23 @@ impl Ticket {
     }
 }
 
+impl Ticket {
+    /// The admission was given back unused: undo the lane count
+    /// and learn nothing from it.
+    pub(crate) fn returned_unused(mut self) {
+        self.admitted = None;
+        if self.on_lane {
+            let mut table = lock();
+            if let Some(entry) = table.get_mut(&self.key) {
+                entry.on_lane = entry.on_lane.saturating_sub(1);
+                if entry.on_lane == 0 {
+                    entry.lane_since = None;
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Ticket {
     fn drop(&mut self) {
         let Some(admitted) = self.admitted else {
