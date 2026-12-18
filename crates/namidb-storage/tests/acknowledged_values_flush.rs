@@ -141,7 +141,7 @@ async fn values_an_earlier_release_acknowledged_flush_and_read_back() {
 
     // An open that defers its writer claim (as a server's does) reports
     // them before the claim.
-    let prepared = WriterSession::open_prepared(
+    let mut prepared = WriterSession::open_prepared(
         store.clone(),
         ns.clone(),
         SessionCaches::none(),
@@ -152,6 +152,9 @@ async fn values_an_earlier_release_acknowledged_flush_and_read_back() {
     .unwrap()
     .expect("the namespace exists");
     assert!(!prepared.is_claimed());
+    // The open walks the replayed rows on a thread of its own; the report
+    // is known once that walk is merged.
+    prepared.settle_replay_scan();
     assert_eq!(
         prepared.stored_value_report().map(|report| report.nodes),
         Some(5)
@@ -162,6 +165,7 @@ async fn values_an_earlier_release_acknowledged_flush_and_read_back() {
     let mut writer = WriterSession::open(store.clone(), ns.clone())
         .await
         .unwrap();
+    writer.settle_replay_scan();
     let report = writer
         .stored_value_report()
         .expect("the open reports the rows")
@@ -206,9 +210,10 @@ async fn values_an_earlier_release_acknowledged_flush_and_read_back() {
     check_all(&writer, &rows, "compacted").await;
     drop(writer);
 
-    let writer = WriterSession::open(store.clone(), ns.clone())
+    let mut writer = WriterSession::open(store.clone(), ns.clone())
         .await
         .unwrap();
+    writer.settle_replay_scan();
     assert!(writer.stored_value_report().is_none());
     check_all(&writer, &rows, "reopened").await;
     drop(writer);

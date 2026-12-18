@@ -43,7 +43,11 @@ readable, and durable in the WAL.
   1,000,000 elements or 64 MiB), relationship rows nested past 127 JSON
   levels, more distinct node property names than the catalog holds. It
   names up to 8 rows of each kind and why; the same text is logged as a
-  warning at open. Such rows are kept at any depth an earlier release
+  warning. Since 3.8.0 the open counts those rows on a thread of its own
+  after the server starts listening, so the field appears once that walk
+  ends (about 0.25 s of one CPU for 2,000,000 replayed nodes); the first
+  write or flush waits for the walk, so no write is checked before every
+  stored row is counted. Such rows are kept at any depth an earlier release
   acknowledged, read back as written, flush and compact (a relationship
   row too), and updates of their other properties or labels are accepted;
   the flush writes the node SST that holds them without property pages

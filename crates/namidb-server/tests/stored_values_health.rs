@@ -73,8 +73,18 @@ async fn health_reports_rows_the_checks_refuse_and_the_flush_keeps_them() {
     let state = namidb_server::AppState::new(writer, None, name.into())
         .with_fence_policy(namidb_server::recovery::FencePolicy::Steal);
     let app = namidb_server::build_router(state);
-    let (status, health) = call(&app, "GET", "/v0/health", None).await;
-    assert_eq!(status, StatusCode::OK, "{health}");
+    // The open walks the replayed rows on a thread of its own: the server
+    // reports them once that walk ends (here within milliseconds).
+    let mut health = serde_json::Value::Null;
+    for _ in 0..1000 {
+        let (status, body) = call(&app, "GET", "/v0/health", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        health = body;
+        if health.get("stored_values").is_some_and(|v| !v.is_null()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let stored = health["stored_values"].as_str().unwrap_or_default();
     assert!(
         stored.contains("1 node(s)") && stored.contains("depth exceeds 32"),
