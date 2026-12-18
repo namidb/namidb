@@ -442,15 +442,15 @@ pub(crate) fn decide_early(
     (expected > left.as_secs_f64() * EXPECTED_WAIT_MARGIN).then_some(EarlyRefusal::ExpectedWait)
 }
 
-/// [`decide_early`] for a read that will have to wait for a read slot:
-/// its place counts every read ahead of it on the way to a slot (waiting
-/// for a slot, a scan permit or a long-class permit). `None` at once when
-/// the gate has a free slot and nobody waits.
 /// Whether read load shedding is on ([`EARLY_REFUSE_ENV`]).
 pub(crate) fn sheds_load() -> bool {
     settings().early_refuse
 }
 
+/// [`decide_early`] for a read that will have to wait for a read slot:
+/// its place counts every read ahead of it on the way to a slot (waiting
+/// for a slot, a scan permit or a long-class permit). `None` at once when
+/// the gate has a free slot and nobody waits.
 pub(crate) fn early_refusal(deadline: tokio::time::Instant) -> Option<EarlyRefusal> {
     let waiting = GATE_WAITING.load(Ordering::Relaxed);
     let full = waiting > 0
