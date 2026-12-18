@@ -5597,8 +5597,11 @@ mod tests {
             "tests",
             namidb_core::NamespaceId::new("search-lsm-text-read").unwrap(),
         );
-        let index =
-            TextIndexDescriptor::new("section_text".into(), "Section".into(), vec!["content".into()]);
+        let index = TextIndexDescriptor::new(
+            "section_text".into(),
+            "Section".into(),
+            vec!["content".into()],
+        );
         let writer_id = Uuid::from_u128(800);
         let mut manifest = Manifest::empty(crate::fence::Epoch::ZERO, writer_id);
         manifest.text_indexes.push(index.clone());
@@ -5750,8 +5753,11 @@ mod tests {
             "tests",
             namidb_core::NamespaceId::new("search-lsm-text-base-read").unwrap(),
         );
-        let index =
-            TextIndexDescriptor::new("section_text".into(), "Section".into(), vec!["content".into()]);
+        let index = TextIndexDescriptor::new(
+            "section_text".into(),
+            "Section".into(),
+            vec!["content".into()],
+        );
         let writer_id = Uuid::from_u128(900);
         let mut manifest = Manifest::empty(crate::fence::Epoch::ZERO, writer_id);
         manifest.text_indexes.push(index.clone());
@@ -5853,8 +5859,11 @@ mod tests {
             "tests",
             namidb_core::NamespaceId::new("search-lsm-text-singleton-delta").unwrap(),
         );
-        let index =
-            TextIndexDescriptor::new("section_text".into(), "Section".into(), vec!["content".into()]);
+        let index = TextIndexDescriptor::new(
+            "section_text".into(),
+            "Section".into(),
+            vec!["content".into()],
+        );
         let mut manifest = Manifest::empty(crate::fence::Epoch::ZERO, Uuid::from_u128(950));
         manifest.text_indexes.push(index.clone());
         let mut state = SearchLsmState {
@@ -5948,7 +5957,10 @@ mod tests {
             let memtable = crate::memtable::Memtable::new();
             let view = memtable.snapshot_view();
             let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
-            let mut generation = match open_text_generation(&snapshot, "section_text").await.unwrap() {
+            let mut generation = match open_text_generation(&snapshot, "section_text")
+                .await
+                .unwrap()
+            {
                 ActiveSearch::Ready(generation) => generation,
                 other => panic!("expected an active generation, found {other:?}"),
             };
@@ -6411,8 +6423,11 @@ mod tests {
             "tests",
             namidb_core::NamespaceId::new("search-lsm-text-refill").unwrap(),
         );
-        let index =
-            TextIndexDescriptor::new("section_text".into(), "Section".into(), vec!["content".into()]);
+        let index = TextIndexDescriptor::new(
+            "section_text".into(),
+            "Section".into(),
+            vec!["content".into()],
+        );
         let writer_id = Uuid::from_u128(950);
         let mut manifest = Manifest::empty(crate::fence::Epoch::ZERO, writer_id);
         manifest.text_indexes.push(index.clone());
@@ -6742,7 +6757,10 @@ mod tests {
         let memtable = crate::memtable::Memtable::new();
         let view = memtable.snapshot_view();
         let snapshot = Snapshot::new(fixture.loaded, &view, fixture.store, fixture.paths);
-        let mut generation = match open_text_generation(&snapshot, "section_text").await.unwrap() {
+        let mut generation = match open_text_generation(&snapshot, "section_text")
+            .await
+            .unwrap()
+        {
             ActiveSearch::Ready(generation) => generation,
             other => panic!("expected active authoritative base, found {other:?}"),
         };

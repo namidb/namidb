@@ -4116,10 +4116,7 @@ async fn correlated_unique_match_set_batches_existing_node_updates() {
                     "embedding".into(),
                     RuntimeValue::Vector(vec![i as f32, 1.0, -1.0]),
                 ),
-                (
-                    "title".into(),
-                    RuntimeValue::String(format!("section-{i}")),
-                ),
+                ("title".into(), RuntimeValue::String(format!("section-{i}"))),
             ]))
         })
         .collect();
@@ -4237,10 +4234,7 @@ async fn write_only_vector_update_discards_rows_and_embedding_results() {
             RuntimeValue::Map(BTreeMap::from([
                 ("key".into(), RuntimeValue::String(i.to_string())),
                 ("embedding".into(), RuntimeValue::Vector(embedding)),
-                (
-                    "title".into(),
-                    RuntimeValue::String(format!("section-{i}")),
-                ),
+                ("title".into(), RuntimeValue::String(format!("section-{i}"))),
             ]))
         })
         .collect::<Vec<_>>();
@@ -4540,10 +4534,7 @@ async fn write_only_unique_merge_updates_wide_nodes_in_bounded_chunks() {
             "embedding".into(),
             RuntimeValue::Vector(vec![41.0; DIMENSIONS]),
         ),
-        (
-            "title".into(),
-            RuntimeValue::String("merge-1-final".into()),
-        ),
+        ("title".into(), RuntimeValue::String("merge-1-final".into())),
     ])));
     rows.push(RuntimeValue::Map(BTreeMap::from([
         ("key".into(), RuntimeValue::String("new".into())),
