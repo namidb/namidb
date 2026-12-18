@@ -49,11 +49,15 @@ use tokio::sync::Semaphore;
 
 // ── settings ────────────────────────────────────────────────────────────
 
-/// `1` turns the early refusals on (a read whose expected wait, from the
-/// queue's measured drain rate, exceeds what is left of its window is
-/// refused at once). Default off: the queue waits out the window, the 3.7
-/// behaviour (with the refusals on, 3.8.0 candidates refused reads that
-/// 3.7.0 waited for and answered).
+/// `1` turns read load shedding on: the early refusals (a read whose
+/// expected wait, from the queue's measured drain rate, exceeds what is
+/// left of its window is refused at once), and the refusals at the end of
+/// the admission window of the gates 3.7 did not have or did not bound (the
+/// scan gate, the long-read class, the live-memory bound). Default off: the
+/// 3.7 behaviour (with the refusals on, 3.8.0 candidates refused reads that
+/// 3.7.0 waited for and answered): a scan permit is waited for without a
+/// bound of its own, and a read that waited out its window for a long-read
+/// permit or for live memory is admitted as 3.7 would have admitted it.
 pub const EARLY_REFUSE_ENV: &str = "NAMIDB_ADMISSION_EARLY_REFUSE";
 /// Hard bound on reads queued for a read slot (`0`, the default: none).
 pub const QUEUE_MAX_ENV: &str = "NAMIDB_READ_QUEUE_MAX";
@@ -437,6 +441,11 @@ pub(crate) fn decide_early(
 /// its place counts every read ahead of it on the way to a slot (waiting
 /// for a slot, a scan permit or a long-class permit). `None` at once when
 /// the gate has a free slot and nobody waits.
+/// Whether read load shedding is on ([`EARLY_REFUSE_ENV`]).
+pub(crate) fn sheds_load() -> bool {
+    settings().early_refuse
+}
+
 pub(crate) fn early_refusal(deadline: tokio::time::Instant) -> Option<EarlyRefusal> {
     let waiting = GATE_WAITING.load(Ordering::Relaxed);
     let full = waiting > 0
@@ -689,7 +698,10 @@ pub fn live_memory() -> (usize, usize, bool) {
 }
 
 /// Wait, until `deadline`, while live memory is over its bound and some
-/// read is running. `Err` at the deadline. `already_counted`: this read
+/// read is running. At the deadline: `Err` with load shedding on
+/// ([`sheds_load`]), else `Ok` (3.7 had no live-memory bound and admitted
+/// the read; the memory guard's own headroom check still applies).
+/// `already_counted`: this read
 /// waited for live memory before (it gave a slot back after
 /// [`live_memory_lets_admitted_read_run`]), so it is not counted again.
 pub(crate) async fn await_live_memory(
@@ -712,7 +724,7 @@ pub(crate) async fn await_live_memory(
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            return Err(());
+            return if sheds_load() { Err(()) } else { Ok(()) };
         }
         queued.get_or_insert_with(namidb_storage::load::QueuedRead::enter);
         tokio::time::sleep_until(deadline.min(now + Duration::from_millis(10))).await;

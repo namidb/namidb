@@ -1,10 +1,12 @@
 //! 3.8: the refusal contract end to end over HTTP.
 //!
-//! * A scan that waits for the scan gate's only permit is refused with a
+//! * With load shedding on (`NAMIDB_ADMISSION_EARLY_REFUSE=1`), a scan
+//!   that waits for the scan gate's only permit is refused with a
 //!   retryable 503 `overloaded` (`details.gate: "scan"`) when the admission
 //!   window passes, with `Retry-After` and `retry_after_ms`, instead of
-//!   waiting with its read slot until its deadline is gone and then
-//!   answering a 504 (3.7: the scan permit's wait had no bound).
+//!   waiting until its deadline is gone and then answering a 504 (3.7, and
+//!   the default: the scan permit's wait has no bound of its own;
+//!   `scan_gate_default_wait.rs`).
 //! * The statement holding the permit runs out of time executing: 504
 //!   `timeout`, not retryable, no `Retry-After`, with `queued_ms`,
 //!   `executed_ms` and `timeout_ms`.
@@ -125,6 +127,7 @@ const HEAVY: &str = "MATCH (p:Person) UNWIND range(1, 4000000) AS j \
 async fn refusals_follow_the_contract_over_http() {
     std::env::set_var("NAMIDB_MAX_CONCURRENT_SCANS", "1");
     std::env::set_var("NAMIDB_SCAN_GATE_MIN_ROWS", "0");
+    std::env::set_var("NAMIDB_ADMISSION_EARLY_REFUSE", "1");
     std::env::set_var("NAMIDB_SEARCH_WORKSPACE_MAX_BYTES", "16384");
     std::env::set_var("NAMIDB_QUERY_TIMEOUT_MAX", "60s");
     let base = boot().await;

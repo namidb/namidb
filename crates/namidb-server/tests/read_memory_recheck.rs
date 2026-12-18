@@ -17,6 +17,9 @@ fn sampler() -> Option<usize> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_read_is_rechecked_after_slot() {
+    // Load shedding on: a read still over the live-memory bound at its
+    // deadline is refused (off, the default, it is admitted as in 3.7).
+    std::env::set_var("NAMIDB_ADMISSION_EARLY_REFUSE", "1");
     let plan = {
         let q = namidb_query::parse("MATCH (n:X) RETURN count(n) AS n").unwrap();
         namidb_query::plan(&q, &namidb_query::StatsCatalog::empty()).unwrap()

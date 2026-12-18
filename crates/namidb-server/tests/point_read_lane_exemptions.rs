@@ -43,6 +43,10 @@ async fn point_reads_skip_the_early_refusal_and_the_long_read_class() {
     std::env::set_var("NAMIDB_LONG_READ_SLOTS", "1");
     std::env::set_var("NAMIDB_LONG_READ_MS", "20");
     std::env::set_var("NAMIDB_READ_QUEUE_MAX", "1");
+    // Load shedding on: the long-read class refuses at the end of the
+    // window (off, the default, a read that waited out its window for the
+    // class goes on to the read slots without it, as 3.7 had no class).
+    std::env::set_var("NAMIDB_ADMISSION_EARLY_REFUSE", "1");
     // The short-read lane off: only the point-read lane exempts a read.
     std::env::set_var("NAMIDB_SHORT_READ_SLOTS", "0");
 

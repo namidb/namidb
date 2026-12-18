@@ -3957,7 +3957,10 @@ pub async fn acquire_read_admission_for_statement(
                 .err()
                 .map(|pressure| (memory, pressure))
         });
-        let live_refused = !admission::live_memory_lets_admitted_read_run();
+        let live_refused = !admission::live_memory_lets_admitted_read_run()
+            // 3.8: without load shedding a read whose window is spent is
+            // not refused for live memory alone (3.7 had no such bound).
+            && (admission::sheds_load() || tokio::time::Instant::now() < deadline);
         if memory_refused.is_none() && !live_refused {
             return Ok(admission);
         }
@@ -4082,9 +4085,22 @@ async fn acquire_read_slots(
     // 3.8: the scan permit first. Taken after the read slot (3.7), a scan
     // waiting behind the scan gate's few permits held a read slot that
     // other reads could have used for its whole wait.
-    let scan = acquire_scan_permit_until(plan, catalog, Some(deadline))
+    // The wait has no bound of its own unless load shedding is on, as in
+    // 3.7 (the read's time limit and the HTTP request ceiling bound it);
+    // with shedding on it ends with a refusal at the admission deadline.
+    // 3.7 took its read slot before this wait, so by default the time spent
+    // waiting for the scan permit does not shorten the window of the gates
+    // that follow.
+    let shed = admission::sheds_load();
+    let scan_wait_from = tokio::time::Instant::now();
+    let scan = acquire_scan_permit_until(plan, catalog, shed.then_some(deadline))
         .await
         .map_err(|()| SCAN_GATE_ENV)?;
+    let deadline = if shed {
+        deadline
+    } else {
+        deadline + scan_wait_from.elapsed()
+    };
     // 3.8: a statement that recently held its slot long takes a permit of
     // the long-read class first, so long statements leave a reserve of read
     // slots to the short ones.
@@ -4102,6 +4118,13 @@ async fn acquire_read_slots(
                         Ok(permit) => {
                             waiting.done();
                             Some(permit.expect("long-read gate is never closed"))
+                        }
+                        // Without load shedding a read that waited out its
+                        // window for the long-read class goes on to the read
+                        // slots without it (3.7 had no such class).
+                        Err(_) if !shed => {
+                            waiting.done();
+                            None
                         }
                         Err(_) => {
                             waiting.done();
