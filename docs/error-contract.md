@@ -144,8 +144,9 @@ live memory is admitted as 3.7 would have admitted it.
   after 10 s without a queue, or at once when live memory reaches its bound.
   It never goes below two slots per CPU (at least 4) or above
   `NAMIDB_ADAPTIVE_READ_SLOTS_MAX` (default 8 x that, at least 32).
-- **Long-read class.** Long statements hold at most `NAMIDB_LONG_READ_SLOTS`
-  slots (default one per CPU, half the read slots, plus the adaptive extra; off
+- **Long-read class (opt-in).** Long statements hold at most `NAMIDB_LONG_READ_SLOTS`
+  slots (default 0, no class, as in 3.7; with `NAMIDB_ADMISSION_EARLY_REFUSE=1`
+  one per CPU, half the read slots, plus the adaptive extra; off
   when `NAMIDB_MAX_CONCURRENT_QUERIES` is set), so short statements keep a
   reserve of slots under a heavy mix. A long statement that waited out its
   window for a permit goes on to the read slots without one (refused with

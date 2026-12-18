@@ -107,8 +107,10 @@ the entries under Added, Changed and Fixed have the detail.
 - Read slots are adaptive when `NAMIDB_MAX_CONCURRENT_QUERIES` is unset
   (they grow while reads queue with CPUs idle, up to
   `NAMIDB_ADAPTIVE_READ_SLOTS_MAX`); a set value stays fixed, as in 3.7.
-  Long statements get their own slot class (off when slots are set). The
-  scan permit is taken before the read slot.
+  Long statements can get their own slot class (`NAMIDB_LONG_READ_SLOTS`;
+  off by default, as in 3.7, and when slots are set; one per CPU with
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1`). The scan permit is taken before the
+  read slot.
 - When resident memory outside the caches reaches
   `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of what the process may use (`0`
   turns it off), new reads wait (at most their admission window) while
@@ -1123,14 +1125,17 @@ the entries under Added, Changed and Fixed have the detail.
   queue, or at once when live memory reaches its bound. It stays between two
   slots per CPU and `NAMIDB_ADAPTIVE_READ_SLOTS_MAX` (8 x that, at least 32);
   `NAMIDB_ADAPTIVE_READ_SLOTS=0|1` forces it off or on.
-- **A reserve of read slots for short statements.** A statement whose
-  recent executions held their slot longer than `NAMIDB_LONG_READ_MS`
+- **A reserve of read slots for short statements (opt-in).** A statement
+  whose recent executions held their slot longer than `NAMIDB_LONG_READ_MS`
   (100 ms) takes a permit of the long-read class first:
-  `NAMIDB_LONG_READ_SLOTS` (default one per CPU, half the slots, plus the
+  `NAMIDB_LONG_READ_SLOTS` (default 0, no class, as in 3.7; with
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` one per CPU, half the slots, plus the
   adaptive extra; off when `NAMIDB_MAX_CONCURRENT_QUERIES` is set). One that
   waited out its admission window for a permit goes on to the read slots
   without one (with `NAMIDB_ADMISSION_EARLY_REFUSE=1` it is refused,
-  gate `long`).
+  gate `long`). On by default in the release candidates, the class made a
+  long statement wait behind its permits for its whole window where 3.7.0
+  found a free read slot and answered at once.
 - **Admission order.** Memory headroom and the scan permit are now taken
   before the read slot, so a read waiting for them no longer holds a slot.
 - **A bound on the live memory of admitted reads.** When resident

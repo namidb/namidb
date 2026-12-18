@@ -25,7 +25,12 @@ fn defaults_follow_the_cpus_and_an_explicit_slot_count_turns_adaptation_off() {
     assert!(!s.early_refuse);
     assert!(Settings::resolve(32, 64, false, env_of(&[(EARLY_REFUSE_ENV, "1")])).early_refuse);
     assert_eq!(s.max_slots, 512);
-    assert_eq!(s.long_slots, 32, "one per CPU, half the slots");
+    assert_eq!(s.long_slots, 0, "no long-read class by default, as in 3.7");
+    let shedding = Settings::resolve(32, 64, false, env_of(&[(EARLY_REFUSE_ENV, "1")]));
+    assert_eq!(
+        shedding.long_slots, 32,
+        "with load shedding: one per CPU, half the slots"
+    );
     assert_eq!(s.queue_max, 0, "no fixed queue bound by default");
     // No cold bound by default (a burst from idle is
     // served within the window, as in 3.7).
@@ -33,8 +38,9 @@ fn defaults_follow_the_cpus_and_an_explicit_slot_count_turns_adaptation_off() {
     assert_eq!(s.long_read, Duration::from_millis(DEFAULT_LONG_READ_MS));
     assert_eq!(s.live_memory_percent, DEFAULT_LIVE_MEMORY_PERCENT);
 
-    // A 2-CPU engine: 4 slots, 2 of them for long statements, up to 16.
-    let small = Settings::resolve(2, 4, false, env_of(&[]));
+    // A 2-CPU engine with load shedding: 4 slots, 2 of them for long
+    // statements, up to 32.
+    let small = Settings::resolve(2, 4, false, env_of(&[(EARLY_REFUSE_ENV, "1")]));
     assert_eq!((small.max_slots, small.long_slots), (32, 2));
     assert_eq!(small.cold_queue_max, 0);
     let bounded = Settings::resolve(2, 4, false, env_of(&[(COLD_QUEUE_MAX_ENV, "64")]));

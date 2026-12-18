@@ -73,9 +73,9 @@ pub const COLD_QUEUE_MAX_ENV: &str = "NAMIDB_READ_QUEUE_COLD_MAX";
 pub const ADAPTIVE_ENV: &str = "NAMIDB_ADAPTIVE_READ_SLOTS";
 /// Most read slots the adaptive gate may grow to.
 pub const ADAPTIVE_MAX_ENV: &str = "NAMIDB_ADAPTIVE_READ_SLOTS_MAX";
-/// Permits of the long-read class (`0`: no class). Default: one per CPU,
-/// below the read slots; none when
-/// `NAMIDB_MAX_CONCURRENT_QUERIES` is set.
+/// Permits of the long-read class (`0`: no class). Default: none, as in
+/// 3.7; with read load shedding on ([`EARLY_REFUSE_ENV`]) one per CPU,
+/// below the read slots, unless `NAMIDB_MAX_CONCURRENT_QUERIES` is set.
 pub const LONG_SLOTS_ENV: &str = "NAMIDB_LONG_READ_SLOTS";
 /// Slot-hold time above which a statement counts as long.
 pub const LONG_READ_MS_ENV: &str = "NAMIDB_LONG_READ_MS";
@@ -146,7 +146,12 @@ impl Settings {
         let max_slots = num(ADAPTIVE_MAX_ENV)
             .unwrap_or_else(|| base_slots.saturating_mul(8).max(32))
             .max(base_slots);
-        let default_long = if explicit_slots || base_slots < 2 {
+        let early_refuse = flag(EARLY_REFUSE_ENV).unwrap_or(false);
+        // The class is part of read load shedding: off by default, as 3.7
+        // had no class (on by default, a long statement queued behind the
+        // class's permits for its whole window where 3.7.0 found a free
+        // read slot and answered at once).
+        let default_long = if explicit_slots || base_slots < 2 || !early_refuse {
             0
         } else {
             // One per CPU: CPU-bound long statements can still use every
@@ -164,7 +169,7 @@ impl Settings {
         };
         Self {
             base_slots,
-            early_refuse: flag(EARLY_REFUSE_ENV).unwrap_or(false),
+            early_refuse,
             queue_max: num(QUEUE_MAX_ENV).unwrap_or(0),
             cold_queue_max: num(COLD_QUEUE_MAX_ENV).unwrap_or(0),
             adaptive,
