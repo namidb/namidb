@@ -120,15 +120,16 @@ the entries under Added, Changed and Fixed have the detail.
   budget stays 50 % of the ceiling, as in 3.7.
 - Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0` turns this off): the
   allocator keeps freed memory for its usual 10 s, as in 3.7.0, but returns
-  it at once while 30 % of the ceiling or more is in use
-  (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`; it also does so from 80 % of
-  the ceiling resident, on every plan, as in 3.7.0; see **Fixed**), caches
-  are reclaimed at 85 % (was
-  90 %), idle runtime threads leave after 10 s (was 60 s;
-  `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`), a statement's
+  it at once from 40 % of the ceiling in use, and, started that way, while
+  25 % is in use and resident memory reached 60 % of the ceiling within the
+  last minute (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`; it also does so
+  from 80 % of the ceiling resident, on every plan, as in 3.7.0; see
+  **Fixed**), caches are reclaimed at 85 % (was 90 %), a statement's
   guaranteed share of the query pool is smaller, and transparent huge pages
-  are off for the process (`MIMALLOC_ALLOW_THP=1` keeps them; see
-  **Fixed**). On every plan a
+  are off for the process under a 2 GiB ceiling and, from 2 GiB, while the
+  allocator returns freed memory at once (`MIMALLOC_ALLOW_THP=1` keeps
+  them; see **Fixed**). Idle runtime threads are kept 60 s, as in 3.7.0
+  (`NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`). On every plan a
   concurrent write's fork reserves at most 1/16 of the ceiling, and, while
   the allocator returns memory at once, the watchdog also returns retained
   memory (`NAMIDB_MEMORY_PURGE_RETAINED_PERCENT`);
@@ -1172,18 +1173,20 @@ the entries under Added, Changed and Fixed have the detail.
   too, since checking the switch at every allocation would cost more than
   the count, and nothing reads it).
 - **Small plans.** Under an 8 GiB ceiling (`NAMIDB_MEMORY_SMALL_PLAN=0`
-  turns it off): freed memory goes back at once from 30 % of the ceiling
-  in use (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`, until under 25 %; the
+  turns it off): freed memory goes back at once from 40 % of the ceiling
+  in use (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`, then while 25 % is in
+  use and resident memory reached 60 % of the ceiling within a minute; the
   purge delay otherwise stays 10 s, see **Fixed**), a statement's
-  guaranteed share of the query pool is min(budget/8, pool/16, 64 MiB),
-  caches are reclaimed at 85% (was 90%) and idle runtime threads leave
-  after 10 s (was 60 s; `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS`). For every
+  guaranteed share of the query pool is min(budget/8, pool/16, 64 MiB) and
+  caches are reclaimed at 85% (was 90%). For every
   plan a concurrent write's fork reserves
   at most 1/16 of the ceiling for its projected growth.
 - **Retained memory is returned.** The watchdog purges when RSS minus
   in use is above 10% of the ceiling (at most every 5 s) while the
   allocator returns memory at once (from 80 % of the ceiling resident, or
-  on a small plan from 30 % in use; before the final 3.8.0 change it
+  on a small plan from 40 % in use, when it also reaches idle blocking
+  threads with fewer tasks than there are idle threads; before the final
+  3.8.0 change it
   purged at any level, which made reads far from the ceiling fault their
   memory in again and, on a 9 GiB engine whose retained memory sat in
   huge pages, purged every 5 s for nothing while idle) and, under an
@@ -2847,10 +2850,11 @@ the entries under Added, Changed and Fixed have the detail.
   second held 826-1,002 MiB resident with 9-121 MiB in use (up to 928 MiB
   of it in huge pages): the guard refused every statement after the first
   30 seconds, 3,800 rows were written in ten minutes, and the cgroup
-  killed the process. Under an 8 GiB ceiling the server now turns
-  transparent huge pages off for its own process (`MIMALLOC_ALLOW_THP=1`
-  or `NAMIDB_MEMORY_SMALL_PLAN=0` keeps the kernel's setting); without a
-  ceiling nothing changes. The same run with the change was not killed in
+  killed the process. Under a 2 GiB ceiling the server now turns
+  transparent huge pages off for its own process, and from 2 GiB up to an
+  8 GiB ceiling while the allocator returns freed memory at once
+  (`MIMALLOC_ALLOW_THP=1` or `NAMIDB_MEMORY_SMALL_PLAN=0` keeps the
+  kernel's setting); without a ceiling nothing changes. The same run with the change was not killed in
   15 minutes: 90,100 rows written (100 a second), 42,052 queries answered
   (p50 / p99 16.4 / 42.3 ms), at most 858 MiB resident. 3.7.0 stalled in
   that run: 2,141 queries answered (one waited 867
@@ -2868,27 +2872,43 @@ the entries under Added, Changed and Fixed have the detail.
   What held it: the memory in use (caches, the vector tail tiers and the
   work of each base build) plus 180-290 MiB the allocator kept, about half
   of it memory freed by the writes and not yet returned during the purge
-  delay. Freed memory now goes back to the operating system at once while
-  30 % of the ceiling or more is in use on a ceiling under 8 GiB
-  (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`, until the memory in use is
-  under 25 %; the allocator's prompt-return mode, which 3.7.0 already
-  entered from 80 % of the ceiling resident). Under that load 26-75 % of
-  the ceiling is in use, so the engine stays in that mode. Same load, 60
-  minutes, on the final 3.8.0 code: 360,100 rows written, none refused, no
-  errors, resident memory at most 737 MiB (10-minute medians 454-610 MiB,
-  no growth); a second run peaked at 760 MiB. The release candidates got there with a fixed purge delay of
-  0 at a ceiling of 1 GiB or less (four runs: 757-776 MiB, one of them
-  8 MiB over 75 % of the container) and of 1 s up to 8 GiB (the same build
-  with 1 s at 1 GiB reached 864 MiB and refused 24 queries and 1 write in
-  one run, 796 MiB and 3 refused queries in another), and that made reads
-  on small plans slower than 3.7.0 (next entry). On a 2 GiB container
-  (ceiling 1.6 GiB) the same load holds 20-27 % of the ceiling in use: the
-  allocator keeps freed memory for 10 s as 3.7.0 did, and resident memory
-  peaked at 1,297 MiB (63 % of the container, 79 % of the ceiling, where
-  the 80 % rule takes over) against 1,071 MiB with the candidates' 1 s
-  delay; 360,100 rows written, nothing refused, no errors (one run each).
-  A lower `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT` makes a 2 GiB engine
-  under such a load return memory sooner (not measured).
+  delay. Freed memory now goes back to the operating system at once from
+  40 % of the ceiling in use on a ceiling under 8 GiB, and, started that
+  way, while 25 % is in use and resident memory reached 60 % of the
+  ceiling within the last minute (`NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT`;
+  the allocator's prompt-return mode, which 3.7.0 already entered from
+  80 % of the ceiling resident); in that mode the watchdog's purge of
+  retained memory also reaches idle runtime threads. Under that load
+  29-72 % of the ceiling is in use and resident memory swings between
+  about 45 % and 95 % of it, so the engine stays in that mode. Same load,
+  60 minutes, on the final 3.8.0 code (three runs side by side, each
+  engine on 2 CPUs of one machine): 360,100 rows written in each, none
+  refused, no errors, no process killed; resident memory peaked at 720,
+  811 and 798 MiB, and in the third run 7 queries were stopped while
+  running with a retryable 503 at the 860 MiB backstop (resident memory
+  passed it between two 10-second samples). The 3.8.0 build before this
+  change, run beside three further runs of the final code, peaked at
+  777 MiB with nothing refused; those three peaked at 778-790 MiB and
+  stopped 0, 2 and 5 queries (with a 16 MiB fresh-object cache, which
+  made no difference). So the final code holds the load without a killed
+  process but not under 75 % of the container (see **Known limits**).
+  Earlier 3.8.0 builds
+  (prompt return from 30 % in use, idle runtime threads kept 10 s) peaked
+  at 737, 760, 776 and 790 MiB in four runs, none refused. What sets the
+  peak, 23-28 minutes in, is a leveled compaction of about 530 MB of node
+  data (30-45 s) during vector base builds: the memory in use reaches
+  560-575 MiB while the allocator holds 200-250 MiB it cannot return even
+  in prompt-return mode; see **Known limits**. The release
+  candidates used a fixed purge delay of 0 at a ceiling of 1 GiB or less
+  (four runs: 757-776 MiB) and of 1 s up to 8 GiB (the same build with
+  1 s at 1 GiB reached 864 MiB and refused 24 queries and 1 write in one
+  run, 796 MiB and 3 refused queries in another), and that made reads on
+  small plans slower than 3.7.0 (next entry). On a 2 GiB container
+  (ceiling 1.6 GiB) the same load holds 15-38 % of the ceiling in use and
+  stays out of prompt-return mode unless resident memory reaches 80 %:
+  resident memory peaked at 1,309 MiB (64 % of the container, 80 % of the
+  ceiling, where the 80 % rule takes over; earlier 3.8.0 builds: 1,297
+  MiB), 360,100 rows written, nothing refused, no errors (one run).
 - **Small plans read slower than 3.7.0 (3.8.0 release candidates only).**
   Under an 8 GiB ceiling the candidates returned freed memory after 1 s
   (at once at a ceiling of 1 GiB or less) whatever was in use, and the
@@ -2899,23 +2919,32 @@ the entries under Added, Changed and Fixed have the detail.
   server) took 2.1x as long as on 3.7.0 at 921 MiB (median 146-165 ms
   against 65-82 ms; about 71,000 page faults per read against 8,000-16,000)
   and 30-45 % longer at 1.6 to 6.4 GiB. Freed memory now goes back at
-  once only in prompt-return mode (see the entry above) and the busy
-  retained purge runs only there. Measured with the same read, every
-  engine on its own core of one machine at the same time, two copies of
-  3.7.0 built by the same toolchain as the control (they differed by up to
-  7 %), 59 reads per engine per run: the read now takes 2-13 % longer than
-  3.7.0 on average at 921 MiB (seven runs: mean 79.6-87.2 ms against
-  71.8-81.2 ms), 2-8 % at 1.6 GiB (five runs), and is level at 512 MiB
-  (-4 % to +5 %, three runs) and 6.4 GiB (-2 % and +1 % in two runs, +12 %
-  in a third); its p90 is within 1 % of 3.7.0's or below in every run (see **Known
-  limits** for what is left). Vector search on a 200,000 x 768 store (16
-  connections, 2 CPUs per engine, three rounds of 30 s per `k`, the
-  second 3.7.0 copy within 7 %) is now faster than 3.7.0 in the tail as
+  once only in prompt-return mode (see the entry above), the busy
+  retained purge runs only there, and idle runtime threads are kept 60 s
+  again (the candidates: 10 s on small plans, so a read load kept
+  starting threads that faulted their heaps in). Measured on the final
+  code with the same read, every engine on its own core of one machine at
+  the same time, two copies of 3.7.0 built by the same toolchain as the
+  control, 59 reads per engine per run: at 921 MiB the read averaged
+  78.0 ms against 76.2-84.7 ms (p90 90.3 against 94.2-110.3) on a fresh
+  store and 87.1 ms against 87.6-91.0 ms (p90 101.0 against 101.4-106.1)
+  on a warm one, at 1.6 GiB 76.6 ms against 75.4-77.5 ms, at 6.4 GiB
+  74.2 ms against 72.5-75.1 ms, the median within 0-1 % of the slower
+  3.7.0 copy or below it (see **Known limits** for a 410 MiB ceiling and
+  for point reads). Vector search on a 200,000 x 768 store (16
+  connections, 2 CPUs per engine, three rounds of 30 s per `k`) is faster
+  than 3.7.0 in the tail as
   well: in a 1 GiB container `k` = 100 took 15-21 % less time at the
   median and 10-17 % less at p99 (three runs; the candidate's p99 was
   20-31 % above 3.7.0's in earlier runs), 28-30 % and 21-25 % less in a
   2 GiB container (two runs), 44 % and 33-35 % less in an 8 GiB one (one
-  run); `k` = 10 24-27 %, 57-60 % and 62 % less at the median. The busy retained purge
+  run); `k` = 10 24-27 %, 57-60 % and 62 % less at the median (earlier
+  builds of this change); on the final code (three rounds each) `k` = 100
+  took 17-18 % and 32-33 % less time at the median and 13-14 % and
+  24-27 % less at p99 in a 1 GiB and a 2 GiB container, `k` = 10 26-27 %
+  and 59-60 % less at the median, no errors and nothing refused, the
+  second 3.7.0 copy within 0-3 % of the first except `k` = 100 in the
+  1 GiB container (13-17 % slower at the median). The busy retained purge
   also no longer fires every 5 s on an idle large engine whose retained
   memory sits in huge pages and cannot be returned (118 purges in 600 s
   idle on a 9 GiB engine before).
@@ -2974,51 +3003,53 @@ the entries under Added, Changed and Fixed have the detail.
 Found in the release verification and not fixed in 3.8.0; each one also
 affects 3.7.0 unless it says otherwise.
 
-- **A read that reuses much working memory is still slower on a small
-  plan than on 3.7.0 (3.8.0 only).** The read of 400 values of 4 KB
-  described under **Fixed** takes 2-13 % longer on average than on 3.7.0
-  at 921 MiB (seven runs) and 2-8 % at 1.6 GiB (five runs), with 20-110 %
-  more page faults per read, and its median up to 28 % longer in a single
-  run at any ceiling from 512 MiB to 6.4 GiB, while its p90 stays within
-  1 % of 3.7.0's or below (the release candidates: 2.1x). Part of it is
-  that small plans let idle runtime threads go after 10 s (3.7.0: 60 s),
-  so a read load keeps starting threads that fault their heaps in again:
-  with `NAMIDB_RUNTIME_THREAD_KEEP_ALIVE_MS=60000` the read was level
-  with 3.7.0 in two of three runs at 921 MiB (mean 75.6-77.5 ms against
-  71.8-76.5 ms; in the third 81.8-82.7 ms against 74.2-77.8 ms) and in
-  both runs at 1.6 GiB. But a 1 GiB engine under the sustained 768-dimensional
-  write load with 60000 reached 780 MiB resident after 24 minutes and
-  refused one statement (one run, stopped there), where 10 s holds it at
-  737 MiB with none refused, so 10 s stays the default; an engine that
-  mostly reads and stays far from its ceiling can set 60000. The rest is
-  not found. Point reads in the same runs took 0.26-0.27 ms at the median
-  against 3.7.0's 0.23-0.24 ms, the same with the release candidates and
-  with `NAMIDB_MEMORY_SMALL_PLAN=0`; not found either.
-  All of this holds while less than 30 % of the ceiling is in use. An
-  engine that holds more, for example a small engine whose cache has
-  filled (hosted plans give the cache about 31 % of the ceiling), stays in
-  prompt-return mode and reads as the release candidates did: with a
-  512 MiB container (ceiling 410 MiB, cache 128 MiB) warmed by 50,000
-  values of 4 KB, the same read took 157-166 ms on average against
-  3.7.0's 85-104 ms (1.6-1.9x, two runs), and 2.0x at 921 MiB with the
-  mode forced on. With `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT=40` that
-  read was level with 3.7.0 (85 ms), but the 1 GiB engine under the
-  sustained write load then reached 783 MiB resident and refused a
-  statement after 24 minutes, so 30 % stays the default. Entering the
-  mode only when resident memory is also near the ceiling may avoid both;
-  it is not in 3.8.0.
+- **A read that reuses much working memory can still be slower on a very
+  small plan than on 3.7.0 (3.8.0 only).** On a 512 MiB container
+  (ceiling 410 MiB, cache 128 MiB) warmed by 50,000 values of 4 KB, the
+  read of 400 values of 4 KB described under **Fixed** averaged 87-147 ms
+  in five runs on the final code against 87-100 ms for the 3.7.0 copies
+  beside it: level in two runs, 10-61 % slower in three, which spent
+  20-64 % of the run in prompt-return mode.
+  One such read holds about 110 MiB of working memory, about 27 % of that
+  ceiling, so the read itself can lift the memory in use over the 40 % at
+  which prompt return starts, and the next reads lift resident memory to
+  60 % at least once a minute, which keeps it on; in that mode each read
+  faults its working memory in again (3.7.0 enters its own mode, from
+  80 % resident, for 0-16 % of the same run). A smaller fresh-object
+  cache (`NAMIDB_FRESH_OBJECT_CACHE_BYTES=16777216`) did not change it
+  (one run). `NAMIDB_ALLOCATOR_PROMPT_IN_USE_PERCENT=0` keeps only 3.7.0's rule (it
+  does not hold a 1 GiB engine under a sustained vector write load under
+  its backstop). At 921 MiB and above the read is level (see **Fixed**).
+  Point reads in the runs from 921 MiB to 6.4 GiB took 0.27-0.28 ms at the
+  median against 0.23-0.24 ms for 3.7.0 (on a warm store and at 410 MiB
+  level, 0.28-0.31 ms); the cause is not found (it is the same with
+  `NAMIDB_MEMORY_SMALL_PLAN=0`).
 
-- **Flushes and compactions with very many property names are slower on
-  a small plan than on 3.7.0 (3.8.0 only).** With 40,000 distinct node
-  property names in the namespace and a 4 GiB ceiling, a flush of 1,000
-  nodes took 6-9 % longer than on 3.7.0 and a compaction 5-7 % longer
-  (paired rounds, a second 3.7.0 copy within 1 %). The cause is that
-  small plans (ceilings under 8 GiB) turn transparent huge pages off for
-  the process (see **Changed**); with `MIMALLOC_ALLOW_THP=1` or
-  `NAMIDB_MEMORY_SMALL_PLAN=0` the same flush was level with 3.7.0
-  (0.8 % against a 3.7.0 copy). Huge pages stay off on small plans by
-  default because they raised the resident peak of a 1 GiB engine under
-  a sustained vector load.
+- **Flushes and compactions with very many property names are a little
+  slower on a small plan than on 3.7.0 (3.8.0 only).** With 40,000
+  distinct node property names in the namespace and a 4 GiB ceiling,
+  a flush of 1,000 nodes took 3-6 % longer than on 3.7.0 and a compaction
+  2-5 % longer (two paired runs of four and three rounds, a second 3.7.0
+  copy within 1-3 % on flush). Transparent huge pages are no longer the
+  cause: from a 2 GiB ceiling they stay on unless the allocator returns
+  freed memory at once (they were off on every small plan, and that flush
+  was 4-9 % slower), and the same build with `MIMALLOC_ALLOW_THP=1` or
+  `NAMIDB_MEMORY_SMALL_PLAN=0` measured the same 3 %. The rest is not
+  found; the allocation counter of the next entry is one candidate.
+
+- **A 1 GiB engine under a sustained vector write load can pass 75 % of
+  its container and stop a few queries.** Under the 768-dimensional write
+  load of **Fixed** (100 rows a second, 60 minutes, ceiling 819 MiB),
+  resident memory peaks at 720-811 MiB 23-28 minutes in (seven runs of
+  the final build, three at the defaults and four with idle threads kept
+  10 s or a 16 MiB fresh-object cache; the 3.8.0 build before the final
+  change: 777 MiB beside them), when a leveled compaction of about 530 MB of node data runs
+  during vector base builds: the memory in use reaches 560-575 MiB and the
+  allocator holds 200-250 MiB it cannot give back even in prompt-return
+  mode. In four of the seven runs (one of the three at the defaults) 1-7
+  running queries got a retryable 503 at the 860 MiB backstop; no write was refused and no process was
+  killed. Not fixed in 3.8.0; clients of a 1 GiB engine under such a load
+  should retry on 503.
 
 - **Allocation-heavy work pays a little for the memory guard's
   allocation counter (3.8.0 only).** The `in_use` basis of the memory
