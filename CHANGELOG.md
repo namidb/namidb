@@ -74,9 +74,7 @@ the entries under Added, Changed and Fixed have the detail.
   passed while waiting for search workspace 504 -> 503 `overloaded`
   (`deadline_in_queue`, gate `search_workspace`); a deadline passed on a
   running count seed 504 -> 503 `warming`; a read whose queue wait left
-  less than 20 ms 504 -> 503 `overloaded`; a scan-permit wait past the
-  admission window is refused with 503 `overloaded` (gate `scan`; 3.7
-  waited until the permit freed or the request ceiling cut it). New
+  less than 20 ms 504 -> 503 `overloaded`. New
   `query_too_expensive` (422, GQL 54000, Bolt `ResourceLimitExceeded`).
   `replica_behind` advises 1 s (was 2 s); `overloaded` and
   `memory_pressure` advise a wait computed from the queue's drain rate
@@ -98,16 +96,25 @@ the entries under Added, Changed and Fixed have the detail.
   release candidates had this on and a 10 s window by default, and refused
   queued reads that 3.7.0 waited for and answered); `NAMIDB_READ_QUEUE_MAX` is an optional hard bound (0, none, by
   default) and `NAMIDB_READ_QUEUE_COLD_MAX` defaults to 0 (no bound before
-  the first drain sample).
+  the first drain sample). The same switch bounds the scan permit's wait
+  by the admission window (503 `overloaded`, gate `scan`) and lets the
+  long-read class (gate `long`) and the live-memory bound
+  (`memory_pressure`, `live_memory`) refuse at the end of the window; by
+  default a read waits for its scan permit as in 3.7 (bounded by its time
+  limit and the HTTP request ceiling), and a read that waited out its
+  window for a long-read permit or for live memory is admitted (3.8.0
+  release candidates refused all three by default).
 - Read slots are adaptive when `NAMIDB_MAX_CONCURRENT_QUERIES` is unset
   (they grow while reads queue with CPUs idle, up to
   `NAMIDB_ADAPTIVE_READ_SLOTS_MAX`); a set value stays fixed, as in 3.7.
   Long statements get their own slot class (off when slots are set). The
   scan permit is taken before the read slot.
-- New 503 `memory_pressure` with `reason: live_memory` when resident memory
-  outside the caches reaches `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of what
-  the process may use (`0` turns it off); a read that waited for its slot
-  checks memory again before it runs.
+- When resident memory outside the caches reaches
+  `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of what the process may use (`0`
+  turns it off), new reads wait (at most their admission window) while
+  other reads run; with `NAMIDB_ADMISSION_EARLY_REFUSE=1` they are then
+  refused with 503 `memory_pressure` (`reason: live_memory`). A read that
+  waited for its slot checks memory again before it runs.
 - With `NAMIDB_HTTP_SHED=1` a request over `NAMIDB_HTTP_MAX_CONCURRENCY`
   (1024) waits at most the admission window, then gets 503 `overloaded`
   (gate `http`, `queue_full`); by default it waits without a bound, as in
@@ -1070,12 +1077,15 @@ the entries under Added, Changed and Fixed have the detail.
   `code: "request_timeout"`. A statement list or a `CALL { ... } IN
   TRANSACTIONS` that stops after earlier statements or batches were applied
   says `retryable: false`. `replica_behind` advises 1 s instead of 2 s.
-- **Waits bounded by the statement's deadline.** The scan permit
-  (`NAMIDB_MAX_CONCURRENT_SCANS`) is now waited for only until the admission
-  window ends, then refused with 503 `overloaded` (`gate: scan`); before, a
-  scan held its read slot behind the permit with no bound but the HTTP
-  request ceiling and then timed out at once when it finally ran. The
-  admission window is computed from the statement's own limit (a request's
+- **Waits bounded by the statement's deadline.** With
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` the scan permit
+  (`NAMIDB_MAX_CONCURRENT_SCANS`) is waited for only until the admission
+  window ends, then refused with 503 `overloaded` (`gate: scan`). By
+  default it is waited for as in 3.7, with no bound but the statement's
+  time limit and the HTTP request ceiling, and the time spent waiting for
+  it does not shorten the window of the read slot that follows (3.8.0
+  release candidates refused it at the end of the window by default, where
+  3.7.0 waited and answered). The admission window is computed from the statement's own limit (a request's
   smaller `timeout_ms` included), and a read whose queue wait left it less
   than 20 ms is refused as `overloaded` (`reason: deadline_in_queue`) instead
   of running into a 504 (a statement whose own limit is shorter than that
@@ -1117,15 +1127,19 @@ the entries under Added, Changed and Fixed have the detail.
   recent executions held their slot longer than `NAMIDB_LONG_READ_MS`
   (100 ms) takes a permit of the long-read class first:
   `NAMIDB_LONG_READ_SLOTS` (default one per CPU, half the slots, plus the
-  adaptive extra; off when `NAMIDB_MAX_CONCURRENT_QUERIES` is set).
+  adaptive extra; off when `NAMIDB_MAX_CONCURRENT_QUERIES` is set). One that
+  waited out its admission window for a permit goes on to the read slots
+  without one (with `NAMIDB_ADMISSION_EARLY_REFUSE=1` it is refused,
+  gate `long`).
 - **Admission order.** Memory headroom and the scan permit are now taken
   before the read slot, so a read waiting for them no longer holds a slot.
 - **A bound on the live memory of admitted reads.** When resident
   memory outside the caches reaches `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of
   the memory the process may use (`NAMIDB_MEMORY_MAX_BYTES`, else the
   container limit or physical memory), new reads wait while at least one
-  read runs and are refused at the end of their window with
-  `memory_pressure` (`reason: live_memory`).
+  read runs, at most their admission window, and are then admitted (with
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` refused with `memory_pressure`,
+  `reason: live_memory`).
 - **The HTTP request cap can wait a bounded time, then refuse (opt-in).**
   With `NAMIDB_HTTP_SHED=1` a request over `NAMIDB_HTTP_MAX_CONCURRENCY`
   (1024) waits for a permit at most the admission window

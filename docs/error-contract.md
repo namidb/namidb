@@ -92,13 +92,14 @@ depends on where the statement was:
 
 | where the time went | answer |
 |---|---|
-| Waiting for a read slot past the admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, 30 s as in 3.7, at most half the time limit) | 503 `overloaded`, `details.reason: "window"`, `details.gate: "read_slots"`, `"long"` or `"namespace"` |
+| Waiting for a read slot past the admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, 30 s as in 3.7, at most half the time limit) | 503 `overloaded`, `details.reason: "window"`, `details.gate: "read_slots"` or `"namespace"` |
+| Waiting for a permit of the long-read class past the window (3.8, opt-in: `NAMIDB_ADMISSION_EARLY_REFUSE=1`; by default the read goes on to the read slots without one, as 3.7 had no such class) | 503 `overloaded`, `details.reason: "window"`, `details.gate: "long"` |
 | About to queue for a read slot when, at the rate reads have been leaving the full gate, its turn would come more than 1.2 x after its window ends (3.8, opt-in: `NAMIDB_ADMISSION_EARLY_REFUSE=1`) | 503 `overloaded` at once, `details.reason: "expected_wait"`, `details.gate: "read_slots"` |
 | About to queue when the queue holds `NAMIDB_READ_QUEUE_MAX` reads, or, while the drain meter has no rate (after a start, or after 10 s in which the gate was not saturated), `NAMIDB_READ_QUEUE_COLD_MAX` reads (3.8; both off by default) | 503 `overloaded` at once, `details.reason: "queue_full"` |
 | An HTTP request over `NAMIDB_HTTP_MAX_CONCURRENCY` requests in flight that gets no permit within `NAMIDB_QUERY_ADMISSION_WAIT_MS` (3.8, opt-in: `NAMIDB_HTTP_SHED=1`; by default it waits without a bound, as in 3.7). The operator routes are outside this cap | 503 `overloaded`, `details.reason: "queue_full"`, `details.gate: "http"` |
-| Live memory (resident outside the caches) at its read bound for the whole window while other reads run (3.8) | 503 `memory_pressure`, `details.reason: "live_memory"` |
+| Live memory (resident outside the caches) at its read bound for the whole window while other reads run (3.8, opt-in: `NAMIDB_ADMISSION_EARLY_REFUSE=1`; by default the read is admitted at the end of its window, as 3.7 had no such bound; the memory ceiling's own headroom check still applies) | 503 `memory_pressure`, `details.reason: "live_memory"` |
 | Waiting to be planned past the window: statements being planned hold the memory planning may take, or the memory in use leaves no room for its planning (3.8) | 503 `memory_pressure`, `details.reason: "planning"`, `details.planning_needed_bytes`, `planning_held_bytes`, `planning_capacity_bytes` |
-| Waiting for a scan permit (`NAMIDB_MAX_CONCURRENT_SCANS`) past the same window | 503 `overloaded`, `details.gate: "scan"`. Before 3.8 this wait had no bound but the HTTP request ceiling (a 408). |
+| Waiting for a scan permit (`NAMIDB_MAX_CONCURRENT_SCANS`) past the same window (3.8, opt-in: `NAMIDB_ADMISSION_EARLY_REFUSE=1`). By default, as in 3.7, this wait has no bound of its own: the statement's time limit and the HTTP request ceiling (a 408) bound it, and the time spent in it does not shorten the window of the gates that follow | 503 `overloaded`, `details.reason: "window"`, `details.gate: "scan"` |
 | Admitted with less than 20 ms of its limit left after waiting in the queue (a limit shorter than 20 ms to begin with runs and gets its 504) | 503 `overloaded`, `details.reason: "deadline_in_queue"` |
 | Waiting for search workspace that other statements hold | 503 `overloaded`, `details.reason: "deadline_in_queue"`, `details.gate: "search_workspace"`, `details.waited_ms` |
 | Waiting on a shared warm-up build that is running (a label count seed) | 503 `warming`, `details.what`, `details.eta_ms`; Retry-After is at least as long as the build has already run |
@@ -115,7 +116,13 @@ a permit of the long-read class (a statement that recently held its slot
 longer than `NAMIDB_LONG_READ_MS`, 100 ms), and a read slot (or a slot of the
 point-read or short-read lane). Before 3.8 the scan permit and memory came
 after the read slot, so a read waiting for them held a slot other reads
-could use. Every wait ends at the same admission deadline.
+could use. Every wait ends at the same admission deadline, except, by
+default, the scan permit's: as in 3.7 it has no bound of its own, and the
+deadline of the gates after it moves by the time it took. With
+`NAMIDB_ADMISSION_EARLY_REFUSE=1` (read load shedding) the scan permit, the
+long-read class and the live-memory bound refuse at the deadline; by
+default a read that waited out its window for a long-read permit or for
+live memory is admitted as 3.7 would have admitted it.
 
 - **Early refusal (opt-in).** A read that would queue for a read slot is refused at
   once (`expected_wait`) when its place in the queue divided by the rate at
@@ -140,12 +147,15 @@ could use. Every wait ends at the same admission deadline.
 - **Long-read class.** Long statements hold at most `NAMIDB_LONG_READ_SLOTS`
   slots (default one per CPU, half the read slots, plus the adaptive extra; off
   when `NAMIDB_MAX_CONCURRENT_QUERIES` is set), so short statements keep a
-  reserve of slots under a heavy mix.
+  reserve of slots under a heavy mix. A long statement that waited out its
+  window for a permit goes on to the read slots without one (refused with
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1`).
 - **Live memory.** When resident memory outside the caches reaches
   `NAMIDB_READ_LIVE_MEMORY_PERCENT` (80) of the memory the process may use
   (`NAMIDB_MEMORY_MAX_BYTES`, else the container limit or physical memory),
   new reads wait while at least one read runs, until it falls below 90% of
-  that bound.
+  that bound or their window ends (then they are admitted; with
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` refused).
 
 Metrics: `namidb_read_slots{kind}`, `namidb_read_slot_adjustments_total`,
 `namidb_read_queue_depth{gate}`, `namidb_read_drain_per_second`,
@@ -183,15 +193,20 @@ and `namidb_read_live_memory_bytes{kind}`. A read whose client left stays in
   `NAMIDB_SEARCH_TEXT_MAX_WALK_BYTES` (both opt-in, off by default).
 - A deadline that passed in a queue or on a warm-up build is a retryable 503
   (`overloaded` or `warming`), not a 504.
-- The scan permit's wait is bounded by the admission window.
+- With `NAMIDB_ADMISSION_EARLY_REFUSE=1` the scan permit's wait is bounded
+  by the admission window (`gate: scan`); by default it is not, as in 3.7.
 - `/v0/health?ready=warm` answers 503 `warming` while the open-time warm-up
   holds readiness; see `docs/readiness.md`.
 - Opt-in load shedding: with `NAMIDB_ADMISSION_EARLY_REFUSE=1` admission
   refuses early (`expected_wait`), and with `NAMIDB_HTTP_SHED=1` a request
   over the HTTP request cap waits at most the admission window and is then
   refused (`queue_full`, `gate: http`). By default both wait as in 3.7, and
-  the default admission window stays 30 s. The live-memory bound refuses
-  with `memory_pressure` (`live_memory`); see "Read admission (3.8)".
+  the default admission window stays 30 s. The same
+  `NAMIDB_ADMISSION_EARLY_REFUSE=1` also bounds the scan permit's wait
+  (`gate: scan`) and lets the long-read class (`gate: long`) and the
+  live-memory bound (`memory_pressure`, `live_memory`) refuse at the end of
+  the window; by default none of the three refuses; see "Read admission
+  (3.8)".
 - `Retry-After` of `overloaded` and `memory_pressure` is computed from the
   queue instead of a constant 2 s.
 - A `memory_pressure` refusal at the process ceiling (`details.reason:
