@@ -10,14 +10,22 @@
 //! is what [`crate::memory`] now guards (`NAMIDB_MEMORY_GUARD_BASIS`).
 //!
 //! Cost on the hot path: one thread-local add, one compare and one store per
-//! allocation and per free, inlined at the call site (no call of its own),
-//! counted before the call for blocks up to [`PRECOUNT_MAX_BYTES`] so that
-//! the wrapper ends in a tail call and keeps no frame;
-//! everything else (a thread's first count, a flush) is out of line. A
+//! allocation and per free, inside the allocator entry every allocation and
+//! free already calls, before the inner call, so that the entry ends in a
+//! tail call and keeps no frame. The thread's delta is stored biased by
+//! [`FLUSH_BYTES`], so "still inside the window" is a single unsigned
+//! compare, and the entry checks nothing else: a block too large for the
+//! window (anything above `2 * FLUSH_BYTES`), a thread's first count and a
+//! flush all leave the window and take the out-of-line path. A
 //! thread's running delta goes to one of [`SHARDS`] cache-line padded
 //! process counters only when it passes [`FLUSH_BYTES`] either way, so
 //! threads almost never touch a shared line. [`live_heap_bytes`] sums the
 //! shards.
+//!
+//! Accuracy: the sum misses at most what running threads have not flushed,
+//! less than [`FLUSH_BYTES`] either way per thread (it is exact for a
+//! thread once it flushed or exited), plus, per allocation the inner
+//! allocator refused, at most [`PRECOUNT_MAX_BYTES`] (see there).
 //!
 //! What a thread has not flushed yet (less than [`FLUSH_BYTES`] per thread)
 //! is missing from the sum while the thread runs. Every thread flushes when
@@ -44,9 +52,10 @@ pub const SHARDS: usize = 64;
 /// A thread flushes its delta once it reaches this many bytes either way.
 pub const FLUSH_BYTES: isize = 16 * 1024;
 
-/// An allocation (or a reallocation between sizes) of at most this many
-/// bytes is counted before the inner allocator is called, so the wrapper
-/// ends in a tail call and needs no stack frame of its own; a larger one is
+/// An allocation of at most this many bytes (or a reallocation whose size
+/// changes by at most this many, or between sizes of at most this many)
+/// is counted before the inner allocator is called, so the wrapper ends in
+/// a tail call and needs no stack frame of its own; a larger one is
 /// counted after, and only when it succeeded (out of line). The price: a
 /// small allocation the inner allocator refuses (the process is out of
 /// memory) stays counted, at most this many bytes per refusal; with the
@@ -74,16 +83,21 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 /// Shard index meaning "not assigned yet".
 const UNASSIGNED: usize = usize::MAX;
 
-/// A thread's pending delta before its first count: far outside
-/// `±FLUSH_BYTES` whatever is added to it, so the first count of every
-/// thread takes the out-of-line path, which assigns the shard and arms the
-/// exit flush. The inline path then never looks at the shard.
+/// A thread's stored delta before its first count: far outside the window
+/// whatever is added to it, so the first count of every thread takes the
+/// out-of-line path, which assigns the shard and arms the exit flush. The
+/// inline path then never looks at the shard.
 const UNARMED: isize = isize::MIN / 2;
 
+/// The stored delta is `delta + FLUSH_BYTES`: a delta inside
+/// `-FLUSH_BYTES..FLUSH_BYTES` is a stored value below `WINDOW`, compared
+/// unsigned (negative values, [`UNARMED`] among them, are huge unsigned).
+const WINDOW: usize = (2 * FLUSH_BYTES) as usize;
+
 thread_local! {
-    /// This thread's unflushed delta ([`UNARMED`] until its first count).
-    /// `const` and without a destructor: plain thread-local storage, valid
-    /// for the whole thread.
+    /// This thread's unflushed delta plus [`FLUSH_BYTES`] ([`UNARMED`]
+    /// until its first count). `const` and without a destructor: plain
+    /// thread-local storage, valid for the whole thread.
     static PENDING: Cell<isize> = const { Cell::new(UNARMED) };
     /// This thread's shard ([`UNASSIGNED`] until its first count).
     static SHARD: Cell<usize> = const { Cell::new(UNASSIGNED) };
@@ -93,46 +107,59 @@ thread_local! {
     static FLUSHED: Cell<isize> = const { Cell::new(0) };
 }
 
-/// Add `delta` bytes to this thread's running count. Inlined into every
-/// allocation and free: one thread-local add, a compare and a store; a
-/// count that reaches [`FLUSH_BYTES`] either way, and a thread's first
-/// count, go to [`note_slow`].
+/// The inlined count: add `delta` to this thread's stored delta when the
+/// result stays inside the window (one thread-local add, one unsigned
+/// compare, one store) and answer `true`; otherwise change nothing and
+/// answer `false` (the caller then takes an out-of-line path).
+#[inline(always)]
+fn note_fast(delta: isize) -> bool {
+    PENDING
+        .try_with(|pending| {
+            let next = pending.get().wrapping_add(delta);
+            let inside = (next as usize) < WINDOW;
+            if inside {
+                pending.set(next);
+            }
+            inside
+        })
+        .unwrap_or(false)
+}
+
+/// Add `delta` bytes to this thread's running count.
 #[inline(always)]
 fn note(delta: isize) {
-    let counted = PENDING.try_with(|pending| {
-        let next = pending.get().wrapping_add(delta);
-        // `-FLUSH_BYTES <= next < FLUSH_BYTES`, as one unsigned compare.
-        if (next.wrapping_add(FLUSH_BYTES) as usize) < (2 * FLUSH_BYTES) as usize {
-            pending.set(next);
-        } else {
-            note_slow(next);
-        }
-    });
-    if counted.is_err() {
-        note_direct(delta);
+    if !note_fast(delta) {
+        note_slow(delta);
     }
 }
 
-/// The out-of-line part of [`note`]: `next` (the pending delta plus the
-/// new one) left `±FLUSH_BYTES`. On a thread's first count `next` still
-/// carries [`UNARMED`]: take it off, assign the shard and arm the exit
-/// flush. Then flush `next` into the shard when it is still out of range.
+/// The out-of-line part of [`note`]: adding `delta` leaves the window (or
+/// this is the thread's first count). On a thread's first count the stored
+/// value still carries [`UNARMED`]: take it off, assign the shard and arm
+/// the exit flush. Then flush the delta into the shard when it is still
+/// outside `-FLUSH_BYTES..FLUSH_BYTES`.
 #[cold]
 #[inline(never)]
-fn note_slow(mut next: isize) {
+fn note_slow(delta: isize) {
+    let Ok(stored) = PENDING.try_with(Cell::get) else {
+        // Not expected (see `note_direct`): count the delta directly.
+        note_direct(delta);
+        return;
+    };
     let shard = SHARD.try_with(|cell| {
         let mut shard = cell.get();
-        if shard == UNASSIGNED {
-            next = next.wrapping_sub(UNARMED);
+        let base = if shard == UNASSIGNED {
             shard = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
             cell.set(shard);
             exit_flush::arm();
-        }
-        shard
+            UNARMED
+        } else {
+            FLUSH_BYTES
+        };
+        (shard, stored.wrapping_sub(base).wrapping_add(delta))
     });
-    let Ok(shard) = shard else {
-        // Not expected (see `note_direct`): count the delta directly.
-        note_direct(next.wrapping_sub(PENDING.try_with(Cell::get).unwrap_or(0)));
+    let Ok((shard, mut next)) = shard else {
+        note_direct(delta);
         return;
     };
     if !(-FLUSH_BYTES..FLUSH_BYTES).contains(&next) {
@@ -140,7 +167,7 @@ fn note_slow(mut next: isize) {
         let _ = FLUSHED.try_with(|flushed| flushed.set(flushed.get().wrapping_add(next)));
         next = 0;
     }
-    let _ = PENDING.try_with(|pending| pending.set(next));
+    let _ = PENDING.try_with(|pending| pending.set(next.wrapping_add(FLUSH_BYTES)));
 }
 
 /// Thread-local storage unavailable (never expected for destructor-less
@@ -243,7 +270,7 @@ pub fn flush_thread() {
         return;
     }
     let _ = PENDING.try_with(|pending| {
-        let delta = pending.replace(0);
+        let delta = pending.replace(FLUSH_BYTES).wrapping_sub(FLUSH_BYTES);
         if delta != 0 {
             COUNTERS[shard].0.fetch_add(delta, Ordering::Relaxed);
             let _ = FLUSHED.try_with(|flushed| flushed.set(flushed.get().wrapping_add(delta)));
@@ -266,7 +293,9 @@ pub fn thread_counted_bytes() -> isize {
         return 0;
     }
     let flushed = FLUSHED.try_with(Cell::get).unwrap_or(0);
-    let pending = PENDING.try_with(Cell::get).unwrap_or(0);
+    let pending = PENDING
+        .try_with(Cell::get)
+        .map_or(0, |stored| stored.wrapping_sub(FLUSH_BYTES));
     flushed.wrapping_add(pending)
 }
 
@@ -328,15 +357,17 @@ impl<A> CountingAlloc<A> {
     }
 }
 
-// Inlined: with LTO the allocator shim is inlined into every allocation
-// site, and so is the count's fast path (a thread-local add, a compare and
-// a store; about 8 instructions). Everything else is out of line
-// ([`note_slow`]): an earlier version inlined all of it (shard assignment,
-// exit-flush arming, the flush) and grew the server's `.text` from 45.8 to
-// 62.6 MiB. The version after that kept the whole wrapper out of line,
-// which cost a call, a stack frame and a switch check per allocation and
-// per free: CPU-bound statements that allocate per row ran 7-15% slower
-// than 3.7.0.
+// Inlined into the allocator entry (`__rust_alloc` and its siblings, which
+// every allocation already calls): the count's fast path is a thread-local
+// add, one unsigned compare and a store, and the entry then tail-calls the
+// inner allocator (about 9 instructions on arm64, no size check of its
+// own). Everything else is out of line ([`note_slow`], [`alloc_slow`],
+// [`realloc_slow`]): an earlier version inlined all of it (shard
+// assignment, exit-flush arming, the flush) and grew the server's `.text`
+// from 45.8 to 62.6 MiB. The version after that kept the whole wrapper out
+// of line, which cost a call, a stack frame and a switch check per
+// allocation and per free: CPU-bound statements that allocate per row ran
+// 7-15% slower than 3.7.0.
 //
 // SAFETY: every method forwards to `A` with the caller's arguments
 // unchanged and returns `A`'s answer unchanged; the counting touches only
@@ -344,26 +375,25 @@ impl<A> CountingAlloc<A> {
 unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.size() > PRECOUNT_MAX_BYTES {
-            // SAFETY: forwarded as received.
-            return unsafe { alloc_large(&self.inner, layout, false) };
-        }
         // Counted first, so the allocation is the last call (see
-        // [`PRECOUNT_MAX_BYTES`]).
-        note(layout.size() as isize);
-        // SAFETY: forwarded as received (see the impl comment).
-        unsafe { self.inner.alloc(layout) }
+        // [`PRECOUNT_MAX_BYTES`]); every size above the window, the large
+        // ones among them, goes out of line.
+        if note_fast(layout.size() as isize) {
+            // SAFETY: forwarded as received (see the impl comment).
+            return unsafe { self.inner.alloc(layout) };
+        }
+        // SAFETY: forwarded as received.
+        unsafe { alloc_slow(&self.inner, layout, false) }
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if layout.size() > PRECOUNT_MAX_BYTES {
+        if note_fast(layout.size() as isize) {
             // SAFETY: forwarded as received.
-            return unsafe { alloc_large(&self.inner, layout, true) };
+            return unsafe { self.inner.alloc_zeroed(layout) };
         }
-        note(layout.size() as isize);
         // SAFETY: forwarded as received.
-        unsafe { self.inner.alloc_zeroed(layout) }
+        unsafe { alloc_slow(&self.inner, layout, true) }
     }
 
     #[inline]
@@ -377,25 +407,30 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAlloc<A> {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if layout.size() > PRECOUNT_MAX_BYTES || new_size > PRECOUNT_MAX_BYTES {
+        // A change inside the window is counted first (a refused
+        // reallocation keeps the block at its old size and leaves the
+        // difference counted, less than `2 * FLUSH_BYTES`).
+        if note_fast((new_size as isize).wrapping_sub(layout.size() as isize)) {
             // SAFETY: forwarded as received.
-            return unsafe { realloc_large(&self.inner, ptr, layout, new_size) };
+            return unsafe { self.inner.realloc(ptr, layout, new_size) };
         }
-        // Both sizes are small: counted first (a refused reallocation keeps
-        // the block at its old size and leaves the difference counted).
-        note((new_size as isize).wrapping_sub(layout.size() as isize));
         // SAFETY: forwarded as received.
-        unsafe { self.inner.realloc(ptr, layout, new_size) }
+        unsafe { realloc_slow(&self.inner, ptr, layout, new_size) }
     }
 }
 
-/// [`CountingAlloc::alloc`] (or `alloc_zeroed`) of more than
-/// [`PRECOUNT_MAX_BYTES`]: counted after the call, when it succeeded.
+/// [`CountingAlloc::alloc`] (or `alloc_zeroed`) whose size does not fit
+/// the thread's window: counted before the call up to
+/// [`PRECOUNT_MAX_BYTES`], above that after the call, when it succeeded.
 ///
 /// # Safety
 /// As [`GlobalAlloc::alloc`].
 #[inline(never)]
-unsafe fn alloc_large<A: GlobalAlloc>(inner: &A, layout: Layout, zeroed: bool) -> *mut u8 {
+unsafe fn alloc_slow<A: GlobalAlloc>(inner: &A, layout: Layout, zeroed: bool) -> *mut u8 {
+    let precount = layout.size() <= PRECOUNT_MAX_BYTES;
+    if precount {
+        note_slow(layout.size() as isize);
+    }
     // SAFETY: forwarded as received.
     let ptr = unsafe {
         if zeroed {
@@ -404,28 +439,34 @@ unsafe fn alloc_large<A: GlobalAlloc>(inner: &A, layout: Layout, zeroed: bool) -
             inner.alloc(layout)
         }
     };
-    if !ptr.is_null() {
+    if !precount && !ptr.is_null() {
         note(layout.size() as isize);
     }
     ptr
 }
 
-/// [`CountingAlloc::realloc`] from or to more than [`PRECOUNT_MAX_BYTES`]:
-/// counted after the call, when it succeeded.
+/// [`CountingAlloc::realloc`] whose change of size does not fit the
+/// thread's window: counted before the call when both sizes are at most
+/// [`PRECOUNT_MAX_BYTES`], else after the call, when it succeeded.
 ///
 /// # Safety
 /// As [`GlobalAlloc::realloc`].
 #[inline(never)]
-unsafe fn realloc_large<A: GlobalAlloc>(
+unsafe fn realloc_slow<A: GlobalAlloc>(
     inner: &A,
     ptr: *mut u8,
     layout: Layout,
     new_size: usize,
 ) -> *mut u8 {
+    let delta = (new_size as isize).wrapping_sub(layout.size() as isize);
+    let precount = layout.size() <= PRECOUNT_MAX_BYTES && new_size <= PRECOUNT_MAX_BYTES;
+    if precount {
+        note_slow(delta);
+    }
     // SAFETY: forwarded as received.
     let new = unsafe { inner.realloc(ptr, layout, new_size) };
-    if !new.is_null() {
-        note((new_size as isize).wrapping_sub(layout.size() as isize));
+    if !precount && !new.is_null() {
+        note(delta);
     }
     new
 }
@@ -594,9 +635,13 @@ mod tests {
             let before = thread_counted_bytes();
             for (from, to) in [
                 (100, 200),
+                (200, 100),
+                (16, 3 * FLUSH_BYTES as usize),
                 (PRECOUNT_MAX_BYTES, PRECOUNT_MAX_BYTES + 1),
                 (PRECOUNT_MAX_BYTES + 1, 16),
+                (PRECOUNT_MAX_BYTES + 1, PRECOUNT_MAX_BYTES + 100),
                 (4 << 20, 8 << 20),
+                (8 << 20, 4 << 20),
             ] {
                 let layout = Layout::from_size_align(from, 16).unwrap();
                 // SAFETY: non-zero layouts; every block is freed with the
@@ -615,6 +660,74 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// The stated accuracy bound: while threads run, the process sum
+    /// misses less than [`FLUSH_BYTES`] either way per thread that has not
+    /// flushed; once they flush it is exact. 32 threads each hold a
+    /// different amount (some just below the window's edges, some across
+    /// it several times) while the sum is read.
+    #[test]
+    fn the_sum_lags_by_less_than_one_window_per_running_thread() {
+        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const THREADS: usize = 32;
+        flush_thread();
+        let before = counted_bytes();
+        let held = std::sync::Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let read = std::sync::Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let flushed = std::sync::Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let mut truth = 0isize;
+        let threads: Vec<_> = (0..THREADS)
+            .map(|t| {
+                // Sizes from 8 bytes to a few windows: 8, 1000, ..., some
+                // ending just inside the window, some far past it.
+                let size = 8
+                    + t * 997
+                    + if t % 4 == 0 {
+                        3 * FLUSH_BYTES as usize
+                    } else {
+                        0
+                    };
+                let count = 1 + t % 7;
+                truth += (size * count) as isize;
+                let (held, read, flushed, release) =
+                    (held.clone(), read.clone(), flushed.clone(), release.clone());
+                std::thread::spawn(move || {
+                    churn(1, 64, true);
+                    let layout = Layout::from_size_align(size, 8).unwrap();
+                    // SAFETY: non-zero layouts, freed below.
+                    let blocks: Vec<_> = (0..count)
+                        .map(|_| unsafe { COUNTING.alloc(layout) })
+                        .collect();
+                    assert!(blocks.iter().all(|p| !p.is_null()));
+                    held.wait();
+                    read.wait();
+                    flush_thread();
+                    flushed.wait();
+                    release.wait();
+                    for p in blocks {
+                        // SAFETY: allocated above with this layout.
+                        unsafe { COUNTING.dealloc(p, layout) };
+                    }
+                    flush_thread();
+                })
+            })
+            .collect();
+        held.wait();
+        let lag = truth - (counted_bytes() - before);
+        assert!(
+            lag.abs() < THREADS as isize * FLUSH_BYTES,
+            "unflushed: {lag} bytes for {THREADS} threads"
+        );
+        read.wait();
+        flushed.wait();
+        assert_eq!(counted_bytes() - before, truth, "exact once flushed");
+        release.wait();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(counted_bytes(), before);
     }
 
     /// Live bytes rise by what is held and fall back when it is freed;

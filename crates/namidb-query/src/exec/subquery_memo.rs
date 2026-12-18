@@ -38,6 +38,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -572,9 +573,295 @@ fn mentions_volatile(text: &str) -> bool {
 }
 
 /// Whether `expr` may call a function whose value changes between calls
-/// (see [`mentions_volatile`]).
+/// (see [`mentions_volatile`]): the same answer as for its `Debug` text,
+/// found without building that text. Streamed chain reads ask this for
+/// every expression of the stages above the chain each time they run (once
+/// per outer row of a nested read), where formatting, lowercasing and
+/// searching the text cost about 2 % of a shortest-path read.
 pub(crate) fn volatile_expression(expr: &crate::parser::Expression) -> bool {
-    mentions_volatile(&format!("{expr:?}"))
+    mentions_volatile_value(expr)
+}
+
+/// [`mentions_volatile`] of `value`'s `Debug` text, read from its derived
+/// `Serialize` instead (the AST derives both from the same fields, with no
+/// field skipped or renamed; enum variants serialize lowercased, which a
+/// case-blind search does not tell apart). The text holds `"name"` for one
+/// of the quoted names only as a whole string value (between two strings
+/// the text always has punctuation, which no name holds) and `realtime`
+/// only inside one string, field, type or variant name. A string with
+/// characters `Debug` escapes is checked on its escaped form, and any error
+/// counts as volatile.
+fn mentions_volatile_value<T: serde::Serialize + ?Sized>(value: &T) -> bool {
+    value.serialize(&mut VolatileWalk).is_err()
+}
+
+/// Names [`mentions_volatile`] looks for between double quotes.
+const VOLATILE_QUOTED: [&[u8]; 8] = [
+    b"rand",
+    b"randomuuid",
+    b"timestamp",
+    b"date",
+    b"datetime",
+    b"localdatetime",
+    b"time",
+    b"localtime",
+];
+
+fn names_realtime(name: &str) -> bool {
+    name.as_bytes()
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"realtime"))
+}
+
+/// A serializer that writes nothing and fails ([`Volatile`]) at the first
+/// string or name the `Debug` text search would match.
+struct VolatileWalk;
+
+/// "Volatile" (or an error of a `Serialize` impl, taken as volatile).
+#[derive(Debug)]
+struct Volatile;
+
+impl fmt::Display for Volatile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("may call a volatile function")
+    }
+}
+
+impl std::error::Error for Volatile {}
+
+impl serde::ser::Error for Volatile {
+    fn custom<T: fmt::Display>(_msg: T) -> Self {
+        Volatile
+    }
+}
+
+impl VolatileWalk {
+    fn name(name: &str) -> Result<(), Volatile> {
+        if names_realtime(name) {
+            Err(Volatile)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A string value: in the `Debug` text it is `"` + its escaped form +
+    /// `"`.
+    fn string(value: &str) -> Result<(), Volatile> {
+        let plain = value
+            .bytes()
+            .all(|b| (b.is_ascii_graphic() && b != b'"' && b != b'\\') || b == b' ');
+        let volatile = if plain {
+            // Written as is: the only quoted part is the whole value.
+            VOLATILE_QUOTED
+                .iter()
+                .any(|name| value.as_bytes().eq_ignore_ascii_case(name))
+                || names_realtime(value)
+        } else {
+            mentions_volatile(&format!("{value:?}"))
+        };
+        if volatile {
+            Err(Volatile)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+macro_rules! volatile_walk_ignore {
+    ($($method:ident: $ty:ty),* $(,)?) => {
+        $(fn $method(self, _value: $ty) -> Result<(), Volatile> {
+            Ok(())
+        })*
+    };
+}
+
+impl serde::Serializer for &mut VolatileWalk {
+    type Ok = ();
+    type Error = Volatile;
+    type SerializeSeq = Self;
+    type SerializeTuple = Self;
+    type SerializeTupleStruct = Self;
+    type SerializeTupleVariant = Self;
+    type SerializeMap = Self;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Self;
+
+    volatile_walk_ignore!(
+        serialize_bool: bool,
+        serialize_i8: i8,
+        serialize_i16: i16,
+        serialize_i32: i32,
+        serialize_i64: i64,
+        serialize_i128: i128,
+        serialize_u8: u8,
+        serialize_u16: u16,
+        serialize_u32: u32,
+        serialize_u64: u64,
+        serialize_u128: u128,
+        serialize_f32: f32,
+        serialize_f64: f64,
+        serialize_bytes: &[u8],
+    );
+
+    fn serialize_char(self, value: char) -> Result<(), Volatile> {
+        // `Debug` writes a char between single quotes; a double quote
+        // there would split the text's quoted parts differently.
+        if value == '"' {
+            Err(Volatile)
+        } else {
+            Ok(())
+        }
+    }
+    fn serialize_str(self, value: &str) -> Result<(), Volatile> {
+        VolatileWalk::string(value)
+    }
+    fn serialize_none(self) -> Result<(), Volatile> {
+        Ok(())
+    }
+    fn serialize_some<T: serde::Serialize + ?Sized>(self, value: &T) -> Result<(), Volatile> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), Volatile> {
+        Ok(())
+    }
+    fn serialize_unit_struct(self, name: &'static str) -> Result<(), Volatile> {
+        VolatileWalk::name(name)
+    }
+    fn serialize_unit_variant(
+        self,
+        name: &'static str,
+        _index: u32,
+        variant: &'static str,
+    ) -> Result<(), Volatile> {
+        VolatileWalk::name(name)?;
+        VolatileWalk::name(variant)
+    }
+    fn serialize_newtype_struct<T: serde::Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        value: &T,
+    ) -> Result<(), Volatile> {
+        VolatileWalk::name(name)?;
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<(), Volatile> {
+        VolatileWalk::name(name)?;
+        VolatileWalk::name(variant)?;
+        value.serialize(self)
+    }
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self, Volatile> {
+        Ok(self)
+    }
+    fn serialize_tuple(self, _len: usize) -> Result<Self, Volatile> {
+        Ok(self)
+    }
+    fn serialize_tuple_struct(self, name: &'static str, _len: usize) -> Result<Self, Volatile> {
+        VolatileWalk::name(name)?;
+        Ok(self)
+    }
+    fn serialize_tuple_variant(
+        self,
+        name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self, Volatile> {
+        VolatileWalk::name(name)?;
+        VolatileWalk::name(variant)?;
+        Ok(self)
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self, Volatile> {
+        Ok(self)
+    }
+    fn serialize_struct(self, name: &'static str, _len: usize) -> Result<Self, Volatile> {
+        VolatileWalk::name(name)?;
+        Ok(self)
+    }
+    fn serialize_struct_variant(
+        self,
+        name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self, Volatile> {
+        VolatileWalk::name(name)?;
+        VolatileWalk::name(variant)?;
+        Ok(self)
+    }
+}
+
+macro_rules! volatile_walk_compound {
+    ($($tr:ident :: $method:ident),* $(,)?) => {
+        $(impl serde::ser::$tr for &mut VolatileWalk {
+            type Ok = ();
+            type Error = Volatile;
+            fn $method<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Volatile> {
+                value.serialize(&mut **self)
+            }
+            fn end(self) -> Result<(), Volatile> {
+                Ok(())
+            }
+        })*
+    };
+}
+
+volatile_walk_compound!(
+    SerializeSeq::serialize_element,
+    SerializeTuple::serialize_element,
+    SerializeTupleStruct::serialize_field,
+    SerializeTupleVariant::serialize_field,
+);
+
+impl serde::ser::SerializeMap for &mut VolatileWalk {
+    type Ok = ();
+    type Error = Volatile;
+    fn serialize_key<T: serde::Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Volatile> {
+        key.serialize(&mut **self)
+    }
+    fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Volatile> {
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), Volatile> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeStruct for &mut VolatileWalk {
+    type Ok = ();
+    type Error = Volatile;
+    fn serialize_field<T: serde::Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Volatile> {
+        VolatileWalk::name(key)?;
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), Volatile> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeStructVariant for &mut VolatileWalk {
+    type Ok = ();
+    type Error = Volatile;
+    fn serialize_field<T: serde::Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Volatile> {
+        VolatileWalk::name(key)?;
+        value.serialize(&mut **self)
+    }
+    fn end(self) -> Result<(), Volatile> {
+        Ok(())
+    }
 }
 
 // ─── id-only chain walks (3.7, `exec::id_chain`) ────────────────────────
@@ -771,4 +1058,162 @@ pub(crate) async fn proves_no_edge<'a>(
         ends.insert(key, next);
     }
     Ok(skip)
+}
+
+#[cfg(test)]
+mod volatile_walk_tests {
+    use super::*;
+
+    /// Statements whose parsed form (and every expression in it) is
+    /// checked both ways.
+    const STATEMENTS: &[&str] = &[
+        "MATCH (n) WHERE n.x = rand() RETURN n",
+        "MATCH (n) RETURN datetime() AS d, n.date AS e",
+        "MATCH (n:Date {time: 1}) RETURN n.timestamp",
+        "MATCH (n:DATE) RETURN n",
+        "MATCH (a)-[:KNOWS]->(b) WHERE b.name = 'rand' RETURN b",
+        "MATCH (a)-[:KNOWS]->(b) WHERE b.name = 'RandomUUID' RETURN b",
+        "MATCH (a)-[:KNOWS]->(b) WHERE b.name = 'x\"rand' RETURN b",
+        "MATCH (a)-[:KNOWS]->(b) WHERE b.name = 'x\"rand\"y' RETURN b",
+        "MATCH (a)-[:KNOWS]->(b) WHERE b.name = 'rand\"' RETURN b",
+        "MATCH (a) WHERE a.s = 'caf\u{e9} date' RETURN a",
+        "MATCH (a) WHERE a.s = 'tab\there' RETURN a",
+        "MATCH (a) WHERE a.s STARTS WITH 'surrealtimes' RETURN a",
+        "MATCH (a)-[:KNOWS*1..3]->(b) RETURN count(b), localtime.realtime()",
+        "MATCH (a) RETURN datetime.transaction(), datetime.statement(), date.realtime()",
+        "MATCH (a) RETURN timestamp() - a.t AS age",
+        "MATCH (a) RETURN [x IN range(1, 3) | x * rand()] AS l",
+        "MATCH (a) RETURN CASE WHEN a.x > 1 THEN randomUUID() ELSE 'time' END AS c",
+        "MATCH (a) RETURN {time: 1, date: a.date} AS m",
+        "MATCH (a) WHERE EXISTS { MATCH (a)-[:R]->(b) WHERE b.t < localdatetime() } RETURN a",
+        "MATCH (a) RETURN reduce(s = 0, x IN a.l | s + x) AS r, $date AS p",
+        "MATCH (p:Person {id: $id})-[:KNOWS]-(f) RETURN f.firstName, f.lastName",
+        "MATCH p = shortestPath((a:Person {id: 1})-[:KNOWS*]-(b:Person {id: 2})) RETURN length(p)",
+        "UNWIND range(1, 10) AS i CREATE (:P {v: i, s: 'x' + toString(i)})",
+    ];
+
+    #[test]
+    fn the_walk_answers_as_the_debug_text_search() {
+        let mut checked = 0;
+        let mut expressions = 0;
+        for src in STATEMENTS {
+            let query = crate::parser::parse(src).expect("parses");
+            assert_eq!(
+                mentions_volatile_value(&query),
+                mentions_volatile(&format!("{query:?}")),
+                "{src}"
+            );
+            // Every expression in it, as the executor asks.
+            let mut found = Vec::new();
+            collect_expressions(&serde_json::to_value(&query).unwrap(), &mut found);
+            assert!(!found.is_empty(), "{src}");
+            for value in found {
+                let expr: crate::parser::Expression =
+                    serde_json::from_value(value).expect("an expression");
+                assert_eq!(
+                    volatile_expression(&expr),
+                    mentions_volatile(&format!("{expr:?}")),
+                    "{src}: {expr:?}"
+                );
+                expressions += 1;
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, STATEMENTS.len());
+        assert!(expressions > 3 * STATEMENTS.len(), "{expressions}");
+        let quiet = crate::parser::parse("MATCH (n) RETURN n.v").expect("parses");
+        assert!(!mentions_volatile_value(&quiet));
+        let loud = crate::parser::parse("MATCH (n) RETURN n.v + rand()").expect("parses");
+        assert!(mentions_volatile_value(&loud));
+    }
+
+    /// Strings alone, against the text search of their `Debug` form.
+    #[test]
+    fn strings_answer_as_their_debug_text() {
+        let mut texts: Vec<String> = [
+            "",
+            "rand",
+            "RAND",
+            "Rand",
+            "rand ",
+            " rand",
+            "random",
+            "randomuuid",
+            "date",
+            "datetime",
+            "date time",
+            "localdatetime",
+            "localdatetimex",
+            "time",
+            "localtime",
+            "timestamp",
+            "realtime",
+            "surrealtimes",
+            "REALTIME",
+            "realtim",
+            "x\"rand",
+            "rand\"",
+            "x\"rand\"y",
+            "\"date",
+            "date\"",
+            "a\\\"rand",
+            "caf\u{e9}",
+            "d\u{e9}te",
+            "tab\tdate",
+            "new\nline",
+            "\u{0}rand",
+            "quote'rand'",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let alphabet: Vec<char> = "\"\\'randomuidtesplcRANDOMTIMEx \t\u{e9}".chars().collect();
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len = (state % 16) as usize;
+            let mut text = String::new();
+            for _ in 0..len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text.push(alphabet[(state as usize) % alphabet.len()]);
+            }
+            texts.push(text);
+        }
+        for text in &texts {
+            assert_eq!(
+                mentions_volatile_value(text.as_str()),
+                mentions_volatile(&format!("{text:?}")),
+                "{text:?}"
+            );
+            let pair = (
+                text.as_str(),
+                Some(text.clone()),
+                vec![text.clone(), "x".to_string()],
+            );
+            assert_eq!(
+                mentions_volatile_value(&pair),
+                mentions_volatile(&format!("{pair:?}")),
+                "{pair:?}"
+            );
+        }
+    }
+
+    fn collect_expressions(value: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+        match value {
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|v| collect_expressions(v, out))
+            }
+            serde_json::Value::Object(map) => {
+                if map.contains_key("kind") && map.contains_key("span") {
+                    out.push(value.clone());
+                }
+                map.values().for_each(|v| collect_expressions(v, out));
+            }
+            _ => {}
+        }
+    }
 }

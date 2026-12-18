@@ -2423,7 +2423,32 @@ the entries under Added, Changed and Fixed have the detail.
   each, side by side). Wall-clock rounds on the shared measurement machine
   were too noisy that day to resolve differences of this size (two 3.7.0
   copies differed by up to 15 % within a round), so no time ratio is
-  claimed.
+  claimed. On a quieter machine, with the final build (six paired rounds
+  per shape, a second 3.7.0 copy as the control, median time ratio to
+  3.7.0): the string `CREATE` 1.008 (control 1.001), the integer-only
+  `CREATE` 1.005 (control 1.004; +2.3 % instructions, +2.1 % cycles),
+  relationship creation 0.994 and the wide-node load 0.991, all within the
+  control's spread; the indexed `CREATE` 1.049 (control 1.016; +4.0 %
+  instructions, +8.1 % cycles), the scan `SET` 1.044 (control 0.999) and
+  the bulk `SET` of wide nodes 1.022 (control 1.000, with fewer cycles than
+  3.7.0) remain above it (see **Known limits**).
+- **Streamed chain reads check for volatile functions without formatting
+  the expression.** A read that streams an id-only chain (multi-hop and
+  shortest-path reads; in a nested read once per outer row) first asks
+  whether an expression of the stages above the chain may call a function
+  whose value changes between calls (`rand()`, `timestamp()`, `date()`,
+  `datetime()` and the like). The answer came from the expression's debug
+  text, built, lowercased and searched every time: about 2 % of the CPU of
+  LDBC Interactive 14 (3.7.0 did the same). The expression is now walked
+  directly, with the same answer (tested against the text search on every
+  expression of a set of statements and on 20,000 generated strings). With
+  it, and with the memory guard's allocation count now one unsigned
+  compare per allocation and per free (see `docs/memory-guard.md`,
+  "Cost"), Interactive 14 took 0.2-0.4 % less time than 3.7.0 in three
+  paired rounds (two copies of each build and of a 3.7.0 build of the same
+  compiler, 20 official parameters, 10 passes, rotated order, 6 shared
+  cores; the 3.7.0 copies 0.0-0.4 % apart), where the build before took
+  1.3-2.0 % longer, beyond that spread in every round.
 
 ### Fixed
 
@@ -3377,7 +3402,12 @@ affects 3.7.0 unless it says otherwise.
   and 2.9% longer, IS1 and IS4 0.6-1.5%, IC14 1.3% and 0.8%, IC13 3.7%
   and 0.8% (inside the 3.7.0 copies' spread), IC6 1.6% and 3.4% faster.
   (The CPU per request these rounds reported came from a script that
-  credited each server's CPU to another build; see the counts below.) A store that
+  credited each server's CPU to another build; see the counts below.)
+  IC14's remainder was the memory guard's allocation count (a build
+  without it was level with 3.7.0); with the cheaper count IC14 is level
+  with 3.7.0 (three paired rounds: -0.2 % to +0.1 %). IC13 stays about
+  2 % longer (+0.4 % to +2.9 % in five paired rounds of 10 passes, beyond
+  the 3.7.0 copies' spread in two of them). A store that
   3.7.0 left with an L0 backlog is
   compacted at open by 3.7.0 and by 3.8.0 alike, into the same SSTs (byte
   for byte but for file ids and timestamps); a server that opens a store
