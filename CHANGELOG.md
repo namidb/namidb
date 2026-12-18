@@ -3181,14 +3181,32 @@ affects 3.7.0 unless it says otherwise.
 - **Flushes and compactions with very many property names are slower on
   a small engine than on 3.7.0 (3.8.0 only).** With 40,000 distinct node
   property names in the namespace and a 4 GiB ceiling, a flush of 1,000
-  nodes took 4-9 % longer than on 3.7.0 and a compaction 5-7 % longer
-  (paired rounds, a second 3.7.0 copy within 1 %). The cause is that
+  nodes took 4-13 % longer than on 3.7.0 and a compaction 3-9 % longer
+  (paired rounds of the final build by three independent runs; two 3.7.0
+  copies were within 1-5 % of each other). Part of the cause is that
   small engines (ceilings under 8 GiB) turn transparent huge pages off for
-  the process (see **Changed**); with `MIMALLOC_ALLOW_THP=1` or
-  `NAMIDB_MEMORY_SMALL_PLAN=0` the same flush was level with 3.7.0
-  (0.8 % against a 3.7.0 copy). Huge pages stay off on small engines by
-  default because they raised the resident peak of a 1 GiB engine under
-  a sustained vector load.
+  the process (see **Changed**): with `NAMIDB_MEMORY_SMALL_PLAN=0` the
+  same flush took 1-4 % longer than on 3.7.0, and with
+  `MIMALLOC_ALLOW_THP=1` alone it was level in some rounds and not in
+  others. With no memory ceiling set the flush was level. Huge pages stay
+  off on small engines by default because they raised the resident peak
+  of a 1 GiB engine under a sustained vector load.
+
+- **Late in a long vector write load, searches on a 1 GiB engine are
+  slower than on 3.7.0 (3.8.0 only).** In a 60-minute load of
+  768-dimension vectors at 100 rows a second into a 1 GiB container with
+  one connection searching in a loop, the searches of the last 20 minutes
+  (each one also covering about 290,000 rows not yet in a vector base)
+  took 13-27 % longer than on 3.7.0 in two paired runs. Over the whole
+  hour 3.8.0 answered more searches (about 61,000 against 41,000, mean 59
+  ms against 88 ms) and refused none, where 3.7.0 refused 16-36.
+
+- **A store is larger right after a bulk load (3.8.0 only).** After the
+  same load of 3.2 million nodes and 17 million relationships, a flush
+  and a clean stop, the store directory was 17-23 % larger than 3.7.0's
+  (two rounds; the counts were identical and the load itself was about
+  12 % faster). The size after later compactions and the orphan sweep was
+  not measured.
 
 - **Allocation-heavy work pays a little for the memory guard's
   allocation counter (3.8.0 only).** The `in_use` basis of the memory
