@@ -22,8 +22,8 @@ in use = live heap bytes + shared resident pages (RssShmem) + boot baseline
   each allocation and subtracts each free. A thread keeps a small running
   delta and adds it to one of 64 process counters only when it passes
   16 KiB, so the cost is one thread-local add, one compare and one store per
-  allocation and per free, inlined where the allocation is made (see
-  "Cost").
+  allocation and per free, inside the allocator entry every allocation and
+  free already calls (see "Cost").
 - **RssShmem**: shared memory the process maps (counted as it is, as before).
 - **Boot baseline**: what was resident outside the heap once the engine had
   started (its code, thread stacks, the allocator's own tables), measured
@@ -294,9 +294,18 @@ compares the same memory in use minus the caches.
 ## Cost
 
 The count's fast path (a thread-local add, a compare and a store) is
-inlined at every allocation and free; a thread's first count (which picks
+inlined into the allocator entry (`__rust_alloc`, `__rust_dealloc`) that
+every allocation and free calls; a thread's first count (which picks
 its counter and arranges the flush at thread exit) and every flush are out
-of line. Inlining all of it grew the server's code from 45.8 to 62.6 MiB;
+of line. A block of up to 64 KiB (and a reallocation between such sizes)
+is counted before the allocator is called, so the entry ends in a jump to
+the allocator and keeps no stack frame, as the free always did; a larger
+block is counted after the call, and only when it succeeded. A small
+allocation the allocator refuses (the process is out of memory) therefore
+stays counted: at most 64 KiB per refusal. Counting after the call on
+every allocation had kept a frame there, about 4 % of the instructions of
+a bulk `CREATE` of 300,000 nodes (user-space instructions of the server,
+the same build with and without the counter). Inlining all of it grew the server's code from 45.8 to 62.6 MiB;
 the inlined fast path adds about 3.3 MB (36.1 to 39.5 MB of code).
 
 An earlier 3.8 build kept the whole wrapper out of line: one more call, a

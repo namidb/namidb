@@ -3360,9 +3360,11 @@ async fn apply_create(
 ) -> Result<Row, ExecError> {
     // 3.6 c-edges: nodes this pattern creates for this row (fresh endpoints
     // even past the statement-wide `created_node_ids` cap).
-    // A set: a pattern of many parts checks every relationship's endpoints
-    // against it (a list made 65,536 parts quadratic).
-    let mut row_created: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    // A set for a pattern of many parts, which checks every relationship's
+    // endpoints against it (a list made 65,536 parts quadratic); a list for
+    // an ordinary pattern, as 3.7.0 kept (a set per row hashed every created
+    // node and made a bulk CREATE measurably slower).
+    let mut row_created = RowCreated::new(elements.len() >= PENDING_BINDINGS_MIN_PARTS);
     // One pattern may have tens of thousands of parts: honour the statement's
     // timeout and cancellation between them, not only between rows.
     let mut probe = crate::exec::limits::DeadlineProbe::new();
@@ -3569,8 +3571,43 @@ async fn apply_create(
 }
 
 /// Parts in one CREATE pattern from which [`PendingBindings`] batches the
-/// new bindings. Below it each part is bound at once (no alias analysis).
+/// new bindings and [`RowCreated`] keeps a set. Below it each part is bound
+/// at once (no alias analysis) and the created nodes are a short list.
 const PENDING_BINDINGS_MIN_PARTS: usize = 64;
+
+/// The nodes one CREATE pattern created for the current row (see
+/// `apply_create`): a list below [`PENDING_BINDINGS_MIN_PARTS`] parts, where
+/// a lookup is a few comparisons and nothing is hashed, else a set.
+enum RowCreated {
+    Few(Vec<NodeId>),
+    Many(std::collections::HashSet<NodeId>),
+}
+
+impl RowCreated {
+    fn new(many: bool) -> Self {
+        if many {
+            Self::Many(std::collections::HashSet::new())
+        } else {
+            Self::Few(Vec::new())
+        }
+    }
+
+    fn insert(&mut self, id: NodeId) {
+        match self {
+            Self::Few(ids) => ids.push(id),
+            Self::Many(ids) => {
+                ids.insert(id);
+            }
+        }
+    }
+
+    fn contains(&self, id: &NodeId) -> bool {
+        match self {
+            Self::Few(ids) => ids.contains(id),
+            Self::Many(ids) => ids.contains(id),
+        }
+    }
+}
 
 /// The nodes and relationships a CREATE pattern bound and has not yet merged
 /// into the row (see `apply_create`). Disabled, every binding goes straight
@@ -3578,7 +3615,8 @@ const PENDING_BINDINGS_MIN_PARTS: usize = 64;
 struct PendingBindings {
     enabled: bool,
     entries: Vec<(super::row::Name, RuntimeValue)>,
-    /// Name -> index in `entries` (the last binding of a name wins).
+    /// Name -> index in `entries` (the last binding of a name wins). Empty
+    /// and never looked up while disabled.
     index: HashMap<String, usize>,
 }
 
@@ -3592,13 +3630,18 @@ impl PendingBindings {
     }
 
     /// What `name` is bound to: a pending binding, else the row's.
+    #[inline(always)]
     fn get<'a>(&'a self, row: &'a Row, name: &str) -> Option<&'a RuntimeValue> {
+        if !self.enabled {
+            return row.get(name);
+        }
         match self.index.get(name) {
             Some(&at) => Some(&self.entries[at].1),
             None => row.get(name),
         }
     }
 
+    #[inline(always)]
     fn set(&mut self, row: &mut Row, name: String, value: RuntimeValue) {
         if !self.enabled {
             row.set(name, value);
