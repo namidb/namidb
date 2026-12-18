@@ -56,7 +56,8 @@ async fn operator_routes_answer_while_the_cypher_cap_is_full() {
     std::env::set_var("NAMIDB_MAX_CONCURRENT_QUERIES", "1");
     std::env::set_var("NAMIDB_QUERY_ADMISSION_WAIT_MS", "8000");
     std::env::set_var("NAMIDB_HTTP_MAX_CONCURRENCY", "2");
-    std::env::remove_var("NAMIDB_HTTP_SHED");
+    // The opt-in HTTP shed: operator routes answer with it on too.
+    std::env::set_var("NAMIDB_HTTP_SHED", "1");
 
     let dir = tempfile::tempdir().unwrap();
     let store = namidb_storage::parse_store(&format!("file://{}", dir.path().display())).unwrap();

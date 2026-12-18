@@ -1234,14 +1234,15 @@ fn normalize_router(router: Router) -> Router {
 
 /// Keep one process-wide in-flight cap on the Cypher route.
 ///
-/// 3.8: a request over the cap waits for a permit at most the read
-/// admission window (`NAMIDB_QUERY_ADMISSION_WAIT_MS`, default 10 s; `0`
-/// refuses at once) and is then refused (503 `overloaded`,
-/// `details.gate: "http"`, `reason: "queue_full"`), instead of waiting with
-/// no bound in front of the request timeout. An immediate refusal
-/// turned away bursts over the cap that 3.7 queued and served within
-/// seconds. `NAMIDB_HTTP_SHED=0` restores the 3.7 waiting cap. The probes,
-/// metrics and operator routes are outside it ([`admin_limit_router`]).
+/// By default a request over the cap waits for a permit, as in 3.7.
+/// 3.8, opt-in with `NAMIDB_HTTP_SHED=1`: a request over the cap waits for
+/// a permit at most the read admission window
+/// (`NAMIDB_QUERY_ADMISSION_WAIT_MS`; `0` refuses at once) and is then
+/// refused (503 `overloaded`, `details.gate: "http"`, `reason:
+/// "queue_full"`), instead of waiting with no bound in front of the request
+/// timeout. An immediate refusal turned away bursts over the cap that 3.7
+/// queued and served within seconds. The probes, metrics and operator
+/// routes are outside it ([`admin_limit_router`]).
 fn limit_router(router: Router) -> Router {
     let cap = http_max_concurrency();
     if !http_shed() {
@@ -1328,13 +1329,14 @@ fn admin_limit_router(router: Router) -> Router {
     ))
 }
 
-/// `NAMIDB_HTTP_SHED=0`: requests over the HTTP cap wait (3.7).
+/// `NAMIDB_HTTP_SHED=1`: requests over the HTTP cap are refused once they
+/// have waited the admission window. Default off: they wait (3.7).
 fn http_shed() -> bool {
-    !matches!(
+    matches!(
         std::env::var("NAMIDB_HTTP_SHED")
             .map(|raw| raw.trim().to_ascii_lowercase())
             .as_deref(),
-        Ok("0" | "false" | "off" | "no")
+        Ok("1" | "true" | "on" | "yes")
     )
 }
 
@@ -3664,10 +3666,10 @@ pub fn max_blocking_threads() -> usize {
 /// dozen statements to drain on a small server, short enough that a client
 /// hears back well inside the HTTP request ceiling.
 ///
-/// 3.8: 10 s (was 30 s). A read that cannot be admitted in time is now
-/// refused early from the queue's drain rate ([`admission`]), so the window
-/// only bounds the reads that are expected to make it.
-pub const DEFAULT_QUERY_ADMISSION_WAIT: Duration = Duration::from_secs(10);
+/// 30 s, as in 3.7.0 (3.8.0 candidates used 10 s together with the early
+/// refusal of [`admission`], and refused reads that 3.7.0 waited for and
+/// answered; both stay available as settings).
+pub const DEFAULT_QUERY_ADMISSION_WAIT: Duration = Duration::from_secs(30);
 
 /// How long a statement may queue for admission (a concurrency slot and
 /// memory headroom) before the retryable 503 with `Retry-After`

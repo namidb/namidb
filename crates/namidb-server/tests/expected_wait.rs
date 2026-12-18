@@ -69,6 +69,8 @@ async fn a_read_whose_turn_comes_after_its_window_is_refused_at_once() {
     std::env::set_var("NAMIDB_MAX_CONCURRENT_QUERIES", "1");
     std::env::set_var("NAMIDB_QUERY_ADMISSION_WAIT_MS", "1000");
     std::env::remove_var("NAMIDB_READ_QUEUE_MAX");
+    // The early refusal is opt-in (off by default, as in 3.7).
+    std::env::set_var("NAMIDB_ADMISSION_EARLY_REFUSE", "1");
 
     let (store, paths) = namidb_storage::parse_uri("memory://w11-expected-wait").unwrap();
     let writer = namidb_storage::WriterSession::open(store, paths)

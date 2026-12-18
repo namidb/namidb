@@ -198,6 +198,8 @@ async fn admission_refuses_early_sheds_http_and_counts_abandoned_reads() {
     // operator routes still answer. A router built with a cap of
     // two: two queued reads hold both request permits.
     std::env::set_var("NAMIDB_HTTP_MAX_CONCURRENCY", "2");
+    // The HTTP shed is opt-in (by default requests wait, as in 3.7).
+    std::env::set_var("NAMIDB_HTTP_SHED", "1");
     // The two reads that fill the cap get a 6 s admission window, so they
     // are still queued (and then served) after the 1 s the refused request
     // waits for a permit.

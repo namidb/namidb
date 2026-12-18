@@ -11,15 +11,19 @@ fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Op
     }
 }
 
+/// The early refusals are opt-in; these tests exercise them.
 fn settings_for(base: usize) -> Settings {
-    Settings::resolve(8, base, false, env_of(&[]))
+    Settings::resolve(8, base, false, env_of(&[(EARLY_REFUSE_ENV, "1")]))
 }
 
 #[test]
 fn defaults_follow_the_cpus_and_an_explicit_slot_count_turns_adaptation_off() {
     let s = Settings::resolve(32, 64, false, env_of(&[]));
     assert!(s.adaptive);
-    assert!(s.early_refuse);
+    // Opt-in: with them on by default 3.8.0 candidates refused reads that
+    // 3.7.0 waited for and answered.
+    assert!(!s.early_refuse);
+    assert!(Settings::resolve(32, 64, false, env_of(&[(EARLY_REFUSE_ENV, "1")])).early_refuse);
     assert_eq!(s.max_slots, 512);
     assert_eq!(s.long_slots, 32, "one per CPU, half the slots");
     assert_eq!(s.queue_max, 0, "no fixed queue bound by default");

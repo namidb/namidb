@@ -117,24 +117,27 @@ async fn burst(base: &str, n: usize) -> (usize, usize, usize, u16) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn requests_over_the_http_cap_wait_as_in_3_7() {
     std::env::set_var("NAMIDB_HTTP_MAX_CONCURRENCY", "4");
+    // Opt-in shedding: a request waits up to the admission window.
+    std::env::set_var("NAMIDB_HTTP_SHED", "1");
     let base = boot("rw67-shed").await;
     let started = Instant::now();
     let (ok, shed, other, admin) = burst(&base, 24).await;
     eprintln!(
-        "default (shed): 200={ok} 503={shed} other={other} admin_queries={admin} in {:?}",
+        "NAMIDB_HTTP_SHED=1: 200={ok} 503={shed} other={other} admin_queries={admin} in {:?}",
         started.elapsed()
     );
 
-    std::env::set_var("NAMIDB_HTTP_SHED", "0");
+    // The default: the 3.7 waiting cap.
+    std::env::remove_var("NAMIDB_HTTP_SHED");
     let base37 = boot("rw67-wait").await;
     let started = Instant::now();
     let (ok37, shed37, other37, admin37) = burst(&base37, 24).await;
-    eprintln!("NAMIDB_HTTP_SHED=0 (3.7 layer): 200={ok37} 503={shed37} other={other37} admin_queries={admin37} in {:?}", started.elapsed());
-    assert_eq!(ok37, 24, "the 3.7 layer serves every request");
+    eprintln!("default (3.7 layer): 200={ok37} 503={shed37} other={other37} admin_queries={admin37} in {:?}", started.elapsed());
+    assert_eq!(ok37, 24, "the default (3.7) layer serves every request");
     assert_eq!(admin37, 200);
     assert_eq!(
         ok, 24,
-        "default 3.8: {shed} of 24 requests refused that 3.7 served"
+        "NAMIDB_HTTP_SHED=1: {shed} of 24 requests refused that 3.7 served"
     );
     assert_eq!(admin, 200, "/v0/admin/queries while the cap is full");
 }

@@ -49,8 +49,11 @@ use tokio::sync::Semaphore;
 
 // ── settings ────────────────────────────────────────────────────────────
 
-/// `0` turns the early refusals off (the queue waits out the window, the
-/// 3.7 behaviour); default on.
+/// `1` turns the early refusals on (a read whose expected wait, from the
+/// queue's measured drain rate, exceeds what is left of its window is
+/// refused at once). Default off: the queue waits out the window, the 3.7
+/// behaviour (with the refusals on, 3.8.0 candidates refused reads that
+/// 3.7.0 waited for and answered).
 pub const EARLY_REFUSE_ENV: &str = "NAMIDB_ADMISSION_EARLY_REFUSE";
 /// Hard bound on reads queued for a read slot (`0`, the default: none).
 pub const QUEUE_MAX_ENV: &str = "NAMIDB_READ_QUEUE_MAX";
@@ -157,7 +160,7 @@ impl Settings {
         };
         Self {
             base_slots,
-            early_refuse: flag(EARLY_REFUSE_ENV).unwrap_or(true),
+            early_refuse: flag(EARLY_REFUSE_ENV).unwrap_or(false),
             queue_max: num(QUEUE_MAX_ENV).unwrap_or(0),
             cold_queue_max: num(COLD_QUEUE_MAX_ENV).unwrap_or(0),
             adaptive,
