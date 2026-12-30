@@ -9,7 +9,7 @@ report it privately so we can fix it before public disclosure.
 
 **Please do not open a public GitHub issue.**
 
-Email reports to **[`security@namidb.com`](mailto:security@namidb.com)**
+Email reports to **[`info@namidb.com`](mailto:info@namidb.com)**
 with as much of the following as you can provide:
 
 - A description of the vulnerability and its impact.

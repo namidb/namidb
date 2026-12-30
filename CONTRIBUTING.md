@@ -79,5 +79,4 @@ For commercial / proprietary embedding contact
 
 ## Communication
 
-- Email: [`hello@namidb.com`](mailto:hello@namidb.com)
-- Security: [`security@namidb.com`](mailto:security@namidb.com)
+- Email and security reports: [`info@namidb.com`](mailto:info@namidb.com)
